@@ -1,0 +1,51 @@
+workflows:
+  rustudio-ios-ipa:
+    name: Rustudio iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    # Manual builds only: no push triggers, signing secrets, or publishing.
+    environment:
+      xcode: latest
+      vars:
+        CARGO_INCREMENTAL: "0"
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry
+        - $HOME/.cargo/git
+        - $CM_BUILD_DIR/target/aarch64-apple-ios
+        - $CM_BUILD_DIR/target/release
+    scripts:
+      - name: Build device IPA
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add --toolchain stable aarch64-apple-ios
+          export RUSTUP_TOOLCHAIN=stable
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          export IOS_BUILD_NUMBER="${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-1}}"
+          bash tools/ios/bundle.sh
+      - name: Verify IPA contents
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          set -- target/ios/rustudio-*-ios.ipa
+          test "$#" -eq 1
+          test -s "$1"
+          unzip -tq "$1"
+          manifest="$(mktemp "${TMPDIR:-/tmp}/rustudio-ipa-contents.XXXXXX")"
+          trap 'rm -f "$manifest"' EXIT
+          unzip -Z1 "$1" > "$manifest"
+          grep -Fx 'Payload/Rustudio.app/Rustudio' "$manifest"
+          grep -Fx 'Payload/Rustudio.app/Info.plist' "$manifest"
+          grep -Fx 'Payload/Rustudio.app/api-dump.json' "$manifest"
+    artifacts:
+      - target/ios/rustudio-*-ios.ipa
