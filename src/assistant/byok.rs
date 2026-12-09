@@ -24,10 +24,11 @@ pub enum AssistantProvider {
     Anthropic,
     OpenAI,
     Gemini,
+    ChatGPT,
 }
 
 impl AssistantProvider {
-    pub const ALL: [Self; 4] = [Self::Roblox, Self::Anthropic, Self::OpenAI, Self::Gemini];
+    pub const ALL: [Self; 5] = [Self::Roblox, Self::Anthropic, Self::OpenAI, Self::Gemini, Self::ChatGPT];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -35,6 +36,7 @@ impl AssistantProvider {
             Self::Anthropic => "Anthropic",
             Self::OpenAI => "OpenAI",
             Self::Gemini => "Gemini",
+            Self::ChatGPT => "ChatGPT",
         }
     }
 
@@ -44,15 +46,24 @@ impl AssistantProvider {
             Self::Anthropic => "Anthropic",
             Self::OpenAI => "OpenAI / Compatible",
             Self::Gemini => "Google Gemini",
+            Self::ChatGPT => "ChatGPT Plan",
         }
     }
 
     pub fn env_var(self) -> Option<&'static str> {
         match self {
-            Self::Roblox => None,
+            Self::Roblox | Self::ChatGPT => None,
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
             Self::OpenAI => Some("OPENAI_API_KEY"),
             Self::Gemini => Some("GEMINI_API_KEY"),
+        }
+    }
+
+    pub fn credentials_help(self) -> String {
+        if self == Self::ChatGPT {
+            "Use Continue with ChatGPT in AI Assistant settings.".into()
+        } else {
+            format!("Add your {} API key in AI Assistant settings.", self.display_name())
         }
     }
 
@@ -89,7 +100,7 @@ pub fn known_context_window(provider: AssistantProvider, model: &str) -> u64 {
                 1_048_576
             }
         }
-        AssistantProvider::OpenAI => {
+        AssistantProvider::OpenAI | AssistantProvider::ChatGPT => {
             if m.contains("gpt-4.1") {
                 1_047_576
             } else if m.contains("gpt-5") {
@@ -132,6 +143,7 @@ pub struct ByokConfig {
     pub openai_base_url: String,
     pub gemini_api_key: String,
     pub gemini_model: String,
+    pub chatgpt_model: String,
 }
 
 impl Default for ByokConfig {
@@ -145,6 +157,7 @@ impl Default for ByokConfig {
             openai_base_url: "https://api.openai.com/v1".into(),
             gemini_api_key: String::new(),
             gemini_model: String::new(),
+            chatgpt_model: String::new(),
         }
     }
 }
@@ -156,6 +169,7 @@ impl ByokConfig {
             AssistantProvider::Anthropic => self.anthropic_model.trim(),
             AssistantProvider::OpenAI => self.openai_model.trim(),
             AssistantProvider::Gemini => self.gemini_model.trim(),
+            AssistantProvider::ChatGPT => self.chatgpt_model.trim(),
         }
     }
 
@@ -165,6 +179,7 @@ impl ByokConfig {
             AssistantProvider::Anthropic => self.anthropic_model.trim(),
             AssistantProvider::OpenAI => self.openai_model.trim(),
             AssistantProvider::Gemini => self.gemini_model.trim(),
+            AssistantProvider::ChatGPT => self.chatgpt_model.trim(),
         }
     }
 
@@ -174,6 +189,7 @@ impl ByokConfig {
             AssistantProvider::Anthropic => self.anthropic_model = model,
             AssistantProvider::OpenAI => self.openai_model = model,
             AssistantProvider::Gemini => self.gemini_model = model,
+            AssistantProvider::ChatGPT => self.chatgpt_model = model,
         }
     }
 
@@ -181,6 +197,12 @@ impl ByokConfig {
     pub fn has_credentials_for(&self, provider: AssistantProvider) -> bool {
         match provider {
             AssistantProvider::Roblox => false,
+            AssistantProvider::ChatGPT => {
+                #[cfg(all(unix, not(target_arch = "wasm32")))]
+                { super::chatgpt_auth::connected() }
+                #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+                { false }
+            },
             AssistantProvider::OpenAI => {
                 if self.effective_api_key(AssistantProvider::OpenAI).is_some() {
                     return true;
@@ -196,6 +218,12 @@ impl ByokConfig {
 
     /// Stable fingerprint of a provider's credentials + endpoint, used to detect key edits.
     pub fn credential_fingerprint(&self, provider: AssistantProvider) -> String {
+        if provider == AssistantProvider::ChatGPT {
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            return super::chatgpt_auth::registration_id().unwrap_or_default();
+            #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+            return String::new();
+        }
         let key = self.effective_api_key(provider).unwrap_or_default();
         if provider == AssistantProvider::OpenAI {
             format!("{}|{}", self.openai_base_url.trim(), key.len())
@@ -208,7 +236,7 @@ impl ByokConfig {
     /// Returns the effective API key for `provider` (saved config, or env var fallback on native).
     pub fn effective_api_key(&self, provider: AssistantProvider) -> Option<String> {
         let saved = match provider {
-            AssistantProvider::Roblox => return None,
+            AssistantProvider::Roblox | AssistantProvider::ChatGPT => return None,
             AssistantProvider::Anthropic => self.anthropic_api_key.trim(),
             AssistantProvider::OpenAI => self.openai_api_key.trim(),
             AssistantProvider::Gemini => self.gemini_api_key.trim(),
@@ -310,7 +338,7 @@ impl ByokConfig {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_path() -> Option<std::path::PathBuf> {
+pub(super) fn config_path() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join("rustudio").join("assistant_byok.json"))
 }
 
@@ -353,6 +381,16 @@ fn prepare_request(
     let model = cfg.active_model().to_string();
     match cfg.provider {
         AssistantProvider::Roblox => Err("BYOK request called with Roblox provider".into()),
+        AssistantProvider::ChatGPT => Ok(PreparedRequest {
+            url: "https://api.openai.com/v1/responses".into(),
+            headers: vec![
+                ("Authorization".into(), format!("Bearer {}", chatgpt_token()?)),
+                ("Content-Type".into(), "application/json".into()),
+                ("Accept".into(), "text/event-stream".into()),
+            ],
+            body: serde_json::to_vec(&build_chatgpt_body(&model, system, messages, tools)).map_err(|e| e.to_string())?,
+            model_name: model,
+        }),
         AssistantProvider::Anthropic => {
             let api_key = cfg
                 .effective_api_key(AssistantProvider::Anthropic)
@@ -670,6 +708,54 @@ fn build_openai_body(
     body
 }
 
+fn chatgpt_token() -> Result<String, String> {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    { super::chatgpt_auth::access_token() }
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    { Err("ChatGPT sign-in is not available on this platform.".into()) }
+}
+
+fn build_chatgpt_body(model: &str, system: &str, messages: &[ApiMessage], tools: &[ToolDefinition]) -> J {
+    let mut input = Vec::new();
+    for msg in messages {
+        let assistant = msg.role == "assistant";
+        for block in &msg.content {
+            match block {
+                ContentBlock::Text { text } if !text.is_empty() => input.push(json!({
+                    "role": if assistant { "assistant" } else { "user" }, "content": text
+                })),
+                ContentBlock::Image { mime_type, data } if !assistant => input.push(json!({
+                    "role":"user","content":[{"type":"input_image","image_url":format!("data:{mime_type};base64,{data}"),"detail":"auto"}]
+                })),
+                ContentBlock::ToolUse { id, name, input: args, .. } => input.push(json!({
+                    "type":"function_call","call_id":id,"namespace":"studio","name":name,"arguments":args.to_string(),
+                })),
+                ContentBlock::ToolResult { id, content, .. } => {
+                    let text = content.iter().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join("\n");
+                    input.push(json!({"type":"function_call_output","call_id":id,"output":if text.is_empty() {"OK"} else {&text}}));
+                    for i in content {
+                        if i["type"] == "image" {
+                            if let Some(data) = i["data"].as_str() {
+                                let mime = i["mimeType"].as_str().unwrap_or("image/jpeg");
+                                input.push(json!({"role":"user","content":[{"type":"input_image","image_url":format!("data:{mime};base64,{data}"),"detail":"auto"}]}));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut body = json!({"model":model,"instructions":system,"input":input,"store":false,"stream":true});
+    if !tools.is_empty() {
+        let functions: Vec<J> = tools.iter().map(|t| json!({
+            "type":"function","name":t.name,"description":t.description,"parameters":t.input_schema,"strict":false
+        })).collect();
+        body["tools"] = json!([{"type":"namespace","name":"studio","description":"Rustudio editor and playtest tools","tools":functions}]);
+    }
+    body
+}
+
 fn build_gemini_body(system: &str, messages: &[ApiMessage], tools: &[ToolDefinition]) -> J {
     let mut contents: Vec<J> = Vec::new();
     for msg in messages {
@@ -834,7 +920,7 @@ pub struct SseDecoder {
     gemini_next_cid: usize,
     saw_tool_call: bool,
     finished: bool,
-    line_buf: String,
+    line_buf: Vec<u8>,
 }
 
 impl SseDecoder {
@@ -849,7 +935,7 @@ impl SseDecoder {
             gemini_next_cid: 10,
             saw_tool_call: false,
             finished: false,
-            line_buf: String::new(),
+            line_buf: Vec::new(),
         }
     }
 
@@ -864,21 +950,23 @@ impl SseDecoder {
                 },
             });
         }
-        let s = String::from_utf8_lossy(bytes);
-        self.line_buf.push_str(&s);
-        while let Some(nl) = self.line_buf.find('\n') {
-            let line = self.line_buf[..nl].trim_end_matches('\r').to_string();
-            self.line_buf.drain(..=nl);
-            self.handle_line(&line, &mut out);
+        self.line_buf.extend_from_slice(bytes);
+        while let Some(nl) = self.line_buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.line_buf.drain(..=nl).collect();
+            self.handle_line(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']), &mut out);
         }
         out
     }
 
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         let mut out = Vec::new();
-        if !self.line_buf.trim().is_empty() {
+        if !self.line_buf.is_empty() {
             let rem = std::mem::take(&mut self.line_buf);
-            self.handle_line(rem.trim(), &mut out);
+            self.handle_line(String::from_utf8_lossy(&rem).trim(), &mut out);
+        }
+        if !self.finished && self.provider == AssistantProvider::ChatGPT {
+            self.finished = true;
+            out.push(StreamEvent::Error { code: "incomplete_stream".into(), message: "ChatGPT disconnected before completing the response.".into() });
         }
         if !self.finished {
             self.close_open_blocks(&mut out);
@@ -919,7 +1007,9 @@ impl SseDecoder {
         if data.is_empty() {
             return;
         }
+        if self.finished { return; }
         if data == "[DONE]" {
+            if self.provider == AssistantProvider::ChatGPT { return; }
             self.close_open_blocks(out);
             out.push(StreamEvent::MessageDelta {
                 stop_reason: Some(if self.saw_tool_call {
@@ -938,8 +1028,49 @@ impl SseDecoder {
         match self.provider {
             AssistantProvider::Anthropic => self.handle_anthropic(&v, out),
             AssistantProvider::OpenAI => self.handle_openai(&v, out),
+            AssistantProvider::ChatGPT => self.handle_chatgpt(&v, out),
             AssistantProvider::Gemini => self.handle_gemini(&v, out),
             AssistantProvider::Roblox => {}
+        }
+    }
+
+    fn handle_chatgpt(&mut self, v: &J, out: &mut Vec<StreamEvent>) {
+        match v["type"].as_str().unwrap_or("") {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                if let Some(text) = v["delta"].as_str() {
+                    if !self.text_open {
+                        self.text_open = true;
+                        out.push(StreamEvent::ContentStart { content_id: 0, block_type: "text".into(), tool_id: None, tool_name: None, thought_signature: None });
+                    }
+                    out.push(StreamEvent::TextDelta { content_id: 0, text: text.into() });
+                }
+            }
+            "response.completed" => {
+                self.close_open_blocks(out);
+                // Only forward completed calls. Interrupted streams must never execute a partial edit.
+                if let Some(items) = v["response"]["output"].as_array() {
+                    for (idx, item) in items.iter().enumerate() {
+                        if item["type"] != "function_call" { continue; }
+                        let (Some(id), Some(name), Some(args)) = (item["call_id"].as_str(),item["name"].as_str(),item["arguments"].as_str()) else { continue };
+                        if !serde_json::from_str::<J>(args).is_ok_and(|x| x.is_object()) { continue; }
+                        let content_id = idx + 10;
+                        self.saw_tool_call = true;
+                        out.push(StreamEvent::ContentStart { content_id, block_type: "tool_use".into(), tool_id: Some(id.into()), tool_name: Some(name.strip_prefix("studio.").unwrap_or(name).into()), thought_signature: None });
+                        out.push(StreamEvent::JsonDelta { content_id, json_delta: args.into() });
+                        out.push(StreamEvent::ContentEnd { content_id });
+                    }
+                }
+                let usage = &v["response"]["usage"];
+                out.push(StreamEvent::Usage { input_tokens: usage["input_tokens"].as_u64(), output_tokens: usage["output_tokens"].as_u64(), cache_read_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64() });
+                out.push(StreamEvent::MessageDelta { stop_reason: Some(if self.saw_tool_call { "tool_use" } else { "message_end" }.into()) });
+                out.push(StreamEvent::MessageStop);
+                self.finished = true;
+            }
+            "response.failed" | "response.incomplete" | "error" => {
+                self.finished = true;
+                out.push(StreamEvent::Error { code: "chatgpt_response_failed".into(), message: "ChatGPT did not complete this response. Try again or choose another model.".into() });
+            }
+            _ => {}
         }
     }
 
@@ -1317,11 +1448,13 @@ where
     use std::sync::atomic::Ordering;
 
     let prep = prepare_request(cfg, system, messages, tools)?;
-    let agent = ureq::Agent::config_builder()
+    let mut agent_config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(300)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+        .http_status_as_error(false);
+    if cfg.provider == AssistantProvider::ChatGPT {
+        agent_config = agent_config.max_redirects(0);
+    }
+    let agent = agent_config.build().new_agent();
 
     const TRANSIENT_BACKOFF_MS: [u64; 2] = [600, 1500];
     let mut attempt = 0usize;
@@ -1340,6 +1473,13 @@ where
         let status = resp.status().as_u16();
         if (200..300).contains(&status) {
             break resp;
+        }
+        if cfg.provider == AssistantProvider::ChatGPT {
+            return Err(match status {
+                401 | 403 => "ChatGPT plan access was rejected. Reconnect in AI Assistant settings.".into(),
+                429 => "ChatGPT plan limit reached. Check ChatGPT Settings → Usage.".into(),
+                _ => format!("ChatGPT request failed (HTTP {status})."),
+            });
         }
         let err_body = resp.into_body().read_to_string().unwrap_or_default();
         if matches!(status, 503 | 529) && attempt < TRANSIENT_BACKOFF_MS.len() {
@@ -1527,6 +1667,11 @@ fn prepare_models_request(
 ) -> Result<(String, Vec<(String, String)>, bool), String> {
     match provider {
         AssistantProvider::Roblox => Err("Roblox provider uses auto model".into()),
+        AssistantProvider::ChatGPT => Ok((
+            "https://api.openai.com/v1/models".into(),
+            vec![("Authorization".into(), format!("Bearer {}", chatgpt_token()?))],
+            false,
+        )),
         AssistantProvider::Anthropic => {
             let api_key = cfg
                 .effective_api_key(AssistantProvider::Anthropic)
@@ -1580,6 +1725,12 @@ pub fn parse_models_response(
         .map_err(|e| format!("Invalid {} models response: {e}", provider.label()))?;
     match provider {
         AssistantProvider::Roblox => Ok(Vec::new()),
+        AssistantProvider::ChatGPT => Ok(v["models"].as_array().ok_or("Missing ChatGPT model catalog")?.iter()
+            .filter(|m| m["visibility"] == "list")
+            .filter_map(|m| {
+                let id = m["slug"].as_str()?.to_string();
+                Some(ModelOption { display_name: m["display_name"].as_str().unwrap_or(&id).into(), id, context_window: m["context_window"].as_u64() })
+            }).collect()),
         AssistantProvider::Anthropic => {
             let arr = v
                 .get("data")
@@ -1727,11 +1878,13 @@ pub fn fetch_models_native(
     provider: AssistantProvider,
 ) -> Result<Vec<ModelOption>, String> {
     let (url, headers, is_official_openai) = prepare_models_request(cfg, provider)?;
-    let agent = ureq::Agent::config_builder()
+    let mut agent_config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+        .http_status_as_error(false);
+    if provider == AssistantProvider::ChatGPT {
+        agent_config = agent_config.max_redirects(0);
+    }
+    let agent = agent_config.build().new_agent();
     let mut req = agent.get(&url);
     for (k, v) in &headers {
         req = req.header(k.as_str(), v.as_str());
@@ -1740,6 +1893,9 @@ pub fn fetch_models_native(
         .call()
         .map_err(|e| format!("Failed to list {} models: {e}", provider.label()))?;
     let status = resp.status().as_u16();
+    if provider == AssistantProvider::ChatGPT && !(200..300).contains(&status) {
+        return Err(format!("Could not load ChatGPT models (HTTP {status}). Reconnect if access was revoked."));
+    }
     let body = resp.into_body().read_to_string().unwrap_or_default();
     if !(200..300).contains(&status) {
         let short: String = body.trim().chars().take(180).collect();
@@ -1809,6 +1965,52 @@ pub async fn fetch_models_web(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_catalog_displays_only_listed_account_models() {
+        let row = parse_models_response(AssistantProvider::ChatGPT, r#"{"models":[
+            {"slug":"given-model","display_name":"Given model","visibility":"list"},
+            {"slug":"unlisted-model","visibility":"hidden"}
+        ]}"#, false).unwrap();
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].id, "given-model");
+        assert_eq!(row[0].display_name, "Given model");
+    }
+
+    #[test]
+    fn chatgpt_request_carries_tool_outputs_without_storing_history() {
+        let messages = vec![
+            ApiMessage { role: "assistant".into(), content: vec![ContentBlock::ToolUse { id:"call_1".into(), name:"read_script".into(), input:json!({}), thought_signature:None }] },
+            ApiMessage { role:"user".into(), content:vec![ContentBlock::ToolResult {id:"call_1".into(), name:"read_script".into(), content:vec![json!({"type":"text","text":"print(1)"})], is_error:None}] },
+        ];
+        let tools = vec![ToolDefinition {name:"read_script".into(), description:"Read Lua".into(), input_schema:json!({"type":"object","properties":{}})}];
+        let body = build_chatgpt_body("model", "system instructions", &messages, &tools);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["input"][0]["type"], "function_call");
+        assert_eq!(body["input"][1]["call_id"], "call_1");
+        assert_eq!(body["input"][1]["output"], "print(1)");
+        assert_eq!(body["tools"][0]["type"], "namespace");
+    }
+
+    #[test]
+    fn chatgpt_only_runs_completed_tool_calls_and_preserves_unicode() {
+        let mut decoder = SseDecoder::new(AssistantProvider::ChatGPT, "model".into());
+        let chunk = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"é\"}\n";
+        let start = chunk.find('é').unwrap() + 1;
+        decoder.push_bytes(&chunk.as_bytes()[..start]);
+        let events = decoder.push_bytes(&chunk.as_bytes()[start..]);
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::TextDelta {text, ..} if text == "é")));
+        let added = b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\"}}\n";
+        assert!(decoder.push_bytes(added).is_empty());
+        assert!(matches!(decoder.finish().last(), Some(StreamEvent::Error { .. })));
+        let mut decoder = SseDecoder::new(AssistantProvider::ChatGPT, "model".into());
+        let done = b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read_script\",\"arguments\":\"{}\"}]}}\n";
+        let events = decoder.push_bytes(done);
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::ContentStart {tool_id:Some(id), ..} if id == "call_1")));
+        assert!(matches!(events.last(), Some(StreamEvent::MessageStop)));
+        assert!(decoder.finish().is_empty());
+    }
 
     #[test]
     fn sanitize_gemini_schema_normalizes_union_types_and_oneof() {

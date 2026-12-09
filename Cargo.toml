@@ -59,6 +59,11 @@ chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
 rustudio-account = { path = "crates/rustudio-account" }
 rustudio-net = { path = "crates/rustudio-net" }
 
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+base64 = "0.23"
+ring = "0.17"
+url = "2"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libc = "0.2"
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }

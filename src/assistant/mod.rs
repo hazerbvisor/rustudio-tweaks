@@ -6,6 +6,8 @@
 //! session, and executes tool calls against Rustudio's live editor & Luau VM.
 
 pub mod byok;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+mod chatgpt_auth;
 pub mod tools;
 pub mod ui;
 
@@ -591,6 +593,7 @@ impl Assistant {
             AssistantProvider::Anthropic,
             AssistantProvider::OpenAI,
             AssistantProvider::Gemini,
+            AssistantProvider::ChatGPT,
         ] {
             self.refresh_provider_models(prov, force);
         }
@@ -1074,10 +1077,7 @@ impl Editor {
             let prov = self.assistant.byok.provider;
             if !self.assistant.byok.has_credentials_for(prov) {
                 self.assistant.settings_open = true;
-                self.assistant.last_error = Some(format!(
-                    "Add your {} API key in API keys to send messages.",
-                    prov.display_name()
-                ));
+                self.assistant.last_error = Some(prov.credentials_help());
                 return;
             }
             if self.assistant.byok.active_model().is_empty() {
@@ -1142,10 +1142,7 @@ impl Editor {
             let prov = self.assistant.byok.provider;
             if !self.assistant.byok.has_credentials_for(prov) {
                 self.assistant.settings_open = true;
-                self.assistant.last_error = Some(format!(
-                    "Configure your {} API key first.",
-                    prov.display_name()
-                ));
+                self.assistant.last_error = Some(prov.credentials_help());
                 return;
             }
             if self.assistant.byok.active_model().is_empty() {
