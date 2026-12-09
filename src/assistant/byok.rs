@@ -72,6 +72,76 @@ impl AssistantProvider {
     }
 }
 
+/// Effort values use the Responses API's wire spelling, not UI labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+    Ultra,
+}
+
+impl ReasoningEffort {
+    const ORDER: [Self; 8] = [
+        Self::None, Self::Minimal, Self::Low, Self::Medium, Self::High,
+        Self::XHigh, Self::Max, Self::Ultra,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "XHigh",
+            Self::Max => "Max",
+            Self::Ultra => "Ultra",
+        }
+    }
+
+    fn wire(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+        }
+    }
+}
+
+/// Conservative fallback for exact model IDs documented by the Responses API.
+/// https://developers.openai.com/api/docs/guides/deployment-checklist
+/// https://developers.openai.com/api/docs/models/gpt-6.1-sol
+pub fn known_chatgpt_efforts(model: &str) -> &'static [ReasoningEffort] {
+    use ReasoningEffort::{High, Low, Max, Medium, None, XHigh};
+    match model {
+        "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-sol" => &[Low, Medium, High, XHigh, Max],
+        "gpt-6.1-terra" | "gpt-6-luna" => &[None, Low, Medium, High, XHigh, Max],
+        _ => &[],
+    }
+}
+
+fn catalog_chatgpt_efforts(row: &J, model: &str) -> Vec<ReasoningEffort> {
+    let Some(raw) = row.get("supported_reasoning_efforts").and_then(J::as_array) else {
+        return known_chatgpt_efforts(model).to_vec();
+    };
+    // If an account-specific list is present (including an empty list), prefer it.
+    // Unknown future strings do not leak into inference parameters.
+    ReasoningEffort::ORDER.iter().copied().filter(|effort| raw.iter().any(|v| {
+        v.as_str().or_else(|| v["reasoning_effort"].as_str()) == Some(effort.wire())
+    })).collect()
+}
+
 /// One model discovered dynamically from a provider's `/models` endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelOption {
@@ -79,6 +149,8 @@ pub struct ModelOption {
     pub display_name: String,
     #[serde(default)]
     pub context_window: Option<u64>,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<ReasoningEffort>,
 }
 
 /// Best-known context window (tokens) for a provider + model ID when `/models` does not report one.
@@ -144,6 +216,10 @@ pub struct ByokConfig {
     pub gemini_api_key: String,
     pub gemini_model: String,
     pub chatgpt_model: String,
+    pub chatgpt_effort_by_model: HashMap<String, ReasoningEffort>,
+    // Chosen and validated by the editor when a turn starts; never loaded from disk.
+    #[serde(skip)]
+    pub chatgpt_request_effort: Option<ReasoningEffort>,
 }
 
 impl Default for ByokConfig {
@@ -158,6 +234,8 @@ impl Default for ByokConfig {
             gemini_api_key: String::new(),
             gemini_model: String::new(),
             chatgpt_model: String::new(),
+            chatgpt_effort_by_model: HashMap::new(),
+            chatgpt_request_effort: None,
         }
     }
 }
@@ -170,6 +248,22 @@ impl ByokConfig {
             AssistantProvider::OpenAI => self.openai_model.trim(),
             AssistantProvider::Gemini => self.gemini_model.trim(),
             AssistantProvider::ChatGPT => self.chatgpt_model.trim(),
+        }
+    }
+
+    pub fn chatgpt_effort(&self, supported: &[ReasoningEffort]) -> Option<ReasoningEffort> {
+        self.chatgpt_effort_by_model.get(self.chatgpt_model.trim()).copied()
+            .filter(|effort| supported.contains(effort))
+    }
+
+    pub fn set_chatgpt_effort(&mut self, effort: Option<ReasoningEffort>) {
+        let model = self.chatgpt_model.trim();
+        if !model.is_empty() {
+            if let Some(effort) = effort {
+                self.chatgpt_effort_by_model.insert(model.to_owned(), effort);
+            } else {
+                self.chatgpt_effort_by_model.remove(model);
+            }
         }
     }
 
@@ -388,7 +482,7 @@ fn prepare_request(
                 ("Content-Type".into(), "application/json".into()),
                 ("Accept".into(), "text/event-stream".into()),
             ],
-            body: serde_json::to_vec(&build_chatgpt_body(&model, system, messages, tools)).map_err(|e| e.to_string())?,
+            body: serde_json::to_vec(&build_chatgpt_body(&model, system, messages, tools, cfg.chatgpt_request_effort)).map_err(|e| e.to_string())?,
             model_name: model,
         }),
         AssistantProvider::Anthropic => {
@@ -715,7 +809,10 @@ fn chatgpt_token() -> Result<String, String> {
     { Err("ChatGPT sign-in is not available on this platform.".into()) }
 }
 
-fn build_chatgpt_body(model: &str, system: &str, messages: &[ApiMessage], tools: &[ToolDefinition]) -> J {
+fn build_chatgpt_body(
+    model: &str, system: &str, messages: &[ApiMessage], tools: &[ToolDefinition],
+    effort: Option<ReasoningEffort>,
+) -> J {
     let mut input = Vec::new();
     for msg in messages {
         let assistant = msg.role == "assistant";
@@ -747,6 +844,9 @@ fn build_chatgpt_body(model: &str, system: &str, messages: &[ApiMessage], tools:
         }
     }
     let mut body = json!({"model":model,"instructions":system,"input":input,"store":false,"stream":true});
+    if let Some(effort) = effort {
+        body["reasoning"] = json!({"effort": effort.wire()});
+    }
     if !tools.is_empty() {
         let functions: Vec<J> = tools.iter().map(|t| json!({
             "type":"function","name":t.name,"description":t.description,"parameters":t.input_schema,"strict":false
@@ -1729,7 +1829,12 @@ pub fn parse_models_response(
             .filter(|m| m["visibility"] == "list")
             .filter_map(|m| {
                 let id = m["slug"].as_str()?.to_string();
-                Some(ModelOption { display_name: m["display_name"].as_str().unwrap_or(&id).into(), id, context_window: m["context_window"].as_u64() })
+                Some(ModelOption {
+                    display_name: m["display_name"].as_str().unwrap_or(&id).into(),
+                    reasoning_efforts: catalog_chatgpt_efforts(m, &id),
+                    id,
+                    context_window: m["context_window"].as_u64(),
+                })
             }).collect()),
         AssistantProvider::Anthropic => {
             let arr = v
@@ -1757,6 +1862,7 @@ pub fn parse_models_response(
                     id: id.to_string(),
                     display_name,
                     context_window,
+                    reasoning_efforts: Vec::new(),
                 });
             }
             Ok(out)
@@ -1794,6 +1900,7 @@ pub fn parse_models_response(
                         id: id.to_string(),
                         display_name,
                         context_window,
+                        reasoning_efforts: Vec::new(),
                     },
                 ));
             }
@@ -1842,6 +1949,7 @@ pub fn parse_models_response(
                     id: id.to_string(),
                     display_name,
                     context_window,
+                    reasoning_efforts: Vec::new(),
                 });
             }
             // Prefer newest Gemini models near the top.
@@ -1967,6 +2075,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chatgpt_effort_catalog_prefers_explicit_capabilities() {
+        use ReasoningEffort::{Low, Medium, High, XHigh, Max, Ultra};
+        assert_eq!(catalog_chatgpt_efforts(&json!({}), "gpt-6.2-sol"), vec![Low, Medium, High, XHigh, Max]);
+        assert!(catalog_chatgpt_efforts(&json!({}), "other-model").is_empty());
+        assert!(catalog_chatgpt_efforts(&json!({"supported_reasoning_efforts":[]}), "gpt-6.2-sol").is_empty());
+        assert_eq!(catalog_chatgpt_efforts(&json!({"supported_reasoning_efforts":["ultra", {"reasoning_effort":"low"}, "unknown", "low"]}), "other-model"), vec![Low, Ultra]);
+    }
+
+    #[test]
+    fn chatgpt_effort_is_per_model_and_validated_before_use() {
+        use ReasoningEffort::{Low, Max};
+        let mut cfg = ByokConfig::default();
+        cfg.chatgpt_model = "model-one".into();
+        cfg.set_chatgpt_effort(Some(Max));
+        assert_eq!(cfg.chatgpt_effort(&[Low, Max]), Some(Max));
+        assert_eq!(cfg.chatgpt_effort(&[Low]), None);
+        cfg.chatgpt_model = "model-two".into();
+        assert_eq!(cfg.chatgpt_effort(&[Max]), None);
+        cfg.chatgpt_model = "model-one".into();
+        cfg.set_chatgpt_effort(None);
+        assert_eq!(cfg.chatgpt_effort(&[Max]), None);
+    }
+
+    #[test]
+    fn chatgpt_effort_sets_responses_field_and_default_omits_it() {
+        use ReasoningEffort::{XHigh, Ultra};
+        for (effort, wire) in [(XHigh, "xhigh"), (Ultra, "ultra")] {
+            let body = build_chatgpt_body("model", "instructions", &[], &[], Some(effort));
+            assert_eq!(body["reasoning"]["effort"], wire);
+        }
+        assert!(build_chatgpt_body("model", "instructions", &[], &[], None).get("reasoning").is_none());
+    }
+
+    #[test]
     fn chatgpt_catalog_displays_only_listed_account_models() {
         let row = parse_models_response(AssistantProvider::ChatGPT, r#"{"models":[
             {"slug":"given-model","display_name":"Given model","visibility":"list"},
@@ -1984,9 +2126,10 @@ mod tests {
             ApiMessage { role:"user".into(), content:vec![ContentBlock::ToolResult {id:"call_1".into(), name:"read_script".into(), content:vec![json!({"type":"text","text":"print(1)"})], is_error:None}] },
         ];
         let tools = vec![ToolDefinition {name:"read_script".into(), description:"Read Lua".into(), input_schema:json!({"type":"object","properties":{}})}];
-        let body = build_chatgpt_body("model", "system instructions", &messages, &tools);
+        let body = build_chatgpt_body("model", "system instructions", &messages, &tools, None);
         assert_eq!(body["store"], false);
         assert_eq!(body["stream"], true);
+        assert!(body.get("reasoning").is_none());
         assert_eq!(body["input"][0]["type"], "function_call");
         assert_eq!(body["input"][1]["call_id"], "call_1");
         assert_eq!(body["input"][1]["output"], "print(1)");

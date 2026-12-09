@@ -588,6 +588,14 @@ impl Assistant {
         self.models_dirty_since = Some(Instant::now());
     }
 
+    fn chatgpt_supported_efforts(&self) -> &[byok::ReasoningEffort] {
+        let model = self.byok.chatgpt_model.trim();
+        self.models.get(&AssistantProvider::ChatGPT)
+            .and_then(|catalog| catalog.iter().find(|m| m.id == model))
+            .map(|m| m.reasoning_efforts.as_slice())
+            .unwrap_or_else(|| byok::known_chatgpt_efforts(model))
+    }
+
     pub fn refresh_all_configured_models(&mut self, force: bool) {
         for prov in [
             AssistantProvider::Anthropic,
@@ -1152,7 +1160,10 @@ impl Editor {
                 );
                 return;
             }
-            let cfg = self.assistant.byok.clone();
+            let mut cfg = self.assistant.byok.clone();
+            if prov == AssistantProvider::ChatGPT {
+                cfg.chatgpt_request_effort = cfg.chatgpt_effort(self.assistant.chatgpt_supported_efforts());
+            }
             let tool_defs =
                 tools::byok_tool_definitions(mode == AssistantMode::Plan, has_roblox_session);
             let system = byok::build_byok_system_prompt(mode == AssistantMode::Plan);

@@ -9,6 +9,10 @@ The usual Roblox and API-key providers are unchanged.
 2. Complete the OpenAI authorization in the browser, then return to Rustudio.
 3. Choose **Use ChatGPT**. The existing model dropdown lists the signed-in
    account's eligible models. Select a model if needed.
+   **Effort** is next to the model picker, or inside it on narrow screens. Auto
+   uses the model default. Rustudio remembers choices separately per model and
+   does not send effort levels the current model does not list or document.
+   Ultra is not assumed to be available.
 4. In a new, blank place, ask Agent mode to create one anchored yellow Part.
    Review the edit, confirm it, and use Undo to verify the usual editor workflow.
 

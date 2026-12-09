@@ -1640,6 +1640,39 @@ impl Editor {
         }
     }
 
+    fn assistant_effort_picker(&mut self, ui: &mut egui::Ui, inline: bool) {
+        let supported = self.assistant.chatgpt_supported_efforts().to_vec();
+        let mut effort = self.assistant.byok.chatgpt_effort(&supported);
+        let before = effort;
+        let label = effort.map_or("Auto", |value| value.label());
+        ui.add_enabled_ui(!self.assistant.is_busy(), |ui| {
+            let show_options = |ui: &mut egui::Ui| {
+                ui.selectable_value(&mut effort, None, "Auto");
+                for &value in &supported {
+                    ui.selectable_value(&mut effort, Some(value), value.label());
+                }
+            };
+            if inline {
+                egui::ComboBox::from_id_salt("assistant_effort_inline")
+                    .width(92.0)
+                    .selected_text(format!("Effort: {label}"))
+                    .show_ui(ui, show_options)
+                    .response
+                    .on_hover_text("Reasoning effort. Auto uses the model default.");
+            } else {
+                ui.label("Reasoning effort");
+                ui.horizontal_wrapped(show_options);
+            }
+            if !inline && supported.is_empty() {
+                ui.weak("This model only offers its default effort.");
+            }
+        });
+        if before != effort {
+            self.assistant.byok.set_chatgpt_effort(effort);
+            self.assistant.byok.save();
+        }
+    }
+
     fn assistant_composer_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -1921,7 +1954,11 @@ impl Editor {
                                 // Model picker pill dropdown ("Roblox ▾" or active BYOK model),
                                 // clamped to the remaining horizontal space so it never overlaps
                                 // the left action buttons on narrow panels.
-                                let max_pill_w = (ui.available_width() - 4.0).max(52.0);
+                                let show_effort = self.assistant.byok.provider == AssistantProvider::ChatGPT
+                                    && !self.assistant.byok.active_model().is_empty();
+                                let inline_effort = show_effort && ui.available_width() >= 176.0;
+                                let reserved_effort = if inline_effort { 116.0 } else { 0.0 };
+                                let max_pill_w = (ui.available_width() - 4.0 - reserved_effort).max(52.0);
                                 let pill_col = if self.assistant.byok.provider.is_byok() {
                                     text_bright()
                                 } else {
@@ -2171,6 +2208,10 @@ impl Editor {
                                             });
 
                                         ui.separator();
+                                        if show_effort && !inline_effort {
+                                            self.assistant_effort_picker(ui, false);
+                                            ui.separator();
+                                        }
                                         if menu_row_btn(
                                             ui,
                                             W,
@@ -2199,6 +2240,9 @@ impl Editor {
                                 }
                                 if open_cfg {
                                     self.assistant.settings_open = true;
+                                }
+                                if inline_effort && self.assistant.byok.provider == AssistantProvider::ChatGPT {
+                                    self.assistant_effort_picker(ui, true);
                                 }
                             });
                         });
