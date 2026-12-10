@@ -51,14 +51,13 @@ pub fn is_powervr_rogue_gpu(name: &str) -> bool {
 }
 
 /// True when requesting `wgpu::Features::PIPELINE_CACHE` risks crashing the
-/// driver on launch (PowerVR Vulkan drivers and budget Android Vulkan drivers
-/// capped at <= 16 sampled textures per stage).
-pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, limits: &wgpu::Limits) -> bool {
+/// driver on launch (PowerVR Vulkan drivers, or any adapter whose previous
+/// launch crashed during pipeline-cache initialization).
+pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, _limits: &wgpu::Limits) -> bool {
     if info.backend != wgpu::Backend::Vulkan {
         return false;
     }
-    is_powervr_gpu(&info.name)
-        || (cfg!(target_os = "android") && limits.max_sampled_textures_per_shader_stage <= 16)
+    is_powervr_gpu(&info.name) || crate::pipeline_cache::is_disabled_for(info)
 }
 
 const ANDROID_LOW_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
