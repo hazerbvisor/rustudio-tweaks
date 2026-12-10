@@ -1323,6 +1323,15 @@ fn is_params_proxy(lua: &Lua, v: &Value, expected: &str) -> bool {
         .is_ok_and(|entry| !matches!(entry, Value::Nil))
 }
 
+/// The field table behind a RaycastParams / OverlapParams that
+/// library.luau made (what its __index reads).
+fn params_fields(lua: &Lua, v: &Value) -> Option<Table> {
+    let all = lua.named_registry_value::<Table>("rs_params_data").ok()?;
+    ["RaycastParams", "OverlapParams"]
+        .into_iter()
+        .find_map(|k| all.raw_get::<Table>(k).ok()?.raw_get::<Option<Table>>(v.clone()).ok().flatten())
+}
+
 fn cast_opt_raycast_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> {
     match v {
         Value::Nil => Ok(None),
@@ -1722,6 +1731,11 @@ struct QueryCache {
     /// `CollisionGroups::version` so hot raycasts avoid locking/allocating.
     skip_groups_ver: u64,
     skip_groups_cache: HashMap<String, Option<std::rc::Rc<Vec<String>>>>,
+    /// The last library.luau params filter list read (`params_list_refs`):
+    /// a weak-valued slot holding that table (so the cache keeps neither it
+    /// nor its Instances alive), its address, its length then and its
+    /// Instances.
+    params_list: Option<(Table, usize, usize, FilterRefs)>,
 }
 
 impl QueryCache {
@@ -2372,10 +2386,12 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
 }
 
 /// Small-vector-optimized set of filter roots: avoids heap allocation for
-/// 0..=4 instances (99.9% of RaycastParams / OverlapParams queries).
+/// 0..=4 instances (99.9% of RaycastParams / OverlapParams queries). A
+/// larger set is shared, so reusing a params' list doesn't copy it.
+#[derive(Clone)]
 enum FilterRefs {
     Small([Ref; 4], u8),
-    Large(rustc_hash::FxHashSet<Ref>),
+    Large(std::rc::Rc<rustc_hash::FxHashSet<Ref>>),
 }
 
 impl FilterRefs {
@@ -2426,11 +2442,11 @@ impl FilterRefs {
                     let mut set: rustc_hash::FxHashSet<Ref> =
                         arr.iter().copied().collect();
                     set.insert(r);
-                    *self = FilterRefs::Large(set);
+                    *self = FilterRefs::Large(std::rc::Rc::new(set));
                 }
             }
             FilterRefs::Large(s) => {
-                s.insert(r);
+                std::rc::Rc::make_mut(s).insert(r);
             }
         }
     }
@@ -2451,7 +2467,7 @@ impl FilterRefs {
                 }
             }
             FilterRefs::Large(s) => {
-                for &r in s {
+                for &r in s.iter() {
                     f(r);
                 }
             }
@@ -2567,7 +2583,16 @@ fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
                 }
                 params_filter_of(&p.0)
             } else {
-                let f = params_filter(v);
+                // library.luau's params: their field table, read in place
+                // (no __index per field, no copy of the filter list).
+                let fields = params_fields(lua, v);
+                let list = fields.as_ref().map(|t| params_list_refs(lua, t));
+                let fields = fields.map(Value::Table);
+                let v = fields.as_ref().unwrap_or(v);
+                let f = match list {
+                    Some(list) => params_filter_with(v, list),
+                    None => params_filter(v),
+                };
                 if let Value::String(s) = ud_value(v, "CollisionGroup") {
                     if let Ok(st) = s.to_str() {
                         if !st.is_empty() && &*st != "Default" {
@@ -2632,7 +2657,49 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
 }
 
 fn params_filter(v: &Value) -> Filter {
-    let list = FilterRefs::from_iter_refs(refs_in(&ud_value(v, "FilterDescendantsInstances")));
+    params_filter_with(v, FilterRefs::from_iter_refs(refs_in(&ud_value(v, "FilterDescendantsInstances"))))
+}
+
+/// A library.luau params' FilterDescendantsInstances as refs. That list is
+/// private to the params (reads get a copy): AddToFilter only appends to it
+/// and an assignment makes a new table, so the same table at the same
+/// length holds the same Instances, and the last one read is reused.
+fn params_list_refs(lua: &Lua, fields: &Table) -> FilterRefs {
+    let list = fields.raw_get::<Value>("FilterDescendantsInstances").unwrap_or(Value::Nil);
+    let Value::Table(t) = &list else {
+        return FilterRefs::from_iter_refs(refs_in(&list));
+    };
+    let len = t.raw_len();
+    let id = t.to_pointer() as usize;
+    let slot = {
+        let Some(c) = lua.app_data_ref::<QueryCache>() else {
+            return FilterRefs::from_iter_refs(refs_in(&list));
+        };
+        match &c.params_list {
+            // The slot still holding a table at that address means it is
+            // this one (the truth test doesn't root the slot's value).
+            Some((slot, last, n, refs)) if *last == id && *n == len && slot.raw_get::<bool>(1).unwrap_or(false) => {
+                return refs.clone();
+            }
+            Some((slot, ..)) => Some(slot.clone()),
+            None => None,
+        }
+    };
+    let refs = FilterRefs::from_iter_refs(refs_in(&list));
+    let slot = slot.or_else(|| {
+        let slot = lua.create_table().ok()?;
+        slot.set_metatable(Some(lua.create_table_from([("__mode", "v")]).ok()?)).ok()?;
+        Some(slot)
+    });
+    if let Some(slot) = slot.filter(|slot| slot.raw_set(1, t).is_ok()) {
+        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+            c.params_list = Some((slot, id, len, refs.clone()));
+        }
+    }
+    refs
+}
+
+fn params_filter_with(v: &Value, list: FilterRefs) -> Filter {
     let include = opt_ud::<LEnumItem>(&ud_value(v, "FilterType"))
         .is_some_and(|e| matches!(e.name.as_str(), "Include" | "Whitelist"));
     let extra_exclude = match ud_value(v, "ExcludeInstances") {
@@ -3931,7 +3998,7 @@ fn terrain_tri_index(lua: &Lua, key: [i32; 3], tris: &[([Vec3; 3], [u8; 3])]) ->
 /// still catch it, as Roblox's Mouse does), passing `skip` (the player's own
 /// character and held tool).
 pub fn mouse_part_hit(lua: &Lua, origin: Vec3, dir: Vec3, len: f32, skip: rustc_hash::FxHashSet<Ref>) -> Option<(Ref, f32)> {
-    let filter = Filter { list: FilterRefs::Large(skip), ..Filter::none() };
+    let filter = Filter { list: FilterRefs::Large(std::rc::Rc::new(skip)), ..Filter::none() };
     cast(lua, origin, dir.normalize_or_zero() * len, &filter).ok().flatten().map(|(r, _, _, t)| (r, t))
 }
 
@@ -11738,6 +11805,153 @@ print("away", f(workspace:Raycast(Vector3.new(110, 0, 0), Vector3.new(0, 0, -20)
             assert(r == nil or r.Instance ~= p, "Spherecast hit the part at its old position " .. tostring(r and r.Position))
             assert(table.find(workspace:GetPartBoundsInBox(CFrame.new(3000, 5000, 0), Vector3.one), p), "not found where it is")
         "#).exec().expect("no ghost");
+        rt.leave();
+    }
+
+    /// typeof names RaycastParams / OverlapParams / CatalogSearchParams in a
+    /// real Script, where sandboxing makes typeof the fastcall builtin
+    /// (Studio 0.750: a Script and a LocalScript both print the three class
+    /// names).
+    #[test]
+    fn query_params_typeof_in_scripts() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let src = r#"
+local t = typeof
+print("typeof", typeof(RaycastParams.new()), typeof(OverlapParams.new()), typeof(CatalogSearchParams.new()))
+print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchParams.new()))
+"#;
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("S").with_property("Source", src.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t.split("  —").next().unwrap_or("").trim().to_string()).collect();
+        for want in ["typeof RaycastParams OverlapParams CatalogSearchParams", "alias RaycastParams OverlapParams CatalogSearchParams"] {
+            assert!(out.iter().any(|l| l == want), "missing {want:?} in {out:#?}");
+        }
+    }
+
+    /// A query reads its params' filter as it is now: after AddToFilter,
+    /// after a new FilterDescendantsInstances, and per params object (the
+    /// engine reuses the last list it read while that list is unchanged).
+    #[test]
+    fn query_params_filter_follows_its_changes() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local function part(x)
+                local p = Instance.new("Part")
+                p.Anchored = true
+                p.Size = Vector3.new(4, 1, 4)
+                p.Position = Vector3.new(x, 500, 0)
+                p.Parent = workspace
+                return p
+            end
+            local a, b = part(100), part(110)
+            local function hit(x, params)
+                local r = workspace:Raycast(Vector3.new(x, 510, 0), Vector3.new(0, -20, 0), params)
+                return r and r.Instance
+            end
+            local p = RaycastParams.new()
+            p.FilterDescendantsInstances = { a }
+            assert(hit(100, p) == nil and hit(110, p) == b, "exclude a")
+            p:AddToFilter(b)
+            assert(hit(110, p) == nil, "AddToFilter(b)")
+            p.FilterDescendantsInstances = {}
+            assert(hit(100, p) == a and hit(110, p) == b, "empty list")
+            local q = RaycastParams.new()
+            q.FilterType = Enum.RaycastFilterType.Include
+            q.FilterDescendantsInstances = { b }
+            p.FilterDescendantsInstances = { b }
+            assert(hit(110, q) == b and hit(110, p) == nil and hit(100, q) == nil, "two params")
+            local o = OverlapParams.new()
+            o:AddToFilter({ a, { b } })
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(105, 500, 0), Vector3.new(30, 4, 4), o) == 0, "overlap exclude")
+            -- Past four distinct Instances (a hash set, not the inline four).
+            local many = {}
+            for i = 1, 5 do
+                table.insert(many, part(200 + i * 10))
+            end
+            local extra = part(300)
+            local m = RaycastParams.new()
+            m.FilterDescendantsInstances = many
+            assert(hit(210, m) == nil and hit(250, m) == nil and hit(300, m) == extra, "five excluded")
+            m:AddToFilter(extra)
+            assert(hit(300, m) == nil and hit(230, m) == nil, "AddToFilter past four")
+            assert(hit(110, q) == b and hit(300, m) == nil, "two params past four")
+            m.FilterType = Enum.RaycastFilterType.Include
+            assert(hit(240, m) == many[4] and hit(110, m) == nil, "include past four")
+            m.FilterDescendantsInstances = { many[1] }
+            assert(hit(210, m) == many[1] and hit(220, m) == nil, "back to one")
+        "#).exec().expect("filters");
+        rt.leave();
+    }
+
+    /// The engine's reuse of the last filter list it read doesn't keep that
+    /// list's Instances: once the params are dropped, an unparented Instance
+    /// in their filter is freed by the next collection, with no other query
+    /// in between.
+    #[test]
+    fn query_params_filter_reuse_does_not_hold_instances() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let f = opt_inst(&rt.lua.load(r#"
+            local f = Instance.new("Folder")
+            local p = RaycastParams.new()
+            p.FilterDescendantsInstances = { f }
+            -- (The first query in a VM makes the engine's query cache.)
+            for _ = 1, 2 do
+                workspace:Raycast(Vector3.new(0, 510, 0), Vector3.new(0, -20, 0), p)
+            end
+            return f
+        "#).eval::<Value>().expect("query"))
+        .expect("folder");
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        let freed = rt.collect(&|_| false, 1000);
+        assert!(freed.contains(&f), "the filtered Folder is still held");
+        rt.leave();
+    }
+
+    /// Reusing a filter list of more than four Instances shares its set
+    /// (no copy of it per query).
+    #[test]
+    fn query_params_large_filter_reuse_shares_its_set() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let p = rt.lua.load(r#"
+            local p = RaycastParams.new()
+            local list = {}
+            for i = 1, 6 do
+                table.insert(list, Instance.new("Folder"))
+            end
+            p.FilterDescendantsInstances = list
+            _G.keep = list
+            -- (The first query in a VM makes the engine's query cache.)
+            workspace:Raycast(Vector3.new(0, 510, 0), Vector3.new(0, -20, 0))
+            return p
+        "#).eval::<Value>().expect("params");
+        let fields = params_fields(&rt.lua, &p).expect("params fields");
+        let set = |f: &FilterRefs| match f {
+            FilterRefs::Large(s) => s.iter().next().map(|r| r as *const Ref),
+            FilterRefs::Small(..) => None,
+        };
+        let (a, b) = (params_list_refs(&rt.lua, &fields), params_list_refs(&rt.lua, &fields));
+        assert_eq!(a.len(), 6);
+        assert!(set(&a).is_some() && set(&a) == set(&b), "the reused set was copied");
+        // A query that adds to its filter (Shapecast excludes its own part)
+        // copies on write: the cached set keeps its six refs.
+        let mut own = a;
+        let extra = Ref::new();
+        own.insert(extra);
+        assert!(own.contains(&extra) && own.len() == 7);
+        let c = params_list_refs(&rt.lua, &fields);
+        assert!(c.len() == 6 && !c.contains(&extra), "an insert changed the cached filter");
         rt.leave();
     }
 
