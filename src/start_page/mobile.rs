@@ -773,6 +773,53 @@ impl Editor {
                         todo.push(Do::Account);
                     }
 
+                    // Circular Studio Settings button matching the Refresh button.
+                    let (sr, sresp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+                    self.ui_rects.insert("settings", sr);
+                    let set_open = self.ui.studio_settings.open;
+                    let set_active = sresp.hovered() || sresp.is_pointer_button_down_on();
+                    let sp = ui.painter();
+                    sp.circle_filled(
+                        sr.center(),
+                        18.0,
+                        if set_open {
+                            theme::accent()
+                        } else if set_active {
+                            card_hover_bg()
+                        } else {
+                            secondary_btn_bg()
+                        },
+                    );
+                    sp.circle_stroke(
+                        sr.center(),
+                        18.0,
+                        Stroke::new(
+                            1.0,
+                            if set_open || set_active {
+                                theme::select()
+                            } else {
+                                card_border()
+                            },
+                        ),
+                    );
+                    ti::paint(
+                        sp,
+                        Rect::from_center_size(sr.center(), Vec2::splat(17.0)),
+                        "settings",
+                        if set_open {
+                            theme::text_on(theme::accent())
+                        } else {
+                            theme::text()
+                        },
+                    );
+                    if set_active {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if sresp.on_hover_text("Studio Settings").clicked() {
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                        todo.push(Do::Settings);
+                    }
+
                     // Circular Refresh button with integrated loading spinner.
                     let busy = self.start.busy() || self.cloud.busy();
                     let (rr, rresp) = ui.allocate_exact_size(
@@ -836,7 +883,7 @@ impl Editor {
         };
 
         let font = FontId::proportional(13.0);
-        let max_label_w = if compact { 82.0 } else { 118.0 };
+        let max_label_w = if compact { 72.0 } else { 118.0 };
         let shown = elide(ui.painter(), &short_name, &font, max_label_w);
         let text_w = ui.painter().layout_no_wrap(shown.clone(), font.clone(), theme::text()).size().x;
         let has_avatar = signed && self.game.account.active_id().is_some();
