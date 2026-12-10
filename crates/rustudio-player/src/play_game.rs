@@ -1360,7 +1360,17 @@ impl Game {
         }
         // (Server Authority: the client's Humanoid.Jump moves nothing; the
         // server's Jump comes from the player's ControlState.)
-        for h in reqs.jumps {
+        // ChangeState(Jumping) on a Humanoid no player owns (an NPC) jumps it
+        // as Humanoid.Jump does (Studio 0.750: a grounded server NPC rises
+        // and goes to Freefall); a player's goes to its controller with the
+        // other ChangeState requests below.
+        let npc_jumps: Vec<Ref> = reqs
+            .change_state
+            .iter()
+            .filter(|(h, state)| state == "Jumping" && target_client_for(*h, self).is_none())
+            .map(|(h, _)| *h)
+            .collect();
+        for h in reqs.jumps.into_iter().chain(npc_jumps) {
             if let Some(idx) = target_client_for(h, self) {
                 if side == Side::Client && server_authority {
                     continue;
