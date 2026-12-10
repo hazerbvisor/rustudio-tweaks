@@ -305,6 +305,17 @@ pub fn set_physics_humanoids(lua: &Lua, hums: impl IntoIterator<Item = Ref>) {
         st.physics_hums.extend(hums);
     });
 }
+
+/// Drops the state machine data of Humanoids the collector freed
+/// (`Runtime::collect`).
+pub fn forget_freed(lua: &Lua, freed: &[Ref]) {
+    if let Some(mut st) = lua.app_data_mut::<HumStore>() {
+        for r in freed {
+            st.kept.remove(r);
+        }
+    }
+}
+
 fn with_hums<R>(lua: &Lua, f: impl FnOnce(&mut HumStore) -> R) -> mlua::Result<R> {
     let doc_id = world(lua)?.d().id;
     if lua.app_data_ref::<HumStore>().is_none() {
@@ -1800,6 +1811,45 @@ assert(c.WalkToPoint == Vector3.zero, "WalkToPoint copied: " .. tostring(c.WalkT
 assert(c.CameraOffset == Vector3.zero, "CameraOffset copied")
 print("anim-pass")
 "#, 1);
+    }
+
+    /// A Humanoid's state machine data goes with it once the collector
+    /// frees it (an NPC spawner kept every Humanoid it ever made).
+    #[test]
+    fn freed_humanoids_leave_no_state_machine_data() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+for i = 1, 20 do
+    local m = Instance.new("Model")
+    local root = Instance.new("Part") root.Name = "HumanoidRootPart" root.Parent = m
+    local h = Instance.new("Humanoid") h.Parent = m
+    m.Parent = workspace
+    h.Health = 50
+    m:Destroy()
+end
+"#,
+            )
+            .set_name("@ServerScriptService.Script")
+            .exec()
+            .unwrap();
+        rt.dispatch();
+        let kept = |rt: &Runtime| rt.lua.app_data_ref::<super::HumStore>().map_or(0, |s| s.kept.len());
+        assert_eq!(kept(&rt), 20, "the Health writes should have made state machine data");
+        for _ in 0..100 {
+            let _ = rt.lua.gc_collect();
+            let _ = rt.lua.gc_collect();
+            rt.collect(&|_| false, usize::MAX);
+            if rt.world_mut().is_some_and(|w| w.orphans.is_empty()) {
+                break;
+            }
+        }
+        assert!(rt.world_mut().is_some_and(|w| w.orphans.is_empty()), "the destroyed models were not freed");
+        assert_eq!(kept(&rt), 0, "freed Humanoids still have state machine data");
+        rt.leave();
     }
 
     #[test]

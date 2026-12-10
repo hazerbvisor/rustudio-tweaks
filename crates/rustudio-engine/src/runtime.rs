@@ -11079,6 +11079,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             s.remote_queue.retain(|(r, _), _| !gone.contains(r));
             s.remote_queue_warned.retain(|(r, _)| !gone.contains(r));
         }
+        domains::anim::forget_freed(lua, &freed);
         if let Some(mut ix) = lua.app_data_mut::<ChildIndex>() {
             for r in &freed {
                 ix.by_parent.remove(r);
