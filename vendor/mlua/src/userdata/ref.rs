@@ -116,9 +116,10 @@ impl<T: 'static> UserDataRef<T> {
                 if (*lua.extra.get()).inline_tag_types[tag as usize] == Some(TypeId::of::<T>()) {
                     let p = ffi::lua_touserdatatagged(state, idx, tag) as *const T;
                     if !p.is_null() {
-                        ffi::lua_xpush(state, lua.ref_thread(), idx);
-                        let vref = lua.try_pop_ref_thread()?;
-                        return Ok(UserDataRef::from_parts(UserDataRefInner::Inline(vref, InlinePtr(p)), None));
+                        return Ok(UserDataRef::from_parts(
+                            UserDataRefInner::Inline(std::ptr::read_unaligned(p)),
+                            None,
+                        ));
                     }
                 }
                 return Err(Error::UserDataTypeMismatch);
@@ -212,18 +213,11 @@ impl<T> UserDataRef<Arc<RwLockPL<T>>> {
     }
 }
 
-#[cfg(feature = "luau")]
-struct InlinePtr<T>(*const T);
-#[cfg(feature = "luau")]
-unsafe impl<T: Sync> Send for InlinePtr<T> {}
-#[cfg(feature = "luau")]
-unsafe impl<T: Sync> Sync for InlinePtr<T> {}
-
 #[allow(unused)]
 enum UserDataRefInner<T: 'static> {
     Default(UserDataVariant<T>),
     #[cfg(feature = "luau")]
-    Inline(crate::types::ValueRef, InlinePtr<T>),
+    Inline(T),
     #[cfg(all(feature = "userdata-wrappers", not(feature = "send")))]
     Rc(UserDataVariant<Rc<T>>),
     #[cfg(all(feature = "userdata-wrappers", not(feature = "send")))]
@@ -245,7 +239,7 @@ impl<T> Deref for UserDataRefInner<T> {
         match self {
             Self::Default(inner) => unsafe { &*inner.as_ptr() },
             #[cfg(feature = "luau")]
-            Self::Inline(_, p) => unsafe { &*p.0 },
+            Self::Inline(v) => v,
             #[cfg(all(feature = "userdata-wrappers", not(feature = "send")))]
             Self::Rc(inner) => unsafe { &*Rc::as_ptr(&*inner.as_ptr()) },
             #[cfg(all(feature = "userdata-wrappers", not(feature = "send")))]
@@ -348,6 +342,13 @@ impl<T: 'static> UserDataRefMut<T> {
         state: *mut ffi::lua_State,
         idx: c_int,
     ) -> Result<Self> {
+        #[cfg(feature = "luau")]
+        if ffi::lua_type(state, idx) == ffi::LUA_TUSERDATA {
+            let tag = ffi::lua_userdatatag(state, idx);
+            if (64..128).contains(&tag) && (*lua.extra.get()).inline_tag_types[tag as usize].is_some() {
+                return Err(Error::UserDataBorrowMutError);
+            }
+        }
         let type_id = lua.get_userdata_type_id::<T>(state, idx)?;
         match type_id {
             Some(type_id) if type_id == TypeId::of::<T>() => {

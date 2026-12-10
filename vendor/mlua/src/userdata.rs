@@ -788,7 +788,8 @@ impl AnyUserData {
                 if (*lua.extra.get()).inline_tag_types[tag as usize] == Some(TypeId::of::<T>()) {
                     let p = ffi::lua_touserdatatagged(ref_thread, self.0.index, tag) as *const T;
                     if !p.is_null() {
-                        return Ok(f(&*p));
+                        let val = std::ptr::read_unaligned(p);
+                        return Ok(f(&val));
                     }
                 }
                 return Err(Error::UserDataTypeMismatch);

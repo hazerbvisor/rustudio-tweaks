@@ -1146,7 +1146,7 @@ impl RawLua {
     #[cfg(feature = "luau")]
     #[inline]
     pub(crate) unsafe fn push_inline_userdata<T: 'static>(&self, data: T, tag: c_int) -> Result<()> {
-        debug_assert!(!mem::needs_drop::<T>() && mem::align_of::<T>() <= 8);
+        debug_assert!(!mem::needs_drop::<T>());
         let state = self.state();
         check_stack(state, 2)?;
         let p = ffi::lua_newuserdatataggedwithmetatable(state, mem::size_of::<T>(), tag) as *mut T;
@@ -1158,7 +1158,7 @@ impl RawLua {
     #[cfg(feature = "luau")]
     #[inline]
     pub(crate) unsafe fn make_inline_userdata<T: 'static>(&self, data: T, tag: c_int) -> Result<AnyUserData> {
-        debug_assert!(!mem::needs_drop::<T>() && mem::align_of::<T>() <= 8);
+        debug_assert!(!mem::needs_drop::<T>());
         let state = self.state();
         let _sg = StackGuard::new(state);
         check_stack(state, 2)?;

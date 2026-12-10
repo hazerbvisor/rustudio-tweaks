@@ -2613,7 +2613,7 @@ impl Lua {
     #[cfg(feature = "luau")]
     #[doc(hidden)]
     pub fn register_inline_userdata_tag<T: Copy + 'static>(&self, tag: c_int) {
-        debug_assert!((64..128).contains(&tag) && !std::mem::needs_drop::<T>() && std::mem::align_of::<T>() <= 8);
+        debug_assert!((64..128).contains(&tag) && !std::mem::needs_drop::<T>());
         let raw = self.lock();
         unsafe {
             (*raw.extra.get()).inline_tag_types[tag as usize] = Some(TypeId::of::<T>());
