@@ -304,7 +304,7 @@ impl Editor {
             "pivot" => self.capability_state("pivot"),
             "pivot_reset" => self.capability_state("pivot_reset"),
             "constraint" => {
-                if self.builtin_tools.plugins_enabled {
+                if self.has_roblox_constraint_tool() {
                     let any = crate::plugin_host::builtin_lazy::CONSTRAINT_MENU_ITEMS
                         .iter()
                         .flatten()
@@ -320,15 +320,14 @@ impl Editor {
                     (edit, None)
                 }
             }
-            "constraint_menu" => (
-                edit
-                    && (!self.builtin_tools.plugins_enabled
-                        || self.builtin_plugin_button("ConstraintTool", None, None).is_some()),
-                None,
-            ),
+            "constraint_menu" => (edit, None),
             a if a.starts_with("constraint:") => {
-                if self.builtin_tools.plugins_enabled {
-                    let tb = &a["constraint:".len()..];
+                let tb = &a["constraint:".len()..];
+                if self.builtin_tools.plugins_enabled
+                    && self
+                        .builtin_plugin_button("ConstraintTool", Some(tb), Some("Place"))
+                        .is_some()
+                {
                     self.builtin_button_state("ConstraintTool", Some(tb), Some("Place"))
                 } else {
                     // Two parts / attachments join; otherwise the class goes
@@ -457,7 +456,8 @@ impl Editor {
                 {
                     self.builtin_button_state("ConstraintTool", Some("WeldConstraint"), Some("Place"))
                 } else {
-                    (self.selected_parts_shared().len() >= 2, None)
+                    // Matches Roblox Studio's ConstraintTool.rbxm: always enabled in Edit.
+                    (edit, Some(self.weld_place.is_some()))
                 }
             }
             "ui_frame" | "ui_label" | "ui_input" | "ui_appearance" | "ui_layout" | "ui_constraint" => {
@@ -856,8 +856,9 @@ impl Editor {
             "constraint_menu" => egui::Popup::open_id(ctx, egui::Id::new(crate::studio_ribbon::CONSTRAINT_MENU_ID)),
             a if a.starts_with("constraint:") => {
                 let tb = &a["constraint:".len()..];
-                if self.builtin_tools.plugins_enabled {
-                    self.trigger_builtin_plugin_button("ConstraintTool", Some(tb), Some("Place"));
+                if self.builtin_tools.plugins_enabled
+                    && self.trigger_builtin_plugin_button("ConstraintTool", Some(tb), Some("Place"))
+                {
                 } else if tb == "NoCollisionConstraint" {
                     let parts = self.selected_parts();
                     if parts.len() >= 2 {
@@ -874,23 +875,7 @@ impl Editor {
                         self.insert_class(tb, parent);
                     }
                 } else if tb == "WeldConstraint" {
-                    let sel = self.game.doc.selection.clone();
-                    let parts = self.selected_parts();
-                    if parts.len() >= 2 || sel.len() >= 2 {
-                        let made = rustudio_core::constraint::insert_constraint_for_selection(
-                            &mut self.game.doc,
-                            "WeldConstraint",
-                            if sel.is_empty() { &parts } else { &sel },
-                        );
-                        if !made.is_empty() {
-                            self.select(made);
-                        } else {
-                            self.warn("No touching parts found within 0.001 studs to weld");
-                        }
-                    } else {
-                        let parent = self.insert_parent();
-                        self.insert_class(tb, parent);
-                    }
+                    self.trigger_weld_tool();
                 } else if rustudio_core::constraint::is_one_attachment_constraint(tb) {
                     if let Some(target) = self.constraint_single_target() {
                         if let Some(c) = rustudio_core::constraint::insert_one_attachment(&mut self.game.doc, tb, target) {
@@ -1148,7 +1133,7 @@ impl Editor {
                     }
                 }
             }
-            "stop" | "end_session" => self.stop_play(),
+            "stop" | "end_session" => self.request_stop(),
             "panel_properties" => self.ui.panel_requests.push((Tab::Properties, None)),
             "panel_explorer" => self.ui.panel_requests.push((Tab::Explorer, None)),
             "panel_output" => self.ui.panel_requests.push((Tab::Output, None)),
@@ -1213,7 +1198,10 @@ impl Editor {
             "command_bar" => {
                 self.trigger_capability("command_bar");
             }
-            "transform" => self.tool = self.tool.toggle(Tool::Transform),
+            "transform" => {
+                self.weld_place = None;
+                self.tool = self.tool.toggle(Tool::Transform);
+            }
             "tool_select" => self.trigger_dragger_or_native(Tool::Select, "SelectDragger"),
             "tool_move" => self.trigger_dragger_or_native(Tool::Move, "MoveDragger"),
             "tool_scale" => self.trigger_dragger_or_native(Tool::Scale, "ScaleDragger"),
@@ -1250,20 +1238,7 @@ impl Editor {
                     && self.trigger_builtin_plugin_button("ConstraintTool", Some("WeldConstraint"), Some("Place"))
                 {
                 } else {
-                    let sel = self.game.doc.selection.clone();
-                    let parts = self.selected_parts();
-                    if parts.len() >= 2 || sel.len() >= 2 {
-                        let made = rustudio_core::constraint::insert_constraint_for_selection(
-                            &mut self.game.doc,
-                            "WeldConstraint",
-                            if sel.is_empty() { &parts } else { &sel },
-                        );
-                        if !made.is_empty() {
-                            self.select(made);
-                        } else {
-                            self.warn("No touching parts found within 0.001 studs to weld");
-                        }
-                    }
+                    self.trigger_weld_tool();
                 }
             }
             other => {
@@ -1283,6 +1258,91 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// True when Roblox built-in plugins are enabled AND Studio's
+    /// `ConstraintTool.rbxm` actually registered its constraint buttons.
+    /// When false (e.g. web, mobile, or desktop without a Roblox Studio
+    /// install), the Constraint ribbon dropdown and menu fall back to
+    /// rustudio's native constraint inserter — matching `attachment` and `weld`.
+    pub(crate) fn has_roblox_constraint_tool(&self) -> bool {
+        self.builtin_tools.plugins_enabled
+            && crate::plugin_host::builtin_lazy::CONSTRAINT_MENU_ITEMS
+                .iter()
+                .flatten()
+                .any(|(tb, _)| {
+                    self.builtin_plugin_button("ConstraintTool", Some(tb), Some("Place"))
+                        .is_some()
+                })
+    }
+
+    /// Native Weld tool matching Roblox Studio's `ConstraintTool.rbxm`
+    /// (`Bin.main` + `WeldInitiator` + `ConstraintToolModel._initSelectionHighlight`):
+    /// - Clicking while interactive placement is active cancels placement.
+    /// - Exactly 2 `BasePart`s selected: creates a `WeldConstraint` immediately.
+    /// - 3+ `BasePart`s or a `Model`/`Folder` with 2+ `BasePart`s: batch-welds all
+    ///   touching unconnected pairs within `0.001` studs immediately.
+    /// - 0 parts or 1 `BasePart` selected: enters interactive click-to-weld mode
+    ///   (pre-selecting the 1 selected `BasePart` as `Part0`, just like Studio).
+    pub fn trigger_weld_tool(&mut self) {
+        if self.weld_place.is_some() {
+            self.weld_place = None;
+            return;
+        }
+        if self.game.is_playing() {
+            return;
+        }
+        let sel = self.game.doc.selection.clone();
+        let is_part = |doc: &rustudio_core::doc::Document, r: Ref| -> bool {
+            doc.class_of(r)
+                .as_deref()
+                .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+        };
+        let two_direct_parts = sel.len() == 2 && is_part(&self.game.doc, sel[0]) && is_part(&self.game.doc, sel[1]);
+        let mut expanded_count = 0usize;
+        if !two_direct_parts {
+            let mut seen = std::collections::HashSet::new();
+            for &r in &sel {
+                if !self.game.doc.exists(r) {
+                    continue;
+                }
+                if is_part(&self.game.doc, r) {
+                    if seen.insert(r) {
+                        expanded_count += 1;
+                    }
+                } else if matches!(self.game.doc.class_of(r).as_deref(), Some("Model" | "Folder")) {
+                    for inst in self.game.doc.dom.descendants_of(r) {
+                        let pr = inst.referent();
+                        if is_part(&self.game.doc, pr) && seen.insert(pr) {
+                            expanded_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if two_direct_parts || expanded_count >= 2 {
+            let made = rustudio_core::constraint::insert_constraint_for_selection(
+                &mut self.game.doc,
+                "WeldConstraint",
+                &sel,
+            );
+            if !made.is_empty() {
+                self.select(made);
+                self.show_mobile_toast("link-plus", "Welded", crate::mobile_ui::ActionToastTone::Neutral);
+            } else {
+                self.warn("No touching parts found within 0.001 studs to weld");
+            }
+            return;
+        }
+        self.exit_lock_tool();
+        self.props.ref_pick = None;
+        self.part_comments.cursor_mode = false;
+        self.drag = None;
+        self.pinch_scale = None;
+        self.part_drag = None;
+        self.marquee = None;
+        let initial_part = (sel.len() == 1 && is_part(&self.game.doc, sel[0])).then(|| sel[0]);
+        self.weld_place = Some(initial_part);
     }
 
     /// Plugins > Save as Local Plugin: the selection as a model file in the
@@ -2028,5 +2088,139 @@ mod publish_guard_tests {
         // Group place -> true
         let group = origin(987_654, CreatorKind::Group, 777);
         assert!(can_direct_publish_cloud_origin(Some(&group), false, Some(42)));
+    }
+}
+
+#[cfg(test)]
+mod weld_tool_tests {
+    use rbx_dom_weak::types::{CFrame, Matrix3, Variant, Vector3};
+    use rbx_dom_weak::InstanceBuilder;
+
+    fn add_part(ed: &mut crate::app::Editor, parent: rbx_dom_weak::types::Ref, name: &str, pos: [f32; 3]) -> rbx_dom_weak::types::Ref {
+        ed.game.doc.dom.insert(
+            parent,
+            InstanceBuilder::new("Part")
+                .with_name(name)
+                .with_property("Size", Variant::Vector3(Vector3::new(4.0, 2.0, 4.0)))
+                .with_property(
+                    "CFrame",
+                    Variant::CFrame(CFrame::new(
+                        Vector3::new(pos[0], pos[1], pos[2]),
+                        Matrix3::identity(),
+                    )),
+                ),
+        )
+    }
+
+    #[test]
+    fn weld_tool_matches_studio_constraint_tool_behavior() {
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.builtin_tools.plugins_enabled = false;
+        let ws = ed.game.doc.workspace().unwrap();
+        let a = add_part(ed, ws, "PartA", [0.0, 1.0, 0.0]);
+        let b = add_part(ed, ws, "PartB", [4.0, 1.0, 0.0]); // touches PartA
+        let c = add_part(ed, ws, "PartC", [20.0, 1.0, 0.0]); // separated
+
+        // 0 parts selected -> Weld is STILL enabled (not greyed out) and enters placement mode waiting for Part0.
+        ed.game.doc.selection.clear();
+        assert_eq!(ed.action_state("weld"), (true, Some(false)));
+        ed.trigger_weld_tool();
+        assert_eq!(ed.weld_place, Some(None));
+        assert_eq!(ed.action_state("weld"), (true, Some(true)));
+
+        // Clicking Weld again cancels placement mode.
+        ed.trigger_weld_tool();
+        assert_eq!(ed.weld_place, None);
+        assert_eq!(ed.action_state("weld"), (true, Some(false)));
+
+        // 1 BasePart selected -> enters placement mode with Part0 pre-selected (ConstraintToolModel._initSelectionHighlight).
+        ed.game.doc.selection = vec![a];
+        assert_eq!(ed.action_state("weld"), (true, Some(false)));
+        ed.trigger_weld_tool();
+        assert_eq!(ed.weld_place, Some(Some(a)));
+        assert_eq!(ed.action_state("weld"), (true, Some(true)));
+        ed.trigger_weld_tool();
+        assert_eq!(ed.weld_place, None);
+
+        // Exactly 2 BaseParts selected -> welds immediately even if separated, without entering placement mode.
+        ed.game.doc.selection = vec![a, c];
+        ed.trigger_weld_tool();
+        assert_eq!(ed.weld_place, None);
+        assert_eq!(ed.game.doc.selection.len(), 1);
+        let w = ed.game.doc.selection[0];
+        assert_eq!(ed.game.doc.class_of(w).as_deref(), Some("WeldConstraint"));
+        assert_eq!(ed.game.doc.prop(w, "Part0"), Some(Variant::Ref(a)));
+        assert_eq!(ed.game.doc.prop(w, "Part1"), Some(Variant::Ref(c)));
+
+        // 3 BaseParts selected (PartA touches PartB, PartC is far) -> welds touching pair (A, B) immediately.
+        ed.game.doc.selection = vec![a, b, c];
+        ed.trigger_weld_tool();
+        assert_eq!(ed.weld_place, None);
+        assert_eq!(ed.game.doc.selection.len(), 1);
+        let ab = ed.game.doc.selection[0];
+        assert_eq!(ed.game.doc.class_of(ab).as_deref(), Some("WeldConstraint"));
+        assert_eq!(ed.game.doc.prop(ab, "Part0"), Some(Variant::Ref(a)));
+        assert_eq!(ed.game.doc.prop(ab, "Part1"), Some(Variant::Ref(b)));
+
+        // 1 Model with 2 touching parts -> batch-welds touching pair immediately without entering placement mode.
+        let model = ed.game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("M"));
+        let m1 = add_part(ed, model, "M1", [0.0, 10.0, 0.0]);
+        let m2 = add_part(ed, model, "M2", [4.0, 10.0, 0.0]);
+        ed.game.doc.selection = vec![model];
+        ed.trigger_weld_tool();
+        assert_eq!(ed.weld_place, None);
+        assert_eq!(ed.game.doc.selection.len(), 1);
+        let mw = ed.game.doc.selection[0];
+        assert_eq!(ed.game.doc.class_of(mw).as_deref(), Some("WeldConstraint"));
+        assert_eq!(ed.game.doc.prop(mw, "Part0"), Some(Variant::Ref(m1)));
+        assert_eq!(ed.game.doc.prop(mw, "Part1"), Some(Variant::Ref(m2)));
+    }
+
+    #[test]
+    fn constraint_falls_back_to_native_when_builtin_plugins_enabled_but_unloaded() {
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        // Simulates web / mobile / desktop without Roblox Studio installed,
+        // where the user toggled Built-in Plugins ON in settings.
+        ed.builtin_tools.plugins_enabled = true;
+        assert!(!ed.has_roblox_constraint_tool());
+
+        let ws = ed.game.doc.workspace().unwrap();
+        let a = add_part(ed, ws, "PartA", [0.0, 2.0, 0.0]);
+        let b = add_part(ed, ws, "PartB", [8.0, 2.0, 0.0]);
+        ed.game.scene.sync(&mut ed.game.doc);
+        ed.game.doc.selection = vec![a, b];
+
+        assert_eq!(ed.action_state("constraint"), (true, None));
+        assert_eq!(ed.action_state("constraint_menu"), (true, None));
+        assert_eq!(ed.action_state("constraint:HingeConstraint"), (true, None));
+        assert_eq!(ed.action_state("attachment"), (true, None));
+        assert_eq!(ed.action_state("weld"), (true, Some(false)));
+
+        ed.ui_action(&ctx, "constraint:HingeConstraint");
+        assert_eq!(ed.game.doc.selection.len(), 1);
+        assert_eq!(
+            ed.game.doc.class_of(ed.game.doc.selection[0]).as_deref(),
+            Some("HingeConstraint")
+        );
     }
 }

@@ -231,6 +231,12 @@ pub struct World {
     pub died: Vec<Ref>,
     /// Players that asked for a new character (Player:LoadCharacter).
     pub load_character: Vec<Ref>,
+    /// game:BindToClose callbacks (server), with their registrant's identity.
+    pub close_callbacks: Vec<(Function, u8)>,
+    /// The DataModel is closing (Stop): BindToClose callbacks are running.
+    pub closing: bool,
+    /// The BindToClose threads begin_close started.
+    pub close_threads: Vec<Thread>,
     /// KeyCode names held down (UserInputService:IsKeyDown).
     pub keys_down: HashSet<String>,
     /// Enum.CoreGuiType names turned off by StarterGui:SetCoreGuiEnabled.
@@ -1366,6 +1372,9 @@ impl World {
             velocity_requests: Vec::new(),
             died: Vec::new(),
             load_character: Vec::new(),
+            close_callbacks: Vec::new(),
+            closing: false,
+            close_threads: Vec::new(),
             keys_down: HashSet::new(),
             core_gui_off: HashSet::new(),
             topbar_off: false,
@@ -14113,6 +14122,38 @@ pub(crate) unsafe fn connect_signal_fast(
     true
 }
 
+/// Starts closing this side's DataModel, as a Roblox server does when it
+/// shuts down (Studio: Stop): each game:BindToClose callback runs on its own
+/// thread, at its registrant's identity, with the close reason. The session
+/// keeps stepping until close_pending is false or the shutdown deadline.
+pub fn begin_close(lua: &Lua, reason: &str) -> mlua::Result<()> {
+    let callbacks = {
+        let mut w = world(lua)?;
+        if w.closing {
+            return Ok(());
+        }
+        w.closing = true;
+        std::mem::take(&mut w.close_callbacks)
+    };
+    let reason: Value = lua
+        .load(format!("return Enum.CloseReason.{reason}"))
+        .set_name("=rustudio.close")
+        .eval()
+        .unwrap_or(Value::Nil);
+    for (f, ident) in callbacks {
+        let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+        security::set(&th, ident);
+        world(lua)?.close_threads.push(th.clone());
+        resume(lua, &th, vec![reason.clone()]);
+    }
+    Ok(())
+}
+
+/// Whether a BindToClose callback is still running (yielded).
+pub fn close_pending(lua: &Lua) -> bool {
+    world(lua).is_ok_and(|w| w.close_threads.iter().any(|t| t.status() == ThreadStatus::Resumable))
+}
+
 /// Resumes a coroutine under the script timeout, routing errors to Output.
 pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
     use mlua::ffi;
@@ -19831,6 +19872,55 @@ mod weld_offset_tests {
         assert_eq!(line(&w.output, "RBX"), "false true", "{:?}", w.output);
         assert_eq!(line(&w.output, "ORI"), "0, 90, 0", "{:?}", w.output);
         assert_eq!(line(&w.output, "ERRS"), "true true true true true true", "{:?}", w.output);
+    }
+
+    #[test]
+    fn bind_to_close_runs_yielding_callbacks() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Closer").with_property(
+                "Source",
+                "game:BindToClose(function(reason)
+                    print('close begins', reason)
+                    task.wait(0.25)
+                    print('close saved')
+                    print('rebind', pcall(game.BindToClose, game, function() end))
+                end)"
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        super::begin_close(&rt.lua, "DeveloperShutdown").unwrap();
+        assert!(super::close_pending(&rt.lua), "the callback is waiting");
+        let mut frames = 0;
+        while super::close_pending(&rt.lua) && frames < 120 {
+            rt.step(1.0 / 60.0);
+            frames += 1;
+        }
+        assert!(!super::close_pending(&rt.lua), "finished within {frames} frames");
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, s)| s).collect();
+        let has = |p: &str| out.iter().any(|l| l.starts_with(p));
+        assert!(has("close begins Enum.CloseReason.DeveloperShutdown"), "{out:?}");
+        assert!(has("close saved"), "{out:?}");
+        assert!(has("rebind false BindToClose failed because the model is already being closed."), "{out:?}");
+    }
+
+    #[test]
+    fn bind_to_close_is_server_only() {
+        let mut d = Document::new_place();
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(std::mem::replace(&mut d, Document::new_place()), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let err = rt.lua.load("game:BindToClose(function() end)").exec().unwrap_err().to_string();
+        assert!(err.contains("BindToClose can only be called on the server."), "{err}");
     }
 }
 

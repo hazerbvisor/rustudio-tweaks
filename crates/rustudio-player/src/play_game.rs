@@ -758,7 +758,11 @@ impl Game {
                 }
             }
         }
-        if let Some((kicked_ref, msg)) = pc::take_kick() {
+        // While the session closes the players have already left (Studio's
+        // client closed first): a kick then (e.g. a save library ending the
+        // session in PlayerRemoving) has nobody to disconnect.
+        let kick = pc::take_kick().filter(|_| self.play.as_ref().is_some_and(|s| s.closing.is_none()));
+        if let Some((kicked_ref, msg)) = kick {
             // Match the kicked player's slot (supporting both server and client Refs).
             let target_slot: Option<usize> = self.play.as_ref().and_then(|s| {
                 let kr = kicked_ref?;

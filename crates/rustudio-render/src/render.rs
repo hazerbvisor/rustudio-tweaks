@@ -278,6 +278,10 @@ pub struct Globals {
     pub sun_disc: [f32; 4],
     /// Sun celestial body: xyz linear HDR sun colour (pre-texture, pre-atmos), w 1 = sample bound sun tex.
     pub sun_disc_color: [f32; 4],
+    /// Moon celestial body: xyz moon direction, w tan(MoonAngularSize/2) (0 = hidden).
+    pub moon_disc: [f32; 4],
+    /// Moon celestial body: xyz linear HDR moon colour (pre-texture, pre-atmos), w 1 = sample bound moon tex.
+    pub moon_disc_color: [f32; 4],
 }
 
 /// One local light as the shader reads it (see `Light` in shader.wgsl).
@@ -522,7 +526,9 @@ pub mod gpu_check {
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
-            required_features: adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
         let (device, queue) = crate::gpu_caps::block_on(adapter.request_device(&desc))
@@ -776,7 +782,9 @@ mod gpu_tests {
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
-            required_features: adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
@@ -816,7 +824,9 @@ mod gpu_tests {
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
-            required_features: adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
@@ -1009,6 +1019,26 @@ mod gpu_tests {
         assert!(
             center_sunset[0] > outer_sunset[0].saturating_add(40),
             "sunset sun disc must stand out against sunset sky: center={center_sunset:?}, outer={outer_sunset:?}"
+        );
+
+        // 7. Midnight (2:00): Moon disc renders brightly at GetMoonDirection
+        //    and hides cleanly when CelestialBodiesShown = false.
+        let sun_night = crate::lighting::sun_direction(2.0, 0.0);
+        let moon_dir = Vec3::new(-sun_night.x, -sun_night.y, sun_night.z).normalize();
+        let doc_moon = make_doc(2.0, 11.0, true, "rbxasset://sky/sun.jpg", false);
+        let img_moon = render_looking_at(&mut r, &doc_moon, moon_dir);
+        let moon_center = px_at(&img_moon, 128, 128);
+        let moon_outer = px_at(&img_moon, 128 + 60, 128);
+        assert!(
+            moon_center[0] >= 140 && moon_center[0] > moon_outer[0].saturating_add(80),
+            "moon disc must render brightly at midnight: center={moon_center:?}, outer={moon_outer:?}"
+        );
+        let doc_moon_hidden = make_doc(2.0, 11.0, false, "rbxasset://sky/sun.jpg", false);
+        let img_moon_hidden = render_looking_at(&mut r, &doc_moon_hidden, moon_dir);
+        let moon_hidden_px = px_at(&img_moon_hidden, 128, 128);
+        assert!(
+            moon_hidden_px[0] < 80,
+            "CelestialBodiesShown=false must hide the moon disc, got {moon_hidden_px:?}"
         );
 
         crate::render_thread::wait();
@@ -4250,10 +4280,14 @@ pub struct Renderer {
     /// Studio's split-sum BRDF table (brdfLUT.dds, RG16F).
     brdf_view: wgpu::TextureView,
     sky_sampler: wgpu::Sampler,
-    /// Cached `Sky.SunTextureId` GPU bind group (`@group(1)`) for `fs_sky`.
+    /// Cached `Sky.SunTextureId` / `Sky.MoonTextureId` GPU bind group (`@group(1)`) for `fs_sky`.
     sun_tex_token: u32,
-    sun_tex_bg: Option<wgpu::BindGroup>,
+    sun_tex_view: Option<wgpu::TextureView>,
     sun_tex_pending: bool,
+    moon_tex_token: u32,
+    moon_tex_view: Option<wgpu::TextureView>,
+    moon_tex_pending: bool,
+    sun_tex_bg: Option<wgpu::BindGroup>,
     /// Studio's light grid: skylight and sun per 4-stud voxel (lightgrid.rs).
     lightgrid_tex: wgpu::Texture,
     lightgrid_view: wgpu::TextureView,
@@ -5041,6 +5075,19 @@ impl Renderer {
         });
         // A cascade of the sun's shadow: depth only, both sides (thin
         // parts). No depth bias: the EVSM test's minimum variance is the bias.
+        // Use hardware per-fragment depth clamping when available so giant
+        // triangles spanning the cascade (e.g. Baseplate) aren't warped by
+        // per-vertex near clamping and far-clipped out of the depth map.
+        let shadow_depth_clamp = device.features().contains(wgpu::Features::DEPTH_CLIP_CONTROL);
+        let shadow_vs_constants: &[(&str, f64)] = if shadow_depth_clamp {
+            &[("SHADOW_DEPTH_CLAMP", 1.0)]
+        } else {
+            &[]
+        };
+        let shadow_vs_opts = wgpu::PipelineCompilationOptions {
+            constants: shadow_vs_constants,
+            ..Default::default()
+        };
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow"),
             bind_group_layouts: &[Some(&shadow_bgl), Some(&sun.pass_layout)],
@@ -5052,12 +5099,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_shadow"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts.clone(),
                 buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: None,
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5083,12 +5131,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_shadow_cutout"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts.clone(),
                 buffers: &[Some(vertex_layout), Some(instance_layout)],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: None,
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5149,12 +5198,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain_shadow"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts.clone(),
                 buffers: &[Some(terrain_vertex_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: None,
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5175,12 +5225,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain_shadow"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts,
                 buffers: &[Some(terrain_vertex_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5306,8 +5357,12 @@ impl Renderer {
             brdf_view,
             sky_sampler,
             sun_tex_token: 0,
-            sun_tex_bg: None,
+            sun_tex_view: None,
             sun_tex_pending: false,
+            moon_tex_token: 0,
+            moon_tex_view: None,
+            moon_tex_pending: false,
+            sun_tex_bg: None,
             lightgrid_tex,
             lightgrid_view,
             localgrid_tex,
@@ -6861,24 +6916,33 @@ impl Renderer {
         globals.atmos_glare[3] = if active && self.sky_env_key.is_some() { 1.0 } else { 0.0 };
     }
 
-    /// Loads or caches the GPU texture for `Sky.SunTextureId` (identified by
-    /// `token` from `lighting::globals`). Falls back cleanly to the procedural
-    /// sun disc whenever the texture is absent, pending download, or undecodable.
-    fn sync_sun_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, token: u32) {
+    /// Loads or caches a single celestial texture (`Sky.SunTextureId` or `Sky.MoonTextureId`).
+    /// Returns `true` if the cached view changed.
+    fn load_celestial_view(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        token: u32,
+        cached_token: &mut u32,
+        cached_view: &mut Option<wgpu::TextureView>,
+        pending: &mut bool,
+    ) -> bool {
         if token == 0 {
-            self.sun_tex_token = 0;
-            self.sun_tex_bg = None;
-            self.sun_tex_pending = false;
-            return;
+            let changed = cached_view.is_some();
+            *cached_token = 0;
+            *cached_view = None;
+            *pending = false;
+            return changed;
         }
-        if token == self.sun_tex_token && !self.sun_tex_pending {
-            return;
+        if token == *cached_token && !*pending {
+            return false;
         }
         let Some(uri) = crate::lighting::sun_texture_uri(token) else {
-            self.sun_tex_token = token;
-            self.sun_tex_bg = None;
-            self.sun_tex_pending = false;
-            return;
+            let changed = cached_view.is_some();
+            *cached_token = token;
+            *cached_view = None;
+            *pending = false;
+            return changed;
         };
         let bytes = if let Some(b) = rustudio_core::assets::read_local_bytes(&uri, None) {
             Some(b)
@@ -6886,38 +6950,42 @@ impl Renderer {
             match rustudio_core::assets::public_prefetch(a.id) {
                 rustudio_core::assets::Fetch::Ready(b) => Some(b),
                 rustudio_core::assets::Fetch::Pending => {
-                    self.sun_tex_token = token;
-                    self.sun_tex_bg = None;
-                    self.sun_tex_pending = true;
-                    return;
+                    let changed = cached_view.is_some();
+                    *cached_token = token;
+                    *cached_view = None;
+                    *pending = true;
+                    return changed;
                 }
                 rustudio_core::assets::Fetch::Unavailable(_) => None,
             }
         } else {
             None
         };
-        self.sun_tex_token = token;
-        self.sun_tex_pending = false;
+        *cached_token = token;
+        *pending = false;
         let Some(bytes) = bytes else {
-            self.sun_tex_bg = None;
-            return;
+            let changed = cached_view.is_some();
+            *cached_view = None;
+            return changed;
         };
         let Ok(img) = rustudio_core::texture::decode(&bytes) else {
-            self.sun_tex_bg = None;
-            return;
+            let changed = cached_view.is_some();
+            *cached_view = None;
+            return changed;
         };
         let max_dim = device.limits().max_texture_dimension_2d;
         if img.width == 0 || img.height == 0 || img.width > max_dim || img.height > max_dim
             || img.pixels.len() != (img.width as usize) * (img.height as usize) * 4
         {
-            self.sun_tex_bg = None;
-            return;
+            let changed = cached_view.is_some();
+            *cached_view = None;
+            return changed;
         }
         let view = device
             .create_texture_with_data(
                 queue,
                 &wgpu::TextureDescriptor {
-                    label: Some("sun texture"),
+                    label: Some(label),
                     size: wgpu::Extent3d {
                         width: img.width,
                         height: img.height,
@@ -6934,13 +7002,36 @@ impl Renderer {
                 &img.pixels,
             )
             .create_view(&Default::default());
+        *cached_view = Some(view);
+        true
+    }
+
+    /// Loads or caches the GPU textures for `Sky.SunTextureId` (`@binding(0)`)
+    /// and `Sky.MoonTextureId` (`@binding(2)`) into a single `@group(1)` bind
+    /// group for `fs_sky`. Falls back cleanly to procedural discs when absent.
+    fn sync_celestial_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, sun_token: u32, moon_token: u32) {
+        let sun_changed = Self::load_celestial_view(
+            device, queue, "sun texture", sun_token,
+            &mut self.sun_tex_token, &mut self.sun_tex_view, &mut self.sun_tex_pending,
+        );
+        let moon_changed = Self::load_celestial_view(
+            device, queue, "moon texture", moon_token,
+            &mut self.moon_tex_token, &mut self.moon_tex_view, &mut self.moon_tex_pending,
+        );
+        if !sun_changed && !moon_changed {
+            return;
+        }
+        if self.sun_tex_view.is_none() && self.moon_tex_view.is_none() {
+            self.sun_tex_bg = None;
+            return;
+        }
         self.sun_tex_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun texture"),
+            label: Some("celestial textures"),
             layout: &self.tex_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: wgpu::BindingResource::TextureView(self.sun_tex_view.as_ref().unwrap_or(&self.black_view)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -6948,7 +7039,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.black_view),
+                    resource: wgpu::BindingResource::TextureView(self.moon_tex_view.as_ref().unwrap_or(&self.black_view)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -8066,8 +8157,13 @@ impl Renderer {
             writeln!(f,"{}",serde_json::json!({"frame":n,"shader_time":globals.cam_pos[3],"camera":globals.cam_pos,"spheres":globals.sun_sphere,"matrices":globals.sun_casc,"rects":globals.sun_rect,"viewport":size,"wall":self.material_epoch.elapsed().as_secs_f64()})).unwrap();
         }
         self.update_sky_env(queue, &mut globals);
-        self.sync_sun_texture(device, queue, frame.postfx.sun_texture_token);
-        globals.sun_disc_color[3] = if self.sun_tex_bg.is_some() && globals.sun_disc[3] > 0.0 {
+        self.sync_celestial_textures(device, queue, frame.postfx.sun_texture_token, frame.postfx.moon_texture_token);
+        globals.sun_disc_color[3] = if self.sun_tex_view.is_some() && globals.sun_disc[3] > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        globals.moon_disc_color[3] = if self.moon_tex_view.is_some() && globals.moon_disc[3] > 0.0 {
             1.0
         } else {
             0.0
@@ -9274,7 +9370,11 @@ impl Renderer {
                 }
             }
             let statics_gen = self.caster_gen.wrapping_sub(self.caster_flushes);
-            let budget = crate::lshadow::updates_per_frame(frame.quality.map_or(21, |p| p.level()));
+            let budget = if frame.immediate_shadows {
+                inputs.len().max(1)
+            } else {
+                crate::lshadow::updates_per_frame(frame.quality.map_or(21, |p| p.level()))
+            };
             let now = lshadow_clock();
             let updates = self.lshadow.planner.plan(&inputs, statics_gen, budget, now);
             // The lights redrawn in a new place take it; the others give
@@ -9325,7 +9425,15 @@ impl Renderer {
                 slots_changed = true;
             }
             for (l, place) in lits.iter().zip(&places) {
-                let fade = if place.is_some() { self.lshadow.planner.fade(l.slot, now) } else { 0.0 };
+                let fade = if place.is_some() {
+                    if frame.immediate_shadows {
+                        if self.lshadow.planner.is_drawn(l.slot) { 1.0 } else { 0.0 }
+                    } else {
+                        self.lshadow.planner.fade(l.slot, now)
+                    }
+                } else {
+                    0.0
+                };
                 let at = l.slot * LSHADOW_SLOT_FLOATS + 100;
                 if self.lshadow.slot_data[at] != fade {
                     self.lshadow.slot_data[at] = fade;
@@ -11274,8 +11382,12 @@ impl Renderer {
             need_rebind = true;
         }
         self.sun_tex_bg = None;
+        self.sun_tex_view = None;
         self.sun_tex_token = 0;
         self.sun_tex_pending = false;
+        self.moon_tex_view = None;
+        self.moon_tex_token = 0;
+        self.moon_tex_pending = false;
 
         if need_rebind {
             self.rebind_globals(device);

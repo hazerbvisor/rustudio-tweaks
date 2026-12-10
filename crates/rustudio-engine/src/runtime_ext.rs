@@ -9063,8 +9063,22 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         | "SetNetworkOwnershipAuto"
         | "ApplyAngularImpulse"
         | "ApplyDescription"
-        | "ClearCharacterAppearance"
-        | "BindToClose" => none(),
+        | "ClearCharacterAppearance" => none(),
+        "BindToClose" => {
+            let Value::Function(f) = arg(args, 1) else {
+                return Err(rt_err("Unable to cast value to function"));
+            };
+            let ident = super::security::current(lua);
+            let mut w = world(lua)?;
+            if w.side == Side::Client {
+                return Err(rt_err("BindToClose can only be called on the server."));
+            }
+            if w.closing {
+                return Err(rt_err("BindToClose failed because the model is already being closed."));
+            }
+            w.close_callbacks.push((f, ident));
+            none()
+        }
         "SetCore" => {
             // Adapted from roblox-engine-emulator (services/core_settings.rs):
             // Value is captured first (BindableEvent table copy rules), then name is cast.

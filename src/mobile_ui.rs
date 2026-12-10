@@ -232,6 +232,7 @@ struct MobileAnims {
     toggle_virtual_cursor: f32,
     toggle_virtual_keyboard: f32,
     toggle_classic_thumbstick: f32,
+    toggle_rotation_lock: f32,
 }
 
 impl MobileAnims {
@@ -265,6 +266,7 @@ impl MobileAnims {
             toggle_virtual_cursor: if virtual_cursor_enabled { 1.0 } else { 0.0 },
             toggle_virtual_keyboard: if virtual_keyboard_enabled { 1.0 } else { 0.0 },
             toggle_classic_thumbstick: if classic_stick { 1.0 } else { 0.0 },
+            toggle_rotation_lock: if android_bridge::orientation_mode() == 3 { 1.0 } else { 0.0 },
         }
     }
 }
@@ -2071,6 +2073,8 @@ impl Editor {
             || self.device_sim.calibrating.is_some()
             || self.device_sim.manage.is_some()
             || self.ui.studio_settings.open
+            || self.props.number_seq_editor.is_some()
+            || self.props.color_seq_editor.is_some()
             || self.ui.debug_report.open
             || self.plugin_bar.shortcuts.open
             || self.cloud.settings_open
@@ -3819,6 +3823,12 @@ impl Editor {
                 dt,
                 22.0,
             );
+            moving |= damp_anim(
+                &mut m.anims.toggle_rotation_lock,
+                if android_bridge::orientation_mode() == 3 { 1.0 } else { 0.0 },
+                dt,
+                22.0,
+            );
             if m.anims.drawer <= 0.004 && m.open_drawer.is_none() {
                 m.anims.last_drawer = None;
             }
@@ -4661,6 +4671,8 @@ impl Editor {
         if self.start.visible
             || self.mobile_client_playing()
             || self.ui.studio_settings.open
+            || self.props.number_seq_editor.is_some()
+            || self.props.color_seq_editor.is_some()
             || self.ui.debug_report.open
             || self.plugin_bar.shortcuts.open
             || self.cloud.settings_open
@@ -11551,10 +11563,14 @@ impl Editor {
         let t_vcursor = self.mobile_ui.anims.toggle_virtual_cursor;
         let t_vkeyboard = self.mobile_ui.anims.toggle_virtual_keyboard;
         let t_classic = self.mobile_ui.anims.toggle_classic_thumbstick;
+        let t_rot_lock = self.mobile_ui.anims.toggle_rotation_lock;
 
         let menu_tile = |ui: &mut egui::Ui, w: f32, h: f32, icon: &str, label: &str| -> bool {
+            let enabled = ui.is_enabled();
             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-            let fill = if resp.is_pointer_button_down_on() {
+            let fill = if !enabled {
+                glass_ink(8)
+            } else if resp.is_pointer_button_down_on() {
                 glass_ink(26)
             } else if resp.hovered() {
                 glass_ink(18)
@@ -11589,7 +11605,7 @@ impl Editor {
                 font,
                 theme::text(),
             );
-            resp.clicked()
+            enabled && resp.clicked()
         };
 
         let menu_toggle = |ui: &mut egui::Ui, w: f32, label: &str, val: &mut bool, anim_t: f32| -> bool {
@@ -11749,62 +11765,72 @@ impl Editor {
                                 match self.mobile_ui.menu_tab {
                                     MobileMenuTab::Place => {
                                         let th = 32.0;
+                                        let edit = !self.game.is_playing();
+                                        let can_cloud = edit
+                                            && self.game.doc.kind
+                                                == rustudio_core::doc::DocKind::Place;
                                         section_hdr(ui, "FILE");
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap;
-                                            if menu_tile(ui, col_w, th, "home", "Start Page") {
-                                                action = Some("close_place");
-                                                close = true;
-                                            }
-                                            if menu_tile(ui, col_w, th, "file-plus", "New Place") {
-                                                action = Some("new");
-                                                close = true;
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap;
-                                            if menu_tile(ui, col_w, th, "folder-open", "Open File…") {
-                                                action = Some("open");
-                                                close = true;
-                                            }
-                                            #[cfg(target_arch = "wasm32")]
-                                            if menu_tile(ui, col_w, th, "building-castle", "Castle Template") {
-                                                if let Some(castle) = rustudio_core::assets::read_studio_file("templates/castle.rbxl") {
-                                                    self.open_bytes("Castle", &castle);
-                                                    self.game.doc.clear_history();
+                                        ui.add_enabled_ui(edit, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                if menu_tile(ui, col_w, th, "home", "Start Page") {
+                                                    action = Some("close_place");
+                                                    close = true;
                                                 }
-                                                close = true;
-                                            }
-                                            #[cfg(not(target_arch = "wasm32"))]
-                                            if menu_tile(ui, col_w, th, "cloud-download", "Open Roblox…") {
-                                                action = Some("open_roblox");
-                                                close = true;
-                                            }
+                                                if menu_tile(ui, col_w, th, "file-plus", "New Place") {
+                                                    action = Some("new");
+                                                    close = true;
+                                                }
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                if menu_tile(ui, col_w, th, "folder-open", "Open File…") {
+                                                    action = Some("open");
+                                                    close = true;
+                                                }
+                                                #[cfg(target_arch = "wasm32")]
+                                                if menu_tile(ui, col_w, th, "building-castle", "Castle Template") {
+                                                    if let Some(castle) = rustudio_core::assets::read_studio_file("templates/castle.rbxl") {
+                                                        self.open_bytes("Castle", &castle);
+                                                        self.game.doc.clear_history();
+                                                    }
+                                                    close = true;
+                                                }
+                                                #[cfg(not(target_arch = "wasm32"))]
+                                                if menu_tile(ui, col_w, th, "cloud-download", "Open Roblox…") {
+                                                    action = Some("open_roblox");
+                                                    close = true;
+                                                }
+                                            });
                                         });
 
                                         ui.add_space(3.0);
                                         section_hdr(ui, "SAVE & PUBLISH");
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap;
-                                            if menu_tile(ui, col_w, th, "device-floppy", "Save") {
-                                                action = Some("save");
-                                                close = true;
-                                            }
-                                            if menu_tile(ui, col_w, th, "file-export", "Save As…") {
-                                                action = Some("save_as");
-                                                close = true;
-                                            }
+                                        ui.add_enabled_ui(edit, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                if menu_tile(ui, col_w, th, "device-floppy", "Save") {
+                                                    action = Some("save");
+                                                    close = true;
+                                                }
+                                                if menu_tile(ui, col_w, th, "file-export", "Save As…") {
+                                                    action = Some("save_as");
+                                                    close = true;
+                                                }
+                                            });
                                         });
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap;
-                                            if menu_tile(ui, col_w, th, "cloud-upload", "Save Roblox") {
-                                                action = Some("save_roblox");
-                                                close = true;
-                                            }
-                                            if menu_tile(ui, col_w, th, "upload", "Publish") {
-                                                action = Some("publish");
-                                                close = true;
-                                            }
+                                        ui.add_enabled_ui(can_cloud, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                if menu_tile(ui, col_w, th, "cloud-upload", "Save Roblox") {
+                                                    action = Some("save_roblox");
+                                                    close = true;
+                                                }
+                                                if menu_tile(ui, col_w, th, "upload", "Publish") {
+                                                    action = Some("publish");
+                                                    close = true;
+                                                }
+                                            });
                                         });
                                         let has_sel = !self.game.doc.selection.is_empty();
                                         ui.add_enabled_ui(has_sel, |ui| {
@@ -12093,6 +12119,14 @@ impl Editor {
                                         ui.add_space(4.0);
                                         section_hdr(ui, "ORIENTATION");
                                         let cur_ori = android_bridge::orientation_mode();
+                                        let mut rot_locked = cur_ori == 3;
+                                        if menu_toggle(ui, inner_w, "Rotation Lock", &mut rot_locked, t_rot_lock) {
+                                            let next_mode = if rot_locked { 3 } else { 0 };
+                                            rustudio_core::rustudio_settings::set_rotation_lock_mode(next_mode);
+                                            android_bridge::set_orientation(next_mode);
+                                            self.ui.layout_dirty = true;
+                                        }
+                                        ui.add_space(2.0);
                                         let ori_w = ((inner_w - 8.0) / 3.0).floor().max(72.0);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -12112,6 +12146,7 @@ impl Editor {
                                                 .corner_radius(CornerRadius::same(8));
                                                 if ui.add_sized([ori_w, 30.0], btn).clicked() {
                                                     android_bridge::haptic(HapticKind::Tick);
+                                                    rustudio_core::rustudio_settings::set_rotation_lock_mode(mode);
                                                     android_bridge::set_orientation(mode);
                                                     self.ui.layout_dirty = true;
                                                 }

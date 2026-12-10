@@ -1299,10 +1299,11 @@ pub async fn prefetch_content_async(id: &str) -> Result<(), String> {
     }
 }
 
-/// Shared bounded-concurrency, deduplicated async asset fetcher for `wasm32`.
-/// Drains `Priority::Needed` ahead of `Priority::Preload`, checks the optional
-/// bundled `rbx-assets` manifest before requesting `./rbx-assets/<id>.bin`, and
-/// falls back to authenticated `download_asset_async` -> `public_asset_async`.
+/// Shared 3-stage bounded-concurrency, deduplicated async asset fetcher for `wasm32`:
+/// 1. Fast local check (`studio_vfs`, browser Cache API, optional `./rbx-assets/<id>.bin`).
+/// 2. Coalesced 100-item `POST assetdelivery.roblox.com/v2/assets/batch` URL resolver
+///    (reusing in-memory location + terminal-refusal caches, avoiding single-item storms).
+/// 3. Bounded-concurrency CDN byte download (`6` mobile / `16` desktop).
 #[cfg(target_arch = "wasm32")]
 fn wasm_queue_fetch(
     a: AssetRef,
@@ -1310,42 +1311,410 @@ fn wasm_queue_fetch(
     client: Option<SharedClient>,
     on_done: Box<dyn FnOnce(Result<(), String>)>,
 ) {
-    use std::cell::{Cell, RefCell};
+    use rustudio_account::web::web_http::{
+        self, BatchItemResult,
+    };
+    use std::cell::RefCell;
     use std::collections::VecDeque;
 
     type Callback = Box<dyn FnOnce(Result<(), String>)>;
-    struct WebQueues {
-        needed: VecDeque<(AssetRef, Option<SharedClient>)>,
-        preload: VecDeque<(AssetRef, Option<SharedClient>)>,
+
+    struct CacheJob {
+        a: AssetRef,
+        priority: Priority,
+        client: Option<SharedClient>,
+    }
+
+    struct ResolveJob {
+        a: AssetRef,
+        priority: Priority,
+        cookie: Option<String>,
+        place_id: u64,
+        cache_key: String,
+    }
+
+    struct DownloadJob {
+        a: AssetRef,
+        location: Option<String>,
+        cookie: Option<String>,
+        place_id: u64,
+        cache_key: String,
+    }
+
+    struct WebPipeline {
         inflight: HashMap<AssetRef, Vec<Callback>>,
+        cache_needed: VecDeque<CacheJob>,
+        cache_preload: VecDeque<CacheJob>,
+        resolve_needed: VecDeque<ResolveJob>,
+        resolve_preload: VecDeque<ResolveJob>,
+        download_needed: VecDeque<DownloadJob>,
+        download_preload: VecDeque<DownloadJob>,
+        active_cache_workers: usize,
+        resolver_running: bool,
+        active_download_workers: usize,
     }
 
     thread_local! {
-        static QUEUES: RefCell<WebQueues> = RefCell::new(WebQueues {
-            needed: VecDeque::new(),
-            preload: VecDeque::new(),
+        static PIPELINE: RefCell<WebPipeline> = RefCell::new(WebPipeline {
             inflight: HashMap::new(),
+            cache_needed: VecDeque::new(),
+            cache_preload: VecDeque::new(),
+            resolve_needed: VecDeque::new(),
+            resolve_preload: VecDeque::new(),
+            download_needed: VecDeque::new(),
+            download_preload: VecDeque::new(),
+            active_cache_workers: 0,
+            resolver_running: false,
+            active_download_workers: 0,
         });
-        static ACTIVE: Cell<usize> = const { Cell::new(0) };
     }
 
-    let already_queued = QUEUES.with(|q| {
-        let mut q = q.borrow_mut();
-        if let Some(cbs) = q.inflight.get_mut(&a) {
+    fn finish_asset(a: AssetRef, result: Result<(), String>) {
+        content_track(
+            &format!(
+                "rbxassetid://{}{}",
+                a.id,
+                a.version.map(|v| format!("?version={v}")).unwrap_or_default()
+            ),
+            if result.is_ok() { 2 } else { 3 },
+        );
+        let callbacks = PIPELINE.with(|p| p.borrow_mut().inflight.remove(&a).unwrap_or_default());
+        for cb in callbacks {
+            cb(result.clone());
+        }
+    }
+
+    fn ensure_download_workers() {
+        let max_dl = if crate::rustudio_settings::mobile_ui() { 6 } else { 16 };
+        let to_spawn = PIPELINE.with(|p| {
+            let mut p = p.borrow_mut();
+            let pending = p.download_needed.len() + p.download_preload.len();
+            let target = pending.min(max_dl);
+            let need = target.saturating_sub(p.active_download_workers);
+            p.active_download_workers += need;
+            need
+        });
+        for _ in 0..to_spawn {
+            wasm_bindgen_futures::spawn_local(async move {
+                loop {
+                    let job = PIPELINE.with(|p| {
+                        let mut p = p.borrow_mut();
+                        let next = p
+                            .download_needed
+                            .pop_front()
+                            .or_else(|| p.download_preload.pop_front());
+                        if next.is_none() {
+                            p.active_download_workers = p.active_download_workers.saturating_sub(1);
+                        }
+                        next
+                    });
+                    let Some(job) = job else { return };
+
+                    let fetched = match job.location.as_deref() {
+                        Some(loc) => {
+                            web_http::download_resolved_location(
+                                job.a.id,
+                                job.a.version,
+                                loc,
+                                job.cookie.as_deref(),
+                                job.place_id,
+                            )
+                            .await
+                        }
+                        None => {
+                            match web_http::download_single_v2_or_v1(
+                                job.a.id,
+                                job.a.version,
+                                job.cookie.as_deref(),
+                                job.place_id,
+                            )
+                            .await
+                            {
+                                Ok(b) => Ok(b),
+                                Err(e)
+                                    if job.cookie.is_some()
+                                        && job.a.version.is_none()
+                                        && e.is_auth_required() =>
+                                {
+                                    web_http::download_single_v2_or_v1(job.a.id, None, None, 0).await
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+
+                    let result = match fetched {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            let arc = Arc::new(bytes);
+                            crate::studio_vfs::insert_rbx_asset(job.a.id, arc.clone());
+                            let put_key = job.cache_key;
+                            wasm_bindgen_futures::spawn_local(async move {
+                                web_http::asset_cache_put(&put_key, &arc).await;
+                            });
+                            Ok(())
+                        }
+                        Ok(_) => Err(format!("asset {}: empty response", job.a.id)),
+                        Err(e) => Err(format!("asset {}: {}", job.a.id, e.into_error())),
+                    };
+                    finish_asset(job.a, result);
+                }
+            });
+        }
+    }
+
+    fn enqueue_download(priority: Priority, job: DownloadJob) {
+        PIPELINE.with(|p| {
+            let mut p = p.borrow_mut();
+            match priority {
+                Priority::Needed => p.download_needed.push_back(job),
+                Priority::Preload => p.download_preload.push_back(job),
+            }
+        });
+        ensure_download_workers();
+    }
+
+    fn ensure_resolver() {
+        let should_start = PIPELINE.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.resolver_running || (p.resolve_needed.is_empty() && p.resolve_preload.is_empty()) {
+                false
+            } else {
+                p.resolver_running = true;
+                true
+            }
+        });
+        if !should_start {
+            return;
+        }
+
+        wasm_bindgen_futures::spawn_local(async move {
+            const MAX_BATCH: usize = 100;
+            const MAX_DOWNLOAD_BACKLOG: usize = 200;
+
+            loop {
+                // Keep resolved signed URLs fresh by pausing pre-resolution when
+                // the download queue already has plenty of ready CDN work.
+                loop {
+                    let backlog = PIPELINE.with(|p| {
+                        let p = p.borrow();
+                        p.download_needed.len() + p.download_preload.len()
+                    });
+                    if backlog < MAX_DOWNLOAD_BACKLOG {
+                        break;
+                    }
+                    web_http::sleep_ms(25).await;
+                }
+
+                // Coalesce concurrent cache-misses into a single up-to-100 batch.
+                // Skip waiting once 100 items are ready or no cache checks remain in flight.
+                for _ in 0..4 {
+                    let (ready_len, cache_busy) = PIPELINE.with(|p| {
+                        let p = p.borrow();
+                        (
+                            p.resolve_needed.len() + p.resolve_preload.len(),
+                            p.active_cache_workers > 0
+                                || !p.cache_needed.is_empty()
+                                || !p.cache_preload.is_empty(),
+                        )
+                    });
+                    if ready_len >= MAX_BATCH || (!cache_busy && ready_len > 0) {
+                        break;
+                    }
+                    web_http::sleep_ms(5).await;
+                }
+
+                // Drain up to 100 items sharing the same auth bucket (Needed first).
+                let batch: Vec<ResolveJob> = PIPELINE.with(|p| {
+                    let mut p = p.borrow_mut();
+                    let Some(first) = p
+                        .resolve_needed
+                        .pop_front()
+                        .or_else(|| p.resolve_preload.pop_front())
+                    else {
+                        p.resolver_running = false;
+                        return Vec::new();
+                    };
+                    let bucket_cookie = first.cookie.clone();
+                    let bucket_place = first.place_id;
+                    let mut out = Vec::with_capacity(MAX_BATCH);
+                    out.push(first);
+
+                    let mut drain_matching = |q: &mut VecDeque<ResolveJob>| {
+                        let mut deferred = VecDeque::new();
+                        while out.len() < MAX_BATCH {
+                            let Some(item) = q.pop_front() else { break };
+                            if item.cookie == bucket_cookie && item.place_id == bucket_place {
+                                out.push(item);
+                            } else {
+                                deferred.push_back(item);
+                            }
+                        }
+                        while let Some(item) = deferred.pop_back() {
+                            q.push_front(item);
+                        }
+                    };
+                    drain_matching(&mut p.resolve_needed);
+                    drain_matching(&mut p.resolve_preload);
+                    out
+                });
+
+                if batch.is_empty() {
+                    return;
+                }
+
+                let cookie = batch[0].cookie.clone();
+                let place_id = batch[0].place_id;
+                let keys: Vec<(u64, Option<u64>)> =
+                    batch.iter().map(|j| (j.a.id, j.a.version)).collect();
+                let outcomes = web_http::resolve_asset_locations_batch(
+                    &keys,
+                    cookie.as_deref(),
+                    place_id,
+                )
+                .await;
+
+                let mut public_retry: Vec<ResolveJob> = Vec::new();
+                for (job, outcome) in batch.into_iter().zip(outcomes.into_iter()) {
+                    match outcome {
+                        BatchItemResult::Location(url) => {
+                            enqueue_download(
+                                job.priority,
+                                DownloadJob {
+                                    a: job.a,
+                                    location: Some(url),
+                                    cookie: job.cookie,
+                                    place_id: job.place_id,
+                                    cache_key: job.cache_key,
+                                },
+                            );
+                        }
+                        BatchItemResult::Refused {
+                            auth_required: true,
+                            ..
+                        } if job.cookie.is_some() && job.a.version.is_none() => {
+                            public_retry.push(job);
+                        }
+                        BatchItemResult::Refused {
+                            status,
+                            message,
+                            ..
+                        } => {
+                            finish_asset(
+                                job.a,
+                                Err(format!("asset {}: HTTP {status}: {message}", job.a.id)),
+                            );
+                        }
+                        BatchItemResult::Unavailable {
+                            rate_limited: true,
+                            ..
+                        } => {
+                            finish_asset(job.a, Err(format!("asset {}: HTTP 429", job.a.id)));
+                        }
+                        BatchItemResult::Unavailable {
+                            rate_limited: false,
+                            ..
+                        } => {
+                            enqueue_download(
+                                job.priority,
+                                DownloadJob {
+                                    a: job.a,
+                                    location: None,
+                                    cookie: job.cookie,
+                                    place_id: job.place_id,
+                                    cache_key: job.cache_key,
+                                },
+                            );
+                        }
+                    }
+                }
+
+                // If the session cookie expired (HTTP 401 / auth_required), retry all
+                // affected unversioned assets together in one anonymous batch call.
+                if !public_retry.is_empty() {
+                    let pub_keys: Vec<(u64, Option<u64>)> =
+                        public_retry.iter().map(|j| (j.a.id, None)).collect();
+                    let pub_outcomes =
+                        web_http::resolve_asset_locations_batch(&pub_keys, None, 0).await;
+                    for (job, outcome) in public_retry.into_iter().zip(pub_outcomes.into_iter()) {
+                        match outcome {
+                            BatchItemResult::Location(url) => {
+                                enqueue_download(
+                                    job.priority,
+                                    DownloadJob {
+                                        a: job.a,
+                                        location: Some(url),
+                                        cookie: None,
+                                        place_id: 0,
+                                        cache_key: job.cache_key,
+                                    },
+                                );
+                            }
+                            BatchItemResult::Refused {
+                                status,
+                                message,
+                                ..
+                            } => {
+                                finish_asset(
+                                    job.a,
+                                    Err(format!("asset {}: HTTP {status}: {message}", job.a.id)),
+                                );
+                            }
+                            BatchItemResult::Unavailable {
+                                rate_limited: true,
+                                ..
+                            } => {
+                                finish_asset(job.a, Err(format!("asset {}: HTTP 429", job.a.id)));
+                            }
+                            BatchItemResult::Unavailable {
+                                rate_limited: false,
+                                ..
+                            } => {
+                                enqueue_download(
+                                    job.priority,
+                                    DownloadJob {
+                                        a: job.a,
+                                        location: None,
+                                        cookie: None,
+                                        place_id: 0,
+                                        cache_key: job.cache_key,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let already_queued = PIPELINE.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some(cbs) = p.inflight.get_mut(&a) {
             cbs.push(on_done);
             if priority == Priority::Needed {
-                if let Some(pos) = q.preload.iter().position(|(x, _)| *x == a) {
-                    if let Some(item) = q.preload.remove(pos) {
-                        q.needed.push_back(item);
+                if let Some(pos) = p.cache_preload.iter().position(|j| j.a == a) {
+                    if let Some(mut item) = p.cache_preload.remove(pos) {
+                        item.priority = Priority::Needed;
+                        p.cache_needed.push_back(item);
+                    }
+                } else if let Some(pos) = p.resolve_preload.iter().position(|j| j.a == a) {
+                    if let Some(mut item) = p.resolve_preload.remove(pos) {
+                        item.priority = Priority::Needed;
+                        p.resolve_needed.push_back(item);
+                    }
+                } else if let Some(pos) = p.download_preload.iter().position(|j| j.a == a) {
+                    if let Some(item) = p.download_preload.remove(pos) {
+                        p.download_needed.push_back(item);
                     }
                 }
             }
             return true;
         }
-        q.inflight.insert(a, vec![on_done]);
+        p.inflight.insert(a, vec![on_done]);
+        let job = CacheJob { a, priority, client };
         match priority {
-            Priority::Needed => q.needed.push_back((a, client)),
-            Priority::Preload => q.preload.push_back((a, client)),
+            Priority::Needed => p.cache_needed.push_back(job),
+            Priority::Preload => p.cache_preload.push_back(job),
         }
         false
     });
@@ -1353,11 +1722,11 @@ fn wasm_queue_fetch(
         return;
     }
 
-    let max_concurrent = if crate::rustudio_settings::mobile_ui() { 6 } else { 16 };
-    let can_spawn = ACTIVE.with(|active| {
-        let n = active.get();
-        if n < max_concurrent {
-            active.set(n + 1);
+    let max_cache_workers = if crate::rustudio_settings::mobile_ui() { 24 } else { 64 };
+    let can_spawn = PIPELINE.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.active_cache_workers < max_cache_workers {
+            p.active_cache_workers += 1;
             true
         } else {
             false
@@ -1369,84 +1738,118 @@ fn wasm_queue_fetch(
 
     wasm_bindgen_futures::spawn_local(async move {
         loop {
-            let job = QUEUES.with(|q| {
-                let mut q = q.borrow_mut();
-                q.needed.pop_front().or_else(|| q.preload.pop_front())
+            let job = PIPELINE.with(|p| {
+                let mut p = p.borrow_mut();
+                let next = p
+                    .cache_needed
+                    .pop_front()
+                    .or_else(|| p.cache_preload.pop_front());
+                if next.is_none() {
+                    p.active_cache_workers = p.active_cache_workers.saturating_sub(1);
+                }
+                next
             });
-            let Some((a, client)) = job else {
-                ACTIVE.with(|active| active.set(active.get().saturating_sub(1)));
-                return;
-            };
+            let Some(job) = job else { return };
+            let a = job.a;
 
-            let result = if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
-                Ok(())
-            } else {
-                let cache_key = match a.version {
-                    Some(v) => format!("asset/{}_v{v}", a.id),
-                    None => format!("asset/{}", a.id),
-                };
-                let cached_bytes = rustudio_account::web::web_http::asset_cache_get(&cache_key).await;
-                if let Some(bytes) = cached_bytes {
+            if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
+                finish_asset(a, Ok(()));
+                continue;
+            }
+
+            let cache_key = match a.version {
+                Some(v) => format!("asset/{}_v{v}", a.id),
+                None => format!("asset/{}", a.id),
+            };
+            if let Some(bytes) = web_http::asset_cache_get(&cache_key).await {
+                crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
+                finish_asset(a, Ok(()));
+                continue;
+            }
+
+            if a.version.is_none() && crate::studio_vfs::has_local_rbx_asset(a.id).await {
+                let url = format!("./rbx-assets/{}.bin", a.id);
+                if let Some(bytes) = crate::studio_vfs::fetch_url_bytes(&url)
+                    .await
+                    .ok()
+                    .filter(|b| !b.is_empty())
+                {
                     crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
-                    Ok(())
-                } else {
-                    let local_bytes = if a.version.is_none() && crate::studio_vfs::has_local_rbx_asset(a.id).await {
-                        let url = format!("./rbx-assets/{}.bin", a.id);
-                        crate::studio_vfs::fetch_url_bytes(&url).await.ok().filter(|b| !b.is_empty())
+                    finish_asset(a, Ok(()));
+                    continue;
+                }
+            }
+
+            let downloader = job
+                .client
+                .as_ref()
+                .and_then(|c| c.lock().ok())
+                .and_then(|g| g.as_ref().map(|c| c.session.downloader()));
+            let (cookie, place_id) = match downloader {
+                Some(d) => {
+                    let ck = d.cookie_value();
+                    if ck.is_empty() {
+                        (None, 0)
                     } else {
-                        None
-                    };
-                    if let Some(bytes) = local_bytes {
-                        crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
-                        Ok(())
-                    } else {
-                        let downloader = client
-                            .as_ref()
-                            .and_then(|c| c.lock().ok())
-                            .and_then(|g| g.as_ref().map(|c| c.session.downloader()));
-                        let fetched = if let Some(d) = downloader {
-                            match d.download_asset_async(a.id, a.version).await {
-                                Ok(b) => Ok(b),
-                                Err(_) if a.version.is_none() => {
-                                    rustudio_account::api::public_asset_async(a.id).await
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else if a.version.is_none() {
-                            rustudio_account::api::public_asset_async(a.id).await
-                        } else {
-                            Err(rustudio_account::Error::new("sign in to download versioned asset"))
-                        };
-                        match fetched {
-                            Ok(bytes) if !bytes.is_empty() => {
-                                let arc = Arc::new(bytes);
-                                crate::studio_vfs::insert_rbx_asset(a.id, arc.clone());
-                                let put_key = cache_key;
-                                wasm_bindgen_futures::spawn_local(async move {
-                                    rustudio_account::web::web_http::asset_cache_put(&put_key, &arc).await;
-                                });
-                                Ok(())
-                            }
-                            Ok(_) => Err(format!("asset {}: empty response", a.id)),
-                            Err(e) => Err(format!("asset {}: {e}", a.id)),
-                        }
+                        (Some(ck), rustudio_account::session::place_context())
                     }
                 }
+                None => (None, 0),
             };
 
-            content_track(
-                &format!(
-                    "rbxassetid://{}{}",
-                    a.id,
-                    a.version.map(|v| format!("?version={v}")).unwrap_or_default()
-                ),
-                if result.is_ok() { 2 } else { 3 },
-            );
-
-            let callbacks = QUEUES.with(|q| q.borrow_mut().inflight.remove(&a).unwrap_or_default());
-            for cb in callbacks {
-                cb(result.clone());
+            if cookie.is_none() && a.version.is_some() {
+                finish_asset(
+                    a,
+                    Err(format!("asset {}: sign in to download versioned asset", a.id)),
+                );
+                continue;
             }
+
+            // Fast-path synchronous location/refusal cache hit skips batching entirely.
+            if let Some(cached) =
+                web_http::cached_asset_outcome(a.id, a.version, cookie.as_deref(), place_id)
+            {
+                match cached {
+                    BatchItemResult::Location(url) => {
+                        enqueue_download(
+                            job.priority,
+                            DownloadJob {
+                                a,
+                                location: Some(url),
+                                cookie,
+                                place_id,
+                                cache_key,
+                            },
+                        );
+                        continue;
+                    }
+                    BatchItemResult::Refused {
+                        auth_required: false,
+                        status,
+                        message,
+                    } => {
+                        finish_asset(a, Err(format!("asset {}: HTTP {status}: {message}", a.id)));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            PIPELINE.with(|p| {
+                let mut p = p.borrow_mut();
+                let rj = ResolveJob {
+                    a,
+                    priority: job.priority,
+                    cookie,
+                    place_id,
+                    cache_key,
+                };
+                match job.priority {
+                    Priority::Needed => p.resolve_needed.push_back(rj),
+                    Priority::Preload => p.resolve_preload.push_back(rj),
+                }
+            });
+            ensure_resolver();
         }
     });
 }

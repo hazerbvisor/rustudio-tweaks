@@ -4313,9 +4313,9 @@ impl Walk<'_, '_> {
             }
         } else if num(d, r, "TextStrokeTransparency", 1.0) < 1.0 {
             let stroke_t = num(d, r, "TextStrokeTransparency", 1.0);
-            let th = me.scale.max(1.0);
             let sc = color(d, r, "TextStrokeColor3", [0.0, 0.0, 0.0]);
-            // Legacy TextStrokeTransparency is independent of TextTransparency.
+            // Legacy TextStroke renders 4 diagonal 1px passes behind the text
+            // and is independent of TextTransparency.
             let c = rgba(
                 [sc[0] * tint[0], sc[1] * tint[1], sc[2] * tint[2]],
                 (1.0 - stroke_t) * me.alpha,
@@ -4335,26 +4335,18 @@ impl Walk<'_, '_> {
             } else {
                 None
             };
-            let mut push_ring = |radius: f32, taps: usize| {
-                for k in 0..taps {
-                    let a = std::f32::consts::TAU * k as f32 / taps as f32;
-                    let at = pos + egui::vec2(a.cos(), a.sin()) * radius;
-                    let ts = match &tinted {
-                        Some(g) => TextShape::new(at, g.clone(), c),
-                        None => {
-                            let mut ts = TextShape::new(at, galley.clone(), c);
-                            ts.override_text_color = Some(c);
-                            ts
-                        }
-                    };
-                    self.push(Shape::Text(ts), &text_down);
-                }
-            };
-            if th > 1.25 {
-                push_ring(th * 0.5, 8);
-                push_ring(th, if th > 1.5 { 12 } else { 8 });
-            } else {
-                push_ring(th, 8);
+            const OFFSETS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+            for (dx, dy) in OFFSETS {
+                let at = pos + egui::vec2(dx, dy);
+                let ts = match &tinted {
+                    Some(g) => TextShape::new(at, g.clone(), c),
+                    None => {
+                        let mut ts = TextShape::new(at, galley.clone(), c);
+                        ts.override_text_color = Some(c);
+                        ts
+                    }
+                };
+                self.push(Shape::Text(ts), &text_down);
             }
         }
         let fill = match &fill_grad {
@@ -6226,6 +6218,48 @@ mod layout_tests {
             let stroke_galley = &text_shapes[0].galley;
             let green_verts = stroke_galley.rows.iter().flat_map(|r| r.row.visuals.mesh.vertices.iter()).filter(|v| v.color.g() > 200 && v.color.r() < 20).count();
             assert!(green_verts > 0, "expected green outlined vertices on Stroked run, sections={:?}", stroke_galley.job.sections);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn legacy_text_stroke_emits_four_diagonal_one_px_passes() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let holder = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 60))),
+        );
+        doc.dom.insert(holder, InstanceBuilder::new("UIScale").with_property("Scale", 2.0f32));
+        doc.dom.insert(
+            holder,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                .with_property("TextSize", 20.0f32)
+                .with_property("Text", "Prompt")
+                .with_property("TextStrokeTransparency", 0.55f32),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 200.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
+            let text_shapes: Vec<_> = walk.items.iter().filter_map(|it| match &it.shape {
+                Shape::Text(ts) => Some(ts),
+                _ => None,
+            }).collect();
+            assert_eq!(text_shapes.len(), 5, "expected 4 legacy stroke passes + 1 fill pass, got {}", text_shapes.len());
+            let fill_pos = text_shapes[4].pos;
+            let offsets: Vec<(i32, i32)> = text_shapes[..4]
+                .iter()
+                .map(|ts| ((ts.pos.x - fill_pos.x).round() as i32, (ts.pos.y - fill_pos.y).round() as i32))
+                .collect();
+            assert_eq!(offsets, vec![(-1, -1), (1, -1), (-1, 1), (1, 1)]);
         });
         out.textures_delta.clear();
     }

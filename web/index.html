@@ -2651,7 +2651,13 @@
         }
         const host = u.hostname.toLowerCase();
         const p = u.pathname;
-        if (RBXCDN_RE.test(host)) return 7 * 86400 * 1000;
+        if (RBXCDN_RE.test(host) || host === "contentdelivery.roblox.com") return 7 * 86400 * 1000;
+        if (
+          host === "assetdelivery.roblox.com" &&
+          /^\/v2\/assetId\/\d+(?:\/version\/\d+)?$/i.test(p)
+        ) {
+          return 5 * 60 * 1000;
+        }
         if (host === "develop.roblox.com" && p === "/v1/gametemplates") return 6 * 3600 * 1000;
         if (host === "economy.roblox.com" && /^\/v2\/assets\/\d+\/details$/i.test(p)) return 6 * 3600 * 1000;
         if (host === "apis.roblox.com" && /^\/game-passes\/v1\/game-passes\/\d+\/product-info$/i.test(p)) return 6 * 3600 * 1000;

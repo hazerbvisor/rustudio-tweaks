@@ -4699,6 +4699,9 @@ impl Editor {
         &mut self, universe: u64, place: u64, vt: VersionType, overwrite: bool, from_dialog: bool,
         origin: Option<CloudOrigin>,
     ) {
+        if self.refuse_during_play("save to Roblox") {
+            return;
+        }
         let is_save_as = origin.is_none();
         let relink = is_save_as && self.live_team_create_ids().is_none();
         let source_place_name = self.cloud.live.as_ref()

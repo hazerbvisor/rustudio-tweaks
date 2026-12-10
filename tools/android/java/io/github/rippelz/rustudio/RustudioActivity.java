@@ -1425,6 +1425,8 @@ public class RustudioActivity extends NativeActivity {
                 orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
             } else if (mode == 2) {
                 orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
+            } else if (mode == 3) {
+                orientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED;
             } else {
                 orientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER;
             }

@@ -2327,6 +2327,8 @@ impl Editor {
             || self.device_sim.manage.is_some()
             || self.ui.insert_popup.is_some()
             || self.ui.studio_settings.open
+            || (rustudio_core::rustudio_settings::mobile_ui()
+                && (self.props.number_seq_editor.is_some() || self.props.color_seq_editor.is_some()))
             || game_settings_open
             || self.game.account.open
             || self.cloud.settings_open
@@ -2632,7 +2634,10 @@ impl Editor {
         };
         let has_touch = !over_ui_layer && ctx.input(|i| i.any_touches() || i.pointer.any_down());
         let plugin_owns_viewport = self.native_plugins_own_viewport();
-        let pre_handles_computed = !immersive && !plugin_owns_viewport && self.marquee.is_none()
+        let pre_handles_computed = !immersive
+            && !plugin_owns_viewport
+            && self.marquee.is_none()
+            && self.weld_place.is_none()
             && (pointer.is_some() || has_touch || resp.drag_started_by(PointerButton::Primary));
         let handles = if pre_handles_computed {
             self.handles(rect)
@@ -2667,7 +2672,8 @@ impl Editor {
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device();
         let roblox_dragger_idle = !self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID)
-            && self.tool == Tool::None;
+            && self.tool == Tool::None
+            && self.weld_place.is_none();
         self.hover = if hover_handle.is_none()
             && self.drag.is_none()
             && self.marquee.is_none()
@@ -2680,8 +2686,20 @@ impl Editor {
             && !inspecting_pixel
         {
             pointer
-                .filter(|p| self.tool == Tool::Lock || self.screen_gui_at(*p).is_none())
-                .and_then(|p| self.hover_pick(rect, p, alt))
+                .filter(|p| self.tool == Tool::Lock || self.weld_place.is_some() || self.screen_gui_at(*p).is_none())
+                .and_then(|p| {
+                    if self.weld_place.is_some() {
+                        self.hover_pick(rect, p, true).filter(|&r| {
+                            self.game
+                                .doc
+                                .class_of(r)
+                                .as_deref()
+                                .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+                        })
+                    } else {
+                        self.hover_pick(rect, p, alt)
+                    }
+                })
         } else {
             None
         };
@@ -2822,8 +2840,21 @@ impl Editor {
         // Client Play view (including Alt+Scale), without sending a game click underneath them.
         let over_handle = self.drag.is_some()
             || (self.tool != Tool::None
+                && self.weld_place.is_none()
                 && pointer.is_some_and(|p| self.handle_at(rect, &handles, p).is_some()));
         let in_game = self.game.game_viewport(ui, rect, &resp, gui_took || over_handle) || plugin_took;
+        if let Some(Some(p0)) = self.weld_place {
+            let valid = self.game.doc.exists(p0)
+                && self
+                    .game
+                    .doc
+                    .class_of(p0)
+                    .as_deref()
+                    .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"));
+            if !valid {
+                self.weld_place = Some(None);
+            }
+        }
         let picking_ref = self.props.ref_pick.is_some();
         if picking_ref && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.props.ref_pick = None;
@@ -2840,10 +2871,19 @@ impl Editor {
             self.part_comments.cursor_mode = false;
             ctx.request_repaint();
         }
+        if self.weld_place.is_some()
+            && !ctx.egui_wants_keyboard_input()
+            && !self.plugin_ui.has_text_focus()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.weld_place = None;
+            ctx.request_repaint();
+        }
         let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
         let picking_ref = self.props.ref_pick.is_some();
         let comment_pick = self.part_comments.cursor_mode;
-        let modal_pick = picking_ref || inspecting_pixel || comment_pick;
+        let weld_pick = self.weld_place.is_some();
+        let modal_pick = picking_ref || inspecting_pixel || comment_pick || weld_pick;
         if !modal_pick
             && !in_game
             && self.tool == Tool::Lock
@@ -3808,6 +3848,54 @@ impl Editor {
             && !finished_gizmo_drag
             && !suppress_click_after_long_press
             && !customizing
+            && !in_game
+            && !press_taken
+            && !brushing
+            && weld_pick
+        {
+            if let Some(p) = click_pointer {
+                self.mobile_ui.context_popover = None;
+                self.mobile_ui.open_dropdown = None;
+                let hit = self.pick(rect, p, true).filter(|&r| {
+                    self.game
+                        .doc
+                        .class_of(r)
+                        .as_deref()
+                        .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+                });
+                if let Some(target) = hit {
+                    match self.weld_place {
+                        Some(None) => {
+                            self.weld_place = Some(Some(target));
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                            ctx.request_repaint();
+                        }
+                        Some(Some(p0)) if target != p0 => {
+                            if let Some(w) = rustudio_core::constraint::insert_between(
+                                &mut self.game.doc,
+                                "WeldConstraint",
+                                p0,
+                                target,
+                            ) {
+                                self.select(vec![w]);
+                                crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                                self.show_mobile_toast(
+                                    "link-plus",
+                                    "Welded",
+                                    crate::mobile_ui::ActionToastTone::Neutral,
+                                );
+                            }
+                            self.weld_place = None;
+                            ctx.request_repaint();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if primary_clicked
+            && !finished_gizmo_drag
+            && !suppress_click_after_long_press
+            && !customizing
             && self.tool == Tool::Lock
             && !in_game
             && !press_taken
@@ -3984,20 +4072,97 @@ impl Editor {
             painter.rect_stroke(pill, 6.0, egui::Stroke::new(1.0, Color32::from_rgb(90, 155, 255)), egui::StrokeKind::Inside);
             painter.galley(pill.center() - gal.size() * 0.5, gal, Color32::WHITE);
         }
+        let mut gpu_weld_p0: Option<([Ref; 1], [f32; 4], f32)> = None;
+        if let Some(weld_state) = self.weld_place {
+            let mobile_hint = cfg!(any(target_os = "android", target_os = "ios"))
+                || rustudio_core::rustudio_settings::mobile_ui();
+            let msg = match weld_state {
+                None => {
+                    if mobile_hint {
+                        "Weld: tap a part for Part0".to_string()
+                    } else {
+                        "Weld: click a part for Part0 (Esc to cancel)".to_string()
+                    }
+                }
+                Some(p0) => {
+                    let name = self
+                        .game
+                        .doc
+                        .dom
+                        .get_by_ref(p0)
+                        .map(|i| i.name.as_str())
+                        .unwrap_or("Part");
+                    if mobile_hint {
+                        format!("Weld: tap a second part to weld to \"{name}\"")
+                    } else {
+                        format!("Weld: click a second part to weld to \"{name}\" (Esc to cancel)")
+                    }
+                }
+            };
+            let font = egui::FontId::proportional(12.0);
+            let gal = painter.layout_no_wrap(msg, font, Color32::WHITE);
+            let pill = Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.min.y + 20.0),
+                gal.size() + egui::vec2(20.0, 10.0),
+            );
+            let p0_col = Color32::from_rgb(176, 118, 255);
+            painter.rect_filled(pill, 6.0, Color32::from_rgba_unmultiplied(46, 32, 86, 232));
+            painter.rect_stroke(pill, 6.0, egui::Stroke::new(1.0, p0_col), egui::StrokeKind::Inside);
+            painter.galley(pill.center() - gal.size() * 0.5, gal, Color32::WHITE);
+
+            if let Some(p0) = weld_state {
+                let p0_px = crate::studio_settings::hover_outline_px().max(2.5);
+                if let Some(px_per_pt) = gpu_px_per_pt {
+                    if self.game.scene.get(p0).is_some() {
+                        gpu_weld_p0 = Some(([p0], color_rgba(p0_col), (p0_px * px_per_pt).max(0.5)));
+                    }
+                } else {
+                    self.draw_outline_union(&painter, rect, &[p0], Stroke::new(p0_px, p0_col), false);
+                }
+                if let Some(xf0) = rustudio_core::doc::xform_of(&self.game.doc, p0) {
+                    if let Some(a) = self.game.cam.project(rect, xf0.pos) {
+                        let hovered_p1 = self.hover.filter(|&h| h != p0);
+                        let b = hovered_p1
+                            .and_then(|h| rustudio_core::doc::xform_of(&self.game.doc, h))
+                            .and_then(|xf1| self.game.cam.project(rect, xf1.pos))
+                            .or(pointer);
+                        if let Some(b) = b {
+                            let line_col = if hovered_p1.is_some() {
+                                p0_col
+                            } else {
+                                Color32::from_rgba_unmultiplied(176, 118, 255, 175)
+                            };
+                            painter.line_segment([a, b], Stroke::new(2.0, line_col));
+                            painter.circle_filled(a, 4.5, p0_col);
+                            painter.circle_stroke(a, 4.5, Stroke::new(1.0, Color32::WHITE));
+                            if hovered_p1.is_some() {
+                                let p1_col = Color32::from_rgb(80, 196, 255);
+                                painter.circle_filled(b, 4.5, p1_col);
+                                painter.circle_stroke(b, 4.5, Stroke::new(1.0, Color32::WHITE));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Studio's hover outline (DraggerService.HoverThickness); none while
         // dragging (only the Ready state renders hover).
         // Studio Settings > Selection: Show Hover Over, Hover Over Color,
         // Hover Line Thickness.
-        let show_hover = self.tool == Tool::Lock || crate::studio_settings::flag("Studio", "Show Hover Over", true);
+        let show_hover = self.tool == Tool::Lock
+            || weld_pick
+            || crate::studio_settings::flag("Studio", "Show Hover Over", true);
         if let Some(h) = self.hover.filter(|&h| {
             show_hover
                 && !self.clean_view
                 && !plugin_owns_viewport
                 && self.part_drag.is_none()
                 && self.drag.is_none()
+                && (!weld_pick || self.weld_place != Some(Some(h)))
                 // As in Roblox Studio, don't paint a second hover outline on top of an
-                // already-selected target (except in Lock tool, which color-codes lock state).
+                // already-selected target (except in Lock/Weld tool, which highlights candidates).
                 && (self.tool == Tool::Lock
+                    || weld_pick
                     || suppress_studio_selection
                     || !self.selection_contains(h))
         }) {
@@ -4009,10 +4174,12 @@ impl Editor {
                 } else {
                     Color32::from_rgb(66, 170, 255)
                 }
+            } else if weld_pick {
+                Color32::from_rgb(80, 196, 255)
             } else {
                 crate::studio_settings::color("Studio", "Hover Over Color", theme::hover_3d())
             };
-            let stroke_px = if self.tool == Tool::Lock {
+            let stroke_px = if self.tool == Tool::Lock || weld_pick {
                 crate::studio_settings::hover_outline_px().max(2.0)
             } else {
                 crate::studio_settings::hover_outline_px()
@@ -4047,9 +4214,19 @@ impl Editor {
                 }
             }
         }
-        if gpu_sel.is_some() || gpu_hover.is_some() {
-            let mut gpu_outlines: Vec<rustudio_render::highlight::HighlightDrawRef<'_>> = Vec::with_capacity(2);
+        if gpu_sel.is_some() || gpu_hover.is_some() || gpu_weld_p0.is_some() {
+            let mut gpu_outlines: Vec<rustudio_render::highlight::HighlightDrawRef<'_>> = Vec::with_capacity(3);
             if let Some((ref refs, outline, outline_px)) = gpu_sel {
+                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
+                    items: refs,
+                    fill: [0.0; 4],
+                    outline,
+                    on_top: true,
+                    outline_px,
+                    include_invisible: true,
+                });
+            }
+            if let Some((ref refs, outline, outline_px)) = gpu_weld_p0 {
                 gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
                     items: refs,
                     fill: [0.0; 4],
@@ -4076,7 +4253,7 @@ impl Editor {
         self.game.finish_pixel_inspect();
         self.game.poll_pixel_inspect(&ctx);
         // A free drag hides the handles (Studio draws only the pivot then).
-        let handles = if self.part_drag.is_some() || plugin_owns_viewport {
+        let handles = if self.part_drag.is_some() || plugin_owns_viewport || self.weld_place.is_some() {
             Vec::new()
         } else if pre_handles_state.is_some_and(|pre| {
             !self.game.is_playing()
