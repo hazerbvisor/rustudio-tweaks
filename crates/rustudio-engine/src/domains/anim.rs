@@ -125,7 +125,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("ChangeState", "Humanoid"),
     ("TakeDamage", "Humanoid"),
     ("MoveTo", "Humanoid"),
-    ("Clone", "Humanoid"),
     // Animator / AnimationController / AnimationTrack
     ("GetTrackByAnimationId", "Animator"),
     ("StepAnimations", "Animator"),
@@ -833,47 +832,30 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Drops a Humanoid's per-Ref runtime state (SetStateEnabled, the state
+/// machine's data): a copy Instance:Clone recycles from a rolled-back
+/// prediction (runtime.rs) keeps its Ref but starts like a fresh copy.
+pub fn forget_recycled(lua: &Lua, hum: Ref) {
+    if let Ok(mut w) = world(lua) {
+        w.states_disabled.remove(&hum);
+        w.humanoid_states.remove(&hum);
+    }
+    let _ = with_hums(lua, |st| st.kept.remove(&hum));
+}
+
+/// Non-serialized runtime Humanoid properties reset on Clone (Studio
+/// parity): Instance:Clone (runtime.rs) calls this on the copy.
+pub fn reset_cloned_humanoid(inst: &mut rbx_dom_weak::Instance) {
+    if inst.class != "Humanoid" {
+        return;
+    }
+    for k in ["WalkToPoint", "WalkToPart", "PlatformStand", "Sit", "Jump", "CameraOffset", "TargetPoint"] {
+        inst.properties.remove(&rbx_dom_weak::ustr(k));
+    }
+}
+
 fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
-        "Clone" => {
-            if matches!(
-                world(lua)?.d().prop(this, "Archivable"),
-                Some(Variant::Bool(false))
-            ) {
-                return Ok(MultiValue::from_iter([Value::Nil]));
-            }
-            let r = world(lua)?.dm().dom.clone_within(this);
-            {
-                let mut w = world(lua)?;
-                let skip: Vec<Ref> = w
-                    .d()
-                    .dom
-                    .descendants_of(r)
-                    .filter(|i| {
-                        i.referent() != r
-                            && matches!(
-                                i.properties.get(&rbx_dom_weak::ustr("Archivable")),
-                                Some(Variant::Bool(false))
-                            )
-                    })
-                    .map(|i| i.referent())
-                    .collect();
-                for x in skip {
-                    if w.d().dom.get_by_ref(x).is_some() {
-                        w.dm().dom.destroy(x);
-                    }
-                }
-                // Non-serialized runtime Humanoid properties reset on Clone (Studio parity).
-                if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
-                    for k in ["WalkToPoint", "WalkToPart", "PlatformStand", "Sit", "Jump", "CameraOffset", "TargetPoint"] {
-                        inst.properties.remove(&rbx_dom_weak::ustr(k));
-                    }
-                }
-                w.structure_changed = true;
-            }
-            crate::runtime::domains::assets_cloud::scene::track_instance(lua, r)?;
-            Ok(MultiValue::from_iter([inst_value(lua, r)?]))
-        }
         "GetState" => {
             let state_name = {
                 let w = world(lua)?;
@@ -1799,6 +1781,25 @@ print("anim-pass")
                 }
             },
         );
+    }
+
+    /// Humanoid:Clone leaves out the properties that are not saved (Jump,
+    /// Sit, WalkToPoint and the like), as #147 made it; Clone itself is
+    /// Instance:Clone now (runtime.rs).
+    #[test]
+    fn humanoid_clone_resets_unsaved_properties() {
+        run(r#"
+local h = Instance.new("Humanoid")
+h.Jump = true
+h.Sit = true
+h.WalkToPoint = Vector3.new(1, 2, 3)
+h.CameraOffset = Vector3.new(0, 1, 0)
+local c = h:Clone()
+assert(c.Jump == false and c.Sit == false, "Jump / Sit copied")
+assert(c.WalkToPoint == Vector3.zero, "WalkToPoint copied: " .. tostring(c.WalkToPoint))
+assert(c.CameraOffset == Vector3.zero, "CameraOffset copied")
+print("anim-pass")
+"#, 1);
     }
 
     #[test]
