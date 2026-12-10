@@ -13131,6 +13131,43 @@ mod tests {
         "#).exec().unwrap();
     }
 
+    /// A Bool action released because it moved to another InputContext reads
+    /// true while its key is held afterwards, and a later tree change doesn't
+    /// release it (as before #147: Pressed and StateChanged(true) fire, so
+    /// GetState false contradicted them).
+    #[test]
+    fn an_input_action_released_by_a_context_move_presses_again() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local ctx1 = Instance.new("InputContext", workspace)
+            local ctx2 = Instance.new("InputContext", workspace)
+            local a = Instance.new("InputAction")
+            a.Type = Enum.InputActionType.Bool
+            Instance.new("InputBinding", a).KeyCode = Enum.KeyCode.Space
+            a.Parent = ctx1
+            _G.a, _G.ctx2, _G.log = a, ctx2, {}
+            a.Released:Connect(function() table.insert(_G.log, "Released") end)
+        "#).exec().unwrap();
+        rt.step(1.0 / 60.0);
+        rt.lua.load("_G.a:Fire(true) _G.a.Parent = _G.ctx2").exec().unwrap();
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"
+            assert(_G.a:GetState() == false, "the move released it")
+            _G.log = {}
+            __rs_input_event("Begin", "Keyboard", "Space", 0, 0, 0, 0, 0, false)
+            assert(_G.a:GetState() == true, "Space held")
+            Instance.new("Part", workspace)
+        "#).exec().unwrap();
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"
+            assert(_G.a:GetState() == true and #_G.log == 0, `after a tree change: {_G.a:GetState()} {table.concat(_G.log, ",")}`)
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn a_held_input_action_keeps_its_state_through_garbage_collection() {
         // The action is looked up by name each time and no script holds it:
