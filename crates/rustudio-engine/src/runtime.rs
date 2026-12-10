@@ -13064,6 +13064,73 @@ mod tests {
         "#).exec().unwrap();
     }
 
+    /// Binding an action name again cancels the old callback once, inside
+    /// that BindAction, and UnbindAction later cancels the new one once
+    /// [verified: Studio 0.750, LocalScript]. Rebinding the top action of a
+    /// key cancels only it: the bind covers that action, not the one below.
+    #[test]
+    fn rebinding_an_action_name_cancels_the_old_callback_once() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local CAS = game:GetService("ContextActionService")
+            local n = {}
+            local function counter(key)
+                n[key] = 0
+                return function(_, state)
+                    if state == Enum.UserInputState.Cancel then n[key] += 1 end
+                    return Enum.ContextActionResult.Pass
+                end
+            end
+            local K = Enum.KeyCode
+            CAS:BindAction("Move", counter("a"), false, K.W, K.A, K.S, K.D)
+            CAS:BindAction("Move", counter("b"), false, K.W, K.A, K.S, K.D)
+            assert(n.a == 1 and n.b == 0, `WASD rebind: old {n.a}, new {n.b}`)
+            CAS:UnbindAction("Move")
+            assert(n.a == 1 and n.b == 1, `WASD unbind: old {n.a}, new {n.b}`)
+            CAS:BindAction("One", counter("c"), false, K.F7)
+            CAS:BindAction("One", counter("d"), false, K.F7)
+            assert(n.c == 1 and n.d == 0, `single-key rebind: old {n.c}, new {n.d}`)
+            -- The top action rebound over another on the same key: only the
+            -- replaced callback is cancelled, not the one underneath again.
+            CAS:BindAction("Under", counter("e"), false, K.F8)
+            CAS:BindAction("Top", counter("f"), false, K.F8)
+            assert(n.e == 1 and n.f == 0, `covering bind: under {n.e}, top {n.f}`)
+            CAS:BindAction("Top", counter("g"), false, K.F8)
+            assert(n.e == 1 and n.f == 1 and n.g == 0, `top rebind: under {n.e}, old {n.f}, new {n.g}`)
+        "#).exec().unwrap();
+    }
+
+    /// A Cancel callback that binds its own name again while BindAction
+    /// replaces it leaves one action of that name, which UnbindAction
+    /// removes (as before #147).
+    #[test]
+    fn a_cancel_callback_rebinding_its_name_leaves_no_stale_action() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local CAS = game:GetService("ContextActionService")
+            local once = true
+            local function f(_, state)
+                if state == Enum.UserInputState.Cancel and once then
+                    once = false
+                    CAS:BindAction("A", f, false)
+                end
+            end
+            CAS:BindAction("A", f, false)
+            CAS:BindAction("A", f, false)
+            CAS:UnbindAction("A")
+            assert(next(CAS:GetBoundActionInfo("A")) == nil, "GetBoundActionInfo")
+            assert(CAS:GetAllBoundActionInfo().A == nil, "GetAllBoundActionInfo still lists A")
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn a_held_input_action_keeps_its_state_through_garbage_collection() {
         // The action is looked up by name each time and no script holds it:
