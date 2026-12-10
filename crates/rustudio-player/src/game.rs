@@ -38,6 +38,11 @@ pub struct Game {
     /// Edit-mode on-demand Sound loading and preview playback.
     pub edit_audio: crate::edit_audio::EditAudio,
     pub(crate) play_thread: Option<crate::play_worker::ThreadedPlay>,
+    /// Non-blocking Play bootstrap in progress on a background worker thread.
+    pub(crate) play_starting: Option<crate::play_worker::PendingPlayStart>,
+    /// True on the worker-owned `Game` inside `PlayWorker` (so `start_play`
+    /// skips spilling its unused `saved_doc` copy to disk).
+    pub(crate) is_play_worker_game: bool,
     /// A play-testing teleport's destination, loading (play_teleport.rs).
     pub(crate) teleport_job: Option<crate::play_teleport::TeleportJob>,
     /// The place the next `start_play` plays instead of the edit document,
@@ -438,6 +443,8 @@ impl Game {
             play: None,
             edit_audio: Default::default(),
             play_thread: None,
+            play_starting: None,
+            is_play_worker_game: false,
             teleport_job: None,
             teleport_to: None,
             quiet_stop: false,

@@ -1494,7 +1494,9 @@ impl Editor {
         self.marquee_base.clear();
         self.ui.dock_moves.clear();
         self.ui.panel_requests.retain(|(tab, _)| !matches!(tab, Tab::Script(_)));
+        self.game.cancel_play_start();
         self.game.doc = doc;
+        rustudio_engine::bytecode_cache::prewarm_doc(&self.game.doc);
         // Keep Roblox-Place-Id in sync with the active document so opening a
         // template or new place does not retain a stale cloud place ID.
         #[cfg(not(target_arch = "wasm32"))]
@@ -5856,6 +5858,10 @@ impl RustudioApp {
         ed.game.poll_assets();
         ed.flush_output_changes();
         self.watchdog.stage("asset polling", "Play tick: scripts/physics");
+        let play_starting = ed.poll_play_start();
+        if play_starting {
+            ctx.request_repaint();
+        }
         if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
@@ -6757,6 +6763,29 @@ impl RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
         finish_mobile_ime_and_clipboard(&ctx);
+        if ed.game.is_play_starting() {
+            let screen = ctx.content_rect();
+            let top = screen.top() + if rustudio_core::rustudio_settings::mobile_ui() { 54.0 } else { 44.0 };
+            egui::Area::new(egui::Id::new("play_starting_pill"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top))
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::panel_dark().gamma_multiply(0.94))
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .corner_radius(egui::CornerRadius::same(16))
+                        .inner_margin(egui::Margin::symmetric(14, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(egui::RichText::new("Starting Play…").strong());
+                                if ui.small_button("Cancel").clicked() {
+                                    ed.game.cancel_play_start();
+                                }
+                            });
+                        });
+                });
+        }
         crate::christmas::paint_overlay(&ctx);
         ed.harness_tick(&ctx);
         #[cfg(unix)]
@@ -6827,6 +6856,7 @@ impl RustudioApp {
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / rustudio_core::mech::APP_THROTTLE_FPS));
         } else if ed.drag.is_some()
             || ed.game.play.is_some()
+            || ed.game.is_play_starting()
             || (ed.game.play.is_none() && ed.game.edit_audio.has_active())
             || ed.game.assets.busy()
             || ed.game.textures.decoding()

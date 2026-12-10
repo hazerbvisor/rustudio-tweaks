@@ -5351,6 +5351,10 @@ impl Editor {
         self.flush_output_changes();
     }
 
+    pub fn poll_play_start(&mut self) -> bool {
+        false
+    }
+
     pub fn start_play(&mut self, mode: rustudio_engine::runtime::RunMode) {
         if self.game.is_playing() {
             return;
