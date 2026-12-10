@@ -1534,8 +1534,11 @@ impl Game {
                     });
                     let mut mesh = (!has_mesh).then_some(box_mesh);
                     // R15 body MeshParts: their own UVs into their cell of
-                    // the composited atlas (assets::r15_composite), as Studio.
-                    let r15 = sp.r15_look.filter(|_| has_mesh);
+                    // the composited atlas (assets::r15_composite) when
+                    // Studio's composit meshes are available; otherwise fall
+                    // back to box-projected classic template UVs so R15
+                    // clothing still renders without a Studio install.
+                    let r15 = sp.r15_look.filter(|_| has_mesh && rustudio_core::assets::has_r15_composit_meshes());
                     // (made on the asset workers: `waiting` until uploaded,
                     // the part drawn without its clothing meanwhile)
                     if let (Some(_), Some(asset)) = (r15, &sp.mesh_asset) {
@@ -1625,8 +1628,10 @@ impl Game {
                         waiting |= t.pending();
                         t.index()
                     });
-                    // (a mesh body part's clothing UVs come with its clothing mesh)
-                    if tex.is_none() || (mesh.is_none() && has_mesh) {
+                    // (a mesh body part's clothing UVs come with its clothing mesh;
+                    // once all inputs are settled, a limb with no clothing layer or
+                    // a permanently failed image must not keep waiting every frame)
+                    if (!settled && tex.is_none()) || (mesh.is_none() && has_mesh) {
                         waiting = true;
                     }
                     if let (Some(tex), true) = (tex, mesh.is_some() || !has_mesh) {
