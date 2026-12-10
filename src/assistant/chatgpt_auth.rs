@@ -53,6 +53,56 @@ fn random() -> Result<String, String> {
         .map_err(|_| "Secure random generator unavailable")?;
     Ok(B64.encode(bytes))
 }
+// OpenAI requires a persisted UUID URN (or a JWK thumbprint URI), not a
+// base64 PKCE-style random string. Keep OAuth nonces and verifiers separate.
+fn format_host_id(mut bytes: [u8; 16]) -> String {
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut host = String::from("urn:uuid:");
+    for (index, byte) in bytes.into_iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            host.push('-');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(host, "{byte:02x}");
+    }
+    host
+}
+
+fn is_host_id(host: &str) -> bool {
+    let Some(id) = host.strip_prefix("urn:uuid:") else {
+        return false;
+    };
+    let id = id.as_bytes();
+    id.len() == 36
+        && id[14] == b'4'
+        && matches!(id[19], b'8' | b'9' | b'a' | b'b')
+        && id.iter().enumerate().all(|(index, &byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+            }
+        })
+}
+
+fn load_or_create_host_id(host_path: PathBuf) -> Result<String, String> {
+    match fs::read_to_string(&host_path) {
+        Ok(s) if is_host_id(s.trim()) => return Ok(s.trim().to_owned()),
+        // Migrate the malformed ID saved by earlier builds on the next sign-in.
+        Ok(_) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err("Could not read the local ChatGPT host ID".into()),
+    }
+    let mut bytes = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "Secure random generator unavailable")?;
+    let host = format_host_id(bytes);
+    secure_write(host_path, host.as_bytes())?;
+    Ok(host)
+}
+
 fn path(name: &str) -> Result<PathBuf, String> {
     Ok(super::byok::config_path()
         .ok_or("No app config directory")?
@@ -248,15 +298,7 @@ pub fn begin_login(ctx: egui::Context) -> Result<String, String> {
         return Err("A ChatGPT sign-in is already waiting for the browser".into());
     }
     let old = read_session();
-    let host_path = path("assistant_chatgpt_host")?;
-    let host = match fs::read_to_string(&host_path) {
-        Ok(s) if !s.trim().is_empty() => s,
-        _ => {
-            let s = random()?;
-            secure_write(host_path, s.as_bytes())?;
-            s
-        }
-    };
+    let host = load_or_create_host_id(path("assistant_chatgpt_host")?)?;
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|_| "Could not open the local sign-in callback")?;
     listener
@@ -446,6 +488,33 @@ fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_id_format_and_variant() {
+        let first = format_host_id([0; 16]);
+        assert_eq!(first, "urn:uuid:00000000-0000-4000-8000-000000000000");
+        assert_eq!(
+            format_host_id([255; 16]),
+            "urn:uuid:ffffffff-ffff-4fff-bfff-ffffffffffff"
+        );
+        assert!(is_host_id(&first));
+        assert!(!is_host_id("old_base64_host_id"));
+        assert!(!is_host_id("urn:uuid:00000000-0000-3000-8000-000000000000"));
+        assert!(!is_host_id("urn:uuid:00000000-0000-4000-7000-000000000000"));
+    }
+
+    #[test]
+    fn malformed_saved_host_id_is_replaced_and_new_id_is_reused() {
+        let dir = std::env::temp_dir().join(random().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let host_path = dir.join("assistant_chatgpt_host");
+        fs::write(&host_path, "old_base64_host_id").unwrap();
+        let first = load_or_create_host_id(host_path.clone()).unwrap();
+        assert!(is_host_id(&first));
+        assert_eq!(fs::read_to_string(&host_path).unwrap(), first);
+        assert_eq!(load_or_create_host_id(host_path).unwrap(), first);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn callback_checks_route_state_and_denial() {
         let redirect = "http://127.0.0.1:12345/auth/callback";
