@@ -232,6 +232,7 @@ struct MobileAnims {
     toggle_virtual_cursor: f32,
     toggle_virtual_keyboard: f32,
     toggle_classic_thumbstick: f32,
+    toggle_rotation_lock: f32,
 }
 
 impl MobileAnims {
@@ -265,6 +266,7 @@ impl MobileAnims {
             toggle_virtual_cursor: if virtual_cursor_enabled { 1.0 } else { 0.0 },
             toggle_virtual_keyboard: if virtual_keyboard_enabled { 1.0 } else { 0.0 },
             toggle_classic_thumbstick: if classic_stick { 1.0 } else { 0.0 },
+            toggle_rotation_lock: if android_bridge::orientation_mode() == 3 { 1.0 } else { 0.0 },
         }
     }
 }
@@ -3816,6 +3818,12 @@ impl Editor {
             moving |= damp_anim(
                 &mut m.anims.toggle_classic_thumbstick,
                 if rustudio_core::rustudio_settings::classic_thumbstick() { 1.0 } else { 0.0 },
+                dt,
+                22.0,
+            );
+            moving |= damp_anim(
+                &mut m.anims.toggle_rotation_lock,
+                if android_bridge::orientation_mode() == 3 { 1.0 } else { 0.0 },
                 dt,
                 22.0,
             );
@@ -11551,6 +11559,7 @@ impl Editor {
         let t_vcursor = self.mobile_ui.anims.toggle_virtual_cursor;
         let t_vkeyboard = self.mobile_ui.anims.toggle_virtual_keyboard;
         let t_classic = self.mobile_ui.anims.toggle_classic_thumbstick;
+        let t_rot_lock = self.mobile_ui.anims.toggle_rotation_lock;
 
         let menu_tile = |ui: &mut egui::Ui, w: f32, h: f32, icon: &str, label: &str| -> bool {
             let enabled = ui.is_enabled();
@@ -12106,6 +12115,14 @@ impl Editor {
                                         ui.add_space(4.0);
                                         section_hdr(ui, "ORIENTATION");
                                         let cur_ori = android_bridge::orientation_mode();
+                                        let mut rot_locked = cur_ori == 3;
+                                        if menu_toggle(ui, inner_w, "Rotation Lock", &mut rot_locked, t_rot_lock) {
+                                            let next_mode = if rot_locked { 3 } else { 0 };
+                                            rustudio_core::rustudio_settings::set_rotation_lock_mode(next_mode);
+                                            android_bridge::set_orientation(next_mode);
+                                            self.ui.layout_dirty = true;
+                                        }
+                                        ui.add_space(2.0);
                                         let ori_w = ((inner_w - 8.0) / 3.0).floor().max(72.0);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -12125,6 +12142,7 @@ impl Editor {
                                                 .corner_radius(CornerRadius::same(8));
                                                 if ui.add_sized([ori_w, 30.0], btn).clicked() {
                                                     android_bridge::haptic(HapticKind::Tick);
+                                                    rustudio_core::rustudio_settings::set_rotation_lock_mode(mode);
                                                     android_bridge::set_orientation(mode);
                                                     self.ui.layout_dirty = true;
                                                 }
