@@ -26,7 +26,6 @@
 //!   orthographic — rustudio behaves as the flag-on Studio: camera.rs
 //!   (projection, rays), render.rs (no sky), library.luau (rays / points).
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 
@@ -49,7 +48,9 @@ struct Interp {
 }
 
 /// Per-document camera runtime state (adapted from roblox-engine-emulator
-/// world/camera.rs, world/camera_fov.rs, world/camera_moves.rs).
+/// world/camera.rs, world/camera_fov.rs, world/camera_moves.rs). Kept in
+/// each VM's app data: in Play the server and the client step on one
+/// thread, so a thread-wide slot was reset by the other side every frame.
 #[derive(Default)]
 struct CamState {
     doc_id: u64,
@@ -62,10 +63,6 @@ struct CamState {
     interp: HashMap<Ref, Interp>,
 }
 
-thread_local! {
-    static CAMS: RefCell<CamState> = RefCell::new(CamState::default());
-}
-
 fn with_cams<R>(lua: &Lua, f: impl FnOnce(&mut CamState) -> R) -> mlua::Result<R> {
     let (doc_id, cur_cam) = {
         let w = world(lua)?;
@@ -73,19 +70,20 @@ fn with_cams<R>(lua: &Lua, f: impl FnOnce(&mut CamState) -> R) -> mlua::Result<R
         let cur = d.workspace().and_then(|ws| refp(d, ws, "CurrentCamera"));
         (d.id, cur)
     };
-    Ok(CAMS.with(|cell| {
-        let mut st = cell.borrow_mut();
-        if st.doc_id != doc_id {
-            *st = CamState {
-                doc_id,
-                start_cam: cur_cam,
-                ..Default::default()
-            };
-        } else if st.start_cam.is_none() && cur_cam.is_some() {
-            st.start_cam = cur_cam;
-        }
-        f(&mut st)
-    }))
+    if lua.app_data_ref::<CamState>().is_none() {
+        lua.set_app_data(CamState { doc_id, start_cam: cur_cam, ..Default::default() });
+    }
+    let mut st = lua.app_data_mut::<CamState>().expect("CamState");
+    if st.doc_id != doc_id {
+        *st = CamState {
+            doc_id,
+            start_cam: cur_cam,
+            ..Default::default()
+        };
+    } else if st.start_cam.is_none() && cur_cam.is_some() {
+        st.start_cam = cur_cam;
+    }
+    Ok(f(&mut st))
 }
 
 fn has_screen(lua: &Lua, cam: Ref) -> mlua::Result<bool> {
@@ -899,6 +897,19 @@ pub fn write_acts(class: &str, key: &str) -> bool {
         || (class == "Camera" && matches!(key, "CameraSubject" | "DiagonalFieldOfView" | "MaxAxisFieldOfView" | "FieldOfView" | "CFrame" | "CoordinateFrame"))
 }
 
+/// Drops the state of cameras `Runtime::collect` freed (a script making a
+/// Camera per ViewportFrame frame would otherwise grow these maps all run).
+pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
+    let Some(mut st) = lua.app_data_mut::<CamState>() else { return };
+    for r in freed {
+        st.screened.remove(r);
+        st.near_01.remove(r);
+        st.radians.remove(r);
+        st.rolls.remove(r);
+        st.interp.remove(r);
+    }
+}
+
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     replenish_camera(lua)?;
     // Sync spatial query cache on each physics/render step so newly parented parts
@@ -1076,6 +1087,75 @@ mod tests {
             end
             assert(n == 1, "cameras: " .. n)
         "#).exec().expect("kept");
+        rt.leave();
+    }
+
+    /// Camera:Interpolate and SetRoll keep their state while another
+    /// DataModel steps on the same thread, as the server and the client do
+    /// in Play. Studio 0.750, Scriptable camera, from a LocalScript:
+    /// InterpolationFinished fires once ~0.5 s after the call and CFrame
+    /// ends at the target; SetRoll(0.5) still reads 0.5 after 0.5 s.
+    #[test]
+    fn camera_state_survives_another_datamodel_stepping() {
+        let side = |side| {
+            let rt = Runtime::new().expect("runtime");
+            let mut w = World::new(Document::new_place(), RunMode::Play);
+            w.side = side;
+            rt.enter(w);
+            rt.bind_globals().expect("globals");
+            rt
+        };
+        let server = side(Side::Server);
+        let client = side(Side::Client);
+        client.lua.load(r#"
+            local c = workspace.CurrentCamera
+            c.CameraType = Enum.CameraType.Scriptable
+            _G.finished = 0
+            c.InterpolationFinished:Connect(function() _G.finished += 1 end)
+            c:Interpolate(CFrame.new(0, 10, 0), CFrame.new(0, -10, 0), 0.5)
+            c:SetRoll(0.5)
+        "#).exec().expect("start");
+        for _ in 0..45 {
+            server.step(1.0 / 60.0);
+            client.step(1.0 / 60.0);
+        }
+        client.lua.load(r#"
+            local c = workspace.CurrentCamera
+            assert(_G.finished == 1, "InterpolationFinished fired " .. _G.finished .. " times")
+            assert((c.CFrame.Position - Vector3.new(0, 10, 0)).Magnitude < 1e-3, "CFrame at " .. tostring(c.CFrame.Position))
+            assert(math.abs(c:GetRoll() - 0.5) < 1e-3, "GetRoll " .. c:GetRoll())
+        "#).exec().expect("after 0.75 s");
+        client.leave();
+        server.leave();
+    }
+
+    /// A Camera the collector frees leaves nothing in the camera state: its
+    /// FieldOfView radians, roll and unfinished Interpolate go with it.
+    #[test]
+    fn collected_cameras_leave_no_camera_state() {
+        let rt = Runtime::new().expect("runtime");
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().expect("globals");
+        let cam = opt_inst(&rt.lua.load(r#"
+            local c = Instance.new("Camera")
+            c.CameraType = Enum.CameraType.Scriptable
+            c.FieldOfView = 50
+            c:SetRoll(0.5)
+            c:Interpolate(CFrame.new(0, 10, 0), CFrame.new(0, -10, 0), 1000)
+            return c
+        "#).eval::<Value>().expect("camera"))
+        .expect("camera ref");
+        rt.step(1.0 / 60.0);
+        let held = |rt: &Runtime| {
+            let st = rt.lua.app_data_ref::<CamState>().expect("camera state");
+            [st.radians.contains_key(&cam), st.rolls.contains_key(&cam), st.interp.contains_key(&cam)]
+        };
+        assert_eq!(held(&rt), [true; 3]);
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        assert!(rt.collect(&|_| false, 1000).contains(&cam), "camera not freed");
+        assert_eq!(held(&rt), [false; 3], "radians, roll, interpolation kept");
+        rt.step(1.0 / 60.0);
         rt.leave();
     }
 }

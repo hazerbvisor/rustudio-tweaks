@@ -255,6 +255,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Drops what this domain keeps per instance for instances
+/// `Runtime::collect` freed.
+pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
+    camera::forget_collected(lua, freed);
+}
+
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     camera::step(lua, dt)?;
     if world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {

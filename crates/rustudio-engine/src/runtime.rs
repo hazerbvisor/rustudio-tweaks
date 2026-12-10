@@ -11079,6 +11079,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 ix.by_parent.remove(r);
             }
         }
+        domains::world::forget_collected(lua, &freed);
         freed
     }
 
