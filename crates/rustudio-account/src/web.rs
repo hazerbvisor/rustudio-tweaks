@@ -195,6 +195,441 @@ pub mod web_http {
         }
     }
 
+    /// Outcome of resolving a single asset via `POST /v2/assets/batch`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum BatchItemResult {
+        /// Resolved signed CDN download URL.
+        Location(String),
+        /// Authoritative refusal for this asset (do not fall back to single-item v2/v1).
+        /// `auth_required` is true only when Roblox indicates missing/expired auth
+        /// (HTTP 401 or error code 11 / "Authentication required").
+        Refused {
+            status: u16,
+            auth_required: bool,
+            message: String,
+        },
+        /// Batch call itself failed (429 rate-limit, 5xx, network error, bad JSON).
+        Unavailable {
+            rate_limited: bool,
+            status: u16,
+        },
+    }
+
+    /// Typed web asset download error so callers know whether falling back
+    /// from an authenticated session to anonymous public delivery makes sense.
+    #[derive(Debug, Clone)]
+    pub enum DownloadError {
+        AuthRequired(String),
+        Refused(String),
+        RateLimited(String),
+        Other(String),
+    }
+
+    impl DownloadError {
+        pub fn is_auth_required(&self) -> bool {
+            matches!(self, Self::AuthRequired(_))
+        }
+        pub fn into_error(self) -> Error {
+            match self {
+                Self::AuthRequired(m) | Self::Refused(m) | Self::RateLimited(m) | Self::Other(m) => {
+                    Error(m)
+                }
+            }
+        }
+    }
+
+    impl From<Error> for DownloadError {
+        fn from(e: Error) -> Self {
+            Self::Other(e.0)
+        }
+    }
+
+    const ASSET_BATCH_URL: &str = "https://assetdelivery.roblox.com/v2/assets/batch";
+    const ASSET_MAX_BATCH: usize = 100;
+    const LOCATION_CACHE_TTL_MS: f64 = 5.0 * 60.0 * 1000.0;
+    const REFUSAL_CACHE_TTL_MS: f64 = 10.0 * 60.0 * 1000.0;
+    const CACHE_MAX_ENTRIES: usize = 4096;
+    const DEFAULT_BATCH_COOLDOWN_MS: f64 = 60.0 * 1000.0;
+
+    type AssetCacheKey = (u64, Option<u64>, u64, u64);
+
+    fn cookie_fingerprint(cookie: Option<&str>) -> u64 {
+        let Some(c) = cookie.filter(|s| !s.is_empty()) else {
+            return 0;
+        };
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in c.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        if h == 0 { 1 } else { h }
+    }
+
+    fn cache_key(asset_id: u64, version: Option<u64>, cookie: Option<&str>, place_id: u64) -> AssetCacheKey {
+        let fp = cookie_fingerprint(cookie);
+        let eff_place = if fp != 0 { place_id } else { 0 };
+        (asset_id, version, fp, eff_place)
+    }
+
+    fn now_ms() -> f64 {
+        js_sys::Date::now()
+    }
+
+    fn classify_delivery_entry(entry: &serde_json::Value, http_status: u16) -> BatchItemResult {
+        if let Some(loc) = entry
+            .pointer("/locations/0/location")
+            .and_then(|l| l.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return BatchItemResult::Location(loc.to_string());
+        }
+        if let Some(err) = entry.pointer("/errors/0") {
+            let code = err.get("code").and_then(|c| c.as_u64()).unwrap_or(0);
+            let msg = err.get("message").and_then(|m| m.as_str()).unwrap_or("").trim();
+            let msg_lc = msg.to_ascii_lowercase();
+            if code == 429 || msg_lc.contains("too many requests") || msg_lc.contains("rate limit") {
+                return BatchItemResult::Unavailable {
+                    rate_limited: true,
+                    status: 429,
+                };
+            }
+            if matches!(code, 500 | 502 | 503 | 504) {
+                return BatchItemResult::Unavailable {
+                    rate_limited: false,
+                    status: code as u16,
+                };
+            }
+            if !msg.is_empty() || code != 0 {
+                let auth_required =
+                    code == 401 || code == 11 || msg_lc.contains("authentication required");
+                let status = if (400..600).contains(&code) {
+                    code as u16
+                } else if http_status != 200 {
+                    http_status
+                } else if auth_required {
+                    401
+                } else {
+                    403
+                };
+                let message = if msg.is_empty() {
+                    format!("error {code}")
+                } else {
+                    msg.to_string()
+                };
+                return BatchItemResult::Refused {
+                    status,
+                    auth_required,
+                    message,
+                };
+            }
+        }
+        BatchItemResult::Unavailable {
+            rate_limited: http_status == 429,
+            status: http_status,
+        }
+    }
+
+    thread_local! {
+        static LOCATION_CACHE: std::cell::RefCell<std::collections::HashMap<AssetCacheKey, (String, f64)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+        static REFUSAL_CACHE: std::cell::RefCell<std::collections::HashMap<AssetCacheKey, (u16, String, f64)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+        static BATCH_COOLDOWN_UNTIL: std::cell::RefCell<std::collections::HashMap<u64, f64>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+
+    pub fn cached_asset_outcome(
+        asset_id: u64,
+        version: Option<u64>,
+        cookie: Option<&str>,
+        place_id: u64,
+    ) -> Option<BatchItemResult> {
+        let key = cache_key(asset_id, version, cookie, place_id);
+        let now = now_ms();
+        let loc = LOCATION_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if let Some((url, exp)) = map.get(&key) {
+                if *exp > now {
+                    return Some(url.clone());
+                }
+                map.remove(&key);
+            }
+            None
+        });
+        if let Some(url) = loc {
+            return Some(BatchItemResult::Location(url));
+        }
+        REFUSAL_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if let Some((status, msg, exp)) = map.get(&key) {
+                if *exp > now {
+                    return Some(BatchItemResult::Refused {
+                        status: *status,
+                        auth_required: false,
+                        message: msg.clone(),
+                    });
+                }
+                map.remove(&key);
+            }
+            None
+        })
+    }
+
+    fn store_location(key: AssetCacheKey, url: String) {
+        let exp = now_ms() + LOCATION_CACHE_TTL_MS;
+        LOCATION_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if map.len() >= CACHE_MAX_ENTRIES {
+                let now = now_ms();
+                map.retain(|_, (_, e)| *e > now);
+                if map.len() >= CACHE_MAX_ENTRIES {
+                    map.clear();
+                }
+            }
+            map.insert(key, (url, exp));
+        });
+    }
+
+    fn store_refusal(key: AssetCacheKey, status: u16, message: String) {
+        let exp = now_ms() + REFUSAL_CACHE_TTL_MS;
+        REFUSAL_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if map.len() >= CACHE_MAX_ENTRIES {
+                let now = now_ms();
+                map.retain(|_, (_, _, e)| *e > now);
+                if map.len() >= CACHE_MAX_ENTRIES {
+                    map.clear();
+                }
+            }
+            map.insert(key, (status, message, exp));
+        });
+    }
+
+    pub fn invalidate_asset_location(
+        asset_id: u64,
+        version: Option<u64>,
+        cookie: Option<&str>,
+        place_id: u64,
+    ) {
+        let key = cache_key(asset_id, version, cookie, place_id);
+        LOCATION_CACHE.with(|c| {
+            c.borrow_mut().remove(&key);
+        });
+    }
+
+    fn is_batch_cooling_down(cookie_fp: u64) -> bool {
+        let now = now_ms();
+        BATCH_COOLDOWN_UNTIL.with(|c| {
+            c.borrow()
+                .get(&cookie_fp)
+                .copied()
+                .is_some_and(|until| until > now)
+        })
+    }
+
+    fn note_batch_rate_limit(cookie_fp: u64, retry_after_header: Option<&str>) {
+        let secs = retry_after_header
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(15.0, 120.0))
+            .unwrap_or(DEFAULT_BATCH_COOLDOWN_MS / 1000.0);
+        let until = now_ms() + secs * 1000.0;
+        BATCH_COOLDOWN_UNTIL.with(|c| {
+            c.borrow_mut().insert(cookie_fp, until);
+        });
+    }
+
+    /// Resolves up to 100+ asset CDN locations in chunked `POST /v2/assets/batch`
+    /// requests, reusing in-memory location and terminal-refusal caches and
+    /// deduplicating repeated `(asset_id, version)` entries within the batch.
+    pub async fn resolve_asset_locations_batch(
+        items: &[(u64, Option<u64>)],
+        cookie: Option<&str>,
+        place_id: u64,
+    ) -> Vec<BatchItemResult> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let cookie_clean = cookie.filter(|s| !s.is_empty());
+        let fp = cookie_fingerprint(cookie_clean);
+        let eff_place = if fp != 0 { place_id } else { 0 };
+
+        let mut results: Vec<Option<BatchItemResult>> = vec![None; items.len()];
+        let mut unique_misses: Vec<(u64, Option<u64>)> = Vec::new();
+        let mut miss_positions: std::collections::HashMap<(u64, Option<u64>), Vec<usize>> =
+            std::collections::HashMap::new();
+
+        for (idx, &(asset_id, version)) in items.iter().enumerate() {
+            if let Some(hit) = cached_asset_outcome(asset_id, version, cookie_clean, eff_place) {
+                results[idx] = Some(hit);
+                continue;
+            }
+            let entry = miss_positions.entry((asset_id, version)).or_insert_with(|| {
+                unique_misses.push((asset_id, version));
+                Vec::new()
+            });
+            entry.push(idx);
+        }
+
+        if !unique_misses.is_empty() {
+            let place_s = eff_place.to_string();
+            let mut extra: Vec<(&str, &str)> = vec![("Accept", "application/json")];
+            if eff_place != 0 {
+                extra.push(("Roblox-Place-Id", place_s.as_str()));
+            }
+
+            let mut rate_limited_now = is_batch_cooling_down(fp);
+            for chunk in unique_misses.chunks(ASSET_MAX_BATCH) {
+                if rate_limited_now {
+                    for key in chunk {
+                        if let Some(positions) = miss_positions.get(key) {
+                            for &pos in positions {
+                                results[pos] = Some(BatchItemResult::Unavailable {
+                                    rate_limited: true,
+                                    status: 429,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let mut body = String::with_capacity(chunk.len() * 48 + 2);
+                body.push('[');
+                for (i, &(asset_id, version)) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        body.push(',');
+                    }
+                    use std::fmt::Write as _;
+                    match version {
+                        Some(v) => {
+                            let _ = write!(
+                                body,
+                                r#"{{"requestId":"{i}","assetId":{asset_id},"version":{v}}}"#
+                            );
+                        }
+                        None => {
+                            let _ = write!(
+                                body,
+                                r#"{{"requestId":"{i}","assetId":{asset_id}}}"#
+                            );
+                        }
+                    }
+                }
+                body.push(']');
+
+                let resp = if cookie_clean.is_some() {
+                    post_csrf_with_headers(
+                        ASSET_BATCH_URL,
+                        "application/json",
+                        body.as_bytes(),
+                        cookie_clean,
+                        &extra,
+                    )
+                    .await
+                } else {
+                    rbx_fetch_with_headers(
+                        "POST",
+                        ASSET_BATCH_URL,
+                        None,
+                        None,
+                        Some("application/json"),
+                        Some(body.as_bytes()),
+                        &extra,
+                    )
+                    .await
+                };
+
+                let mut chunk_outcomes: Vec<BatchItemResult> = vec![
+                    BatchItemResult::Unavailable {
+                        rate_limited: false,
+                        status: 0,
+                    };
+                    chunk.len()
+                ];
+
+                if let Ok(r) = resp {
+                    if r.status == 429 {
+                        note_batch_rate_limit(fp, r.headers.get("retry-after").map(String::as_str));
+                        rate_limited_now = true;
+                        for o in &mut chunk_outcomes {
+                            *o = BatchItemResult::Unavailable {
+                                rate_limited: true,
+                                status: 429,
+                            };
+                        }
+                    } else if r.status == 401 {
+                        let msg = roblox_error(&r.text())
+                            .unwrap_or_else(|| "Authentication required".to_string());
+                        for o in &mut chunk_outcomes {
+                            *o = BatchItemResult::Refused {
+                                status: 401,
+                                auth_required: true,
+                                message: msg.clone(),
+                            };
+                        }
+                    } else if (200..300).contains(&r.status) {
+                        if let Ok(serde_json::Value::Array(arr)) = r.json() {
+                            for (pos, entry) in arr.iter().enumerate() {
+                                let idx = entry
+                                    .get("requestId")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .filter(|&i| i < chunk.len())
+                                    .unwrap_or(pos);
+                                if idx < chunk.len() {
+                                    chunk_outcomes[idx] = classify_delivery_entry(entry, r.status);
+                                }
+                            }
+                        } else {
+                            for o in &mut chunk_outcomes {
+                                *o = BatchItemResult::Unavailable {
+                                    rate_limited: false,
+                                    status: r.status,
+                                };
+                            }
+                        }
+                    } else {
+                        for o in &mut chunk_outcomes {
+                            *o = BatchItemResult::Unavailable {
+                                rate_limited: false,
+                                status: r.status,
+                            };
+                        }
+                    }
+                }
+
+                for (&(asset_id, version), outcome) in chunk.iter().zip(chunk_outcomes.into_iter()) {
+                    let ckey = (asset_id, version, fp, eff_place);
+                    match &outcome {
+                        BatchItemResult::Location(url) => store_location(ckey, url.clone()),
+                        BatchItemResult::Refused {
+                            status,
+                            auth_required: false,
+                            message,
+                        } => store_refusal(ckey, *status, message.clone()),
+                        _ => {}
+                    }
+                    if let Some(positions) = miss_positions.get(&(asset_id, version)) {
+                        for &pos in positions {
+                            results[pos] = Some(outcome.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|r| {
+                r.unwrap_or(BatchItemResult::Unavailable {
+                    rate_limited: false,
+                    status: 0,
+                })
+            })
+            .collect()
+    }
+
     /// Coalesces concurrent `assetdelivery` lookups into a single
     /// `POST https://assetdelivery.roblox.com/v2/assets/batch` (up to 100 items)
     /// so opening a place sends 1–2 Worker requests instead of 50–200+.
@@ -203,15 +638,18 @@ pub mod web_http {
         version: Option<u64>,
         cookie: Option<&str>,
         place_id: u64,
-    ) -> Option<String> {
+    ) -> BatchItemResult {
         use std::cell::RefCell;
         use std::collections::HashMap;
         use std::rc::Rc;
 
-        const BATCH_URL: &str = "https://assetdelivery.roblox.com/v2/assets/batch";
-        const MAX_BATCH: usize = 100;
+        let cookie_clean = cookie.filter(|s| !s.is_empty());
+        let eff_place = if cookie_clean.is_some() { place_id } else { 0 };
+        if let Some(hit) = cached_asset_outcome(asset_id, version, cookie_clean, eff_place) {
+            return hit;
+        }
 
-        type Slot = Rc<RefCell<Option<Option<String>>>>;
+        type Slot = Rc<RefCell<Option<BatchItemResult>>>;
         type BucketKey = (String, u64);
         struct Pending {
             asset_id: u64,
@@ -225,7 +663,7 @@ pub mod web_http {
                 RefCell::new(std::collections::HashSet::new());
         }
 
-        let bucket_key: BucketKey = (cookie.unwrap_or("").to_string(), place_id);
+        let bucket_key: BucketKey = (cookie_clean.unwrap_or("").to_string(), eff_place);
         let slot: Slot = Rc::new(RefCell::new(None));
         let is_leader = QUEUES.with(|q| {
             let mut map = q.borrow_mut();
@@ -238,9 +676,15 @@ pub mod web_http {
         });
 
         if is_leader {
-            // Brief coalescing window so concurrent workers from the same frame
-            // land in a single batch POST.
-            sleep_ms(20).await;
+            // Brief coalescing window so concurrent callers from the same frame
+            // land in a single batch POST; fire early once a full 100-item batch is ready.
+            for _ in 0..4 {
+                let len = QUEUES.with(|q| q.borrow().get(&bucket_key).map_or(0, Vec::len));
+                if len >= ASSET_MAX_BATCH {
+                    break;
+                }
+                sleep_ms(5).await;
+            }
             loop {
                 let batch: Vec<Pending> = QUEUES.with(|q| {
                     let mut map = q.borrow_mut();
@@ -251,7 +695,7 @@ pub mod web_http {
                         map.remove(&bucket_key);
                         return Vec::new();
                     }
-                    let take = list.len().min(MAX_BATCH);
+                    let take = list.len().min(ASSET_MAX_BATCH);
                     let drained: Vec<Pending> = list.drain(..take).collect();
                     if list.is_empty() {
                         map.remove(&bucket_key);
@@ -265,81 +709,13 @@ pub mod web_http {
                     break;
                 }
 
-                let mut body = String::with_capacity(batch.len() * 48 + 2);
-                body.push('[');
-                for (i, item) in batch.iter().enumerate() {
-                    if i > 0 {
-                        body.push(',');
-                    }
-                    use std::fmt::Write as _;
-                    match item.version {
-                        Some(v) => {
-                            let _ = write!(
-                                body,
-                                r#"{{"requestId":"{i}","assetId":{},"version":{v}}}"#,
-                                item.asset_id
-                            );
-                        }
-                        None => {
-                            let _ = write!(
-                                body,
-                                r#"{{"requestId":"{i}","assetId":{}}}"#,
-                                item.asset_id
-                            );
-                        }
-                    }
-                }
-                body.push(']');
-
-                let place_s = bucket_key.1.to_string();
-                let extra: Vec<(&str, &str)> = if bucket_key.1 != 0 {
-                    vec![("Roblox-Place-Id", place_s.as_str())]
-                } else {
-                    Vec::new()
-                };
+                let keys: Vec<(u64, Option<u64>)> =
+                    batch.iter().map(|p| (p.asset_id, p.version)).collect();
                 let ck = (!bucket_key.0.is_empty()).then_some(bucket_key.0.as_str());
-                let resp = if ck.is_some() {
-                    post_csrf_with_headers(BATCH_URL, "application/json", body.as_bytes(), ck, &extra).await
-                } else {
-                    rbx_fetch_with_headers(
-                        "POST",
-                        BATCH_URL,
-                        None,
-                        None,
-                        Some("application/json"),
-                        Some(body.as_bytes()),
-                        &extra,
-                    )
-                    .await
-                };
+                let resolved = resolve_asset_locations_batch(&keys, ck, bucket_key.1).await;
 
-                let mut resolved: Vec<Option<String>> = vec![None; batch.len()];
-                if let Ok(r) = resp {
-                    if (200..300).contains(&r.status) {
-                        if let Ok(serde_json::Value::Array(arr)) = r.json() {
-                            for (pos, entry) in arr.iter().enumerate() {
-                                let idx = entry
-                                    .get("requestId")
-                                    .and_then(|v| v.as_str())
-                                    .and_then(|s| s.parse::<usize>().ok())
-                                    .filter(|&i| i < batch.len())
-                                    .unwrap_or(pos);
-                                if idx < batch.len() {
-                                    if let Some(loc) = entry
-                                        .pointer("/locations/0/location")
-                                        .and_then(|l| l.as_str())
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        resolved[idx] = Some(loc.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                for (item, loc) in batch.into_iter().zip(resolved.into_iter()) {
-                    *item.slot.borrow_mut() = Some(loc);
+                for (item, outcome) in batch.into_iter().zip(resolved.into_iter()) {
+                    *item.slot.borrow_mut() = Some(outcome);
                 }
             }
         } else {
@@ -349,11 +725,248 @@ pub mod web_http {
                 }
                 sleep_ms(5).await;
             }
-            return None;
+            return BatchItemResult::Unavailable {
+                rate_limited: false,
+                status: 0,
+            };
         }
 
-        let out = slot.borrow_mut().take().flatten();
+        let out = slot
+            .borrow_mut()
+            .take()
+            .unwrap_or(BatchItemResult::Unavailable {
+                rate_limited: false,
+                status: 0,
+            });
         out
+    }
+
+    /// Downloads asset bytes from a resolved CDN URL; if the signed URL expired
+    /// (HTTP 403/410), invalidates the cached URL and retries once via single-item v2.
+    pub async fn download_resolved_location(
+        asset_id: u64,
+        version: Option<u64>,
+        location: &str,
+        cookie: Option<&str>,
+        place_id: u64,
+    ) -> std::result::Result<Vec<u8>, DownloadError> {
+        let br = rbx_fetch("GET", location, None, None, None, None)
+            .await
+            .map_err(DownloadError::from)?;
+        if (200..300).contains(&br.status) && !br.bytes.is_empty() {
+            return maybe_gunzip(br.bytes).map_err(DownloadError::from);
+        }
+        if br.status == 403 || br.status == 410 {
+            invalidate_asset_location(asset_id, version, cookie, place_id);
+            return download_single_v2_or_v1(asset_id, version, cookie, place_id).await;
+        }
+        if br.status == 429 {
+            return Err(DownloadError::RateLimited(format!(
+                "Asset {asset_id} CDN HTTP 429"
+            )));
+        }
+        Err(DownloadError::Other(format!(
+            "Asset {asset_id} CDN HTTP {}",
+            br.status
+        )))
+    }
+
+    /// Single-item `v2` fallback (with `v1` fallback ONLY when `v2` did not return
+    /// an authoritative HTTP 401/403/404/429 or Roblox JSON refusal).
+    pub async fn download_single_v2_or_v1(
+        asset_id: u64,
+        version: Option<u64>,
+        cookie: Option<&str>,
+        place_id: u64,
+    ) -> std::result::Result<Vec<u8>, DownloadError> {
+        let cookie_clean = cookie.filter(|s| !s.is_empty());
+        let eff_place = if cookie_clean.is_some() { place_id } else { 0 };
+        let ckey = cache_key(asset_id, version, cookie_clean, eff_place);
+
+        if let Some(cached) = cached_asset_outcome(asset_id, version, cookie_clean, eff_place) {
+            match cached {
+                BatchItemResult::Location(loc) => {
+                    let br = rbx_fetch("GET", &loc, None, None, None, None)
+                        .await
+                        .map_err(DownloadError::from)?;
+                    if (200..300).contains(&br.status) && !br.bytes.is_empty() {
+                        return maybe_gunzip(br.bytes).map_err(DownloadError::from);
+                    }
+                    invalidate_asset_location(asset_id, version, cookie_clean, eff_place);
+                }
+                BatchItemResult::Refused {
+                    status,
+                    auth_required,
+                    message,
+                } => {
+                    let msg = format!("Asset {asset_id} HTTP {status}: {message}");
+                    return Err(if auth_required {
+                        DownloadError::AuthRequired(msg)
+                    } else {
+                        DownloadError::Refused(msg)
+                    });
+                }
+                BatchItemResult::Unavailable { .. } => {}
+            }
+        }
+
+        let place_s = eff_place.to_string();
+        let extra: Vec<(&str, &str)> = if eff_place != 0 {
+            vec![("Roblox-Place-Id", place_s.as_str())]
+        } else {
+            Vec::new()
+        };
+
+        let v2_url = match version {
+            Some(v) => format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}/version/{v}"),
+            None => format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}"),
+        };
+        if let Ok(r) =
+            rbx_fetch_with_headers("GET", &v2_url, cookie_clean, None, None, None, &extra).await
+        {
+            if r.status == 429 {
+                return Err(DownloadError::RateLimited(format!(
+                    "Asset {asset_id} HTTP 429"
+                )));
+            }
+            if r.status == 401 {
+                let why = roblox_error(&r.text()).unwrap_or_else(|| "Unauthorized".into());
+                return Err(DownloadError::AuthRequired(format!(
+                    "Asset {asset_id} HTTP 401: {why}"
+                )));
+            }
+            if r.status == 403 || r.status == 404 {
+                let why = roblox_error(&r.text()).unwrap_or_else(|| format!("HTTP {}", r.status));
+                store_refusal(ckey, r.status, why.clone());
+                return Err(DownloadError::Refused(format!(
+                    "Asset {asset_id} HTTP {}: {why}",
+                    r.status
+                )));
+            }
+            if let Ok(v) = r.json() {
+                match classify_delivery_entry(&v, r.status) {
+                    BatchItemResult::Location(loc) => {
+                        store_location(ckey, loc.clone());
+                        let br = rbx_fetch("GET", &loc, None, None, None, None)
+                            .await
+                            .map_err(DownloadError::from)?;
+                        if (200..300).contains(&br.status) && !br.bytes.is_empty() {
+                            return maybe_gunzip(br.bytes).map_err(DownloadError::from);
+                        }
+                        if br.status == 429 {
+                            return Err(DownloadError::RateLimited(format!(
+                                "Asset {asset_id} CDN HTTP 429"
+                            )));
+                        }
+                        return Err(DownloadError::Other(format!(
+                            "Asset {asset_id} CDN HTTP {}",
+                            br.status
+                        )));
+                    }
+                    BatchItemResult::Refused {
+                        status,
+                        auth_required,
+                        message,
+                    } => {
+                        if !auth_required {
+                            store_refusal(ckey, status, message.clone());
+                        }
+                        let msg = format!("Asset {asset_id} HTTP {status}: {message}");
+                        return Err(if auth_required {
+                            DownloadError::AuthRequired(msg)
+                        } else {
+                            DownloadError::Refused(msg)
+                        });
+                    }
+                    BatchItemResult::Unavailable {
+                        rate_limited: true,
+                        ..
+                    } => {
+                        return Err(DownloadError::RateLimited(format!(
+                            "Asset {asset_id} HTTP 429"
+                        )));
+                    }
+                    BatchItemResult::Unavailable {
+                        rate_limited: false,
+                        ..
+                    } => {}
+                }
+            }
+        }
+
+        // Last-resort v1 fallback (only reached if v2 had a 5xx/transport error or
+        // an empty 200 payload with no Roblox refusal).
+        let url = match version {
+            Some(v) => format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}&version={v}"),
+            None => format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}"),
+        };
+        let r = rbx_fetch_with_headers("GET", &url, cookie_clean, None, None, None, &extra)
+            .await
+            .map_err(DownloadError::from)?;
+        if (200..300).contains(&r.status) {
+            return maybe_gunzip(r.bytes).map_err(DownloadError::from);
+        }
+        if r.status == 429 {
+            return Err(DownloadError::RateLimited(format!(
+                "Asset {asset_id} HTTP 429"
+            )));
+        }
+        if r.status == 401 {
+            return Err(DownloadError::AuthRequired(format!(
+                "Asset {asset_id} HTTP 401"
+            )));
+        }
+        if r.status == 403 || r.status == 404 {
+            store_refusal(ckey, r.status, format!("HTTP {}", r.status));
+            return Err(DownloadError::Refused(format!(
+                "Asset {asset_id} HTTP {}",
+                r.status
+            )));
+        }
+        Err(DownloadError::Other(format!(
+            "Asset {asset_id} HTTP {}",
+            r.status
+        )))
+    }
+
+    /// Resolves via batched `POST /v2/assets/batch` first, stopping immediately on
+    /// authoritative refusals (`401`/`403`/`404`) or `429` rate limits instead of
+    /// cascading through single-item `v2` and `v1`.
+    pub async fn download_asset_smart(
+        asset_id: u64,
+        version: Option<u64>,
+        cookie: Option<&str>,
+        place_id: u64,
+    ) -> std::result::Result<Vec<u8>, DownloadError> {
+        let cookie_clean = cookie.filter(|s| !s.is_empty());
+        let eff_place = if cookie_clean.is_some() { place_id } else { 0 };
+        match resolve_asset_location_batched(asset_id, version, cookie_clean, eff_place).await {
+            BatchItemResult::Location(loc) => {
+                download_resolved_location(asset_id, version, &loc, cookie_clean, eff_place).await
+            }
+            BatchItemResult::Refused {
+                status,
+                auth_required,
+                message,
+            } => {
+                let msg = format!("Asset {asset_id} HTTP {status}: {message}");
+                Err(if auth_required {
+                    DownloadError::AuthRequired(msg)
+                } else {
+                    DownloadError::Refused(msg)
+                })
+            }
+            BatchItemResult::Unavailable {
+                rate_limited: true,
+                ..
+            } => Err(DownloadError::RateLimited(format!(
+                "Asset {asset_id} HTTP 429 (batch rate-limited)"
+            ))),
+            BatchItemResult::Unavailable {
+                rate_limited: false,
+                ..
+            } => download_single_v2_or_v1(asset_id, version, cookie_clean, eff_place).await,
+        }
     }
 
     pub async fn send_csrf_with_headers(
@@ -699,46 +1312,29 @@ pub mod session {
         pub async fn download_asset_async(&self, asset_id: u64, version: Option<u64>) -> Result<Vec<u8>> {
             let cookie = self.cookie_value();
             let place = place_context();
-            if let Some(loc) =
-                web_http::resolve_asset_location_batched(asset_id, version, Some(&cookie), place).await
-            {
-                if let Ok(br) = web_http::rbx_fetch("GET", &loc, None, None, None, None).await {
-                    if (200..300).contains(&br.status) && !br.bytes.is_empty() {
-                        return web_http::maybe_gunzip(br.bytes);
-                    }
+            web_http::download_asset_smart(asset_id, version, Some(&cookie), place)
+                .await
+                .map_err(web_http::DownloadError::into_error)
+        }
+        /// Downloads via the authenticated session, falling back to anonymous
+        /// public delivery ONLY when `version` is `None` and Roblox returned
+        /// `401` / authentication-required (never on `403`/`404`/`429`).
+        pub async fn download_asset_or_public_async(
+            &self,
+            asset_id: u64,
+            version: Option<u64>,
+        ) -> Result<Vec<u8>> {
+            let cookie = self.cookie_value();
+            let place = place_context();
+            match web_http::download_asset_smart(asset_id, version, Some(&cookie), place).await {
+                Ok(b) => Ok(b),
+                Err(e) if version.is_none() && e.is_auth_required() => {
+                    web_http::download_asset_smart(asset_id, None, None, 0)
+                        .await
+                        .map_err(web_http::DownloadError::into_error)
                 }
+                Err(e) => Err(e.into_error()),
             }
-            let place_s = place.to_string();
-            let extra: Vec<(&str, &str)> = if place != 0 {
-                vec![("Roblox-Place-Id", place_s.as_str())]
-            } else {
-                Vec::new()
-            };
-            // Fallback to single-item assetdelivery v2.
-            let v2_url = match version {
-                Some(v) => format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}/version/{v}"),
-                None => format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}"),
-            };
-            if let Ok(r) = web_http::rbx_fetch_with_headers("GET", &v2_url, Some(&cookie), None, None, None, &extra).await {
-                if let Ok(v) = r.json() {
-                    if let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) {
-                        let br = web_http::rbx_fetch("GET", loc, None, None, None, None).await?;
-                        if (200..300).contains(&br.status) && !br.bytes.is_empty() {
-                            return web_http::maybe_gunzip(br.bytes);
-                        }
-                    }
-                }
-            }
-            // Fallback to v1 direct redirect endpoint.
-            let url = match version {
-                Some(v) => format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}&version={v}"),
-                None => format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}"),
-            };
-            let r = web_http::rbx_fetch_with_headers("GET", &url, Some(&cookie), None, None, None, &extra).await?;
-            if !(200..300).contains(&r.status) {
-                return Err(Error(format!("Asset {asset_id} HTTP {}", r.status)));
-            }
-            web_http::maybe_gunzip(r.bytes)
         }
         pub async fn fetch_bytes_async(&self, url: &str, with_cookie: bool) -> Result<(u16, Vec<u8>)> {
             let cookie = if with_cookie { Some(self.cookie_value()) } else { None };
@@ -1218,30 +1814,9 @@ pub mod api {
     }
 
     pub async fn public_asset_async(asset_id: u64) -> Result<Vec<u8>> {
-        if let Some(loc) = web_http::resolve_asset_location_batched(asset_id, None, None, 0).await {
-            if let Ok(br) = web_http::rbx_fetch("GET", &loc, None, None, None, None).await {
-                if (200..300).contains(&br.status) && !br.bytes.is_empty() {
-                    return web_http::maybe_gunzip(br.bytes);
-                }
-            }
-        }
-        let v2_url = format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}");
-        if let Ok(r) = web_http::rbx_fetch("GET", &v2_url, None, None, None, None).await {
-            if let Ok(v) = r.json() {
-                if let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) {
-                    let br = web_http::rbx_fetch("GET", loc, None, None, None, None).await?;
-                    if (200..300).contains(&br.status) && !br.bytes.is_empty() {
-                        return web_http::maybe_gunzip(br.bytes);
-                    }
-                }
-            }
-        }
-        let url = format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}");
-        let r = web_http::rbx_fetch("GET", &url, None, None, None, None).await?;
-        if !(200..300).contains(&r.status) {
-            return Err(Error(format!("Asset {asset_id} HTTP {}", r.status)));
-        }
-        web_http::maybe_gunzip(r.bytes)
+        web_http::download_asset_smart(asset_id, None, None, 0)
+            .await
+            .map_err(web_http::DownloadError::into_error)
     }
 }
 

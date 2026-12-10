@@ -133,18 +133,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         } else if let Some(b) = rustudio_core::studio_vfs::read_rbx_asset(id) {
                             Ok(b.as_ref().clone())
                         } else if let Some(d) = downloader {
-                            match d.download_asset_async(id, None).await {
+                            match d.download_asset_or_public_async(id, None).await {
                                 Ok(b) => {
                                     rustudio_core::studio_vfs::insert_rbx_asset(id, std::sync::Arc::new(b.clone()));
                                     Ok(b)
                                 }
-                                Err(_) => match rustudio_account::api::public_asset_async(id).await {
-                                    Ok(b) => {
-                                        rustudio_core::studio_vfs::insert_rbx_asset(id, std::sync::Arc::new(b.clone()));
-                                        Ok(b)
-                                    }
-                                    Err(e) => Err(studio_asset_error(id, &e.to_string())),
-                                },
+                                Err(e) => Err(studio_asset_error(id, &e.to_string())),
                             }
                         } else {
                             match rustudio_account::api::public_asset_async(id).await {
