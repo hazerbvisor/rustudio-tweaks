@@ -411,10 +411,12 @@ fn hum_health(d: &rustudio_core::doc::Document, hum: Ref) -> f32 {
     }
 }
 
+/// Never below 0 or NaN (as Studio stores it: mech::setter_clamp), so it
+/// can bound a clamp.
 fn hum_max_health(d: &rustudio_core::doc::Document, hum: Ref) -> f32 {
     match d.prop(hum, "MaxHealth") {
-        Some(Variant::Float32(m)) => m,
-        Some(Variant::Float64(m)) => m as f32,
+        Some(Variant::Float32(m)) => m.max(0.0),
+        Some(Variant::Float64(m)) => (m as f32).max(0.0),
         _ => 100.0,
     }
 }
@@ -1269,9 +1271,16 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 _ => 0.0,
             };
             let clamped = if n.is_nan() { 0.0 } else { n.max(0.0) };
+            // (Compared with the stored value, not hum_max_health's: a place
+            // file's -1 or NaN reads as 0 there but must still be replaced.)
             let (old_m, cur_h) = {
                 let w = world(lua)?;
-                (hum_max_health(w.d(), r), hum_health(w.d(), r))
+                let stored = match w.d().prop(r, "MaxHealth") {
+                    Some(Variant::Float32(m)) => m,
+                    Some(Variant::Float64(m)) => m as f32,
+                    _ => 100.0,
+                };
+                (stored, hum_health(w.d(), r))
             };
             if clamped != old_m {
                 store_prop(lua, r, "MaxHealth", Variant::Float32(clamped))?;
@@ -1732,6 +1741,64 @@ mod tests {
         }
         let output = rt.leave().output;
         assert!(output.iter().any(|(_, s)| s.contains("anim-pass")), "{output:?}");
+    }
+
+    /// Studio 0.750 (server Script in Play): MaxHealth = -1 and MaxHealth =
+    /// 0/0 both store 0 and leave Health at 100; a later Health = 5 then
+    /// reads 0. Before, a negative or NaN MaxHealth set on a rootless
+    /// Humanoid panicked in f32::clamp on the next Health write or TakeDamage.
+    #[test]
+    fn negative_or_nan_max_health_stores_zero() {
+        run(r#"
+local function eq(a, b, what) assert(a == b, what .. ": " .. tostring(a) .. " ~= " .. tostring(b)) end
+for _, bad in {-1, 0/0} do
+    local h = Instance.new("Humanoid")
+    h.MaxHealth = bad
+    eq(h.MaxHealth, 0, "rootless MaxHealth")
+    eq(h.Health, 100, "rootless Health")
+    h:TakeDamage(1)
+    local m = Instance.new("Model")
+    local root = Instance.new("Part") root.Name = "HumanoidRootPart" root.Anchored = true root.Parent = m
+    local r = Instance.new("Humanoid")
+    r.MaxHealth = bad
+    r.Parent = m
+    m.Parent = workspace
+    r.Health = 5
+    eq(r.Health, 0, "rooted Health after MaxHealth " .. tostring(bad))
+    r.MaxHealth = bad
+    eq(r.MaxHealth, 0, "rooted MaxHealth")
+end
+print("anim-pass")
+"#, 1);
+    }
+
+    /// A place file can hold MaxHealth = -1 or NaN; writing 0 to a rooted
+    /// Humanoid's MaxHealth then stores 0 (the setter compares with what is
+    /// stored, not with the value read as >= 0).
+    #[test]
+    fn max_health_zero_replaces_a_loaded_invalid_value() {
+        run_with(
+            r#"
+for _, name in {"Negative", "NaN"} do
+    local h = workspace[name].Humanoid
+    h.MaxHealth = 0
+    assert(h.MaxHealth == 0, name .. " MaxHealth reads " .. tostring(h.MaxHealth))
+end
+print("anim-pass")
+"#,
+            1,
+            |d| {
+                let ws = d.workspace().unwrap();
+                for (name, bad) in [("Negative", -1.0f32), ("NaN", f32::NAN)] {
+                    let m = d.dom.insert(ws, InstanceBuilder::new("Model").with_name(name));
+                    d.dom.insert(
+                        m,
+                        InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("Anchored", true),
+                    );
+                    d.dom.insert(m, InstanceBuilder::new("Humanoid").with_name("Humanoid").with_property("MaxHealth", bad));
+                }
+            },
+        );
     }
 
     #[test]
