@@ -242,6 +242,25 @@ print(pcall(function() img:DrawImageProjected(em,{Direction=Vector3.new(0,0,-1),
     }
 }
 
+/// DrawImageTransformed with an infinite or huge position or scale
+/// completes: its pixel bounds are clamped to the image before the cast,
+/// which overflowed (an integer-overflow panic in debug and test builds),
+/// so the loop never leaves the image (a huge scale still covers it).
+#[test]
+fn editable_image_transformed_far_off_image() {
+    let out = run(r#"
+local AS=game:GetService("AssetService")
+local dst=AS:CreateEditableImage({Size=Vector2.new(8,8)})
+local src=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+print("inf", pcall(function() dst:DrawImageTransformed(Vector2.new(math.huge,0),Vector2.one,0,src,{}) end))
+print("far", pcall(function() dst:DrawImageTransformed(Vector2.new(1e30,1e30),Vector2.one,0,src,{}) end))
+print("big", pcall(function() dst:DrawImageTransformed(Vector2.zero,Vector2.new(1e38,1e38),0,src,{}) end))
+"#);
+    for want in ["inf true", "far true", "big true"] {
+        assert!(out.contains(want), "missing {want:?} in\n{out}");
+    }
+}
+
 #[test]
 fn mesh_part_and_substitute() {
     let out = run_with(r#"
