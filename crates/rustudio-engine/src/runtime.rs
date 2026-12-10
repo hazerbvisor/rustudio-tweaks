@@ -6207,15 +6207,16 @@ fn find_named_child_plain(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<
         return Ok(None);
     };
     // Still here under that name; with several, the first in child order.
-    list.retain(|c| {
-        d.dom.get_by_ref(*c).is_some_and(|ci| {
-            ci.parent() == r && ci.name == name && !(hide_core && security::is_hidden_service_class(&ci.class))
-        })
-    });
-    Ok(match list.len() {
+    // (The index is shared by every caller, so only stale entries leave it;
+    // what this caller may see is filtered below.)
+    list.retain(|c| d.dom.get_by_ref(*c).is_some_and(|ci| ci.parent() == r && ci.name == name));
+    let visible = |c: &Ref| {
+        !(hide_core && d.dom.get_by_ref(*c).is_some_and(|ci| security::is_hidden_service_class(&ci.class)))
+    };
+    Ok(match list.iter().filter(|c| visible(c)).count() {
         0 => None,
-        1 => Some(list[0]),
-        _ => i.children().iter().copied().find(|c| list.contains(c)),
+        1 => list.iter().copied().find(|c| visible(c)),
+        _ => i.children().iter().copied().find(|c| list.contains(c) && visible(c)),
     })
 }
 

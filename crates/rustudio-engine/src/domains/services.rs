@@ -964,7 +964,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
     if owner == "DataModel" && matches!(name, "GetService" | "FindService" | "FindFirstChildOfClass") {
         let play_srv = lua.app_data_ref::<State>().is_some_and(|st| st.play_session);
         let game_play = world(lua).is_ok_and(|w| w.mode != RunMode::Edit && (w.side == Side::Client || play_srv))
-            && crate::runtime::security::current(lua) == crate::runtime::security::GAME;
+            && crate::runtime::security::hides_core_services(lua);
         if !game_play {
             return None;
         }
@@ -2350,7 +2350,7 @@ fn data_model_service_prop(lua: &Lua, dm: Ref, key: &str) -> mlua::Result<Option
         (w.mode != RunMode::Edit, w.side)
     };
     let play_srv = lua.app_data_ref::<State>().is_some_and(|st| st.play_session);
-    if !play || (side != Side::Client && !play_srv) || crate::runtime::security::current(lua) != crate::runtime::security::GAME {
+    if !play || (side != Side::Client && !play_srv) || !crate::runtime::security::hides_core_services(lua) {
         return Ok(None);
     }
     if HIDDEN_CHILDREN.binary_search(&key).is_ok() || (side == Side::Server && key == "InternalMessagingService") {
@@ -4305,6 +4305,50 @@ mod offline_data_model_tests {
             )
             .exec()
             .unwrap();
+        runtime.leave();
+    }
+
+    /// Studio 0.750 (measured in Play): a game Script or LocalScript gets nil
+    /// from GetService / FindService("CoreGui") and game.CoreGui, while the
+    /// command bar gets CoreGui. rustudio's own Luau (`=rustudio.*`) is
+    /// privileged the same way, so on a playing client it still reaches CoreGui.
+    #[test]
+    fn core_gui_is_hidden_from_game_scripts_but_not_from_internal_luau() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        if d.find_child(root, "CoreGui").is_none() {
+            d.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        }
+        let runtime = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        runtime.enter(w);
+        runtime.bind_globals().unwrap();
+        let finds = |chunk: &str, code: &str| {
+            // (an error, e.g. "not a valid member", counts as not found)
+            let v = runtime.lua.load(code).set_name(chunk).eval::<mlua::Value>();
+            matches!(v, Ok(mlua::Value::UserData(_)))
+        };
+        for code in [
+            "return game:GetService('CoreGui')",
+            "return game:FindService('CoreGui')",
+            "return game:FindFirstChildOfClass('CoreGui')",
+            "return game.CoreGui",
+        ] {
+            assert!(finds("=rustudio.test", code), "internal Luau got nil from `{code}`");
+            assert!(!finds("=Workspace.Script", code), "a game script got CoreGui from `{code}`");
+        }
+        // With enough root children `game.X` goes through the shared child
+        // index: a game script's lookup must not evict CoreGui for later
+        // internal reads.
+        runtime
+            .lua
+            .load("for i = 1, 128 do local f = Instance.new('Folder') f.Name = 'F'..i f.Parent = game end")
+            .set_name("=rustudio.test")
+            .exec()
+            .unwrap();
+        assert!(!finds("=Workspace.Script", "return game:FindFirstChild('CoreGui')"));
+        assert!(finds("=rustudio.test", "return game.CoreGui"), "the game lookup evicted CoreGui from the index");
         runtime.leave();
     }
 }
