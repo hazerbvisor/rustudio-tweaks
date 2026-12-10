@@ -2073,6 +2073,8 @@ impl Editor {
             || self.device_sim.calibrating.is_some()
             || self.device_sim.manage.is_some()
             || self.ui.studio_settings.open
+            || self.props.number_seq_editor.is_some()
+            || self.props.color_seq_editor.is_some()
             || self.ui.debug_report.open
             || self.plugin_bar.shortcuts.open
             || self.cloud.settings_open
@@ -4669,6 +4671,8 @@ impl Editor {
         if self.start.visible
             || self.mobile_client_playing()
             || self.ui.studio_settings.open
+            || self.props.number_seq_editor.is_some()
+            || self.props.color_seq_editor.is_some()
             || self.ui.debug_report.open
             || self.plugin_bar.shortcuts.open
             || self.cloud.settings_open

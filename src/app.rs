@@ -5249,6 +5249,8 @@ impl eframe::App for RustudioApp {
                     l.id == egui::Id::new("color_dialog")
                         || l.id == egui::Id::new("color_dialog_modern")
                         || l.id == egui::Id::new("brickcolor_popup")
+                        || l.id == egui::Id::new("number_sequence_editor")
+                        || l.id == egui::Id::new("color_sequence_editor")
                 });
                 if on_color_picker {
                     return false;
@@ -6048,6 +6050,8 @@ impl RustudioApp {
             if ed.game.doc.revision != doc_rev_before {
                 ctx.request_repaint();
             }
+            ed.number_sequence_editor_ui(&ctx);
+            ed.color_sequence_editor_ui(&ctx);
             ed.insert_popup_ui(&ctx);
             ed.about_ui(&ctx);
             ed.avatar_settings_window(&ctx);

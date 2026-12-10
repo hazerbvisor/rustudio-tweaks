@@ -2327,6 +2327,8 @@ impl Editor {
             || self.device_sim.manage.is_some()
             || self.ui.insert_popup.is_some()
             || self.ui.studio_settings.open
+            || (rustudio_core::rustudio_settings::mobile_ui()
+                && (self.props.number_seq_editor.is_some() || self.props.color_seq_editor.is_some()))
             || game_settings_open
             || self.game.account.open
             || self.cloud.settings_open
