@@ -4263,14 +4263,14 @@ impl Walk<'_, '_> {
                 }
                 None => self.gui.no_cache = Some("text deferred"),
             }
-        } else if num(d, r, "TextStrokeTransparency", 1.0) < 1.0 {
+        } else if tt < 1.0 && num(d, r, "TextStrokeTransparency", 1.0) < 1.0 {
             let stroke_t = num(d, r, "TextStrokeTransparency", 1.0);
             let sc = color(d, r, "TextStrokeColor3", [0.0, 0.0, 0.0]);
             // Legacy TextStroke renders 4 diagonal 1px passes behind the text
-            // and is independent of TextTransparency.
+            // and scales with TextTransparency (hidden when TextTransparency >= 1).
             let c = rgba(
                 [sc[0] * tint[0], sc[1] * tint[1], sc[2] * tint[2]],
-                (1.0 - stroke_t) * me.alpha,
+                (1.0 - stroke_t).clamp(0.0, 1.0) * (1.0 - tt).clamp(0.0, 1.0) * me.alpha,
             );
             let skip_transparent = rich
                 && runs
@@ -6214,6 +6214,54 @@ mod layout_tests {
             assert_eq!(offsets, vec![(-1, -1), (1, -1), (-1, 1), (1, 1)]);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn legacy_text_stroke_respects_text_transparency() {
+        let render = |tt: f32, st: f32| -> Vec<(Color32, Option<Color32>)> {
+            let (mut doc, pg) = player_gui_doc();
+            let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+            doc.dom.insert(
+                sg,
+                InstanceBuilder::new("TextLabel")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 60)))
+                    .with_property("TextSize", 20.0f32)
+                    .with_property("Text", "You killed")
+                    .with_property("TextTransparency", tt)
+                    .with_property("TextStrokeTransparency", st),
+            );
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 200.0));
+            let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+            let mut shapes = Vec::new();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
+                for it in &walk.items {
+                    if let Shape::Text(ts) = &it.shape {
+                        shapes.push((ts.fallback_color, ts.override_text_color));
+                    }
+                }
+            });
+            out.textures_delta.clear();
+            shapes
+        };
+
+        // Fully transparent text hides legacy TextStroke even when TextStrokeTransparency = 0.
+        let hidden = render(1.0, 0.0);
+        assert_eq!(hidden.len(), 1, "expected no legacy stroke passes when TextTransparency = 1");
+        assert_eq!(hidden[0].0.a(), 0);
+
+        // Semi-transparent text scales legacy TextStroke alpha by (1 - TextTransparency).
+        let faded = render(0.5, 0.0);
+        assert_eq!(faded.len(), 5, "expected 4 legacy stroke passes + 1 fill pass");
+        for (fallback, override_col) in &faded[..4] {
+            let a = override_col.unwrap_or(*fallback).a();
+            assert!((a as i32 - 128).abs() <= 1, "expected stroke alpha ~128, got {a}");
+        }
     }
 
     #[test]
