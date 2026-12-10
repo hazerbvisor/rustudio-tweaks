@@ -75,7 +75,27 @@ public class RustudioActivity extends NativeActivity {
     private final AtomicBoolean lowMemoryFlag = new AtomicBoolean(false);
     private final AtomicBoolean inputBlurred = new AtomicBoolean(false);
     private final AtomicReference<String> pendingOpenPath = new AtomicReference<>(null);
-    private final ConcurrentLinkedQueue<String> imeQueue = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<String> imeQueue = new ConcurrentLinkedQueue<String>() {
+        @Override
+        public boolean add(String e) {
+            boolean ok = super.add(e);
+            if (ok) {
+                safeNativeImeEventsDirty();
+            }
+            return ok;
+        }
+
+        @Override
+        public boolean offer(String e) {
+            boolean ok = super.offer(e);
+            if (ok) {
+                safeNativeImeEventsDirty();
+            }
+            return ok;
+        }
+    };
+    private boolean windowMetricsObserverInstalled = false;
+    private final Runnable imeDropRecheckRunnable = () -> pushWindowMetricsToNative();
 
     private ImeBridgeView imeView = null;
     private volatile boolean imeDesired = false;
@@ -128,6 +148,12 @@ public class RustudioActivity extends NativeActivity {
     );
     static native void nativeHardwareMouseDetected(boolean active);
     static native void nativePointerCaptureChanged(boolean hasCapture);
+    static native void nativeWindowMetrics(float l, float t, float r, float b, float imeHeightDp);
+    static native void nativeInputBlurred();
+    static native void nativeImeEventsDirty();
+    static native void nativePendingOpenDirty();
+    static native void nativeHardwareKeyboardChanged(boolean active);
+    static native void nativeLowMemory();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -141,6 +167,7 @@ public class RustudioActivity extends NativeActivity {
         }
         installImeBridgeView();
         installCaptureView();
+        installWindowMetricsObserver();
     }
 
     private void installCaptureView() {
@@ -232,6 +259,104 @@ public class RustudioActivity extends NativeActivity {
         try {
             nativePointerCaptureChanged(hasCapture);
         } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeWindowMetrics(float l, float t, float r, float b, float imeHeightDp) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeWindowMetrics(l, t, r, b, imeHeightDp);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeInputBlurred() {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeInputBlurred();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeImeEventsDirty() {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeImeEventsDirty();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativePendingOpenDirty() {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativePendingOpenDirty();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeHardwareKeyboardChanged(boolean active) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeHardwareKeyboardChanged(active);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeLowMemory() {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeLowMemory();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void pushWindowMetricsToNative() {
+        try {
+            float[] insets = getSafeInsetsDp();
+            float imeH = getImeHeightDp();
+            safeNativeWindowMetrics(insets[0], insets[1], insets[2], insets[3], imeH);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void installWindowMetricsObserver() {
+        Window window = getWindow();
+        View decor = window != null ? window.getDecorView() : null;
+        Runnable install = () -> {
+            if (isFinishing() || isDestroyed() || windowMetricsObserverInstalled) {
+                return;
+            }
+            Window w = getWindow();
+            View d = w != null ? w.getDecorView() : null;
+            if (d == null) {
+                return;
+            }
+            windowMetricsObserverInstalled = true;
+            d.setOnApplyWindowInsetsListener((v, insets) -> {
+                WindowInsets applied = v.onApplyWindowInsets(insets);
+                pushWindowMetricsToNative();
+                return applied;
+            });
+            d.getViewTreeObserver().addOnGlobalLayoutListener(this::pushWindowMetricsToNative);
+            pushWindowMetricsToNative();
+            safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
+        };
+        if (decor != null) {
+            decor.post(install);
+        } else {
+            runOnUiThread(install);
         }
     }
 
@@ -370,6 +495,7 @@ public class RustudioActivity extends NativeActivity {
             inputDeviceListener = new InputManager.InputDeviceListener() {
                 @Override
                 public void onInputDeviceAdded(int deviceId) {
+                    safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
                 }
 
                 @Override
@@ -377,6 +503,7 @@ public class RustudioActivity extends NativeActivity {
                     if (hardwareMouseActive && !hasAnyPhysicalHardwareMouse()) {
                         releaseHardwareMouseCapture(true);
                     }
+                    safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
                 }
 
                 @Override
@@ -384,6 +511,7 @@ public class RustudioActivity extends NativeActivity {
                     if (hardwareMouseActive && !hasAnyPhysicalHardwareMouse()) {
                         releaseHardwareMouseCapture(true);
                     }
+                    safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
                 }
             };
             inputManager.registerInputDeviceListener(inputDeviceListener, new Handler(Looper.getMainLooper()));
@@ -581,15 +709,25 @@ public class RustudioActivity extends NativeActivity {
     }
 
     @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
+        pushWindowMetricsToNative();
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            applyPreferredRefreshRate();
             if (!imeDesired && lastImeHeightDp <= 10.0f) {
                 applyImmersiveMode();
             }
             if (!imeDesired && pointerCaptureDesired) {
                 activateHardwareMouseCapture();
             }
+            pushWindowMetricsToNative();
+            safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
         } else {
             releaseHardwareMouseCapture(false);
         }
@@ -603,6 +741,7 @@ public class RustudioActivity extends NativeActivity {
         // fire on every normal app switch even when plenty of RAM is free.
         if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE) {
             lowMemoryFlag.set(true);
+            safeNativeLowMemory();
         } else if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_MODERATE) {
             ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
             if (am != null) {
@@ -613,6 +752,7 @@ public class RustudioActivity extends NativeActivity {
                     : 512L * 1024L * 1024L;
                 if (mi.lowMemory || mi.availMem < threshold) {
                     lowMemoryFlag.set(true);
+                    safeNativeLowMemory();
                 }
             }
         }
@@ -622,6 +762,7 @@ public class RustudioActivity extends NativeActivity {
     public void onLowMemory() {
         super.onLowMemory();
         lowMemoryFlag.set(true);
+        safeNativeLowMemory();
     }
 
     private void configureWindow() {
@@ -636,7 +777,53 @@ public class RustudioActivity extends NativeActivity {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             window.setAttributes(lp);
         }
+        applyPreferredRefreshRate();
         applyImmersiveMode();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyPreferredRefreshRate() {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        try {
+            Display display = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                ? getDisplay()
+                : getWindowManager().getDefaultDisplay();
+            if (display == null) {
+                return;
+            }
+            Display.Mode current = display.getMode();
+            Display.Mode[] modes = display.getSupportedModes();
+            if (current == null || modes == null || modes.length == 0) {
+                return;
+            }
+            Display.Mode best = current;
+            for (Display.Mode m : modes) {
+                if (m.getPhysicalWidth() == current.getPhysicalWidth()
+                        && m.getPhysicalHeight() == current.getPhysicalHeight()
+                        && m.getRefreshRate() > best.getRefreshRate() + 0.5f) {
+                    best = m;
+                }
+            }
+            WindowManager.LayoutParams lp = window.getAttributes();
+            boolean changed = false;
+            if (lp.preferredDisplayModeId != best.getModeId()) {
+                lp.preferredDisplayModeId = best.getModeId();
+                changed = true;
+            }
+            if (best.getRefreshRate() > 60.5f && Math.abs(lp.preferredRefreshRate - best.getRefreshRate()) > 0.5f) {
+                lp.preferredRefreshRate = best.getRefreshRate();
+                changed = true;
+            }
+            if (changed) {
+                window.setAttributes(lp);
+                Log.i(TAG, "Requested display mode " + best.getModeId() + " (" + best.getRefreshRate() + " Hz)");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "applyPreferredRefreshRate failed", t);
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -705,6 +892,7 @@ public class RustudioActivity extends NativeActivity {
             String copied = copyUriToImports(intent.getData());
             if (copied != null) {
                 pendingOpenPath.set(copied);
+                safeNativePendingOpenDirty();
             }
         }
     }
@@ -849,6 +1037,10 @@ public class RustudioActivity extends NativeActivity {
                 long dropSince = imeDropSinceUptimeMs;
                 if (dropSince == 0L) {
                     imeDropSinceUptimeMs = nowMs;
+                    if (decor != null) {
+                        decor.removeCallbacks(imeDropRecheckRunnable);
+                        decor.postDelayed(imeDropRecheckRunnable, 130L);
+                    }
                     return lastImeHeightDp;
                 }
                 if (nowMs - dropSince < 120L) {
@@ -857,6 +1049,7 @@ public class RustudioActivity extends NativeActivity {
                 long sinceShowMs = nowMs - lastShowKeyboardUptimeMs;
                 if (sinceShowMs > 450L) {
                     inputBlurred.set(true);
+                    safeNativeInputBlurred();
                     imeDesired = false;
                     runOnUiThread(() -> {
                         if (imeView != null && !imeDesired) {

@@ -131,3 +131,57 @@ pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativePointer
 ) {
     rustudio::virtual_mouse::on_pointer_capture_changed(has_capture != 0);
 }
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeWindowMetrics(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    l: f32,
+    t: f32,
+    r: f32,
+    b: f32,
+    ime_h: f32,
+) {
+    rustudio_core::android_ffi::on_window_metrics(l, t, r, b, ime_h);
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeInputBlurred(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) {
+    rustudio_core::android_ffi::on_input_blurred();
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeImeEventsDirty(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) {
+    rustudio_core::android_ffi::on_ime_events_dirty();
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativePendingOpenDirty(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) {
+    rustudio_core::android_ffi::on_pending_open_dirty();
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeHardwareKeyboardChanged(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    active: u8,
+) {
+    rustudio_core::android_ffi::on_hardware_keyboard_changed(active != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeLowMemory(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) {
+    rustudio_core::android_ffi::set_low_memory(true);
+}
