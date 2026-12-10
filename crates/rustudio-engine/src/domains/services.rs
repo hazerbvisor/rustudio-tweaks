@@ -2472,14 +2472,19 @@ fn text_filter_string_async(lua: &Lua, args: &MultiValue, translated: bool) -> m
             }
         }
         let uid = crate::runtime::ext::cast_int64_arg(&arg(args, 2), 2)?;
-        let _text = crate::runtime::ext::cast_bytes_param(lua, &arg(args, 1), 1, false)?;
+        let text = crate::runtime::ext::cast_bytes_param(lua, &arg(args, 1), 1, false)?;
         if world(lua)?.side != Side::Server && world(lua)?.mode != RunMode::Edit {
             return Err(rt_err("Must only be called from server scripts"));
         }
         if !player_connected(lua, uid)? {
             return Err(rt_err("The sender must be connected to the current server"));
         }
-        return ok(Value::Nil);
+        // A TextFilterTranslatedResult whose SourceText is the text's
+        // TextFilterResult [API dump] (web_social.rs reads SourceText).
+        let source = text_filter_result(lua, &text, uid)?;
+        let r = crate::runtime::ext::create_any(lua, "TextFilterTranslatedResult")?;
+        filter_state(lua)?.raw_set(format!("filter:{r:?}:SourceText"), inst_value(lua, source)?)?;
+        return ok(inst_value(lua, r)?);
     }
     // (string, int64, Enum.TextFilterContext?) cast last to first.
     let _ctx = cast_text_filter_context(&arg(args, 3))?;
@@ -2491,18 +2496,29 @@ fn text_filter_string_async(lua: &Lua, args: &MultiValue, translated: bool) -> m
     if !player_connected(lua, uid)? {
         return Err(rt_err("The sender must be connected to the current server"));
     }
-    let r = crate::runtime::ext::create_any(lua, "TextFilterResult")?;
-    let ws_tbl: Table = match lua.named_registry_value::<Table>("web_social.teleport") {
-        Ok(t) => t,
+    let r = text_filter_result(lua, &text, uid)?;
+    ok(inst_value(lua, r)?)
+}
+
+/// web_social's table, where a filter result's text and sender live.
+fn filter_state(lua: &Lua) -> mlua::Result<Table> {
+    match lua.named_registry_value::<Table>("web_social.teleport") {
+        Ok(t) => Ok(t),
         Err(_) => {
             let t = lua.create_table()?;
             lua.set_named_registry_value("web_social.teleport", t.clone())?;
-            t
+            Ok(t)
         }
-    };
-    ws_tbl.raw_set(format!("filter:{r:?}:text"), lua.create_string(&text)?)?;
+    }
+}
+
+/// A TextFilterResult holding `text` from `uid`.
+fn text_filter_result(lua: &Lua, text: &[u8], uid: i64) -> mlua::Result<Ref> {
+    let r = crate::runtime::ext::create_any(lua, "TextFilterResult")?;
+    let ws_tbl = filter_state(lua)?;
+    ws_tbl.raw_set(format!("filter:{r:?}:text"), lua.create_string(text)?)?;
     ws_tbl.raw_set(format!("filter:{r:?}:sender"), uid)?;
-    ok(inst_value(lua, r)?)
+    Ok(r)
 }
 
 fn check_player_object_arg(lua: &Lua, v: &Value, arg_idx: usize) -> mlua::Result<Ref> {
@@ -4347,6 +4363,31 @@ mod offline_data_model_tests {
         runtime.enter(w);
         let found: bool = runtime.lua.load(r#"return game:FindService("HapticService") == _G.made"#).eval().unwrap();
         assert!(found);
+        runtime.leave();
+    }
+
+    /// TextService:FilterAndTranslateStringAsync returns a
+    /// TextFilterTranslatedResult whose SourceText is the filtered text's
+    /// TextFilterResult [API dump: the method returns
+    /// TextFilterTranslatedResult; as before #147].
+    #[test]
+    fn filter_and_translate_string_async_returns_a_translated_result() {
+        use rbx_dom_weak::{types::Variant, InstanceBuilder};
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap();
+        doc.dom.insert(players, InstanceBuilder::new("Player").with_name("P1").with_property("UserId", Variant::Int64(1)));
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc, RunMode::Run));
+        runtime.bind_globals().unwrap();
+        // (the methods a Play session's server answers with)
+        super::wrap_post_bind(&runtime.lua).unwrap();
+        let got: String = runtime.lua.load(r#"
+            local r = game:GetService("TextService"):FilterAndTranslateStringAsync("hi", 1, { "es-es" })
+            if r == nil then return "nil" end
+            return r.ClassName .. "|" .. r.SourceText.ClassName .. "|" .. r.SourceText:GetNonChatStringForBroadcastAsync()
+        "#).eval().unwrap();
+        assert_eq!(got, "TextFilterTranslatedResult|TextFilterResult|hi");
         runtime.leave();
     }
 }
