@@ -2090,6 +2090,8 @@ pub(crate) fn cast_type_name(v: &Value) -> String {
 /// spatial query), checking live CanCollide, live Transparency <= 0.95, live
 /// transform/size, ignoring CanQuery, ignoring Terrain/WorldModel descendants
 /// and ignore list descendants. Returns hit position along origin + dir * t.
+/// Read-only: parts that left Workspace are skipped, and the next sync drops
+/// them from the cache (removing them here alone left them in `parts`).
 pub(crate) fn camera_cutoff_ray(
     lua: &Lua,
     origin: Vec3,
@@ -2110,7 +2112,7 @@ pub(crate) fn camera_cutoff_ray(
     let w = world(lua)?;
     let d = w.d();
     let Some(ws) = d.workspace() else { return Ok(None) };
-    let Some(mut cache) = lua.app_data_mut::<QueryCache>() else { return Ok(None) };
+    let Some(cache) = lua.app_data_ref::<QueryCache>() else { return Ok(None) };
     if cache.doc_id != d.id {
         return Ok(None);
     }
@@ -2128,13 +2130,11 @@ pub(crate) fn camera_cutoff_ray(
         false
     };
     let mut best: Option<f32> = None;
-    let mut dropped: Vec<Ref> = Vec::new();
     for p in cache.parts.iter() {
         if !cache.index.contains_key(&p.r) {
             continue;
         }
         if query_root(d, p.r) != Some(ws) {
-            dropped.push(p.r);
             continue;
         }
         if matches!(d.prop(p.r, "CanCollide"), Some(Variant::Bool(false))) {
@@ -2159,9 +2159,6 @@ pub(crate) fn camera_cutoff_ray(
             continue;
         }
         best = Some(t);
-    }
-    for r in dropped {
-        cache.index.remove(&r);
     }
     Ok(best.map(|t| origin + dir * (t / len)))
 }
@@ -11708,6 +11705,40 @@ print("away", f(workspace:Raycast(Vector3.new(110, 0, 0), Vector3.new(0, 0, -20)
         assert!(out.iter().any(|l| l.starts_with("cached Workspace.Ghost.P")), "{text}");
         assert!(out.iter().any(|l| *l == "ghost nil nil 0"), "{text}");
         assert!(out.iter().any(|l| *l == "away nil 0"), "{text}");
+    }
+
+    /// Camera:GetLargestCutoffDistance only reads the query cache: a part
+    /// that left Workspace and came back elsewhere is found where it is now
+    /// by later queries, never at its old spot (Roblox's queries see live
+    /// parts only). Both queries cover more than QUERY_GRID_SCAN_CELLS
+    /// cells, so they scan the whole part list.
+    #[test]
+    fn camera_cutoff_leaves_no_ghost_parts() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Size = Vector3.new(4, 4, 4)
+            p.Position = Vector3.new(0, 5000, 0)
+            p.Parent = workspace
+            workspace:GetPartBoundsInBox(CFrame.new(0, 5000, 0), Vector3.one) -- p enters the query cache
+            p.Parent = game:GetService("ReplicatedStorage")
+            local cam = workspace.CurrentCamera
+            cam.CFrame = CFrame.new(0, 5000, 60)
+            cam.Focus = CFrame.new(0, 5000, 0)
+            cam:GetLargestCutoffDistance({})
+            p.Position = Vector3.new(3000, 5000, 0)
+            p.Parent = workspace
+            local hits = workspace:GetPartBoundsInBox(CFrame.new(0, 5000, 0), Vector3.new(1200, 1200, 1200))
+            assert(not table.find(hits, p), "GetPartBoundsInBox found the part at its old position")
+            -- Radius 200: each stretch of the sweep covers more than 4096 cells.
+            local r = workspace:Spherecast(Vector3.new(0, 5300, 0), 200, Vector3.new(0, -400, 0))
+            assert(r == nil or r.Instance ~= p, "Spherecast hit the part at its old position " .. tostring(r and r.Position))
+            assert(table.find(workspace:GetPartBoundsInBox(CFrame.new(3000, 5000, 0), Vector3.one), p), "not found where it is")
+        "#).exec().expect("no ghost");
+        rt.leave();
     }
 
     #[test]
