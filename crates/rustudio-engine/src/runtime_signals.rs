@@ -99,7 +99,7 @@ impl SignalMode {
 
 /// Immediate re-entrancy depth per (instance, event) while its handlers run.
 #[derive(Default)]
-pub struct Reentry(pub rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), u32>);
+pub struct Reentry(pub rustc_hash::FxHashMap<(Ref, SigName), u32>);
 
 /// Whether every piece of runtime state a handler touches is free to borrow.
 fn state_free(lua: &Lua) -> bool {
@@ -156,13 +156,13 @@ fn class_of(lua: &Lua, r: Ref) -> String {
         .unwrap_or_default()
 }
 
-fn deliver_immediate(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Value>, seq: u64) -> bool {
+fn deliver_immediate(lua: &Lua, r: Ref, name: SigName, args: Vec<Value>, seq: u64) -> bool {
     let key = (r, name);
     let depth = {
         let Ok(Some(mut re)) = lua.try_app_data_mut::<Reentry>() else {
             return false;
         };
-        let d = re.0.entry(key).or_default();
+        let d = re.0.entry(key.clone()).or_default();
         *d += 1;
         *d
     };
@@ -205,7 +205,7 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Valu
 
 /// Runs a deferred fire's handlers at a resumption point; fires they make
 /// are one level deeper.
-pub fn deliver_deferred(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Value>, seq: u64, depth: u32) {
+pub fn deliver_deferred(lua: &Lua, r: Ref, name: SigName, args: Vec<Value>, seq: u64, depth: u32) {
     let key = (r, name);
     if depth >= MAX_REENTRANCY {
         if !has_handlers(lua, &key, seq) {
@@ -229,7 +229,7 @@ pub fn deliver_deferred(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<V
 }
 
 /// Whether anything is connected to (or waiting on) the event.
-fn has_handlers(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) -> bool {
+fn has_handlers(lua: &Lua, key: &(Ref, SigName), seq: u64) -> bool {
     signals(lua).is_ok_and(|s| {
         s.conns.get(key).is_some_and(|v| !v.is_empty())
             || s.waiters.get(key).is_some_and(|v| !v.is_empty())
@@ -247,7 +247,8 @@ pub(crate) fn has_any_handler(lua: &Lua, r: Ref, names: &[&str]) -> bool {
     }
     signals(lua).is_ok_and(|s| {
         names.iter().any(|&name| {
-            let key = (r, rbx_dom_weak::ustr(name));
+            let Some(name) = SigName::existing(name) else { return false };
+            let key = (r, name);
             s.conns.get(&key).is_some_and(|v| !v.is_empty())
                 || s.waiters.get(&key).is_some_and(|v| !v.is_empty())
         })
@@ -261,7 +262,8 @@ pub(crate) fn has_any_handler(lua: &Lua, r: Ref, names: &[&str]) -> bool {
 /// CoreScripts (ExpChat).
 pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], core_only: bool) {
     let seq = world(lua).map(|w| w.conn_seq).unwrap_or(u64::MAX);
-    let key = (r, rbx_dom_weak::ustr(name));
+    let Some(name) = SigName::existing(name) else { return };
+    let key = (r, name);
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
         let funcs: Vec<(Function, u8, Option<Ref>, Option<Table>)> = s
@@ -293,7 +295,7 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
         (funcs, waiters, removed)
     };
     if removed {
-        super::prune_listener(lua, key.0);
+        super::prune_listener(lua, &key);
     }
     for (f, ident, owner, env) in funcs {
         let th = domains::assets_cloud::scene::create_thread(lua, f.clone()).inspect(|th| {
@@ -350,7 +352,7 @@ fn invoke_handler(
 }
 
 /// Resumes the handlers connected (and waiters waiting) when the event fired.
-fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u64) {
+fn deliver(lua: &Lua, key: &(Ref, SigName), args: Vec<Value>, seq: u64) {
     // Fast path: no waiters and no retired AncestryChanged handlers (the 99% case:
     // Heartbeat, RenderStepped, Changed, BindableEvent:Fire, etc.).
     enum FastPlan {
@@ -416,7 +418,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
             let call_args = super::table_copy::materialize_args_owned(lua, args);
             invoke_handler(lua, &key.1, func, ident, owner, env, call_args);
             if removed {
-                super::prune_listener(lua, key.0);
+                super::prune_listener(lua, &key);
             }
             return;
         }
@@ -448,7 +450,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 invoke_handler(lua, &key.1, f, ident, owner, env, call_args);
             }
             if removed {
-                super::prune_listener(lua, key.0);
+                super::prune_listener(lua, &key);
             }
             return;
         }
@@ -510,7 +512,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
             all.into_iter().partition(|(id, _)| *id <= seq);
         let mut removed = false;
         if !later.is_empty() {
-            s.waiters.insert(*key, later);
+            s.waiters.insert(key.clone(), later);
         } else {
             removed |= !now.is_empty();
         }
@@ -581,7 +583,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
         }
     }
     if removed {
-        super::prune_listener(lua, key.0);
+        super::prune_listener(lua, &key);
     }
 }
 

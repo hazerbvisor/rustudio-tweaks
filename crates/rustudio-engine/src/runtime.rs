@@ -194,10 +194,10 @@ pub struct World {
     /// Signal fires waiting to be dispatched: (instance, event, args, last
     /// connection id at fire time, deferred re-entrancy depth). Handlers
     /// connected later don't get it.
-    events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)>,
+    events: Vec<(Ref, SigName, Vec<Value>, u64, u32)>,
     /// Fires whose handlers run before the triggering engine call returns
     /// (Workspace.SignalBehavior Immediate): see `signal_timing`.
-    now: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64)>,
+    now: Vec<(Ref, SigName, Vec<Value>, u64)>,
     /// The place's Workspace.SignalBehavior, read when the world is made.
     pub signal_mode: signal_timing::SignalMode,
     /// The settings Play runs with (Workspace.AuthorityMode Server forces
@@ -270,7 +270,7 @@ pub struct World {
     pub has_once: rustc_hash::FxHashSet<Ref>,
     /// Highest `conn_seq` at which `(r, event)` was fired while `has_once` contained `r`,
     /// so `RBXScriptConnection.Connected` immediately reads `false` after `Fire()`.
-    pub once_fired: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), u64>,
+    pub once_fired: rustc_hash::FxHashMap<(Ref, SigName), u64>,
     /// Instances something ever connected to (or waited on) for a touch event
     /// (`TOUCH_EVENTS`): Studio gives such a part a TouchTransmitter and only then
     /// tests its overlaps; a Humanoid here wants its limbs' touches (Humanoid.Touched).
@@ -694,43 +694,129 @@ fn is_remote_event_signal(name: &str) -> bool {
     matches!(name, "OnClientEvent" | "OnServerEvent")
 }
 
+/// A signal's name as the signal tables and queues key it. Event names
+/// come from a fixed set and are interned (`Ustr`: free to copy, hash and
+/// compare). A name with a part a script picks is owned instead, so it goes
+/// with its last connection, waiter or queued fire: the process-wide ustr
+/// table frees nothing, and interning these kept every attribute name a
+/// script ever set or listened to for the life of the process (#147).
+/// Which form a name takes depends only on its text (the constructors
+/// below), so equal names are always equal keys.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct SigName(SigRepr);
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum SigRepr {
+    Fixed(rbx_dom_weak::Ustr),
+    Owned(std::sync::Arc<str>),
+}
+
+impl SigName {
+    /// Signals whose name ends in a script's string: GetAttributeChangedSignal
+    /// (and SetAttribute's fire of it), GetMarkerReachedSignal,
+    /// GetAssetFetchStatusChangedSignal.
+    fn is_owned(name: &str) -> bool {
+        ["AttributeChanged:", "MarkerReached:", "AssetFetchStatus:"]
+            .iter()
+            .any(|p| name.starts_with(p))
+    }
+
+    /// The key for `name` (a fixed name is interned).
+    pub fn new(name: &str) -> Self {
+        if Self::is_owned(name) {
+            SigName(SigRepr::Owned(name.into()))
+        } else {
+            SigName(SigRepr::Fixed(ustr(name)))
+        }
+    }
+
+    /// The key for `name` without interning it: None for a fixed name that
+    /// was never interned, which nothing can be connected to or waiting on.
+    pub fn existing(name: &str) -> Option<Self> {
+        if Self::is_owned(name) {
+            Some(SigName(SigRepr::Owned(name.into())))
+        } else {
+            rbx_dom_weak::Ustr::from_existing(name).map(|u| SigName(SigRepr::Fixed(u)))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            SigRepr::Fixed(u) => u.as_str(),
+            SigRepr::Owned(s) => s,
+        }
+    }
+}
+
+impl From<rbx_dom_weak::Ustr> for SigName {
+    fn from(u: rbx_dom_weak::Ustr) -> Self {
+        if Self::is_owned(u.as_str()) {
+            SigName(SigRepr::Owned(u.as_str().into()))
+        } else {
+            SigName(SigRepr::Fixed(u))
+        }
+    }
+}
+
+impl std::fmt::Display for SigName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::ops::Deref for SigName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<rbx_dom_weak::Ustr> for SigName {
+    fn eq(&self, other: &rbx_dom_weak::Ustr) -> bool {
+        match &self.0 {
+            SigRepr::Fixed(u) => u == other,
+            SigRepr::Owned(s) => **s == *other.as_str(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Signals {
     // (Fx hashing: every fire on a listened instance looks these up.)
-    conns: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), Vec<Conn>>,
-    waiters: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), Vec<(u64, Thread)>>,
+    conns: rustc_hash::FxHashMap<(Ref, SigName), Vec<Conn>>,
+    waiters: rustc_hash::FxHashMap<(Ref, SigName), Vec<(u64, Thread)>>,
     next_id: u64,
     /// Destroy disconnects these handlers from future fires. A queued
     /// AncestryChanged can still deliver through the last pre-Destroy sequence.
     destroyed_ancestry: rustc_hash::FxHashMap<Ref, (u64, Vec<Conn>)>,
     /// Signal names indexed by instance so Destroy and GUI listener cleanup
     /// can look up handlers without walking the other instances' signals.
-    conn_names: rustc_hash::FxHashMap<Ref, Vec<rbx_dom_weak::Ustr>>,
+    conn_names: rustc_hash::FxHashMap<Ref, Vec<SigName>>,
     /// Active and queued AncestryChanged handlers by their callback's script.
     /// Destroy can stop a script without inspecting other scripts' callbacks.
-    script_connections: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), usize>>,
+    script_connections: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<(Ref, SigName), usize>>,
     /// Pre-connect invocations queued for reliable `RemoteEvent`s while no
     /// listener or waiter is attached to `OnClientEvent` / `OnServerEvent`.
-    remote_queue: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), VecDeque<Vec<Value>>>,
-    remote_queue_warned: rustc_hash::FxHashSet<(Ref, rbx_dom_weak::Ustr)>,
+    remote_queue: rustc_hash::FxHashMap<(Ref, SigName), VecDeque<Vec<Value>>>,
+    remote_queue_warned: rustc_hash::FxHashSet<(Ref, SigName)>,
 }
 
 impl Signals {
-    fn note_name(&mut self, r: Ref, name: rbx_dom_weak::Ustr) {
+    fn note_name(&mut self, r: Ref, name: &SigName) {
         let names = self.conn_names.entry(r).or_default();
-        if !names.contains(&name) {
-            names.push(name);
+        if !names.contains(name) {
+            names.push(name.clone());
         }
     }
 
-    fn note_connection(&mut self, key: &(Ref, rbx_dom_weak::Ustr), owner: Option<Ref>) {
+    fn note_connection(&mut self, key: &(Ref, SigName), owner: Option<Ref>) {
         if let Some(owner) = owner {
             let keys = self.script_connections.entry(owner).or_default();
-            *keys.entry(*key).or_default() += 1;
+            *keys.entry(key.clone()).or_default() += 1;
         }
     }
 
-    fn forget_connection(&mut self, key: &(Ref, rbx_dom_weak::Ustr), owner: Option<Ref>) {
+    fn forget_connection(&mut self, key: &(Ref, SigName), owner: Option<Ref>) {
         let Some(owner) = owner else { return };
         if let Some(keys) = self.script_connections.get_mut(&owner) {
             if let Some(count) = keys.get_mut(key) {
@@ -745,7 +831,7 @@ impl Signals {
         }
     }
 
-    fn remove_connections(&mut self, key: &(Ref, rbx_dom_weak::Ustr), retired: bool, mut remove: impl FnMut(&Conn) -> bool) -> bool {
+    fn remove_connections(&mut self, key: &(Ref, SigName), retired: bool, mut remove: impl FnMut(&Conn) -> bool) -> bool {
         let list = if retired {
             self.destroyed_ancestry.get_mut(&key.0).map(|(_, list)| list)
         } else {
@@ -772,8 +858,8 @@ impl Signals {
 
     fn has_listener(&self, r: Ref) -> bool {
         self.conn_names.get(&r).is_some_and(|names| {
-            names.iter().any(|&name| {
-                let key = (r, name);
+            names.iter().any(|name| {
+                let key = (r, name.clone());
                 self.conns.get(&key).is_some_and(|v| !v.is_empty())
                     || self.waiters.get(&key).is_some_and(|v| !v.is_empty())
             })
@@ -781,19 +867,36 @@ impl Signals {
     }
 }
 
-/// After a connection or waiter on `r` went away: with none left, `r` is
-/// no longer listened to, so its writes take the quiet path and its fires
-/// queue nothing (`fire_at_seq`), as before anything connected. (It stayed
-/// listened to until Destroy: a GUI object React-lua once connected
-/// Changed on paid the full write path, ~4.6x a quiet one, for good.)
-fn prune_listener(lua: &Lua, r: Ref) {
-    if let Ok(mut w) = world(lua) {
-        if w.listening.contains(&r)
-            && signals(lua).is_ok_and(|s| !s.has_listener(r) && !s.destroyed_ancestry.contains_key(&r))
-        {
-            w.listening.remove(&r);
-            w.forget_layout_listener(r);
+/// After a connection or waiter on `key` went away. With none left on the
+/// key, its lists and its name in `conn_names` go too: a key holding a
+/// script's string (`SigName`) would otherwise stay for the instance's
+/// life, one per attribute a script ever listened to. With no connection
+/// left on the instance, `r` is no longer listened to, so its writes take
+/// the quiet path and its fires queue nothing (`fire_at_seq`), as before
+/// anything connected. (It stayed listened to until Destroy: a GUI object
+/// React-lua once connected Changed on paid the full write path, ~4.6x a
+/// quiet one, for good.)
+fn prune_listener(lua: &Lua, key: &(Ref, SigName)) {
+    let r = key.0;
+    let Ok(mut w) = world(lua) else { return };
+    let listened = {
+        let Ok(mut s) = signals(lua) else { return };
+        let conns = s.conns.get(key);
+        if !conns.is_some_and(|v| !v.is_empty()) && !s.waiters.get(key).is_some_and(|v| !v.is_empty()) {
+            s.conns.remove(key);
+            s.waiters.remove(key);
+            if let Some(names) = s.conn_names.get_mut(&r) {
+                names.retain(|n| *n != key.1);
+                if names.is_empty() {
+                    s.conn_names.remove(&r);
+                }
+            }
         }
+        !w.listening.contains(&r) || s.has_listener(r) || s.destroyed_ancestry.contains_key(&r)
+    };
+    if !listened {
+        w.listening.remove(&r);
+        w.forget_layout_listener(r);
     }
 }
 
@@ -1214,9 +1317,9 @@ impl World {
         if !self.listening.contains(&r) {
             return;
         }
-        let uname = ustr(name);
+        let uname = SigName::new(name);
         if self.has_once.contains(&r) {
-            self.once_fired.insert((r, uname), seq);
+            self.once_fired.insert((r, uname.clone()), seq);
         }
         if self.signal_mode.defers(name, &args) {
             self.events.push((r, uname, args, seq, self.defer_depth));
@@ -1229,7 +1332,7 @@ impl World {
     /// the same queue (immediate or deferred) whether or not anything
     /// listens; `signal_timing` runs it at that point.
     pub fn queue_hook(&mut self, r: Ref, after: &str, hook: &str, dt: Value) {
-        let uhook = ustr(hook);
+        let uhook = SigName::new(hook);
         if self.signal_mode.defers(after, &[]) {
             self.events.push((r, uhook, vec![dt], self.conn_seq, self.defer_depth));
         } else {
@@ -1426,9 +1529,9 @@ inst_userdata!(LInst, "Instance");
 inst_userdata!(LObj, "Object");
 
 /// An `RBXScriptConnection`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct LConn {
-    key: (Ref, rbx_dom_weak::Ustr),
+    key: (Ref, SigName),
     id: u64,
 }
 
@@ -1475,7 +1578,7 @@ impl UserData for LConn {
                                             s.remove_connections(&this.key, true, |c| c.id == this.id);
                                         }
                                     }
-                                    prune_listener(lua, this.key.0);
+                                    prune_listener(lua, &this.key);
                                     Ok(true)
                                 })
                             })?;
@@ -1518,7 +1621,7 @@ impl UserData for LConn {
                                 s.remove_connections(&this.key, true, |c| c.id == this.id);
                             }
                         }
-                        prune_listener(lua, this.key.0);
+                        prune_listener(lua, &this.key);
                         Ok(MultiValue::from_iter([Value::Boolean(true)]))
                     },
                 )?;
@@ -2406,7 +2509,10 @@ pub(crate) fn hears(lua: &Lua, r: Ref, event: &str) -> bool {
     let Ok(Some(s)) = lua.try_app_data_ref::<Signals>() else {
         return true;
     };
-    let key = (r, ustr(event));
+    let Some(name) = SigName::existing(event) else {
+        return false;
+    };
+    let key = (r, name);
     s.conns.get(&key).is_some_and(|v| !v.is_empty()) || s.waiters.get(&key).is_some_and(|v| !v.is_empty())
 }
 
@@ -5769,7 +5875,7 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
         for key in keys {
             let remove = |c: &Conn| c.owner.is_some_and(|r| set.contains(&r));
             if s.remove_connections(&key, false, remove) {
-                changed.push(key.0);
+                changed.push(key.clone());
             }
             if include_retired && key.1 == rustudio_core::ukey!("AncestryChanged") {
                 s.remove_connections(&key, true, remove);
@@ -5781,7 +5887,7 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
         let before = list.len();
         list.retain(|(_, th)| !thread_runs_any(lua, th, set));
         if before != 0 && list.is_empty() {
-            changed.push(key.0);
+            changed.push(key.clone());
         }
     }
     if let Some(mut s) = lua.app_data_mut::<Signals>() {
@@ -5790,8 +5896,8 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
         }
         s.waiters = waiters;
     }
-    for r in changed {
-        prune_listener(lua, r);
+    for key in changed {
+        prune_listener(lua, &key);
     }
     retain_scheduled(lua, |th| !thread_runs_any(lua, th, set));
     retain_invokes(lua, |th| !thread_runs_any(lua, th, set));
@@ -6820,13 +6926,13 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             let Some(mut names) = s.conn_names.remove(&x) else { continue };
             let destroying = rustudio_core::ukey!("Destroying");
             let ancestry = rustudio_core::ukey!("AncestryChanged");
-            names.retain(|&name| {
-                if name == destroying {
+            names.retain(|name| {
+                if *name == destroying {
                     return true;
                 }
-                let key = (x, name);
+                let key = (x, name.clone());
                 if let Some(v) = s.conns.remove(&key) {
-                    if name == ancestry && !v.is_empty() {
+                    if *name == ancestry && !v.is_empty() {
                         if let Some((_, old)) = s.destroyed_ancestry.insert(x, (cutoff, v)) {
                             for conn in old {
                                 s.forget_connection(&key, conn.owner);
@@ -6855,7 +6961,7 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             let evs = [rustudio_core::ukey!("OnClientEvent"), rustudio_core::ukey!("OnServerEvent")];
             for x in std::iter::once(r).chain(order.iter().map(|x| x.0)) {
                 for ev in evs {
-                    let key = (x, ev);
+                    let key = (x, SigName::from(ev));
                     s.remote_queue.remove(&key);
                     s.remote_queue_warned.remove(&key);
                 }
@@ -8300,7 +8406,7 @@ fn lock_bridge(lua: &Lua) -> mlua::Result<()> {
     use crate::cmeta::lock;
     lock(lua, &lua.create_userdata(LInst(Ref::none(), rbx_dom_weak::Ustr::default()))?)?;
     lock(lua, &lua.create_userdata(LObj(Ref::none(), rbx_dom_weak::Ustr::default()))?)?;
-    lock(lua, &lua.create_userdata(LConn { key: (Ref::none(), rbx_dom_weak::Ustr::default()), id: 0 })?)?;
+    lock(lua, &lua.create_userdata(LConn { key: (Ref::none(), SigName::from(rbx_dom_weak::Ustr::default())), id: 0 })?)?;
     let sig: AnyUserData = lua
         .globals()
         .get::<Function>("__rs_make_signal")?
@@ -9123,13 +9229,13 @@ impl Runtime {
                     let before = list.len();
                     list.retain(|(_, t)| *t != th);
                     if before != 0 && list.is_empty() {
-                        changed.push(key.0);
+                        changed.push(key.clone());
                     }
                     !list.is_empty()
                 });
             }
-            for r in changed {
-                prune_listener(lua, r);
+            for key in changed {
+                prune_listener(lua, &key);
             }
             if let Some(mut inv) = lua.app_data_mut::<Invokes>() {
                 inv.waiting.retain(|_, t| *t != th);
@@ -9237,16 +9343,16 @@ impl Runtime {
         })?;
         let rs_wait_signal =
             lua.create_function(|lua, (inst, name, th): (LInst, String, Thread)| {
-                let uname = ustr(&name);
+                let uname = SigName::new(&name);
                 let (id, item_changed, touch, pending) = {
                     let mut s = signals(lua)?;
                     s.next_id += 1;
                     let id = s.next_id;
                     let item_changed = uname == rustudio_core::ukey!("ItemChanged");
                     let touch = crate::runtime::TOUCH_EVENTS.contains(&name.as_str());
-                    let key = (inst.0, uname);
-                    s.note_name(inst.0, uname);
-                    s.waiters.entry(key).or_default().push((id, th));
+                    let key = (inst.0, uname.clone());
+                    s.note_name(inst.0, &uname);
+                    s.waiters.entry(key.clone()).or_default().push((id, th));
                     let pending = if is_remote_event_signal(&name) {
                         let item = s.remote_queue.get_mut(&key).and_then(VecDeque::pop_front);
                         if s.remote_queue.get(&key).is_some_and(VecDeque::is_empty) {
@@ -9331,13 +9437,13 @@ impl Runtime {
         let rs_connect = lua.create_function(
             |lua, (inst, name, f, once, dead): (LInst, String, Function, bool, Option<bool>)| {
                 let dead = dead.unwrap_or(false);
-                let uname = ustr(&name);
+                let uname = SigName::new(&name);
                 let (id, pending) = {
                     let mut s = signals(lua)?;
                     s.next_id += 1;
                     let id = s.next_id;
-                    let key = (inst.0, uname);
-                    let list = s.conns.entry(key).or_default();
+                    let key = (inst.0, uname.clone());
+                    let list = s.conns.entry(key.clone()).or_default();
                     let first = list.is_empty();
                     let owner = if security::is_engine_function(&f) {
                         None
@@ -9352,7 +9458,7 @@ impl Runtime {
                     list.push(Conn { id, func: f, owner, once, ident: security::current(lua), env });
                     s.note_connection(&key, owner);
                     if first {
-                        s.note_name(inst.0, uname);
+                        s.note_name(inst.0, &uname);
                     }
                     let pending: Vec<Vec<Value>> = if !dead && is_remote_event_signal(&name) {
                         if once {
@@ -9383,7 +9489,7 @@ impl Runtime {
                     w.note_touch_interest(inst.0, &name);
                     w.note_listener(inst.0, true);
                     for vals in pending {
-                        w.events.push((inst.0, uname, vals, id, 0));
+                        w.events.push((inst.0, uname.clone(), vals, id, 0));
                     }
                 }
                 Ok(LConn {
@@ -11280,7 +11386,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 let _sc = rustudio_core::bench::scope("dis_immediate");
                 signal_timing::flush_immediate(lua);
             }
-            let events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)> = lua
+            let events: Vec<(Ref, SigName, Vec<Value>, u64, u32)> = lua
                 .app_data_mut::<World>()
                 .map(|mut w| std::mem::take(&mut w.events))
                 .unwrap_or_default();
@@ -11295,7 +11401,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 if let Ok(mut s) = signals(lua) {
                     let ancestry = rustudio_core::ukey!("AncestryChanged");
                     for (r, (_, list)) in std::mem::take(&mut s.destroyed_ancestry) {
-                        let key = (r, ancestry);
+                        let key = (r, SigName::from(ancestry));
                         for conn in list {
                             s.forget_connection(&key, conn.owner);
                         }
@@ -11337,7 +11443,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// draining any remaining deferred threads/events (used for Heartbeat).
     pub fn fire_event_now_then_dispatch(&self, r: Ref, name: &str, args: Vec<Value>) {
         self.fire(r, name, args);
-        let events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)> = self
+        let events: Vec<(Ref, SigName, Vec<Value>, u64, u32)> = self
             .lua
             .app_data_mut::<World>()
             .map(|mut w| std::mem::take(&mut w.events))
@@ -12073,7 +12179,7 @@ impl Runtime {
                 .app_data_ref::<World>()
                 .is_some_and(|w| w.d().dom.get_by_ref(remote).is_some_and(|i| i.class == "RemoteEvent"));
             if is_reliable {
-                let key = (remote, ustr(event));
+                let key = (remote, SigName::new(event));
                 let mut warn_overflow = false;
                 let mut queued = false;
                 if let Some(mut s) = lua.app_data_mut::<Signals>() {
@@ -12081,7 +12187,7 @@ impl Runtime {
                         || s.waiters.get(&key).is_some_and(|v| !v.is_empty());
                     let has_pending = s.remote_queue.get(&key).is_some_and(|q| !q.is_empty());
                     if !has_listener || has_pending {
-                        let q = s.remote_queue.entry(key).or_default();
+                        let q = s.remote_queue.entry(key.clone()).or_default();
                         if q.len() < REMOTE_QUEUE_LIMIT {
                             q.push_back(std::mem::take(&mut vals));
                         } else if s.remote_queue_warned.insert(key) {
@@ -14048,6 +14154,101 @@ mod tests {
         let resumed: i64 = rt.lua.load("return resumed").eval().unwrap();
         assert_eq!(resumed, 300 * 11 + 600);
         assert_eq!(check(), scans, "3300 task.wait calls by threads in no queue scanned none");
+    }
+
+    /// An attribute's name is any string a script picks, so the signal keys
+    /// built from it ("AttributeChanged:<name>": SetAttribute's fire on a
+    /// listened instance, GetAttributeChangedSignal) must not go into the
+    /// process-wide ustr table, which never frees anything (#147 interned
+    /// them: 200000 names stayed after the Runtime was dropped, and 20000
+    /// 1 KB names grew the process by ~59 MB). They still fire, wait and
+    /// disconnect.
+    #[test]
+    fn attribute_signal_keys_are_not_interned() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local f = Instance.new("Folder")
+            f.Parent = workspace
+            log = {}
+            f.AttributeChanged:Connect(function(name) table.insert(log, name) end)
+            f:GetAttributeChangedSignal("sigkey_kept"):Connect(function() table.insert(log, "kept") end)
+            task.spawn(function()
+                f:GetAttributeChangedSignal("sigkey_waited"):Wait()
+                table.insert(log, "waited")
+            end)
+            for i = 1, 50 do
+                f:SetAttribute("sigkey_fired_" .. i, true)
+                local c = f:GetAttributeChangedSignal("sigkey_conn_" .. i):Connect(function() end)
+                c:Disconnect()
+                assert(not c.Connected)
+            end
+            f:SetAttribute("sigkey_kept", true)
+            f:SetAttribute("sigkey_waited", true)
+        "#).exec().unwrap();
+        rt.dispatch();
+        let mut log: Vec<String> = rt.lua.load("return {table.unpack(log, 51)}").eval().unwrap();
+        log.sort();
+        assert_eq!(log, ["kept", "sigkey_kept", "sigkey_waited", "waited"]);
+        let interned: Vec<String> = (1..=50)
+            .flat_map(|i| [format!("AttributeChanged:sigkey_fired_{i}"), format!("AttributeChanged:sigkey_conn_{i}")])
+            .chain(["AttributeChanged:sigkey_kept".into(), "AttributeChanged:sigkey_waited".into()])
+            .filter(|k| rbx_dom_weak::Ustr::from_existing(k).is_some())
+            .collect();
+        assert!(interned.is_empty(), "{} keys interned for good, e.g. {:?}", interned.len(), interned.first());
+    }
+
+    /// A signal key goes from the signal tables with its last connection
+    /// or waiter, so a live instance that scripts connect, disconnect, wait
+    /// on and :Once many attribute signals of keeps only the keys still in
+    /// use (each held a script's string for the instance's life).
+    #[test]
+    fn signal_keys_of_a_live_instance_go_with_their_last_listener() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.signal_mode = signal_timing::SignalMode::Deferred;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            f = Instance.new("Folder")
+            f.Parent = workspace
+            f.AttributeChanged:Connect(function() end)
+            pending = f:GetAttributeChangedSignal("pending"):Once(function() end)
+            for i = 1, 50 do
+                f:GetAttributeChangedSignal("conn_" .. i):Connect(function() end):Disconnect()
+                f:GetAttributeChangedSignal("once_" .. i):Once(function() end)
+                task.spawn(function() f:GetAttributeChangedSignal("wait_" .. i):Wait() end)
+                task.cancel(task.spawn(function() f:GetAttributeChangedSignal("cancel_" .. i):Wait() end))
+                f:SetAttribute("once_" .. i, true)
+                f:SetAttribute("wait_" .. i, true)
+                f:SetAttribute("fired_" .. i, true)
+            end
+            local be = Instance.new("BindableEvent")
+            local c = be.Event:Once(function() end)
+            be:Fire()
+            firedOnceConnected = c.Connected
+        "#).exec().unwrap();
+        rt.dispatch();
+        let connected: (bool, bool) = rt.lua.load("return firedOnceConnected, pending.Connected").eval().unwrap();
+        assert_eq!(connected, (false, true), "Connected after Fire, and of the :Once still waiting");
+        let f = rt
+            .world_mut()
+            .and_then(|w| {
+                let ws = w.d().find_child(w.d().dom.root_ref(), "Workspace")?;
+                w.d().find_child(ws, "Folder")
+            })
+            .unwrap();
+        let sorted = |it: &mut dyn Iterator<Item = &SigName>| {
+            let mut v: Vec<String> = it.map(|n| n.to_string()).collect();
+            v.sort();
+            v
+        };
+        let s = rt.lua.app_data_ref::<Signals>().unwrap();
+        let kept = ["AttributeChanged", "AttributeChanged:pending"];
+        assert_eq!(sorted(&mut s.conns.keys().filter(|k| k.0 == f).map(|k| &k.1)), kept);
+        assert_eq!(sorted(&mut s.conn_names.get(&f).into_iter().flatten()), kept);
+        assert_eq!(sorted(&mut s.waiters.keys().filter(|k| k.0 == f).map(|k| &k.1)), [""; 0]);
     }
 }
 

@@ -3903,7 +3903,8 @@ fn hydrate_persisted_ugs(lua: &Lua) -> mlua::Result<()> {
 /// Fires `name` on `r` now, each handler in its own thread, as Roblox does
 /// for events that fire synchronously (Logger.MessageOut).
 fn fire_sync(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) {
-    let key = (r, rbx_dom_weak::ustr(name));
+    let Some(name) = SigName::existing(name) else { return };
+    let key = (r, name);
     let (funcs, waiters) = {
         let Ok(mut s) = signals(lua) else { return };
         let funcs: Vec<(Function, u8, Option<Ref>)> =
@@ -3957,7 +3958,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         if let Some(rs) = rs {
             // The fire sits in `now` (Immediate places) or `events` (Deferred).
             let post_sim = rustudio_core::ukey!("PostSimulation");
-            let svc_sim = rustudio_core::ukey!("__svc_sim");
+            let svc_sim = SigName::from(rustudio_core::ukey!("__svc_sim"));
             if let Some(i) = w.now.iter().position(|e| e.0 == rs && e.1 == post_sim) {
                 let seq = w.now[i].3;
                 let args = w.now[i].2.clone();
