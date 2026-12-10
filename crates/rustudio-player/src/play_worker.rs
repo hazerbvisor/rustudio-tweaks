@@ -534,7 +534,7 @@ sg:WaitForChild("Btn"):AddTag("StyledBtn")
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         for _ in 0..40 {
             game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let painter = ui.painter();
                 gui.draw(
                     ui.ctx(),
@@ -552,6 +552,7 @@ sg:WaitForChild("Btn"):AddTag("StyledBtn")
                     },
                 );
             });
+            out.textures_delta.clear();
             for inst in game.doc.dom.descendants_of(game.doc.dom.root_ref()) {
                 if inst.name == "Btn" && inst.class == "Frame" {
                     if let Some(b) = gui.layout.get(&inst.referent()) {
