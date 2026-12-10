@@ -266,9 +266,10 @@ pub struct World {
     pub server_humanoids: rustc_hash::FxHashSet<Ref>,
     /// Instances with at least one connection or waiter (fires on others are dropped early).
     pub listening: rustc_hash::FxHashSet<Ref>,
-    /// Instances that have at least one `Once` connection (zero cost for others).
-    pub has_once: rustc_hash::FxHashSet<Ref>,
-    /// Highest `conn_seq` at which `(r, event)` was fired while `has_once` contained `r`,
+    /// Signals with a `Once` connection still waiting for its fire (zero
+    /// cost for others); `prune_listener` drops a key once none is left.
+    pub has_once: rustc_hash::FxHashSet<(Ref, SigName)>,
+    /// Highest `conn_seq` at which `(r, event)` was fired while in `has_once`,
     /// so `RBXScriptConnection.Connected` immediately reads `false` after `Fire()`.
     pub once_fired: rustc_hash::FxHashMap<(Ref, SigName), u64>,
     /// Instances something ever connected to (or waited on) for a touch event
@@ -831,6 +832,8 @@ impl Signals {
         }
     }
 
+    /// Removes `key`'s connections that `remove` picks; returns whether
+    /// it removed any (the caller then runs `prune_listener`).
     fn remove_connections(&mut self, key: &(Ref, SigName), retired: bool, mut remove: impl FnMut(&Conn) -> bool) -> bool {
         let list = if retired {
             self.destroyed_ancestry.get_mut(&key.0).map(|(_, list)| list)
@@ -849,11 +852,11 @@ impl Signals {
             }
             false
         });
-        let became_empty = before != 0 && list.is_empty();
+        let removed = list.len() != before;
         for owner in owners {
             self.forget_connection(key, Some(owner));
         }
-        became_empty
+        removed
     }
 
     fn has_listener(&self, r: Ref) -> bool {
@@ -882,6 +885,10 @@ fn prune_listener(lua: &Lua, key: &(Ref, SigName)) {
     let listened = {
         let Ok(mut s) = signals(lua) else { return };
         let conns = s.conns.get(key);
+        if w.has_once.contains(key) && !conns.is_some_and(|v| v.iter().any(|c| c.once)) {
+            w.has_once.remove(key);
+            w.once_fired.remove(key);
+        }
         if !conns.is_some_and(|v| !v.is_empty()) && !s.waiters.get(key).is_some_and(|v| !v.is_empty()) {
             s.conns.remove(key);
             s.waiters.remove(key);
@@ -1318,8 +1325,11 @@ impl World {
             return;
         }
         let uname = SigName::new(name);
-        if self.has_once.contains(&r) {
-            self.once_fired.insert((r, uname.clone()), seq);
+        if !self.has_once.is_empty() {
+            let key = (r, uname.clone());
+            if self.has_once.contains(&key) {
+                self.once_fired.insert(key, seq);
+            }
         }
         if self.signal_mode.defers(name, &args) {
             self.events.push((r, uname, args, seq, self.defer_depth));
@@ -9484,7 +9494,7 @@ impl Runtime {
                     w.conn_seq = id;
                     w.item_changed |= uname == rustudio_core::ukey!("ItemChanged");
                     if once {
-                        w.has_once.insert(inst.0);
+                        w.has_once.insert((inst.0, uname.clone()));
                     }
                     w.note_touch_interest(inst.0, &name);
                     w.note_listener(inst.0, true);
@@ -11226,6 +11236,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         w.freed += freed.len() as u64;
         w.structure_changed = true;
         let gone: HashSet<Ref> = freed.iter().copied().collect();
+        // (`once_fired` only holds keys that were in `has_once`.)
+        if !w.has_once.is_empty() {
+            w.has_once.retain(|(r, _)| !gone.contains(r));
+            w.once_fired.retain(|(r, _), _| !gone.contains(r));
+        }
         c.callbacks.retain(|(r, _), _| !gone.contains(r));
         drop(c);
         drop(w);
@@ -14202,7 +14217,8 @@ mod tests {
     /// A signal key goes from the signal tables with its last connection
     /// or waiter, so a live instance that scripts connect, disconnect, wait
     /// on and :Once many attribute signals of keeps only the keys still in
-    /// use (each held a script's string for the instance's life).
+    /// use (each held a script's string for the instance's life). Fire
+    /// cutoffs are kept only for keys with a :Once connection still waiting.
     #[test]
     fn signal_keys_of_a_live_instance_go_with_their_last_listener() {
         let rt = Runtime::new().unwrap();
@@ -14249,6 +14265,51 @@ mod tests {
         assert_eq!(sorted(&mut s.conns.keys().filter(|k| k.0 == f).map(|k| &k.1)), kept);
         assert_eq!(sorted(&mut s.conn_names.get(&f).into_iter().flatten()), kept);
         assert_eq!(sorted(&mut s.waiters.keys().filter(|k| k.0 == f).map(|k| &k.1)), [""; 0]);
+        drop(s);
+        let w = rt.world_mut().unwrap();
+        assert_eq!(sorted(&mut w.has_once.iter().filter(|k| k.0 == f).map(|k| &k.1)), ["AttributeChanged:pending"]);
+        assert_eq!(sorted(&mut w.once_fired.keys().filter(|k| k.0 == f).map(|k| &k.1)), [""; 0]);
+    }
+
+    /// The `:Once` bookkeeping (`World::has_once`, `once_fired`) goes with
+    /// an instance when the collector frees it (#147 never pruned it: ~180
+    /// bytes per destroyed part that took a :Once connection).
+    #[test]
+    fn once_bookkeeping_is_freed_with_collected_instances() {
+        let rt = Runtime::new().unwrap();
+        // Deferred: each part is destroyed with its :Once connection still
+        // waiting and a fire of it queued, so both tables hold it.
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.signal_mode = signal_timing::SignalMode::Deferred;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let sizes = || rt.world_mut().map(|w| (w.has_once.len(), w.once_fired.len())).unwrap();
+        let before = sizes();
+        rt.lua.load(r#"
+            for i = 1, 200 do
+                local p = Instance.new("Part")
+                p.Parent = workspace
+                p.Changed:Once(function() end)
+                p.Name = "x" .. i
+                p:Destroy()
+            end
+        "#).exec().unwrap();
+        rt.dispatch();
+        assert_eq!(sizes(), (before.0 + 200, before.1 + 200), "the parts took :Once connections and fired");
+        // Unbudgeted passes until one ends without a cut: no wall clock.
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        let mut passes = 0;
+        loop {
+            let _ = rt.collect(&|_| false, usize::MAX);
+            passes += 1;
+            if !rt.world_mut().unwrap().gc_cut {
+                break;
+            }
+            assert!(passes < 10_000, "the passes never finish");
+        }
+        assert!(rt.world_mut().is_some_and(|w| w.orphans.is_empty()), "the destroyed parts were freed");
+        assert_eq!(sizes(), before);
     }
 }
 
