@@ -828,8 +828,9 @@ struct State {
     streams: Streams,
     /// DataModel:DefineFastFlag and friends (services_core.rs).
     fast_flags: core_members::FastFlags,
-    /// Services explicitly created via GetService in this session.
-    created_services: HashSet<String>,
+    /// Services explicitly created via GetService in this session (their
+    /// Refs, which no other session's DataModel has: kept across frames).
+    created_services: HashSet<Ref>,
     /// Whether Chat:FilterStringAsync / FilterStringForBroadcast already emitted the client deprecation warning.
     chat_filter_warned: bool,
     /// True when started via `Game::start_play` (`wrap_post_bind`), enabling
@@ -1529,7 +1530,6 @@ pub fn on_enter(lua: &Lua) {
     let len = lua.app_data_ref::<World>().map(|w| w.output.len()).unwrap_or(0);
     if let Some(mut st) = lua.app_data_mut::<State>() {
         st.seen = len;
-        st.created_services.clear();
     }
 }
 
@@ -2278,13 +2278,14 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
             return Err(rt_err("The current thread cannot create 'NetworkClient' (lacking capability Plugin)"));
         }
     }
-    let was_created = lua
-        .app_data_ref::<State>()
-        .is_some_and(|st| st.created_services.contains(c));
     let existing = {
         let w = world(lua)?;
         w.d().find_child(dm, c)
     };
+    let was_created = existing.is_some_and(|r| {
+        lua.app_data_ref::<State>()
+            .is_some_and(|st| st.created_services.contains(&r))
+    });
     if method == "FindService" {
         if is_starting_service(side, c) {
             let r = match existing {
@@ -2310,7 +2311,7 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
     if let Some(r) = existing {
         if method == "GetService" {
             if let Some(mut st) = lua.app_data_mut::<State>() {
-                st.created_services.insert(c.to_string());
+                st.created_services.insert(r);
             }
         }
         return ok(inst_value(lua, r)?);
@@ -2338,7 +2339,7 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
     let r = ensure_dm_service(lua, dm, c)?;
     if method == "GetService" {
         if let Some(mut st) = lua.app_data_mut::<State>() {
-            st.created_services.insert(c.to_string());
+            st.created_services.insert(r);
         }
     }
     ok(inst_value(lua, r)?)
@@ -4324,6 +4325,28 @@ mod offline_data_model_tests {
             )
             .exec()
             .unwrap();
+        runtime.leave();
+    }
+
+    /// FindService returns a service GetService made, also in a later frame
+    /// [verified: Studio 0.750, GeometryService: FindService was nil before
+    /// GetService and the same instance after task.wait(1)].
+    #[test]
+    fn find_service_keeps_finding_a_service_get_service_made() {
+        let runtime = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        runtime.enter(w);
+        runtime.bind_globals().unwrap();
+        runtime.lua.load(r#"
+            assert(game:FindService("HapticService") == nil, "not made yet")
+            _G.made = game:GetService("HapticService")
+        "#).exec().unwrap();
+        // The next frame.
+        let w = runtime.leave();
+        runtime.enter(w);
+        let found: bool = runtime.lua.load(r#"return game:FindService("HapticService") == _G.made"#).eval().unwrap();
+        assert!(found);
         runtime.leave();
     }
 }
