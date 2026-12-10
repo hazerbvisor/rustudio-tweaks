@@ -13,7 +13,7 @@
 //!   chord: Studio's 141.42 for one that is 149.5 long), and the arc-length
 //!   queries walk that many pixels along the true curve;
 //! - GetBoundingRect is the curve's extent in screen pixels grown by
-//!   ceil(Thickness / 2); with no segment it is ±FLT_MAX.
+//!   Thickness / 2 + 0.5 (none at zero thickness); with no segment it is ±FLT_MAX.
 
 use mlua::{Lua, MetaMethod, MultiValue, ObjectLike, UserData, UserDataFields, UserDataMethods, Value};
 use rbx_dom_weak::types::Ref;
@@ -50,12 +50,27 @@ fn udim2_text(u: &LUDim2) -> String {
 impl UserData for LPath2DControlPoint {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "Path2DControlPoint");
-        f.add_field_method_get("Position", |_, this| Ok(this.pos));
-        f.add_field_method_get("LeftTangent", |_, this| Ok(this.left));
-        f.add_field_method_get("RightTangent", |_, this| Ok(this.right));
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_method(MetaMethod::Index, |_, this, key: String| match key.as_str() {
+            "Position" => Ok(this.pos),
+            "LeftTangent" => Ok(this.left),
+            "RightTangent" => Ok(this.right),
+            _ => Err(rt_err(format!("'{key}' is not a valid member of Path2DControlPoint"))),
+        });
+        m.add_meta_method_mut(MetaMethod::NewIndex, |lua, this, (key, v): (String, Value)| {
+            let slot = match key.as_str() {
+                "Position" => &mut this.pos,
+                "LeftTangent" => &mut this.left,
+                "RightTangent" => &mut this.right,
+                _ => return Err(rt_err(format!("{key} is not a valid member of Path2DControlPoint"))),
+            };
+            *slot = udim2_of(&v).ok_or_else(|| {
+                rt_err(format!("{}invalid argument #3 (UDim2 expected, got {})", caller_loc(lua), lua_type(&v)))
+            })?;
+            Ok(())
+        });
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             Ok(format!(
                 "Path2DControlPoint {{ Position = {}, LeftTangent = {}, RightTangent = {} }}",
@@ -87,23 +102,47 @@ fn udim2_of(v: &Value) -> Option<LUDim2> {
     }
 }
 
+/// Lua type name as the native "invalid argument" messages print it; integers are numbers.
+fn lua_type(v: &Value) -> &'static str {
+    match v {
+        Value::Integer(_) | Value::Number(_) => "number",
+        v => v.type_name(),
+    }
+}
+
+/// `short_src:line: ` of the nearest Lua caller, the prefix Luau gives errors raised from Lua code.
+fn caller_loc(lua: &Lua) -> String {
+    (0..24)
+        .map_while(|level| {
+            lua.inspect_stack(level, |d| {
+                let src = d.source().short_src.map(|s| s.trim_start_matches(['=', '@']).to_string()).unwrap_or_default();
+                (src, d.current_line().unwrap_or(0))
+            })
+        })
+        .find(|(src, _)| !src.is_empty() && src != "[C]")
+        .map(|(src, line)| format!("{src}:{line}: "))
+        .unwrap_or_default()
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let t = lua.create_table()?;
     t.set(
         "new",
-        lua.create_function(|_, args: MultiValue| {
-            let mut v = [zero(); 3];
-            for (i, a) in args.iter().take(3).enumerate() {
-                match a {
-                    Value::Nil => {}
-                    a => {
+        lua.create_function(|lua, args: MultiValue| {
+            let (pos, left, right) = match args.len() {
+                0 => (zero(), zero(), zero()),
+                1 | 3 => {
+                    let mut v = [zero(); 3];
+                    for (i, a) in args.iter().enumerate() {
                         v[i] = udim2_of(a).ok_or_else(|| {
-                            rt_err(format!("invalid argument #{} to 'new' (UDim2 expected, got {})", i + 1, a.type_name()))
-                        })?
+                            rt_err(format!("{}invalid argument #{} to 'new' (UDim2 expected, got {})", caller_loc(lua), i + 1, lua_type(a)))
+                        })?;
                     }
+                    (v[0], v[1], v[2])
                 }
-            }
-            Ok(LPath2DControlPoint { pos: v[0], left: v[1], right: v[2] })
+                _ => return Err(rt_err("Trying to create a Path2DControlPoint with wrong number of arguments")),
+            };
+            Ok(LPath2DControlPoint { pos, left, right })
         })?,
     )?;
     lua.globals().set("Path2DControlPoint", t)?;
@@ -176,7 +215,7 @@ impl Seg {
             let pm = s.at(tm);
             let chord = p0.distance(p1);
             let split = p0.distance(pm) + pm.distance(p1);
-            if depth >= 18 || split - chord <= 1e-4 * split.max(1.0) {
+            if depth >= 18 || split - chord <= 1e-6 * split.max(1.0) {
                 return split;
             }
             rec(s, t0, p0, tm, pm, depth + 1) + rec(s, tm, pm, t1, p1, depth + 1)
@@ -264,8 +303,8 @@ fn as_udim2(lua: &Lua, p: Vec2, origin: Vec2, size: Vec2) -> mlua::Result<Value>
             .output
             .push((rustudio_core::log::Level::Warn, "Path2D parent rectangle has zero area.".into()));
         LUDim2 {
-            x: LUDim { scale: 0.0, offset: rel.x.round() as i32 },
-            y: LUDim { scale: 0.0, offset: rel.y.round() as i32 },
+            x: LUDim { scale: 0.0, offset: rel.x as i32 },
+            y: LUDim { scale: 0.0, offset: rel.y as i32 },
         }
     } else {
         LUDim2 {
@@ -303,13 +342,46 @@ fn walk(segs: &[Seg], dist: f32) -> (usize, f32) {
     (segs.len() - 1, 1.0)
 }
 
+/// Index argument as Studio casts it: booleans are 1 or 0, numbers round half away from zero,
+/// and values outside the i32 range become i32::MIN.
+fn index_arg(args: &MultiValue, i: usize) -> mlua::Result<i64> {
+    if let Some(Value::Boolean(b)) = args.get(i) {
+        return Ok(*b as i64);
+    }
+    let r = number(args, i, "int")?.round();
+    if r.is_finite() && r >= i32::MIN as f64 && r <= i32::MAX as f64 {
+        Ok(r as i64)
+    } else {
+        Ok(i32::MIN as i64)
+    }
+}
+
+/// Studio's type name for a value in a cast error.
+fn rbx_type(v: &Value) -> String {
+    match v {
+        Value::Number(_) => "double".into(),
+        Value::Boolean(_) => "bool".into(),
+        Value::String(_) => "string".into(),
+        Value::Table(_) => "Dictionary".into(),
+        v => v.type_name().into(),
+    }
+}
+
+/// Control point argument: a missing or nil argument and a wrong type are reported separately.
+fn point_arg(args: &MultiValue, i: usize) -> mlua::Result<LPath2DControlPoint> {
+    match args.get(i) {
+        None | Some(Value::Nil) => Err(rt_err(format!("Argument {i} missing or nil"))),
+        Some(v) => cp_of(v).ok_or_else(|| rt_err(format!("Unable to cast {} to Path2DControlPoint", rbx_type(v)))),
+    }
+}
+
 pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     let one = |v: Value| Ok(MultiValue::from_iter([v]));
     let ud = |v: LUDim2| -> mlua::Result<Value> { Ok(Value::UserData(lua.create_userdata(v)?)) };
     let _ = ud;
     let pts = points(lua, this);
     let index = |i: usize, what: &str, n: usize| -> mlua::Result<usize> {
-        let k = number(args, i, "int")? as i64;
+        let k = index_arg(args, i)?;
         if k < 1 || k as usize > n {
             return Err(rt_err(format!("Path2D:{what}() at index {k} access out of bounds")));
         }
@@ -329,30 +401,62 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
             one(Value::UserData(lua.create_userdata(pts[i])?))
         }
         "SetControlPoints" => {
-            let Some(Value::Table(t)) = args.get(1) else {
-                return Err(rt_err("Unable to cast value to Array"));
+            let t = match args.get(1) {
+                Some(Value::Table(t)) => t.clone(),
+                None | Some(Value::Nil) => return Err(rt_err("Argument 1 missing or nil")),
+                Some(v) => return Err(rt_err(format!("Unable to cast {} to Array", rbx_type(v)))),
             };
-            let mut v = Vec::new();
-            for x in t.clone().sequence_values::<Value>() {
-                v.push(cp_of(&x?).ok_or_else(|| rt_err("Variant cast failed"))?);
+            // Array cast: integer keys must run contiguously from 1; other keys are ignored.
+            // A gap or a non-point value fails after the prefix before it is stored.
+            let mut int_keys = 0usize;
+            for kv in t.pairs::<Value, Value>() {
+                if matches!(kv?.0, Value::Integer(_)) {
+                    int_keys += 1;
+                }
             }
-            if v.len() > MAX_POINTS {
-                v.truncate(MAX_POINTS);
-                set_points(lua, this, v)?;
+            if int_keys == 0 && t.pairs::<Value, Value>().next().is_some() {
+                return Err(rt_err("Unable to cast Dictionary to Array"));
+            }
+            let mut failed = false;
+            let mut v = Vec::new();
+            let mut i: i64 = 1;
+            loop {
+                let x: Value = t.raw_get(i)?;
+                if x.is_nil() {
+                    break;
+                }
+                match cp_of(&x) {
+                    Some(p) => v.push(p),
+                    None => {
+                        failed = true;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            failed |= v.len() != int_keys;
+            let over = v.len() > MAX_POINTS;
+            v.truncate(MAX_POINTS);
+            set_points(lua, this, v)?;
+            if failed {
+                return Err(rt_err("Variant cast failed"));
+            }
+            if over {
                 return Err(rt_err("Path2D:SetControlPoints() only supports 100 control points."));
             }
-            set_points(lua, this, v)?;
             Ok(MultiValue::new())
         }
         "InsertControlPoint" => {
-            let k = number(args, 1, "int")? as i64;
-            let p = args.get(2).and_then(cp_of).ok_or_else(|| rt_err("Variant cast failed"))?;
-            if k < 1 || k as usize > pts.len() + 1 {
+            let k = index_arg(args, 1)?;
+            let n = pts.len() as i64;
+            if k < 1 || k > n + 1 {
                 return Err(rt_err(format!("Path2D:InsertControlPoint() at index {k} access out of bounds")));
             }
-            if pts.len() >= MAX_POINTS {
+            if n >= MAX_POINTS as i64 {
                 return Err(rt_err("Path2D:InsertControlPoint() only supports 100 control points."));
             }
+            let p = point_arg(args, 2)?;
+            parent_box(lua, this)?;
             let mut v = pts;
             v.insert(k as usize - 1, p);
             set_points(lua, this, v)?;
@@ -360,33 +464,51 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
         }
         "UpdateControlPoint" => {
             let i = index(1, "UpdateControlPoint", pts.len())?;
-            let p = args.get(2).and_then(cp_of).ok_or_else(|| rt_err("Variant cast failed"))?;
+            let p = point_arg(args, 2)?;
+            parent_box(lua, this)?;
             let mut v = pts;
             v[i] = p;
             set_points(lua, this, v)?;
             Ok(MultiValue::new())
         }
         "RemoveControlPoint" => {
-            let i = index(1, "RemoveControlPoint", pts.len())?;
+            let k = index_arg(args, 1)?;
+            let n = pts.len() as i64;
+            if k < 1 || (n > 0 && k > n) {
+                return Err(rt_err(format!("Path2D:RemoveControlPoint() at index {k} access out of bounds")));
+            }
             let mut v = pts;
-            v.remove(i);
-            set_points(lua, this, v)?;
+            if k <= n {
+                v.remove(k as usize - 1);
+                set_points(lua, this, v)?;
+            }
+            // Without a parent the removal still happens, then the spline reports the 0-based index.
+            if parent_box(lua, this).is_err() {
+                return Err(rt_err(format!("Spline removing control point at index {} access out of bounds", k - 1)));
+            }
             Ok(MultiValue::new())
         }
         "GetLength" => {
-            if seg_count(lua, this, pts.len()) == 0 {
+            if pts.is_empty() {
                 return one(Value::Number(0.0));
             }
             let (o, s) = parent_box(lua, this)?;
+            if seg_count(lua, this, pts.len()) == 0 {
+                return one(Value::Number(0.0));
+            }
             let len: f32 = segments(lua, this, &pts, o, s).iter().map(Seg::length).sum();
             one(Value::Number(len as f64))
         }
         "GetBoundingRect" => {
-            if seg_count(lua, this, pts.len()) == 0 {
-                let m = f32::MAX;
-                return one(Value::UserData(lua.create_userdata(LRect { min: Vec2::splat(-m), max: Vec2::splat(m) })?));
+            let m = f32::MAX;
+            let unbounded = LRect { min: Vec2::splat(-m), max: Vec2::splat(m) };
+            if pts.is_empty() {
+                return one(Value::UserData(lua.create_userdata(unbounded)?));
             }
             let (o, s) = parent_box(lua, this)?;
+            if seg_count(lua, this, pts.len()) == 0 {
+                return one(Value::UserData(lua.create_userdata(unbounded)?));
+            }
             let segs = segments(lua, this, &pts, o, s);
             let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
             for sg in &segs {
@@ -400,7 +522,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
                 Some(Variant::Float32(t)) => t,
                 _ => 1.0,
             };
-            let pad = (th * 0.5).ceil();
+            let pad = if th > 0.0 { th * 0.5 + 0.5 } else { 0.0 };
             one(Value::UserData(lua.create_userdata(LRect { min: lo - pad, max: hi + pad })?))
         }
         "GetPositionOnCurve" | "GetTangentOnCurve" | "GetPositionOnCurveArcLength" | "GetTangentOnCurveArcLength" => {

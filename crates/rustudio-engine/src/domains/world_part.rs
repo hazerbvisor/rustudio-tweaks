@@ -116,8 +116,21 @@ fn kind_of(class: &str) -> u8 {
     }
 }
 
-/// What joint `r` (of `kind` 2 or 3, under `ws`) adds as the document has it now.
-fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
+/// Nearest enclosing WorldRoot (`Workspace` or `WorldModel`) of `r`, if any.
+fn world_root_of(d: &Document, r: Ref) -> Option<Ref> {
+    let mut cur = d.dom.get_by_ref(r)?.parent();
+    while cur.is_some() {
+        let inst = d.dom.get_by_ref(cur)?;
+        if doc::is_a(inst.class.as_str(), "WorldRoot") {
+            return Some(cur);
+        }
+        cur = inst.parent();
+    }
+    None
+}
+
+/// What joint `r` (of `kind` 2 or 3, inside a WorldRoot) adds as the document has it now.
+fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
     let mut rec = JointRec::default();
     let pair = if kind == 2 {
         (refp(d, r, "Part0"), refp(d, r, "Part1"))
@@ -143,12 +156,13 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
         let kinematic_ac = class == "AnimationConstraint"
             && boolp(d, r, "IsKinematic", false);
         if a != b
+            && !(anchored(d, a) && anchored(d, b))
             && (rigid_joint(class) || kinematic_ac)
             && rustudio_core::body::joint_enabled(d, r)
             && is_part(d, a)
             && is_part(d, b)
-            && d.is_ancestor(ws, a)
-            && d.is_ancestor(ws, b)
+            && world_root_of(d, a) == Some(wr)
+            && world_root_of(d, b) == Some(wr)
         {
             rec.edge = Some((a, b));
         }
@@ -267,18 +281,18 @@ impl MemberKeys {
 fn build(d: &Document) -> Graph {
     let _b = rustudio_core::bench::scope("joint_graph");
     let mut g = Graph::default();
-    let Some(ws) = d.workspace() else { return g };
-    // Per class (classes repeat; is_a interns its names).
     let mut kinds: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, u8> = Default::default();
     let mut edges: Vec<(Ref, Ref)> = Vec::new();
-    for inst in d.dom.descendants_of(ws) {
+    // Scan every WorldRoot (Workspace and any WorldModels) in the DataModel.
+    for inst in d.dom.descendants() {
         let class = inst.class;
         let kind = *kinds.entry(class).or_insert_with(|| kind_of(class.as_str()));
         if kind < 2 {
             continue;
         }
         let r = inst.referent();
-        let rec = joint_rec(d, ws, r, kind, class.as_str());
+        let Some(wr) = world_root_of(d, r) else { continue };
+        let rec = joint_rec(d, wr, r, kind, class.as_str());
         if let Some((a, b)) = rec.edge {
             g.best.entry(a).or_insert(r);
             g.best.entry(b).or_insert(r);
@@ -494,16 +508,18 @@ impl Graph {
                 dp.insert(b);
             }
             let mut new = None;
-            if let (Some(ws), Some(inst)) = (ws, d.dom.get_by_ref(j)) {
+            if let Some(inst) = d.dom.get_by_ref(j) {
                 let kind = kind_of(inst.class.as_str());
-                if kind >= 2 && d.is_ancestor(ws, j) {
-                    let rec = joint_rec(d, ws, j, kind, inst.class.as_str());
-                    new = rec.edge;
-                    if let Some((a, b)) = rec.edge {
-                        dp.insert(a);
-                        dp.insert(b);
+                if kind >= 2 {
+                    if let Some(wr) = world_root_of(d, j) {
+                        let rec = joint_rec(d, wr, j, kind, inst.class.as_str());
+                        new = rec.edge;
+                        if let Some((a, b)) = rec.edge {
+                            dp.insert(a);
+                            dp.insert(b);
+                        }
+                        self.add_rec(j, rec);
                     }
-                    self.add_rec(j, rec);
                 }
             }
             if !same(old, new) {
@@ -1411,8 +1427,10 @@ fn eff_mass(d: &Document, g: &Graph, r: Ref) -> f32 {
 pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
     with_graph(d, |g| {
         let parts = g.assembly(r);
-        let mut m = 0.0;
-        let mut c = Vec3::ZERO;
+        let root_ref = g.root(d, r);
+        let root_pos = xf(d, root_ref, "CFrame").map(|x| x.pos).unwrap_or(Vec3::ZERO);
+        let mut m = 0.0f32;
+        let mut rel = Vec3::ZERO;
         let mut info = Vec::new();
         let mut masses = g.masses.borrow_mut();
         if masses.len() > 200_000 {
@@ -1445,11 +1463,11 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
             let x = xf(d, *p, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
             let wc = x.apply(pm.com);
             m += em;
-            c += wc * em;
+            rel += (wc - root_pos) * em;
             info.push((em, pm, x, wc));
         }
         let com = if m > 0.0 {
-            c / m
+            root_pos + rel / m
         } else {
             xf(d, r, "CFrame").map(|x| x.pos).unwrap_or(Vec3::ZERO)
         };
@@ -1646,7 +1664,11 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             let r = {
                 let w = world(lua).ok()?;
                 let d = w.d();
-                with_graph(d, |g| g.root(d, this))
+                if world_root_of(d, this).is_none() {
+                    Ref::none()
+                } else {
+                    with_graph(d, |g| g.root(d, this))
+                }
             };
             inst_value(lua, r).and_then(one)
         }
@@ -1655,19 +1677,23 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             let list_refs = {
                 let w = world(lua).ok()?;
                 let d = w.d();
-                with_graph(d, |g| {
-                    if recursive {
-                        g.assembly(this)
-                    } else {
-                        let mut v = vec![this];
-                        for p in g.rigid.get(&this).into_iter().flatten() {
-                            if !v.contains(p) {
-                                v.push(*p);
+                if recursive && world_root_of(d, this).is_none() {
+                    Vec::new()
+                } else {
+                    with_graph(d, |g| {
+                        if recursive {
+                            g.assembly(this)
+                        } else {
+                            let mut v = vec![this];
+                            for p in g.rigid.get(&this).into_iter().flatten() {
+                                if !v.contains(p) {
+                                    v.push(*p);
+                                }
                             }
+                            v
                         }
-                        v
-                    }
-                })
+                    })
+                }
             };
             list(lua, list_refs).map(Value::Table).and_then(one)
         }
@@ -1920,7 +1946,13 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             }
             "AssemblyMass" => {
                 let w = world(lua)?;
-                Value::Number(assembly_mass(w.d(), r).0 as f64)
+                let d = w.d();
+                let m = if world_root_of(d, r).is_some() && with_graph(d, |g| g.grounded(d, r)) {
+                    f64::INFINITY
+                } else {
+                    assembly_mass(d, r).0 as f64
+                };
+                Value::Number(m)
             }
             "AssemblyCenterOfMass" => {
                 let c = assembly_mass(world(lua)?.d(), r).1;
@@ -1937,7 +1969,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let root = {
                     let w = world(lua)?;
                     let d = w.d();
-                    if !in_workspace(d, r) {
+                    if world_root_of(d, r).is_none() {
                         Ref::none()
                     } else {
                         with_graph(d, |g| g.root(d, r))
@@ -2697,13 +2729,75 @@ pub fn join_between(lua: &Lua, inst: Ref, target: Option<Ref>) -> mlua::Result<(
 /// parts outside them whose surfaces they sit on.
 /// Verified Studio Section 2 oracle: `None (2)` is a no-op; both `All (0)`
 /// and `Surface (1)` create `Weld` for all touching pairs.
-fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
-    let objs: Vec<Ref> = match arg(args, 1) {
-        Value::Table(t) => t.sequence_values::<Value>().flatten().filter_map(|v| opt_inst(&v)).collect(),
-        Value::Nil => return Err(missing(1)),
-        _ => return Err(rt_err("Unable to cast value to Objects")),
+fn joints_list_arg(args: &MultiValue) -> mlua::Result<Vec<Ref>> {
+    // Adapted from roblox-engine-emulator (world/mod.rs joints_list).
+    let t = match arg(args, 1) {
+        Value::Table(t) => t,
+        other => {
+            let kind = match other {
+                Value::Nil => "nil",
+                Value::Boolean(_) => "boolean",
+                Value::Number(_) | Value::Integer(_) => "number",
+                Value::String(_) => "string",
+                Value::Function(_) => "function",
+                Value::Thread(_) => "thread",
+                Value::Vector(_) => "vector",
+                Value::Buffer(_) => "buffer",
+                _ => "userdata",
+            };
+            return Err(rt_err(format!("Expected table argument, got {kind}")));
+        }
     };
-    let mode = enum_of(&arg(args, 2), "JointCreationMode").ok_or_else(|| missing(2))?;
+    let len = t.raw_len();
+    let mut out = Vec::with_capacity(len);
+    for i in 1..=len {
+        let v: Value = t.raw_get(i)?;
+        if matches!(v, Value::Nil) {
+            continue;
+        }
+        let Some(r) = opt_inst(&v) else {
+            return Err(rt_err("Unable to cast value to Object"));
+        };
+        out.push(r);
+    }
+    Ok(out)
+}
+
+fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
+    // Adapted from roblox-engine-emulator (world/mod.rs JoinToOutsiders):
+    // JointCreationMode (arg 2) is cast first, then objects list (arg 1).
+    let v = arg(args, 2);
+    if matches!(v, Value::Nil) {
+        return Err(missing(2));
+    }
+    let mode = match &v {
+        Value::UserData(_) => opt_ud::<LEnumItem>(&v)
+            .filter(|e| e.enum_type == "JointCreationMode")
+            .map(|e| e.value),
+        Value::String(s) => s
+            .to_str()
+            .ok()
+            .and_then(|t| LEnumItem::from_name("JointCreationMode", &t))
+            .map(|e| e.value),
+        Value::Integer(n) => u32::try_from(*n)
+            .ok()
+            .filter(|&u| u <= 2),
+        Value::Number(n) => n
+            .is_finite()
+            .then(|| {
+                let t = n.trunc();
+                (0.0..=2.0).contains(&t).then_some(t as u32)
+            })
+            .flatten(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        rt_err(format!(
+            "Unable to cast {} to JointCreationMode",
+            crate::runtime::ext::cast_type_name(&v)
+        ))
+    })?;
+    let objs = joints_list_arg(args)?;
     if mode == 2 {
         return none(); // JointCreationMode.None
     }
@@ -2727,11 +2821,7 @@ fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
 /// Workspace:UnjoinFromOutsiders(objects): removes joints between the
 /// given parts and parts outside them.
 fn unjoin_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
-    let objs: Vec<Ref> = match arg(args, 1) {
-        Value::Table(t) => t.sequence_values::<Value>().flatten().filter_map(|v| opt_inst(&v)).collect(),
-        Value::Nil => return Err(missing(1)),
-        _ => return Err(rt_err("Unable to cast value to Objects")),
-    };
+    let objs = joints_list_arg(args)?;
     let doomed: Vec<Ref> = {
         let w = world(lua)?;
         let d = w.d();

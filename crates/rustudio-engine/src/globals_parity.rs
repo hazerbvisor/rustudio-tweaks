@@ -216,12 +216,13 @@ unsafe extern "C-unwind" fn version(l: *mut ffi::lua_State) -> c_int {
 /// task.cancel(running thread) fails in Studio ("cannot cancel thread").
 unsafe extern "C-unwind" fn task_cancel(l: *mut ffi::lua_State) -> c_int {
     unsafe {
-        if ffi::lua_type(l, 1) == ffi::LUA_TTHREAD {
-            let co = ffi::lua_tothread(l, 1);
-            let st = ffi::lua_costatus(l, co);
-            if co == l || st == ffi::LUA_CORUN || st == ffi::LUA_CONOR {
-                raise_at_caller(l, c"cannot cancel thread");
-            }
+        if ffi::lua_type(l, 1) != ffi::LUA_TTHREAD {
+            ffi::luaL_typeerror(l, 1, c"thread".as_ptr());
+        }
+        let co = ffi::lua_tothread(l, 1);
+        let st = ffi::lua_costatus(l, co);
+        if co == l || st == ffi::LUA_CORUN || st == ffi::LUA_CONOR {
+            raise_at_caller(l, c"cannot cancel thread");
         }
         forward(l)
     }
@@ -382,10 +383,8 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
     }
     let category = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let c1 = category.clone();
-    debug.raw_set(
-        "setmemorycategory",
-        lua.create_function(move |_, tag: String| Ok(std::mem::replace(&mut *c1.borrow_mut(), tag)))?,
-    )?;
+    let setmem = lua.create_function(move |_, tag: String| Ok(std::mem::replace(&mut *c1.borrow_mut(), tag)))?;
+    debug.raw_set("setmemorycategory", crate::cmeta::wrap_named(lua, "setmemorycategory", setmem)?)?;
     let c2 = category.clone();
     debug.raw_set(
         "resetmemorycategory",
@@ -399,37 +398,36 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
         lua.create_function(move |_, ()| Ok(category.borrow().clone()))?,
     )?;
     let utf8: Table = g.raw_get("utf8")?;
-    utf8.raw_set(
-        "graphemes",
-        lua.create_function(|lua, (s, i, j): (mlua::LuaString, Option<i64>, Option<i64>)| {
-            let bytes = s.as_bytes().to_vec();
-            let len = bytes.len() as i64;
-            let norm = |v: i64| if v < 0 { (len + v + 1).max(1) } else { v };
-            let start = norm(i.unwrap_or(1)).max(1) as usize;
-            let end = (norm(j.unwrap_or(len)).min(len)) as usize;
-            let text = String::from_utf8_lossy(&bytes[(start - 1).min(bytes.len())..end.max(start - 1)]).into_owned();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (off, c) in text.char_indices() {
-                let a = start + off;
-                let b = a + c.len_utf8() - 1;
-                match spans.last_mut() {
-                    Some(last) if extends(c) || text[..off].ends_with('\u{200D}') => last.1 = b,
-                    _ => spans.push((a, b)),
-                }
+    let graphemes = lua.create_function(|lua, (s, i, j): (mlua::LuaString, Option<i64>, Option<i64>)| {
+        let bytes = s.as_bytes().to_vec();
+        let len = bytes.len() as i64;
+        let norm = |v: i64| if v < 0 { (len + v + 1).max(1) } else { v };
+        let start = norm(i.unwrap_or(1)).max(1) as usize;
+        let end = (norm(j.unwrap_or(len)).min(len)) as usize;
+        let text = String::from_utf8_lossy(&bytes[(start - 1).min(bytes.len())..end.max(start - 1)]).into_owned();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (off, c) in text.char_indices() {
+            let a = start + off;
+            let b = a + c.len_utf8() - 1;
+            match spans.last_mut() {
+                Some(last) if extends(c) || text[..off].ends_with('\u{200D}') => last.1 = b,
+                _ => spans.push((a, b)),
             }
-            let mut it = spans.into_iter();
-            lua.create_function_mut(move |_, ()| {
-                Ok(match it.next() {
-                    Some((a, b)) => (Some(a as i64), Some(b as i64)),
-                    None => (None, None),
-                })
+        }
+        let mut it = spans.into_iter();
+        lua.create_function_mut(move |_, ()| {
+            Ok(match it.next() {
+                Some((a, b)) => (Some(a as i64), Some(b as i64)),
+                None => (None, None),
             })
-        })?,
-    )?;
+        })
+    })?;
+    utf8.raw_set("graphemes", crate::cmeta::wrap_named(lua, "graphemes", graphemes)?)?;
     // (No Unicode tables in rustudio: text passes through unchanged.)
-    utf8.raw_set("nfcnormalize", lua.create_function(|_, s: mlua::LuaString| Ok(s))?)?;
-    utf8.raw_set("nfdnormalize", lua.create_function(|_, s: mlua::LuaString| Ok(s))?)?;
-
+    let nfc = lua.create_function(|_, s: mlua::LuaString| Ok(s))?;
+    let nfd = lua.create_function(|_, s: mlua::LuaString| Ok(s))?;
+    utf8.raw_set("nfcnormalize", crate::cmeta::wrap_named(lua, "nfcnormalize", nfc)?)?;
+    utf8.raw_set("nfdnormalize", crate::cmeta::wrap_named(lua, "nfdnormalize", nfd)?)?;
     // task.cancel refuses the running thread.
     let task: Table = g.raw_get("task")?;
     if let Ok(inner) = task.raw_get::<Function>("cancel") {
@@ -982,7 +980,7 @@ mod tests {
             s, e = pcall(DateTime.fromUnixTimestampMillis, 253402300800000)
             assert(not s and e == "Error interpreting timestampMillis as a precise point in time. Fields out of range. UnixTimestampMillis should be between -17987443200000 and 253402300799999.")
             s, e = pcall(DateTime.fromUniversalTime, 1399.9)
-            assert(not s and e == "Error interpreting year, month, day, hour, minute, second as a precise point in time. Fields out of range.")
+            assert(not s and e == "Below the min DateTime supported: 1400-01-01T00:00:00Z")
             s, e = pcall(DateTime.fromUniversalTime, 5848, 11, 20, 4, -math.huge, 0/0, 0/0)
             assert(not s)
 

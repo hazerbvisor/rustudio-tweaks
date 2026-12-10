@@ -110,15 +110,28 @@ impl UserData for LValueCurveKey {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "ValueCurveKey");
         f.add_field_method_get("Time", |_, this| Ok(this.time as f64));
-        f.add_field_method_get("Value", |_, this| Ok(this.value.clone()));
+        f.add_field_method_set("Time", |_, this, v: f32| {
+            this.time = v;
+            Ok(())
+        });
+        f.add_field_method_get("Value", |lua, this| {
+            crate::runtime::table_copy::materialize_value(lua, &this.value)
+        });
+        f.add_field_method_set("Value", |lua, this, v: Value| {
+            this.value = crate::runtime::table_copy::capture_value(lua, &v, 3)?;
+            Ok(())
+        });
         f.add_field_method_get("Interpolation", |lua, this| enum_value(lua, this.interp.clone()));
+        f.add_field_method_set("Interpolation", |_, this, v: Value| {
+            this.interp = enum_arg(Some(&v), "KeyInterpolationMode", "Cubic")?;
+            Ok(())
+        });
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok(""));
     }
 }
-
 /// Studio's cast-failure name for a Lua value ("double", "string", …).
 pub fn cast_name(v: &Value) -> String {
     match v {
@@ -162,12 +175,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let vck = lua.create_table()?;
     vck.set(
         "new",
-        lua.create_function(|_, (t, value, mode): (f32, Value, Option<Value>)| {
-            Ok(LValueCurveKey {
-                time: t,
-                value,
-                interp: enum_arg(mode.as_ref(), "KeyInterpolationMode", "Cubic")?,
-            })
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            let n = args.len();
+            let t_val = args.first().cloned().unwrap_or(Value::Nil);
+            let time = match &t_val {
+                Value::Number(n) => *n as f32,
+                Value::Integer(n) => *n as f32,
+                v => return Err(rt_err(format!("Unable to cast {} to float", cast_name(v)))),
+            };
+            let raw_val = args.get(1).cloned().unwrap_or(Value::Nil);
+            let mode = args.get(2);
+            let interp = enum_arg(mode, "KeyInterpolationMode", "Cubic")?;
+            let height = n.max(2);
+            let value = crate::runtime::table_copy::capture_value(lua, &raw_val, height)?;
+            Ok(LValueCurveKey { time, value, interp })
         })?,
     )?;
     g.set("ValueCurveKey", vck)?;

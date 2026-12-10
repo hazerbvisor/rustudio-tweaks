@@ -1126,11 +1126,29 @@ impl Mesh {
             m
         });
         let mut out = Vec::new();
-        for f in index.get(&v).into_iter().flatten().filter_map(|id| self.faces.get(*id)) {
+        // Studio stores vertex-to-face adjacency LIFO (newest face first).
+        for f in index.get(&v).into_iter().flatten().rev().filter_map(|id| self.faces.get(*id)) {
             for (k, x) in f.v.iter().enumerate() {
                 if *x == v {
                     out.push(corner_list(f, which)[k]);
                 }
+            }
+        }
+        out
+    }
+
+    fn vertex_faces_lifo(&self, v: u64, include_duplicates: bool) -> Vec<u64> {
+        let faces: Vec<(u64, &Face)> = self.faces.iter().collect();
+        let mut out = Vec::new();
+        for (fid, f) in faces.into_iter().rev() {
+            if include_duplicates {
+                for &x in &f.v {
+                    if x == v {
+                        out.push(fid);
+                    }
+                }
+            } else if f.v.contains(&v) {
+                out.push(fid);
             }
         }
         out
@@ -1472,7 +1490,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "GetVertexFaces" => {
             let v = m.check(id1, K_VERTEX)?;
-            one(list(lua, m.faces.iter().filter(|(_, f)| f.v.contains(&v)).map(|(i, _)| i))?)
+            one(list(lua, m.vertex_faces_lifo(v, true))?)
         }
         "GetAdjacentVertices" => {
             let v = m.check(id1, K_VERTEX)?;
@@ -1639,15 +1657,40 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "BatchGetVertexAttributes" => {
             let kind = mesh_attr_kind(&a1)?;
+            if kind == K_VERTEX {
+                return Err(rt_err(
+                    "BatchGetVertexAttributes: Enum.MeshAttribute.Vertex is not supported",
+                ));
+            }
+            let arr = table_arg(&a2, "BatchGetVertexAttributes", 2)?;
             let t = lua.create_table()?;
-            for (i, v) in ids_of(&a2).into_iter().enumerate() {
-                let v = m.check(v, K_VERTEX)?;
+            for i in 1..=arr.raw_len() {
+                let raw: Value = arr.raw_get(i)?;
+                let v_num = match &raw {
+                    Value::Number(n) => *n,
+                    Value::Integer(n) => *n as f64,
+                    Value::String(s) => s
+                        .to_str()
+                        .ok()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .ok_or_else(|| {
+                            rt_err(format!("BatchGetVertexAttributes: id at index {i} is not a number"))
+                        })?,
+                    _ => {
+                        return Err(rt_err(format!(
+                            "BatchGetVertexAttributes: id at index {i} is not a number"
+                        )));
+                    }
+                };
+                if v_num == 0.0 {
+                    return Err(rt_err("Invalid id"));
+                }
+                let v = m.check(v_num, K_VERTEX)?;
                 let x = match attr_slot(kind) {
                     Some(w) => list(lua, m.vertex_corners(v, w))?,
-                    None if kind == K_FACE => list(lua, m.faces.iter().filter(|(_, f)| f.v.contains(&v)).map(|(i, _)| i))?,
-                    None => v3v(lua, m.pos(v).unwrap_or(Vec3::ZERO))?,
+                    None => list(lua, m.vertex_faces_lifo(v, true))?,
                 };
-                t.raw_set(i + 1, x)?;
+                t.raw_set(i, x)?;
             }
             one(Value::Table(t))
         }

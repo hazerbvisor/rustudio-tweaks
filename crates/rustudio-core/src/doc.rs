@@ -1159,6 +1159,9 @@ pub fn is_a(class: &str, base: &str) -> bool {
 }
 
 pub fn is_service(class: &str) -> bool {
+    if class == "FeatureMatchingService" {
+        return true;
+    }
     match db().classes.get(class) {
         Some(c) => c.tags.contains(&ClassTag::Service),
         // Newer than the reflection database: as the API dump says.
@@ -1181,6 +1184,9 @@ pub fn is_creatable(class: &str) -> bool {
 /// What `Instance.new` accepts: Studio creates deprecated classes too
 /// (FunctionalTest, Hint, Message); only the Insert Object list hides them.
 pub fn is_script_creatable(class: &str) -> bool {
+    if matches!(class, "AudioStreamReader" | "AudioStreamWriter") {
+        return true;
+    }
     match db().classes.get(class) {
         Some(c) => !c.tags.contains(&ClassTag::NotCreatable) && !c.tags.contains(&ClassTag::Service),
         // Newer than the reflection database: as the API dump says.
@@ -1254,11 +1260,15 @@ pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u
             return Some((*n, *v));
         }
     }
-    crate::api::get()?
-        .enums
-        .get(enum_type)?
+    let api = crate::api::get()?;
+    let items = api.enums.get(enum_type)?;
+    items
         .iter()
         .find(|(n, _)| n == name)
+        .or_else(|| {
+            let now = api.legacy_enum_items.get(&(enum_type.to_string(), name.to_string()))?;
+            items.iter().find(|(n, _)| n == now)
+        })
         .map(|(n, v)| (n.as_str(), *v))
 }
 
@@ -1266,8 +1276,8 @@ pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u
 /// else the API dump).
 pub fn enum_item_name(enum_type: &str, value: u32) -> Option<String> {
     if let Some(e) = db().enums.get(enum_type) {
-        if let Some(name) = e.items.iter().find(|(_, v)| **v == value).map(|(k, _)| k.to_string()) {
-            return Some(name);
+        if let Some((k, _)) = e.items.iter().find(|(_, v)| **v == value) {
+            return Some(k.to_string());
         }
     }
     crate::api::get()?

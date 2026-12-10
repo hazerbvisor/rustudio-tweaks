@@ -32,6 +32,8 @@ use crate::runtime::{LInst, LObj, World, inst_value, rt_err};
 
 /// Maximum table recursion depth before raising `"Max lua stack size reached"`.
 const MAX_TABLE_DEPTH: usize = 300;
+/// Maximum total visited Lua values in one exported payload before raising `"table too large"`.
+const MAX_COPY_VALUES: u64 = 1 << 22;
 
 /// Maximum user Tuple payload size in bytes for `UnreliableRemoteEvent`.
 pub const UNRELIABLE_MAX_PAYLOAD_BYTES: usize = 1000;
@@ -384,7 +386,11 @@ fn export_userdata(v: &Value, u: &AnyUserData) -> Xfer {
     Xfer::Nil
 }
 
-fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables) -> mlua::Result<Xfer> {
+fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut u64) -> mlua::Result<Xfer> {
+    *tally += 1;
+    if *tally > MAX_COPY_VALUES {
+        return Err(rt_err("table too large"));
+    }
     match v {
         Value::Nil => Ok(Xfer::Nil),
         Value::Boolean(b) => Ok(Xfer::Bool(*b)),
@@ -408,7 +414,7 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables) -> mlua::Res
                     let mut out = Vec::with_capacity(array_len);
                     for i in 1..=array_len {
                         let elem: Value = t.raw_get(i)?;
-                        out.push(export_inner(&elem, depth + 1, active)?);
+                        out.push(export_inner(&elem, depth + 1, active, tally)?);
                     }
                     Ok(Xfer::Array(out.into_boxed_slice()))
                 } else {
@@ -416,7 +422,7 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables) -> mlua::Res
                     for pair in t.pairs::<Value, Value>() {
                         let (k, val) = pair?;
                         let kb = key_to_bytes(&k)?;
-                        let xv = export_inner(&val, depth + 1, active)?;
+                        let xv = export_inner(&val, depth + 1, active, tally)?;
                         out.push((kb, xv));
                     }
                     if out.is_empty() {
@@ -439,17 +445,27 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables) -> mlua::Res
 /// cyclic-table, mixed-table, and table-key rules.
 pub fn export(v: &Value) -> mlua::Result<Xfer> {
     let mut active = ActiveTables::new();
-    export_inner(v, 0, &mut active)
+    let mut tally = 0u64;
+    export_inner(v, 0, &mut active, &mut tally)
 }
 
 /// Converts a sequence of Lua remote arguments, reusing one stack-allocated
 /// `ActiveTables` across all arguments.
 pub fn export_args<'a>(it: impl Iterator<Item = &'a Value>) -> mlua::Result<Vec<Xfer>> {
+    export_args_with_depth(it, 0)
+}
+
+/// Converts a sequence of Lua remote arguments starting from `initial_depth`.
+pub fn export_args_with_depth<'a>(
+    it: impl Iterator<Item = &'a Value>,
+    initial_depth: usize,
+) -> mlua::Result<Vec<Xfer>> {
     let (lo, _) = it.size_hint();
     let mut out = Vec::with_capacity(lo);
     let mut active = ActiveTables::new();
+    let mut tally = 0u64;
     for v in it {
-        out.push(export_inner(v, 0, &mut active)?);
+        out.push(export_inner(v, initial_depth, &mut active, &mut tally)?);
     }
     Ok(out)
 }
@@ -572,21 +588,43 @@ fn is_axis_aligned(cf: &Xform) -> bool {
 
 /// Serialized wire size in bytes for one tagged `Xfer` element.
 pub fn wire_xfer_bytes(x: &Xfer) -> usize {
+    wire_xfer_bytes_inner(x, false)
+}
+
+fn buffer_wire_bytes(bytes: &[u8], compress: bool) -> usize {
+    let raw = 2 + varint_bytes(bytes.len()) + bytes.len();
+    if !compress || bytes.is_empty() {
+        return raw;
+    }
+    match zstd::bulk::compress(bytes, 1) {
+        Ok(frame) => {
+            let comp = 1 + varint_bytes(bytes.len()) + varint_bytes(frame.len()) + frame.len();
+            comp.min(raw)
+        }
+        Err(_) => raw,
+    }
+}
+
+fn wire_xfer_bytes_inner(x: &Xfer, compress_buffers: bool) -> usize {
     match x {
         Xfer::Nil => 1,
         Xfer::Bool(_) => 2,
         Xfer::Num(_) => 9,
         Xfer::Str(s) => 1 + varint_bytes(s.len()) + s.len(),
         // `0x38`: 1B tag + varint comp_len (1B when 0) + varint decomp_len + raw bytes
-        Xfer::Buffer(b) => 2 + varint_bytes(b.len()) + b.len(),
+        Xfer::Buffer(b) => buffer_wire_bytes(b, compress_buffers),
         Xfer::Array(items) => {
-            1 + varint_bytes(items.len()) + items.iter().map(wire_xfer_bytes).sum::<usize>()
+            1 + varint_bytes(items.len())
+                + items
+                    .iter()
+                    .map(|item| wire_xfer_bytes_inner(item, compress_buffers))
+                    .sum::<usize>()
         }
         Xfer::Dict(items) => {
             1 + varint_bytes(items.len())
                 + items
                     .iter()
-                    .map(|(k, v)| varint_bytes(k.len()) + k.len() + wire_xfer_bytes(v))
+                    .map(|(k, v)| varint_bytes(k.len()) + k.len() + wire_xfer_bytes_inner(v, compress_buffers))
                     .sum::<usize>()
         }
         Xfer::Inst(r) => 1 + if r.is_some() { 5 } else { 1 },
@@ -694,7 +732,17 @@ impl UnreliableRateTracker {
 /// if the event should be sent, or `false` if dropped (emitting Roblox Studio's
 /// warning when oversized).
 pub fn check_unreliable_send(w: &mut World, target: Option<Ref>, payload: &[Xfer]) -> bool {
-    let payload_bytes = wire_tuple_bytes(payload);
+    let mut payload_bytes = wire_tuple_bytes(payload);
+    if payload_bytes > UNRELIABLE_MAX_PAYLOAD_BYTES + 1
+        || UNRELIABLE_ITEM_OVERHEAD_BYTES + payload_bytes > UNRELIABLE_MAX_ITEM_BYTES
+    {
+        let compressed = varint_bytes(payload.len())
+            + payload
+                .iter()
+                .map(|x| wire_xfer_bytes_inner(x, true))
+                .sum::<usize>();
+        payload_bytes = payload_bytes.min(compressed);
+    }
     let over_payload = payload_bytes.saturating_sub(UNRELIABLE_MAX_PAYLOAD_BYTES + 1);
     let item_bytes = UNRELIABLE_ITEM_OVERHEAD_BYTES + payload_bytes;
     let over_item = item_bytes.saturating_sub(UNRELIABLE_MAX_ITEM_BYTES);

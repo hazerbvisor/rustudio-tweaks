@@ -36,9 +36,16 @@ pub enum ThreadSafety {
 }
 
 #[derive(Clone, Debug)]
+pub struct Param {
+    pub name: String,
+    pub category: String,
+    pub type_name: String,
+    pub optional: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct Member {
     pub kind: Kind,
-    /// Security for reading / calling ("None" = any game script).
     pub security: String,
     /// Saved in place files (Serialization.CanLoad): the value a script reads
     /// is the stored one. Not saved = the engine works it out at run time.
@@ -65,6 +72,7 @@ pub struct Member {
     /// BindToAnimation callbacks under Server Authority.
     pub simulation_access: bool,
     pub thread_safety: ThreadSafety,
+    pub params: Vec<Param>,
 }
 
 #[derive(Debug, Default)]
@@ -259,6 +267,22 @@ pub fn parse(text: &str) -> Option<Api> {
                         Some("ReadSafe") => ThreadSafety::ReadSafe,
                         _ => ThreadSafety::Unsafe,
                     },
+                    params: m
+                        .get("Parameters")
+                        .and_then(|p| p.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|p| {
+                                    let name = p.get("Name")?.as_str()?.to_string();
+                                    let vt = p.get("Type")?;
+                                    let category = vt.get("Category")?.as_str()?.to_string();
+                                    let type_name = vt.get("Name")?.as_str()?.to_string();
+                                    let optional = p.get("Default").is_some();
+                                    Some(Param { name, category, type_name, optional })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 },
             );
         }

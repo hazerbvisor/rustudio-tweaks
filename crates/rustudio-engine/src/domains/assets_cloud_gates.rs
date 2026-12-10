@@ -55,13 +55,6 @@ local M=__rs_lua_methods
 -- Each gate below is wrapped at the end so other classes keep theirs.
 local before={}
 for k,v in pairs(M) do before[k]=v end
-if Instance then
-    local new=Instance.new
-    Instance.new=function(...)
-        if select('#',...) >= 1 and (...)=='RealtimeMedia' then error("The current thread cannot create 'RealtimeMedia' (lacking capability InternalTest)",0) end
-        return new(...)
-    end
-end
 local function disabled(message,yielding)
     return function(self,...)
         if yielding then task.wait() end

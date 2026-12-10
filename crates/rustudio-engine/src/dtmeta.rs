@@ -89,7 +89,7 @@ impl TypeMeta {
 /// `method.*` rows; `index.namecall.same` true = quoted family).
 pub static TYPES: &[TypeMeta] = &[
     TypeMeta { assign_any: true, ..TypeMeta::new("Vector3", false) },
-    TypeMeta::new("Vector2", false).reflect("Vector2", &[]),
+    TypeMeta::new("Vector2", false).reflect("Vector2", &["Abs", "Ceil", "Floor", "Sign", "Min", "Max", "Angle", "FuzzyEq"]),
     TypeMeta::new("Vector3int16", true),
     TypeMeta::new("Vector2int16", true),
     TypeMeta::new("CFrame", false).reflect("CoordinateFrame", &["GetComponents", "components"]),
@@ -125,6 +125,8 @@ pub static TYPES: &[TypeMeta] = &[
     TypeMeta::new("DockWidgetPluginGuiInfo", true),
     TypeMeta::new("SecurityCapabilities", false),
     TypeMeta::new("Content", false),
+    TypeMeta::new("InstanceHandle", false),
+    TypeMeta::new("User", false),
     TypeMeta::new("RBXScriptSignal", true),
     TypeMeta {
         self_first: true,
@@ -161,18 +163,21 @@ unsafe fn raise(l: *mut ffi::lua_State, msg: &str) -> ! {
 /// Raises the failure on top of the stack (from a protected call) as a
 /// string, converting mlua errors with `errtext` (an upvalue index).
 unsafe fn reraise(l: *mut ffi::lua_State, errtext: c_int) -> ! {
-    unsafe { reraise_named(l, errtext, "") }
+    unsafe { reraise_named_argc(l, errtext, "", None) }
 }
 
-/// `reraise` for a method `name`: an argument error that doesn't name its
-/// function gets `to 'name'` (`name_arg_error`), as mlua's own methods
-/// worded it (natively stored types' methods are plain functions).
-unsafe fn reraise_named(l: *mut ffi::lua_State, errtext: c_int, name: &str) -> ! {
+
+unsafe fn reraise_named_argc(l: *mut ffi::lua_State, errtext: c_int, name: &str, argc: Option<usize>) -> ! {
     unsafe {
         if ffi::lua_type(l, -1) != ffi::LUA_TSTRING {
             ffi::lua_pushvalue(l, errtext);
             ffi::lua_insert(l, -2);
-            if ffi::lua_pcall(l, 1, 1, 0) != 0 || ffi::lua_type(l, -1) != ffi::LUA_TSTRING {
+            if let Some(n) = argc {
+                ffi::lua_pushinteger(l, n as ffi::lua_Integer);
+            } else {
+                ffi::lua_pushnil(l);
+            }
+            if ffi::lua_pcall(l, 2, 1, 0) != 0 || ffi::lua_type(l, -1) != ffi::LUA_TSTRING {
                 ffi::lua_settop(l, 0);
                 ffi::lua_pushstring(l, c"invalid argument".as_ptr());
             }
@@ -309,7 +314,13 @@ unsafe extern "C-unwind" fn index_fn(l: *mut ffi::lua_State) -> c_int {
         if meta.self_first {
             check_self(l, meta, 6);
         }
-        check_key(l);
+        if matches!(meta.name, "InstanceHandle" | "Vector2" | "User") {
+            if ffi::lua_type(l, 2) != ffi::LUA_TSTRING {
+                ffi::luaL_typeerror(l, 2, c"string".as_ptr());
+            }
+        } else {
+            check_key(l);
+        }
         ffi::lua_settop(l, 2);
         // As Studio's CFrame / Vector3 getters (CFrame __index, Position:
         // the value read and pushed, no call).
@@ -498,8 +509,9 @@ fn cast_name(t: c_int, typename: &str) -> &str {
 /// 6 its name.
 unsafe extern "C-unwind" fn method_fn(l: *mut ffi::lua_State) -> c_int {
     unsafe {
-        if !is_self(l, 1, 4) {
-            let meta = meta_at(l, 2);
+        let meta = meta_at(l, 2);
+        let skip_self = meta.name == "CFrame" && str_at(l, ffi::lua_upvalueindex(6)) == "FuzzyEq";
+        if !skip_self && !is_self(l, 1, 4) {
             if ffi::lua_toboolean(l, ffi::lua_upvalueindex(5)) == 0 {
                 typeerror(l, 1, meta.name);
             }
@@ -519,7 +531,7 @@ unsafe extern "C-unwind" fn method_fn(l: *mut ffi::lua_State) -> c_int {
         ffi::lua_insert(l, 1);
         if ffi::lua_pcall(l, n, ffi::LUA_MULTRET, 0) != 0 {
             let name = str_at(l, ffi::lua_upvalueindex(6));
-            reraise_named(l, ffi::lua_upvalueindex(3), name);
+            reraise_named_argc(l, ffi::lua_upvalueindex(3), name, Some(n as usize));
         }
         ffi::lua_gettop(l)
     }
@@ -569,7 +581,7 @@ unsafe extern "C-unwind" fn newindex_fn(l: *mut ffi::lua_State) -> c_int {
             }
             return 0;
         }
-        let known = upv_get(l, 2, 2) != ffi::LUA_TNIL || upv_get(l, 3, 2) != ffi::LUA_TNIL;
+        let known = upv_get(l, 2, 2) != ffi::LUA_TNIL;
         let key = str_at(l, 2);
         let msg = if known && !meta.write_known_invalid {
             format!("{key} member of {} is read-only and cannot be assigned to", meta.name)
@@ -632,9 +644,9 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
         ffi::lua_remove(l, n + 1);
         ffi::lua_insert(l, 1);
         if ffi::lua_pcall(l, n, ffi::LUA_MULTRET, 0) != 0 {
-            // (The atom's text lives as long as the interned string.)
             let name = CStr::from_ptr(name).to_str().unwrap_or("");
-            reraise_named(l, ffi::lua_upvalueindex(3), name);
+            let keep_name = meta.name == "CFrame" && matches!(name, "Lerp" | "ToWorldSpace");
+            reraise_named_argc(l, ffi::lua_upvalueindex(3), if keep_name { name } else { "" }, Some(n as usize));
         }
         ffi::lua_gettop(l)
     }
@@ -719,7 +731,7 @@ unsafe fn push_cframe(l: *mut ffi::lua_State, x: rustudio_core::math::Xform) -> 
 
 unsafe fn cf_ctor_fast(l: *mut ffi::lua_State, id: ffi::lua_Integer, n: c_int) -> Option<rustudio_core::math::Xform> {
     use rustudio_core::math::Xform;
-    use glam::{EulerRot, Mat3, Vec3};
+    use glam::{Mat3, Vec3};
     unsafe {
         match (id, n) {
             (1, 0) => Some(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }),
@@ -742,11 +754,17 @@ unsafe fn cf_ctor_fast(l: *mut ffi::lua_State, id: ffi::lua_Integer, n: c_int) -
             }
             (2, 3) => {
                 let (x, y, z) = (num_at(l, 1)?, num_at(l, 2)?, num_at(l, 3)?);
-                Some(Xform { pos: Vec3::ZERO, rot: Mat3::from_euler(EulerRot::XYZ, x, y, z) })
+                Some(Xform {
+                    pos: Vec3::ZERO,
+                    rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::from_euler("XYZ", x, y, z)),
+                })
             }
             (3, 3) => {
                 let (x, y, z) = (num_at(l, 1)?, num_at(l, 2)?, num_at(l, 3)?);
-                Some(Xform { pos: Vec3::ZERO, rot: Mat3::from_euler(EulerRot::YXZ, y, x, z) })
+                Some(Xform {
+                    pos: Vec3::ZERO,
+                    rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::from_euler("YXZ", x, y, z)),
+                })
             }
             _ => None,
         }
@@ -762,8 +780,8 @@ unsafe fn cf_op_fast(l: *mut ffi::lua_State, op: ffi::lua_Integer) -> Option<c_i
         let out = match op {
             1 => {
                 if let Some(v) = vec_at(l, 2) {
-                    let p = a.pos + a.rot * v;
-                    ffi::lua_pushvector(l, p.x, p.y, p.z);
+                    let rv = rustudio_core::math::cf32::mat_vec(&rustudio_core::math::cf32::rot_of(&a.rot), [v.x, v.y, v.z]);
+                    ffi::lua_pushvector(l, rv[0] + a.pos.x, rv[1] + a.pos.y, rv[2] + a.pos.z);
                     return Some(1);
                 }
                 crate::ltypes::cf_mul(&a, &cframe_idx(l, 2)?)
@@ -813,8 +831,7 @@ unsafe fn v2_op_fast(l: *mut ffi::lua_State, op: ffi::lua_Integer) -> Option<c_i
 /// stack before the method name pushed at n + 1).
 unsafe fn cf_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Option<c_int> {
     use crate::ltypes::{cf_inv, cf_mul};
-    use rustudio_core::math::Xform;
-    use glam::Quat;
+    use rustudio_core::math::{cf32, Xform};
     unsafe {
         let a = cframe_idx(l, 1)?;
         // A CFrame argument (its tag says so).
@@ -839,34 +856,79 @@ unsafe fn cf_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
                 ]);
             }
             (b"ToEulerAnglesXYZ" | b"toEulerAnglesXYZ", 1) => {
-                let (x, y, z) = a.rot.to_euler(glam::EulerRot::XYZ);
+                let (x, y, z) = cf32::to_euler("XYZ", &cf32::rot_of(&a.rot));
                 return nums(&[x, y, z]);
             }
             (b"ToEulerAnglesYXZ" | b"toEulerAnglesYXZ" | b"ToOrientation" | b"toOrientation", 1) => {
-                let (y, x, z) = a.rot.to_euler(glam::EulerRot::YXZ);
+                let (x, y, z) = cf32::to_euler("YXZ", &cf32::rot_of(&a.rot));
                 return nums(&[x, y, z]);
             }
             (b"ToAxisAngle" | b"toAxisAngle", 1) => {
-                let (axis, angle) = Quat::from_mat3(&a.rot).to_axis_angle();
+                let (axis, angle) = cf32::to_axis_angle(&cf32::rot_of(&a.rot));
                 ffi::luaL_checkstack(l, 2, std::ptr::null());
-                ffi::lua_pushvector(l, axis.x, axis.y, axis.z);
+                ffi::lua_pushvector(l, axis[0], axis[1], axis[2]);
                 ffi::lua_pushnumber(l, angle as f64);
                 return Some(2);
             }
+            (b"AngleBetween", 2) => {
+                let b = other(2)?;
+                let ang = cf32::angle_between(&cf32::rot_of(&a.rot), &cf32::rot_of(&b.rot));
+                ffi::lua_pushnumber(l, ang);
+                return Some(1);
+            }
+            (b"FuzzyEq", 2) => {
+                let b = other(2)?;
+                let ok = cf32::fuzzy_eq_position(a.pos, b.pos, 1e-5)
+                    && cf32::fuzzy_eq_rotation(&a.rot, &b.rot, 1e-5);
+                ffi::lua_pushboolean(l, ok as c_int);
+                return Some(1);
+            }
+            (b"FuzzyEq", 3) => {
+                let b = other(2)?;
+                let eps = num_at(l, 3)?;
+                if eps.abs() > 0.1 {
+                    return None;
+                }
+                let ok = cf32::fuzzy_eq_position(a.pos, b.pos, eps)
+                    && cf32::fuzzy_eq_rotation(&a.rot, &b.rot, eps);
+                ffi::lua_pushboolean(l, ok as c_int);
+                return Some(1);
+            }
+            (b"Orthonormalize", 1) => Xform {
+                pos: a.pos,
+                rot: cf32::mat3_of(cf32::orthonormalize(&cf32::rot_of(&a.rot))),
+            },
             (b"Inverse" | b"inverse", 1) => cf_inv(&a),
             (b"ToWorldSpace" | b"toWorldSpace", 2) => cf_mul(&a, &other(2)?),
             (b"ToObjectSpace" | b"toObjectSpace", 2) => cf_mul(&cf_inv(&a), &other(2)?),
-            (b"PointToWorldSpace" | b"pointToWorldSpace", 2) => return vec_out(a.pos + a.rot * vec_at(l, 2)?),
-            (b"PointToObjectSpace" | b"pointToObjectSpace", 2) => {
-                return vec_out(a.rot.transpose() * (vec_at(l, 2)? - a.pos))
+            (b"PointToWorldSpace" | b"pointToWorldSpace", 2) => {
+                let v = vec_at(l, 2)?;
+                let rv = cf32::mat_vec(&cf32::rot_of(&a.rot), [v.x, v.y, v.z]);
+                return vec_out(glam::Vec3::new(rv[0] + a.pos.x, rv[1] + a.pos.y, rv[2] + a.pos.z));
             }
-            (b"VectorToWorldSpace" | b"vectorToWorldSpace", 2) => return vec_out(a.rot * vec_at(l, 2)?),
-            (b"VectorToObjectSpace" | b"vectorToObjectSpace", 2) => return vec_out(a.rot.transpose() * vec_at(l, 2)?),
+            (b"PointToObjectSpace" | b"pointToObjectSpace", 2) => {
+                let v = vec_at(l, 2)?;
+                let d = [v.x - a.pos.x, v.y - a.pos.y, v.z - a.pos.z];
+                return vec_out(glam::Vec3::from_array(cf32::mat_t_vec(&cf32::rot_of(&a.rot), d)));
+            }
+            (b"VectorToWorldSpace" | b"vectorToWorldSpace", 2) => {
+                let v = vec_at(l, 2)?;
+                return vec_out(glam::Vec3::from_array(cf32::mat_vec(&cf32::rot_of(&a.rot), [v.x, v.y, v.z])));
+            }
+            (b"VectorToObjectSpace" | b"vectorToObjectSpace", 2) => {
+                let v = vec_at(l, 2)?;
+                return vec_out(glam::Vec3::from_array(cf32::mat_t_vec(&cf32::rot_of(&a.rot), [v.x, v.y, v.z])));
+            }
             (b"Lerp" | b"lerp", 3) => {
                 let o = other(2)?;
                 let t = num_at(l, 3)?;
-                let q = Quat::from_mat3(&a.rot).slerp(Quat::from_mat3(&o.rot), t);
-                Xform { pos: a.pos.lerp(o.pos, t), rot: glam::Mat3::from_quat(q) }
+                let pos = glam::Vec3::new(
+                    cf32::lerp(a.pos.x, o.pos.x, t),
+                    cf32::lerp(a.pos.y, o.pos.y, t),
+                    cf32::lerp(a.pos.z, o.pos.z, t),
+                );
+                let rot = cf32::mat3_of(cf32::lerp_rotation(&cf32::rot_of(&a.rot), &cf32::rot_of(&o.rot), t));
+                Xform { pos, rot }
             }
             _ => return None,
         };
@@ -899,6 +961,15 @@ unsafe fn v3_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
             (b"Min", 2) => vec_out(a.min(vec_at(l, 2)?)),
             (b"Max", 2) => vec_out(a.max(vec_at(l, 2)?)),
             (b"Angle", 2) => num_out(a.angle_between(vec_at(l, 2)?)),
+            (b"Angle", 3) => {
+                let o = vec_at(l, 2)?;
+                let ax = vec_at(l, 3)?;
+                let mut ang = a.angle_between(o);
+                if a.cross(o).dot(ax) < 0.0 {
+                    ang = -ang;
+                }
+                num_out(ang)
+            }
             (b"FuzzyEq", 2) => {
                 ffi::lua_pushboolean(l, ((a - vec_at(l, 2)?).abs().max_element() <= 1e-5) as c_int);
                 Some(1)
@@ -930,7 +1001,7 @@ unsafe extern "C-unwind" fn op_fn(l: *mut ffi::lua_State) -> c_int {
         ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
         ffi::lua_insert(l, 1);
         if ffi::lua_pcall(l, n, ffi::LUA_MULTRET, 0) != 0 {
-            reraise(l, ffi::lua_upvalueindex(2));
+            reraise_named_argc(l, ffi::lua_upvalueindex(2), "", Some(n as usize));
         }
         ffi::lua_gettop(l)
     }
@@ -942,11 +1013,15 @@ unsafe extern "C-unwind" fn op_fn(l: *mut ffi::lua_State) -> c_int {
 /// conversion failures become Luau's argument errors (with the caller's
 /// position), everything else its message.
 pub fn studio_text(e: &mlua::Error) -> String {
+    studio_text_argc(e, None)
+}
+
+pub fn studio_text_argc(e: &mlua::Error, argc: Option<usize>) -> String {
     use mlua::Error as E;
     match e {
-        E::RuntimeError(m) => m.clone(),
-        E::CallbackError { cause, .. } => studio_text(cause),
-        E::WithContext { cause, .. } => studio_text(cause),
+        E::RuntimeError(m) => m.split("\nstack traceback:").next().unwrap_or(m).to_string(),
+        E::CallbackError { cause, .. } => studio_text_argc(cause, argc),
+        E::WithContext { cause, .. } => studio_text_argc(cause, argc),
         E::BadArgument { to, pos, cause, .. } => {
             let fname = to
                 .as_deref()
@@ -954,13 +1029,13 @@ pub fn studio_text(e: &mlua::Error) -> String {
                 .filter(|f| !f.starts_with("__"));
             let (from, want) = match cause.as_ref() {
                 E::FromLuaConversionError { from, to, .. } => (from.to_string(), lua_type_of(to)),
-                other => match expected_got(&studio_text(other)) {
+                other => match expected_got(&studio_text_argc(other, argc)) {
                     Some(p) => p,
-                    None => return studio_text(other),
+                    None => return studio_text_argc(other, argc),
                 },
             };
             let named = fname.map(|f| format!(" to '{f}'")).unwrap_or_default();
-            if from == "nil" || from == "missing argument" {
+            if from == "missing argument" || (from == "nil" && argc.is_none_or(|n| *pos > n)) {
                 format!("{LOCATED}missing argument #{pos}{named} ({want} expected)")
             } else {
                 let from = if from == "integer" { "number".to_string() } else { from };
@@ -1002,9 +1077,9 @@ fn lua_type_of(rust: &str) -> String {
 
 fn errtext(lua: &Lua) -> mlua::Result<Function> {
     crate::cmeta::cached(lua, "rs_dtmeta_errtext", |lua| {
-        lua.create_function(|_, v: Value| {
+        lua.create_function(|_, (v, argc): (Value, Option<usize>)| {
             Ok(match v {
-                Value::Error(e) => studio_text(&e),
+                Value::Error(e) => studio_text_argc(&e, argc),
                 Value::String(s) => s.to_string_lossy(),
                 other => format!("invalid argument ({})", other.type_name()),
             })
@@ -1825,6 +1900,8 @@ try(function() return ValueCurveKey.new(0, 0) end)
 try(function() return DockWidgetPluginGuiInfo.new() end)
 try(function() return SecurityCapabilities.new() end)
 try(function() return Content.fromUri("rbxassetid://1") end)
+try(function() return InstanceHandle.new() end)
+try(function() return User.fromId(0) end)
 return out
 "#;
 
@@ -1853,7 +1930,7 @@ const CONSTRUCTORS: &[&str] = &[
     "ColorSequence", "ColorSequenceKeypoint", "TweenInfo", "PhysicalProperties", "Faces", "Axes", "Font",
     "DateTime", "Random", "OverlapParams", "RaycastParams", "CatalogSearchParams", "PathWaypoint",
     "Path2DControlPoint", "RotationCurveKey", "FloatCurveKey", "ValueCurveKey", "DockWidgetPluginGuiInfo",
-    "SecurityCapabilities", "Content", "SharedTable",
+    "SecurityCapabilities", "Content", "SharedTable", "InstanceHandle", "User",
 ];
 
 /// Constructors that take anything for a number (Studio: `Vector3.new('a')`,
@@ -1932,7 +2009,8 @@ unsafe extern "C-unwind" fn ctor_fn(l: *mut ffi::lua_State) -> c_int {
         if ffi::lua_type(l, -1) != ffi::LUA_TSTRING {
             ffi::lua_pushvalue(l, ffi::lua_upvalueindex(2));
             ffi::lua_insert(l, -2);
-            if ffi::lua_pcall(l, 1, 1, 0) != 0 || ffi::lua_type(l, -1) != ffi::LUA_TSTRING {
+            ffi::lua_pushinteger(l, n as ffi::lua_Integer);
+            if ffi::lua_pcall(l, 2, 1, 0) != 0 || ffi::lua_type(l, -1) != ffi::LUA_TSTRING {
                 ffi::lua_settop(l, 0);
                 ffi::lua_pushstring(l, c"invalid argument".as_ptr());
             }

@@ -54,9 +54,31 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetStyled", "Instance"),
     ("GetStyledPropertyChangedSignal", "Instance"),
     ("QueryDescendants", "Instance"),
+    ("GetPropertyChangedSignal", "IntConstrainedValue"),
+    ("GetPropertyChangedSignal", "DoubleConstrainedValue"),
+    ("GetFamilyInfoAsync", "TextService"),
+    ("FilterStringAsync", "TextService"),
+    ("FilterAndTranslateStringAsync", "TextService"),
+    ("Clone", "TextFilterResult"),
+    ("FilterStringAsync", "Chat"),
+    ("FilterStringForBroadcast", "Chat"),
+    ("FilterStringForPlayerAsync", "Chat"),
+    ("FireServer", "BaseRemoteEvent"),
+    ("FireClient", "BaseRemoteEvent"),
+    ("FireAllClients", "BaseRemoteEvent"),
+    ("GetConnectedWires", "AudioStreamReader"),
+    ("GetInputPins", "AudioStreamReader"),
+    ("GetOutputPins", "AudioStreamReader"),
+    ("GetConnectedWires", "AudioStreamWriter"),
+    ("GetInputPins", "AudioStreamWriter"),
+    ("GetOutputPins", "AudioStreamWriter"),
+    ("Clone", "Path"),
+    ("Clone", "PathfindingService"),
     ("GetMessage", "DataModel"),
+    ("GetService", "DataModel"),
+    ("FindService", "DataModel"),
+    ("FindFirstChildOfClass", "DataModel"),
     ("GetRemoteBuildMode", "DataModel"),
-    ("IsGearTypeAllowed", "DataModel"),
     ("DefineFastFlag", "DataModel"),
     ("DefineFastInt", "DataModel"),
     ("DefineFastString", "DataModel"),
@@ -806,6 +828,13 @@ struct State {
     streams: Streams,
     /// DataModel:DefineFastFlag and friends (services_core.rs).
     fast_flags: core_members::FastFlags,
+    /// Services explicitly created via GetService in this session.
+    created_services: HashSet<String>,
+    /// Whether Chat:FilterStringAsync / FilterStringForBroadcast already emitted the client deprecation warning.
+    chat_filter_warned: bool,
+    /// True when started via `Game::start_play` (`wrap_post_bind`), enabling
+    /// full Roblox Play-session server service visibility rules.
+    play_session: bool,
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -932,6 +961,14 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         .iter()
         .find(|(m, b)| *m == name && rustudio_core::doc::is_a(&class, b))
         .map(|(_, b)| *b)?;
+    if owner == "DataModel" && matches!(name, "GetService" | "FindService" | "FindFirstChildOfClass") {
+        let play_srv = lua.app_data_ref::<State>().is_some_and(|st| st.play_session);
+        let game_play = world(lua).is_ok_and(|w| w.mode != RunMode::Edit && (w.side == Side::Client || play_srv))
+            && crate::runtime::security::current(lua) == crate::runtime::security::GAME;
+        if !game_play {
+            return None;
+        }
+    }
     Some(call_inner(lua, name, owner, &class, this, args))
 }
 
@@ -939,10 +976,67 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
     let me = arg(args, 0);
     match (owner, name) {
         // ---------------------------------------------------- Instance
+        ("Instance", "QueryDescendants") => lcall(lua, name, args.clone()),
         ("Instance", _) => lcall(lua, name, args.clone()),
-
+        ("IntConstrainedValue" | "DoubleConstrainedValue", "GetPropertyChangedSignal") => {
+            let p = arg_str(args, 1, "string")?;
+            let p = p.split('\0').next().unwrap_or(&p);
+            if matches!(p, "value" | "constrainedValue") {
+                return Err(rt_err(format!("{p} is not a scriptable property.")));
+            }
+            let is_prop = rustudio_core::api::get()
+                .and_then(|a| a.lookup(class, p))
+                .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
+                || matches!(
+                    p,
+                    "Name" | "Parent" | "ClassName" | "Archivable" | "Value" | "ConstrainedValue" | "MinValue" | "MaxValue"
+                );
+            if !is_prop {
+                return Err(rt_err(format!("{p} is not a valid property name.")));
+            }
+            let canon = match p {
+                "name" => "Name",
+                "parent" => "Parent",
+                "className" => "ClassName",
+                _ => p,
+            };
+            ok(signal(lua, this, &format!("Changed:{canon}"))?)
+        }
+        ("TextService", "GetFamilyInfoAsync") => {
+            let v = arg(args, 1);
+            let _id = match &v {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                Value::String(s) => s.to_str()?.to_string(),
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to ContentId",
+                        crate::runtime::ext::cast_type_name(other)
+                    )));
+                }
+            };
+            let out = lua.create_table()?;
+            out.set("Name", "")?;
+            out.set("Faces", lua.create_table()?)?;
+            ok(Value::Table(out))
+        }
+        ("TextService", "FilterStringAsync") => text_filter_string_async(lua, args, false),
+        ("TextService", "FilterAndTranslateStringAsync") => text_filter_string_async(lua, args, true),
+        ("TextFilterResult", "Clone") => ok(Value::Nil),
+        ("Chat", "FilterStringAsync") => chat_filter_string(lua, args, ChatFilterKind::Async),
+        ("Chat", "FilterStringForBroadcast") => chat_filter_string(lua, args, ChatFilterKind::Broadcast),
+        ("Chat", "FilterStringForPlayerAsync") => chat_filter_string(lua, args, ChatFilterKind::ForPlayer),
+        ("BaseRemoteEvent", "FireServer") => remote_fire_server(lua, this, args),
+        ("BaseRemoteEvent", "FireClient") => remote_fire_client(lua, this, args),
+        ("BaseRemoteEvent", "FireAllClients") => remote_fire_all_clients(lua, this, args),
+        ("AudioStreamReader" | "AudioStreamWriter", "GetConnectedWires" | "GetInputPins" | "GetOutputPins") => {
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("Path" | "PathfindingService", "Clone") => ok(Value::Nil),
         // ---------------------------------------------------- DataModel
         ("DataModel", "GetMessage") => ok(s(lua, "")?),
+        ("DataModel", "GetService" | "FindService" | "FindFirstChildOfClass") => {
+            data_model_service_call(lua, name, this, args)
+        }
         ("DataModel", "GetRemoteBuildMode") => ok(Value::Boolean(false)),
         ("DataModel", "IsGearTypeAllowed") => {
             enum_arg(args, 1, "GearType")?;
@@ -1426,9 +1520,16 @@ fn capture_output(lua: &Lua) -> mlua::Result<()> {
 
 /// The runtime entered a World: output already in it was seen (or drained).
 pub fn on_enter(lua: &Lua) {
+    if let Ok(Some(f)) = lua.named_registry_value::<Option<Function>>("rs_install_params") {
+        let _ = lua.set_named_registry_value("rs_install_params", Value::Nil);
+        if let Ok(tbl) = f.call::<Table>(()) {
+            let _ = lua.set_named_registry_value("rs_params_data", tbl);
+        }
+    }
     let len = lua.app_data_ref::<World>().map(|w| w.output.len()).unwrap_or(0);
     if let Some(mut st) = lua.app_data_mut::<State>() {
         st.seen = len;
+        st.created_services.clear();
     }
 }
 
@@ -1999,8 +2100,629 @@ end
 
 // ------------------------------------------------------------------ properties
 
+/// Services hidden from game scripts' GetService / FindService / FindFirstChildOfClass
+/// in play runs (adapted from roblox-engine-emulator services/mod.rs HIDDEN_SERVICES).
+const HIDDEN_SERVICES: &[&str] = &[
+    "AccountService", "AchievementService", "ActivityHistoryEventService", "AnimatedImageService",
+    "AnimationFromVideoCreatorStudioService", "AnnotationsService", "AppAgeSignalsService", "AppLifecycleObserverService",
+    "AppRatingPromptService", "AppStorageService", "AppUpdateService", "AssetCounterService", "AssetImportService",
+    "AssetManagerService", "AssetQualityService", "AudioFocusService", "AuroraScriptService", "AuroraService", "AvatarChatService",
+    "AvatarImportService", "AvatarSettings", "BackendReplicatedStorage", "BackendServerScriptService", "BackendServerStorage",
+    "BranchService", "BugReporterService", "CSGDictionaryService", "CacheableContentProvider", "CallingService", "CalloutService",
+    "ChangeHistoryStreamingService", "ClientStorageService", "CloudCRUDService", "CloudClientService", "CloudExecutionService",
+    "CollaboratorsService", "ConfigureServerService", "ConnectivityService", "ControllerService", "CoreGui", "CorePackages",
+    "CoreScriptDebuggingManagerHelper", "CoreScriptSyncService", "CreationDBService", "CrossDMScriptChangeListener",
+    "DebuggablePluginWatcher", "DebuggerConnectionManager", "DebuggerManager", "DebuggerUIService", "DeferredAssetManagerService",
+    "DesignFoundationsService", "DeviceDisplayService", "DeviceIdService", "DraftsService", "DraggerService", "EditableService",
+    "EditorSourceService", "EventIngestService", "ExampleV2Service", "ExperienceAuthService", "ExperienceService",
+    "ExperienceStateCaptureService", "ExperienceStateRecordingService", "ExplorerServiceVisibilityService", "ExternalIdentityService",
+    "FaceAnimatorService", "FacialAgeEstimationService", "FacialAnimationRecordingService", "FacialAnimationStreamingServiceV2",
+    "FileManagerService", "FileSyncReplicationService", "FlagStandService", "FlyweightService", "FriendsCallingService",
+    "GameDownloaderService", "GongService", "HSRDataContentProvider", "HarmonyService", "HeatmapQueryService", "HeatmapService",
+    "HiddenPlayerService", "Hopper", "ILegacyStudioBridge", "IXPService", "ImageScreenCaptureService", "InputReplayService",
+    "InstanceFileSyncService", "IntentService", "InternalMessagingService", "InternalMessagingServiceVerifier", "InternalSyncService",
+    "LanguageService", "LegacyStudioBridge", "LinkingService", "LiveScriptingService", "LiveSyncService", "LocalStorageService",
+    "LodDataService", "LogReporterService", "LoginService", "LuaWebService", "LuauExpressionService", "LuauScriptAnalyzerService",
+    "MLModelDeliveryService", "MaterialGenerationService", "MeshContentProvider", "MessageBusService", "MetaBreakpointManager",
+    "ModelInfoService", "NonReplicatedCSGDictionaryService", "OmniRecommendationsService", "PackageUIService", "PartyEmulatorService",
+    "PerformanceControlService", "PinShortcutService", "PlaceAssetIdsService", "PlaceSettings", "PlaceStatsService",
+    "PlatformCloudStorageService", "PlatformFriendsService", "PlatformLibraries", "PlayerEmulatorService", "PlayerHydrationService",
+    "PluginConnectionService", "PluginDebugService", "PluginGuiService", "PluginPolicyService", "ProceduralBehaviorSchedulerService",
+    "ProcessInstancePhysicsService", "ProjectService", "RbxAnalyticsService", "RemoteCursorService", "RemoteDebuggerServer",
+    "RequestOrchestratorService", "RibbonNotificationService", "RobloxPluginGuiService", "RobloxReplicatedStorage",
+    "RobloxServerStorage", "RolloutValidationService", "RomarkRbxAnalyticsService", "RomarkService", "RtMessagingService",
+    "RuntimeContentService", "RuntimeScriptService", "SafetyService", "ScriptChangeService", "ScriptCloneWatcher",
+    "ScriptCloneWatcherHelper", "ScriptCommitService", "ScriptDebuggerService", "ScriptEditorService", "ScriptRegistrationService",
+    "ScriptScannerService", "SerializationService", "SessionService", "SlimAnimationReplicationService", "SlimDebugSettings",
+    "SlimReplicationService", "SlimService", "SmoothVoxelsUpgraderService", "SolidModelContentProvider", "SoundShimService",
+    "SpawnerService", "StartPageService", "StopWatchReporter", "StudioAssetService", "StudioCameraService", "StudioCaptureService",
+    "StudioData", "StudioDeviceEmulatorService", "StudioDeviceSimulatorService", "StudioPublishService",
+    "StudioScriptDebugEventListener", "StudioSdkService", "StudioService", "StudioUserService", "StudioWidgetsService",
+    "SystemThemeService", "TeamCreateData", "TeamCreatePublishService", "TeamCreateService", "TelemetryService",
+    "TemporaryCageMeshProvider", "TemporaryScriptService", "TestCoordinatorService", "TextureGenerationService",
+    "ThirdPartyUserService", "ToastNotificationService", "TracerService", "TutorialService", "UGCAvatarService",
+    "UnvalidatedAssetService", "UserStorageService", "VersionControlService", "WebSocketService", "WebViewService",
+    "WindowProtocolService", "WrapContentProvider",
+];
+
+/// Of HIDDEN_SERVICES, those `game[name]` reads as nil instead of raising
+/// "not a valid member of DataModel" (adapted from roblox-engine-emulator).
+const HIDDEN_CHILDREN: &[&str] = &[
+    "AppStorageService", "AvatarChatService", "AvatarSettings", "CSGDictionaryService", "CoreGui", "CorePackages", "EditableService",
+    "ExperienceAuthService", "HeatmapService", "LodDataService", "NonReplicatedCSGDictionaryService", "PlaceSettings",
+    "PlaceStatsService", "PlatformLibraries", "PlayerEmulatorService", "PlayerHydrationService", "RobloxReplicatedStorage",
+    "RobloxServerStorage", "RuntimeContentService", "RuntimeScriptService", "SafetyService", "SlimAnimationReplicationService",
+    "SlimReplicationService", "StudioData",
+];
+
+/// Services present on a playing client from the start (adapted from
+/// roblox-engine-emulator services/starting.rs CLIENT_SERVICES).
+const CLIENT_STARTING_SERVICES: &[&str] = &[
+    "Workspace", "RunService", "GuiService", "Stats", "TimerService", "SoundService", "VideoCaptureService", "LogService",
+    "MicroProfilerService", "ContentProvider", "KeyframeSequenceProvider", "AnimationClipProvider", "Chat", "MarketplaceService",
+    "Players", "PointsService", "NotificationService", "ReplicatedFirst", "HttpRbxApiService", "TweenService", "MaterialService",
+    "TextChatService", "TextService", "PermissionsService", "SharedTableRegistry", "StarterPlayer", "StarterPack", "StarterGui",
+    "LocalizationService", "PolicyService", "TeleportService", "JointsService", "CollectionService", "PhysicsService", "BadgeService",
+    "FriendService", "InsertService", "GamePassService", "Debris", "CookiesService", "Selection", "UserInputService",
+    "KeyboardService", "MouseService", "VRService", "ContextActionService", "ScriptService", "AssetService", "TouchInputService",
+    "BrowserService", "CaptureService", "AnalyticsService", "SlimContentProvider", "Packages", "GuidRegistryService", "ScriptContext",
+    "ServerScriptService", "DataStoreService", "MemoryStoreService", "MessagingService", "HttpService", "NetworkClient",
+    "ReplicatedStorage", "Lighting", "Teams", "FeatureRestrictionManager", "CommerceService", "RecommendationService", "TestService",
+    "AdService", "SocialService", "ProximityPromptService", "VoiceChatService", "AvatarCreationService", "AvatarEditorService",
+    "GenerationService", "ScriptProfilerService", "HeapProfilerService", "ModerationService", "VideoService",
+];
+
+/// Services present on a playing server from the start (adapted from
+/// roblox-engine-emulator services/starting.rs SERVER_SERVICES).
+const SERVER_STARTING_SERVICES: &[&str] = &[
+    "Workspace", "RunService", "GuiService", "Stats", "TimerService", "SoundService", "VideoCaptureService", "LogService",
+    "MicroProfilerService", "ContentProvider", "KeyframeSequenceProvider", "AnimationClipProvider", "Chat", "Players",
+    "ScriptContext", "MarketplaceService", "PointsService", "NotificationService", "ReplicatedFirst", "HttpRbxApiService",
+    "TweenService", "MaterialService", "TextChatService", "TextService", "PermissionsService", "SharedTableRegistry", "StarterPlayer",
+    "StarterPack", "StarterGui", "LocalizationService", "PolicyService", "TeleportService", "JointsService", "CollectionService",
+    "PhysicsService", "BadgeService", "FriendService", "InsertService", "GamePassService", "Debris", "CookiesService", "Selection",
+    "UserInputService", "KeyboardService", "MouseService", "VRService", "ContextActionService", "ScriptService", "AssetService",
+    "TouchInputService", "BrowserService", "CaptureService", "AnalyticsService", "SlimContentProvider", "Packages",
+    "GuidRegistryService", "Lighting", "ServerScriptService", "ServerStorage", "DataStoreService", "MemoryStoreService",
+    "MessagingService", "HttpService", "NetworkServer", "ClusterPacketCache", "Teams", "FeatureRestrictionManager",
+    "CommerceService", "RecommendationService", "ReplicatedStorage", "TestService", "AdService", "SocialService",
+    "ProximityPromptService", "VoiceChatService", "AvatarCreationService", "AvatarEditorService", "GenerationService",
+    "ScriptProfilerService", "HeapProfilerService", "ModerationService", "VideoService",
+];
+
+fn is_hidden_service(side: Side, name: &str) -> bool {
+    HIDDEN_SERVICES.binary_search(&name).is_ok()
+        || (side == Side::Client && name == "ClusterPacketCache")
+}
+
+fn is_starting_service(side: Side, name: &str) -> bool {
+    let list = if side == Side::Client { CLIENT_STARTING_SERVICES } else { SERVER_STARTING_SERVICES };
+    list.contains(&name)
+}
+
+fn service_instance_name(class: &str) -> &str {
+    match class {
+        "RunService" => "Run Service",
+        "ScriptContext" => "Script Context",
+        "TeleportService" => "Teleport Service",
+        "PathfindingService"
+        | "AnimationFromVideoCreatorService"
+        | "AssetDeliveryProxy"
+        | "IncrementalPatchBuilder"
+        | "InstanceRegistryService"
+        | "IntegrityService"
+        | "PackageService"
+        | "PublishService"
+        | "ServiceVisibilityService"
+        | "StartupMessageService"
+        | "StudioTestService"
+        | "TraceRouteService"
+        | "VideoScreenCaptureService"
+        | "VirtualUser"
+        | "VisibilityCheckDispatcher" => "Instance",
+        other => other,
+    }
+}
+
+fn ensure_dm_service(lua: &Lua, dm: Ref, class: &str) -> mlua::Result<Ref> {
+    let existing = {
+        let w = world(lua)?;
+        w.d().find_child(dm, class)
+    };
+    if let Some(r) = existing {
+        return Ok(r);
+    }
+    let svc_name = service_instance_name(class);
+    let mut w = world(lua)?;
+    let r = w.dm().dom.insert(dm, rbx_dom_weak::InstanceBuilder::new(class).with_name(svc_name));
+    w.dm().mark_tree(r);
+    w.structure_changed = true;
+    if w.side == Side::Server {
+        w.record(RepOp::Parent(r));
+    }
+    Ok(r)
+}
+
+fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    let raw = crate::runtime::ext::cast_string_param(lua, &arg(args, 1), 1, true)?;
+    let c = raw.split('\0').next().unwrap_or(&raw);
+    let side = world(lua)?.side;
+    if method == "FindFirstChildOfClass" {
+        if is_hidden_service(side, c) {
+            return ok(Value::Nil);
+        }
+        let found = {
+            let w = world(lua)?;
+            w.d().find_child(dm, c)
+        };
+        if let Some(r) = found {
+            return ok(inst_value(lua, r)?);
+        }
+        if is_starting_service(side, c) {
+            let r = ensure_dm_service(lua, dm, c)?;
+            return ok(inst_value(lua, r)?);
+        }
+        return ok(Value::Nil);
+    }
+    if c == "AuroraScript" {
+        return Err(rt_err("This type can not be instantiated"));
+    }
+    if is_hidden_service(side, c) {
+        return ok(Value::Nil);
+    }
+    if method == "GetService" {
+        if side == Side::Client && c == "NetworkServer" {
+            return Err(rt_err("The current thread cannot create 'NetworkServer' (lacking capability RobloxEngine)"));
+        }
+        if side == Side::Server && c == "NetworkClient" {
+            return Err(rt_err("The current thread cannot create 'NetworkClient' (lacking capability Plugin)"));
+        }
+    }
+    let was_created = lua
+        .app_data_ref::<State>()
+        .is_some_and(|st| st.created_services.contains(c));
+    let existing = {
+        let w = world(lua)?;
+        w.d().find_child(dm, c)
+    };
+    if method == "FindService" {
+        if is_starting_service(side, c) {
+            let r = match existing {
+                Some(r) => r,
+                None => ensure_dm_service(lua, dm, c)?,
+            };
+            return ok(inst_value(lua, r)?);
+        }
+        if was_created {
+            if let Some(r) = existing {
+                return ok(inst_value(lua, r)?);
+            }
+        }
+        let known = matches!(c, "IntegrityService")
+            || rustudio_core::doc::db().classes.contains_key(c)
+            || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(c))
+            || crate::runtime::is_known_reflection_name(c);
+        if !known {
+            return Err(rt_err(format!("'{c}' is not a valid Service name")));
+        }
+        return ok(Value::Nil);
+    }
+    if let Some(r) = existing {
+        if method == "GetService" {
+            if let Some(mut st) = lua.app_data_mut::<State>() {
+                st.created_services.insert(c.to_string());
+            }
+        }
+        return ok(inst_value(lua, r)?);
+    }
+    if is_starting_service(side, c) {
+        let r = ensure_dm_service(lua, dm, c)?;
+        return ok(inst_value(lua, r)?);
+    }
+    let api_class = rustudio_core::api::get().and_then(|a| a.classes.get(c));
+    let extra_service = matches!(c, "IntegrityService");
+    if !extra_service && !rustudio_core::doc::is_service(c) {
+        let is_class = rustudio_core::doc::db().classes.contains_key(c) || api_class.is_some();
+        if !is_class {
+            if crate::runtime::is_known_reflection_name(c) {
+                return ok(Value::Nil);
+            }
+            return Err(rt_err(format!("'{c}' is not a valid Service name")));
+        }
+        if method == "GetService" && rustudio_core::doc::is_script_creatable(c) {
+            crate::runtime::security::check_create(lua, c)?;
+        }
+        return ok(Value::Nil);
+    }
+    crate::runtime::security::check_create(lua, c)?;
+    let r = ensure_dm_service(lua, dm, c)?;
+    if method == "GetService" {
+        if let Some(mut st) = lua.app_data_mut::<State>() {
+            st.created_services.insert(c.to_string());
+        }
+    }
+    ok(inst_value(lua, r)?)
+}
+
+fn data_model_service_prop(lua: &Lua, dm: Ref, key: &str) -> mlua::Result<Option<Value>> {
+    let (play, side) = {
+        let w = world(lua)?;
+        (w.mode != RunMode::Edit, w.side)
+    };
+    let play_srv = lua.app_data_ref::<State>().is_some_and(|st| st.play_session);
+    if !play || (side != Side::Client && !play_srv) || crate::runtime::security::current(lua) != crate::runtime::security::GAME {
+        return Ok(None);
+    }
+    if HIDDEN_CHILDREN.binary_search(&key).is_ok() || (side == Side::Server && key == "InternalMessagingService") {
+        return Ok(Some(Value::Nil));
+    }
+    if is_hidden_service(side, key)
+        || (side == Side::Client && key == "NetworkServer")
+        || (side == Side::Server && key == "NetworkClient")
+    {
+        let full = world(lua)?.full_name(dm);
+        return Err(rt_err(format!("{key} is not a valid member of DataModel \"{full}\"")));
+    }
+    if key != "RunService" && service_instance_name(key) != key {
+        let has_named = {
+            let w = world(lua)?;
+            let d = w.d();
+            d.dom.get_by_ref(dm).is_some_and(|i| {
+                i.children().iter().any(|&c| d.dom.get_by_ref(c).is_some_and(|ci| ci.name == key))
+            })
+        };
+        if !has_named {
+            let full = world(lua)?.full_name(dm);
+            return Err(rt_err(format!("{key} is not a valid member of DataModel \"{full}\"")));
+        }
+    }
+    if is_starting_service(side, key) && !matches!(key, "ScriptContext" | "TeleportService") {
+        let r = ensure_dm_service(lua, dm, key)?;
+        return Ok(Some(inst_value(lua, r)?));
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatFilterKind {
+    Async,
+    Broadcast,
+    ForPlayer,
+}
+
+/// Checks whether a Player with `user_id` is currently connected under `Players`.
+fn player_connected(lua: &Lua, user_id: i64) -> mlua::Result<bool> {
+    let w = world(lua)?;
+    let d = w.d();
+    let Some(ps) = d.find_child(d.dom.root_ref(), "Players") else {
+        return Ok(false);
+    };
+    let Some(pi) = d.dom.get_by_ref(ps) else {
+        return Ok(false);
+    };
+    Ok(pi.children().iter().any(|&c| {
+        d.dom.get_by_ref(c).is_some_and(|ci| {
+            ci.class == "Player"
+                && matches!(ci.properties.get(&rbx_dom_weak::ustr("UserId")), Some(Variant::Int64(id)) if *id == user_id)
+        })
+    }))
+}
+
+/// Casts an optional `Enum.TextFilterContext` argument (adapted from
+/// roblox-engine-emulator services/text_filter.rs & lua/convert.rs).
+fn cast_text_filter_context(v: &Value) -> mlua::Result<u32> {
+    match v {
+        Value::Nil => Ok(1),
+        Value::UserData(ud) => {
+            if let Ok(e) = ud.borrow::<crate::ltypes::LEnumItem>() {
+                if e.enum_type.as_str() == "TextFilterContext" {
+                    return Ok(e.value);
+                }
+                return Err(rt_err(format!("Unable to cast {} to TextFilterContext", e.enum_type)));
+            }
+            Err(rt_err(format!(
+                "Unable to cast {} to TextFilterContext",
+                crate::runtime::ext::cast_type_name(v)
+            )))
+        }
+        Value::Integer(n) => {
+            if *n == 1 || *n == 2 {
+                Ok(*n as u32)
+            } else {
+                Err(rt_err("Unable to cast double to TextFilterContext"))
+            }
+        }
+        Value::Number(n) => {
+            if n.is_finite() {
+                let i = *n as i64;
+                if i == 1 || i == 2 {
+                    return Ok(i as u32);
+                }
+            }
+            Err(rt_err("Unable to cast double to TextFilterContext"))
+        }
+        Value::String(s) => match s.to_str().ok().as_deref() {
+            Some("PublicChat") => Ok(1),
+            Some("PrivateChat") => Ok(2),
+            _ => Err(rt_err("Unable to cast string to TextFilterContext")),
+        },
+        other => Err(rt_err(format!(
+            "Unable to cast {} to TextFilterContext",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+/// TextService:FilterStringAsync / FilterAndTranslateStringAsync (adapted from
+/// roblox-engine-emulator services/text_filter.rs).
+fn text_filter_string_async(lua: &Lua, args: &MultiValue, translated: bool) -> mlua::Result<MultiValue> {
+    if translated {
+        // (string, int64, ValueArray, Enum.TextFilterContext?) cast last to first.
+        let _ctx = cast_text_filter_context(&arg(args, 4))?;
+        let locales = arg(args, 3);
+        match &locales {
+            Value::Nil => return Err(rt_err("Argument 3 missing or nil")),
+            Value::Table(_) => {}
+            other => {
+                return Err(rt_err(format!(
+                    "Unable to cast {} to Array",
+                    crate::runtime::ext::cast_type_name(other)
+                )));
+            }
+        }
+        let uid = crate::runtime::ext::cast_int64_arg(&arg(args, 2), 2)?;
+        let _text = crate::runtime::ext::cast_bytes_param(lua, &arg(args, 1), 1, false)?;
+        if world(lua)?.side != Side::Server && world(lua)?.mode != RunMode::Edit {
+            return Err(rt_err("Must only be called from server scripts"));
+        }
+        if !player_connected(lua, uid)? {
+            return Err(rt_err("The sender must be connected to the current server"));
+        }
+        return ok(Value::Nil);
+    }
+    // (string, int64, Enum.TextFilterContext?) cast last to first.
+    let _ctx = cast_text_filter_context(&arg(args, 3))?;
+    let uid = crate::runtime::ext::cast_int64_arg(&arg(args, 2), 2)?;
+    let text = crate::runtime::ext::cast_bytes_param(lua, &arg(args, 1), 1, false)?;
+    if world(lua)?.side != Side::Server && world(lua)?.mode != RunMode::Edit {
+        return Err(rt_err("Must only be called from server scripts"));
+    }
+    if !player_connected(lua, uid)? {
+        return Err(rt_err("The sender must be connected to the current server"));
+    }
+    let r = crate::runtime::ext::create_any(lua, "TextFilterResult")?;
+    let ws_tbl: Table = match lua.named_registry_value::<Table>("web_social.teleport") {
+        Ok(t) => t,
+        Err(_) => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value("web_social.teleport", t.clone())?;
+            t
+        }
+    };
+    ws_tbl.raw_set(format!("filter:{r:?}:text"), lua.create_string(&text)?)?;
+    ws_tbl.raw_set(format!("filter:{r:?}:sender"), uid)?;
+    ok(inst_value(lua, r)?)
+}
+
+fn check_player_object_arg(lua: &Lua, v: &Value, arg_idx: usize) -> mlua::Result<Ref> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {arg_idx} missing or nil")));
+    }
+    let Some(r) = opt_inst(v) else {
+        return Err(rt_err("Unable to cast value to Object"));
+    };
+    let is_player = world(lua)?.d().dom.get_by_ref(r).is_some_and(|i| i.class == "Player");
+    if !is_player {
+        return Err(rt_err(format!("Argument {arg_idx} is invalid: expected 'Player' instance type")));
+    }
+    Ok(r)
+}
+
+/// Chat:FilterStringAsync / FilterStringForBroadcast / FilterStringForPlayerAsync
+/// (adapted from roblox-engine-emulator services/text_filter.rs).
+fn chat_filter_string(lua: &Lua, args: &MultiValue, kind: ChatFilterKind) -> mlua::Result<MultiValue> {
+    match kind {
+        ChatFilterKind::Async => {
+            let _to = check_player_object_arg(lua, &arg(args, 3), 3)?;
+            let _from = check_player_object_arg(lua, &arg(args, 2), 2)?;
+        }
+        ChatFilterKind::Broadcast | ChatFilterKind::ForPlayer => {
+            let _from = check_player_object_arg(lua, &arg(args, 2), 2)?;
+        }
+    }
+    let text = crate::runtime::ext::cast_bytes_param(lua, &arg(args, 1), 1, false)?;
+    let is_client = world(lua)?.side == Side::Client && world(lua)?.mode != RunMode::Edit;
+    match kind {
+        ChatFilterKind::Async | ChatFilterKind::Broadcast => {
+            if is_client {
+                let should_warn = {
+                    let mut st = state(lua)?;
+                    let first = !st.chat_filter_warned;
+                    st.chat_filter_warned = true;
+                    first
+                };
+                if should_warn {
+                    world(lua)?.output.push((
+                        rustudio_core::log::Level::Warn,
+                        "Calling Chat:FilterStringAsync or Chat:FilterStringForBroadcast from LocalScripts is deprecated and will be disabled in the future. Text filtering should be done from server-side Scripts. For more info see: https://devforum.roblox.com/t/deprecating-text-filtering-from-localscripts/46403".into(),
+                    ));
+                }
+            }
+            ok(Value::String(lua.create_string(&text)?))
+        }
+        ChatFilterKind::ForPlayer => {
+            world(lua)?.output.push((
+                rustudio_core::log::Level::Error,
+                "Chat:FilterStringForPlayer is deprecated. Move to FilterStringAsync or FilterStringForBroadcast depending on your use case.".into(),
+            ));
+            if is_client {
+                return Err(rt_err("ChatService:FilterString called on a client, only works from server."));
+            }
+            ok(Value::String(lua.create_string(&text)?))
+        }
+    }
+}
+
+// -------------------------------------------------------------------- Remotes
+// Adapted from roblox-engine-emulator (loopback/remotes.rs, loopback/wire.rs,
+// lua/bindable.rs): argument validation & table copy order, UnreliableRemoteEvent
+// 1000-byte ceiling (with zstd level-1 buffer compression), and RemoteFunction
+// InvokeServer/InvokeClient pre-validation.
+
+fn none() -> mlua::Result<MultiValue> {
+    Ok(MultiValue::new())
+}
+
+fn capture_remote_payload(
+    _lua: &Lua,
+    args: &MultiValue,
+    skip: usize,
+    height: usize,
+) -> mlua::Result<Vec<Xfer>> {
+    crate::runtime::remote_xfer::export_args_with_depth(args.iter().skip(skip), height)
+}
+
+fn remote_is_parentless(lua: &Lua, r: Ref) -> mlua::Result<bool> {
+    let w = world(lua)?;
+    Ok(w.d().dom.get_by_ref(r).is_none_or(|i| i.parent().is_none()))
+}
+
+fn push_remote_event(
+    lua: &Lua,
+    this: Ref,
+    target: Option<Ref>,
+    payload: Vec<Xfer>,
+    check_recipients: bool,
+) -> mlua::Result<MultiValue> {
+    let mut w = world(lua)?;
+    if !w.has_peer {
+        return none();
+    }
+    if check_recipients {
+        let d = w.d();
+        let has_recipient = d.find_child(d.dom.root_ref(), "Players").is_some_and(|players| {
+            d.dom.get_by_ref(players).is_some_and(|i| {
+                i.children().iter().any(|c| d.class_of(*c).is_some_and(|k| k == "Player"))
+            })
+        });
+        if !has_recipient {
+            return none();
+        }
+    }
+    let unreliable = w.d().class_of(this).is_some_and(|k| k == "UnreliableRemoteEvent");
+    if unreliable && !crate::runtime::remote_xfer::check_unreliable_send(&mut w, target, &payload) {
+        return none();
+    }
+    w.outbox.push(RemoteMsg {
+        inst: this,
+        target,
+        kind: if unreliable { RemoteKind::UnreliableEvent } else { RemoteKind::Event },
+        args: payload,
+    });
+    none()
+}
+
+fn remote_fire_server(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    let payload = capture_remote_payload(lua, args, 1, args.len())?;
+    if remote_is_parentless(lua, this)? {
+        return none();
+    }
+    if world(lua)?.side != Side::Client {
+        return Err(rt_err("FireServer can only be called from the client"));
+    }
+    push_remote_event(lua, this, None, payload, false)
+}
+
+fn remote_fire_all_clients(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    let payload = capture_remote_payload(lua, args, 1, args.len())?;
+    if remote_is_parentless(lua, this)? {
+        return none();
+    }
+    if world(lua)?.side != Side::Server {
+        return Err(rt_err("FireAllClients can only be called from the server"));
+    }
+    push_remote_event(lua, this, None, payload, true)
+}
+
+fn remote_fire_client(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    let payload = capture_remote_payload(lua, args, 2, args.len())?;
+    if args.len() < 2 {
+        return Err(rt_err("Argument 1 missing or nil"));
+    }
+    let p_val = arg(args, 1);
+    if !p_val.is_nil() && opt_inst(&p_val).is_none() {
+        return Err(rt_err("Unable to cast value to Object"));
+    }
+    if remote_is_parentless(lua, this)? {
+        return none();
+    }
+    if world(lua)?.side != Side::Server {
+        return Err(rt_err("FireClient can only be called from the server"));
+    }
+    let Some(p) = opt_inst(&p_val) else {
+        return Err(rt_err("FireClient: player argument must be a Player object"));
+    };
+    let is_player = world(lua)?.d().class_of(p).is_some_and(|k| k == "Player");
+    if !is_player {
+        return Err(rt_err("FireClient: player argument must be a Player object"));
+    }
+    push_remote_event(lua, this, Some(p), payload, false)
+}
+
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
+    if class == "DataModel" {
+        if let Some(res) = data_model_service_prop(lua, r, key)? {
+            return Ok(Some(res));
+        }
+    }
     let is = |b: &str| rustudio_core::doc::is_a(class, b);
+    if matches!(class, "IntConstrainedValue" | "DoubleConstrainedValue") {
+        let is_int = class == "IntConstrainedValue";
+        match key {
+            "Value" | "ConstrainedValue" | "value" | "constrainedValue" => {
+                let v = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    match d.prop(r, "Value") {
+                        Some(Variant::Int64(n)) => n as f64,
+                        Some(Variant::Int32(n)) => n as f64,
+                        Some(Variant::Float64(n)) => n,
+                        Some(Variant::Float32(n)) => n as f64,
+                        _ => 0.0,
+                    }
+                };
+                return Ok(Some(Value::Number(v)));
+            }
+            "MinValue" => {
+                let v = {
+                    let w = world(lua)?;
+                    match w.d().prop(r, "MinValue") {
+                        Some(Variant::Int64(n)) => n as f64,
+                        Some(Variant::Int32(n)) => n as f64,
+                        Some(Variant::Float64(n)) => n,
+                        Some(Variant::Float32(n)) => n as f64,
+                        _ => 0.0,
+                    }
+                };
+                return Ok(Some(Value::Number(v)));
+            }
+            "MaxValue" => {
+                let def = if is_int { 10.0 } else { 1.0 };
+                let v = {
+                    let w = world(lua)?;
+                    match w.d().prop(r, "MaxValue") {
+                        Some(Variant::Int64(n)) => n as f64,
+                        Some(Variant::Int32(n)) => n as f64,
+                        Some(Variant::Float64(n)) => n,
+                        Some(Variant::Float32(n)) => n as f64,
+                        _ => def,
+                    }
+                };
+                return Ok(Some(Value::Number(v)));
+            }
+            _ => {}
+        }
+    }
     Ok(Some(match key {
         "Sandboxed" => Value::Boolean(matches!(world(lua)?.d().prop(r, "Sandboxed"), Some(Variant::Bool(true)))),
         // Not scriptable: Studio has no such member for scripts.
@@ -2270,6 +2992,220 @@ pub mod perf {
 }
 
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
+    if class == "PathfindingService" && key == "EmptyCutoff" {
+        return Ok(true);
+    }
+    if class == "Path" && key == "Status" {
+        // Roblox validates PathStatus enum type before reporting read-only.
+        match value {
+            Value::UserData(_) => match opt_ud::<LEnumItem>(value) {
+                Some(e) if e.enum_type == "PathStatus" => {}
+                Some(e) => {
+                    return Err(rt_err(format!(
+                        "Unable to assign property Status. EnumItem of type PathStatus expected, got an EnumItem of type {}",
+                        e.enum_type
+                    )));
+                }
+                None => {
+                    return Err(rt_err(format!(
+                        "Unable to assign property Status. EnumItem, number, or string expected, got {}",
+                        crate::cmeta::type_name(value)
+                    )));
+                }
+            },
+            Value::String(s) => {
+                let text = s.to_string_lossy();
+                if LEnumItem::from_name("PathStatus", &text).is_none() {
+                    return Err(rt_err(format!(
+                        "Unable to assign property Status. Invalid value \"{text}\" for enum PathStatus"
+                    )));
+                }
+            }
+            Value::Number(_) | Value::Integer(_) => {}
+            other => {
+                return Err(rt_err(format!(
+                    "Unable to assign property Status. EnumItem, number, or string expected, got {}",
+                    crate::cmeta::type_name(other)
+                )));
+            }
+        }
+        return Err(rt_err("Unable to assign property Status. Property is read only"));
+    }
+    if class == "IntValue" && key == "Value" {
+        let raw_f64 = match value {
+            Value::Number(n) => *n,
+            Value::Integer(n) => *n as f64,
+            Value::String(_) => lua.coerce_number(value.clone())?.unwrap_or(0.0),
+            _ => 0.0,
+        };
+        let next: i64 = if raw_f64 == 9223372036854775808.0 || raw_f64 == -9223372036854775808.0 {
+            i64::MIN
+        } else if raw_f64.is_nan() || raw_f64.abs() > 9223372036854775808.0 {
+            0
+        } else {
+            raw_f64.round() as i64
+        };
+        let old = match world(lua)?.d().prop(r, "Value") {
+            Some(Variant::Int64(n)) => n,
+            Some(Variant::Int32(n)) => n as i64,
+            _ => 0,
+        };
+        if next != old {
+            {
+                let mut w = world(lua)?;
+                if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                    inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Int64(next));
+                }
+                w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                w.record(RepOp::Prop(r, "Value".into()));
+            }
+            let v = Value::Number(next as f64);
+            let mut w = world(lua)?;
+            w.fire(r, "Changed", vec![v.clone()]);
+            w.fire(r, "changed", vec![v]);
+            w.fire(r, "Changed:Value", vec![]);
+        }
+        return Ok(true);
+    }
+    // IntConstrainedValue / DoubleConstrainedValue (adapted from
+    // roblox-engine-emulator services/mod.rs install_constrained_values).
+    if matches!(class, "IntConstrainedValue" | "DoubleConstrainedValue") {
+        let is_int = class == "IntConstrainedValue";
+        match key {
+            "value" | "constrainedValue" => {
+                let full = world(lua)?.full_name(r);
+                let shown = if full == class { "Value" } else { full.as_str() };
+                return Err(rt_err(format!("{key} is not a valid member of {class} \"{shown}\"")));
+            }
+            "Value" | "ConstrainedValue" | "MinValue" | "MaxValue" => {
+                let raw_f64 = match value {
+                    Value::Number(n) => *n,
+                    Value::Integer(n) => *n as f64,
+                    Value::String(_) => lua.coerce_number(value.clone())?.unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                let cast_i64 = |n: f64| -> i64 {
+                    if n == 9223372036854775808.0 || n == -9223372036854775808.0 {
+                        i64::MIN
+                    } else if n.is_nan() || n.abs() > 9223372036854775808.0 {
+                        0
+                    } else {
+                        n.round() as i64
+                    }
+                };
+                let read_num = |d: &rustudio_core::doc::Document, p: &str, def: f64| -> f64 {
+                    match d.prop(r, p) {
+                        Some(Variant::Int64(n)) => n as f64,
+                        Some(Variant::Int32(n)) => n as f64,
+                        Some(Variant::Float64(n)) => n,
+                        Some(Variant::Float32(n)) => n as f64,
+                        _ => def,
+                    }
+                };
+                let read_i64 = |d: &rustudio_core::doc::Document, p: &str, def: i64| -> i64 {
+                    match d.prop(r, p) {
+                        Some(Variant::Int64(n)) => n,
+                        Some(Variant::Int32(n)) => n as i64,
+                        Some(Variant::Float64(n)) => n as i64,
+                        _ => def,
+                    }
+                };
+                if matches!(key, "Value" | "ConstrainedValue") {
+                    if is_int {
+                        let (old, min, max) = {
+                            let w = world(lua)?;
+                            let d = w.d();
+                            (read_i64(d, "Value", 0), read_i64(d, "MinValue", 0), read_i64(d, "MaxValue", 10))
+                        };
+                        let mut kept = cast_i64(raw_f64);
+                        if kept < min { kept = min; }
+                        if kept > max { kept = max; }
+                        if kept != old {
+                            {
+                                let mut w = world(lua)?;
+                                if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                                    inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Int64(kept));
+                                }
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.record(RepOp::Prop(r, "Value".into()));
+                            }
+                            let v = Value::Number(kept as f64);
+                            let mut w = world(lua)?;
+                            w.fire(r, "Changed:Value", vec![]);
+                            w.fire(r, "changed", vec![v.clone()]);
+                            w.fire(r, "Changed", vec![v]);
+                        }
+                    } else {
+                        let (old, min, max) = {
+                            let w = world(lua)?;
+                            let d = w.d();
+                            (read_num(d, "Value", 0.0), read_num(d, "MinValue", 0.0), read_num(d, "MaxValue", 1.0))
+                        };
+                        let mut kept = raw_f64;
+                        if kept < min { kept = min; }
+                        if kept > max { kept = max; }
+                        if kept != old {
+                            {
+                                let mut w = world(lua)?;
+                                if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                                    inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Float64(kept));
+                                }
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.record(RepOp::Prop(r, "Value".into()));
+                            }
+                            let v = Value::Number(kept);
+                            let mut w = world(lua)?;
+                            w.fire(r, "Changed:Value", vec![]);
+                            w.fire(r, "changed", vec![v.clone()]);
+                            w.fire(r, "Changed", vec![v]);
+                        }
+                    }
+                } else if is_int {
+                    let def = if key == "MaxValue" { 10 } else { 0 };
+                    let old = read_i64(world(lua)?.d(), key, def);
+                    let next = cast_i64(raw_f64);
+                    if next != old {
+                        {
+                            let mut w = world(lua)?;
+                            if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                                inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Int64(next));
+                            }
+                            w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
+                            w.record(RepOp::Prop(r, key.to_string()));
+                        }
+                        world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
+                    }
+                } else {
+                    let def = if key == "MaxValue" { 1.0 } else { 0.0 };
+                    let old = read_num(world(lua)?.d(), key, def);
+                    if raw_f64 != old {
+                        {
+                            let mut w = world(lua)?;
+                            if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                                inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Float64(raw_f64));
+                            }
+                            w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
+                            w.record(RepOp::Prop(r, key.to_string()));
+                        }
+                        world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
+                    }
+                }
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    if class == "TextFilterResult" && key == "Parent" {
+        return Err(rt_err("Cannot change Parent of type TextFilterResult"));
+    }
+    if class == "RemoteFunction" {
+        if key == "OnServerInvoke" && world(lua)?.side == Side::Client && world(lua)?.mode != RunMode::Edit {
+            return Err(rt_err("OnServerInvoke can only be implemented on the server"));
+        }
+        if key == "OnClientInvoke" && world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit {
+            return Err(rt_err("OnClientInvoke can only be implemented on the client"));
+        }
+    }
     match key {
         "ServerRegion" if class == "DataModel" => {
             Err(rt_err("Unable to assign property ServerRegion. Property is read only"))
@@ -2553,6 +3489,49 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         .set_name("=rustudio.services")
         .call(rs.clone())?;
     lua.set_named_registry_value("svc_impl", m)?;
+    if let Ok(lm) = lua.globals().get::<Table>("__rs_lua_methods") {
+        lm.set(
+            "__rs_log_error",
+            lua.create_function(|lua, msg: String| {
+                emit(lua, rustudio_core::log::Level::Error, msg)?;
+                Ok(())
+            })?,
+        )?;
+        if let Ok(f) = lm.raw_get::<Function>("__rs_install_params") {
+            let _ = lua.set_named_registry_value("rs_install_params", f);
+            let _ = lm.raw_set("__rs_install_params", Value::Nil);
+        }
+        lm.set(
+            "FilterStringAsync",
+            lua.create_function(|lua, args: MultiValue| {
+                let me = arg(&args, 0);
+                let Some(r) = opt_inst(&me) else {
+                    return Err(rt_err("Expected ':' not '.' calling member function FilterStringAsync"));
+                };
+                let cls = class_of(lua, r)?;
+                if cls == "TextService" {
+                    text_filter_string_async(lua, &args, false)
+                } else if cls == "Chat" {
+                    chat_filter_string(lua, &args, ChatFilterKind::Async)
+                } else {
+                    Err(rt_err("Expected ':' not '.' calling member function FilterStringAsync"))
+                }
+            })?,
+        )?;
+        lm.set(
+            "FilterAndTranslateStringAsync",
+            lua.create_function(|lua, args: MultiValue| {
+                let me = arg(&args, 0);
+                let Some(r) = opt_inst(&me) else {
+                    return Err(rt_err("Expected ':' not '.' calling member function FilterAndTranslateStringAsync"));
+                };
+                if class_of(lua, r)? != "TextService" {
+                    return Err(rt_err("Expected ':' not '.' calling member function FilterAndTranslateStringAsync"));
+                }
+                text_filter_string_async(lua, &args, true)
+            })?,
+        )?;
+    }
     core_members::install(lua, &rs)?;
     lua.load(HTTP_LUA)
         .set_name("=rustudio.services.http")
@@ -2561,6 +3540,136 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let deser = lua.create_function(deserialize)?;
     lua.load(SER_LUA).set_name("=rustudio.services.serialization").call::<()>((ser, deser))?;
     hydrate_persisted_ugs(lua)?;
+    Ok(())
+}
+
+/// Installs post-`bind_globals` method wrappers on `__rs_lua_methods` after
+/// `runtime.rs::bind_remotes` and `players_chat::install` have registered their
+/// Lua methods (called from Play session startup).
+pub fn wrap_post_bind(lua: &Lua) -> mlua::Result<()> {
+    if let Ok(mut st) = state(lua) {
+        st.play_session = true;
+    }
+    let Ok(lm) = lua.globals().get::<Table>("__rs_lua_methods") else {
+        return Ok(());
+    };
+    lm.set(
+        "FilterStringAsync",
+        lua.create_function(|lua, args: MultiValue| {
+            let me = arg(&args, 0);
+            let Some(r) = opt_inst(&me) else {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterStringAsync"));
+            };
+            let cls = class_of(lua, r)?;
+            if cls == "TextService" {
+                text_filter_string_async(lua, &args, false)
+            } else if cls == "Chat" {
+                chat_filter_string(lua, &args, ChatFilterKind::Async)
+            } else {
+                Err(rt_err("Expected ':' not '.' calling member function FilterStringAsync"))
+            }
+        })?,
+    )?;
+    lm.set(
+        "FilterStringForBroadcast",
+        lua.create_function(|lua, args: MultiValue| {
+            let me = arg(&args, 0);
+            let Some(r) = opt_inst(&me) else {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterStringForBroadcast"));
+            };
+            if class_of(lua, r)? != "Chat" {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterStringForBroadcast"));
+            }
+            chat_filter_string(lua, &args, ChatFilterKind::Broadcast)
+        })?,
+    )?;
+    lm.set(
+        "FilterStringForPlayerAsync",
+        lua.create_function(|lua, args: MultiValue| {
+            let me = arg(&args, 0);
+            let Some(r) = opt_inst(&me) else {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterStringForPlayerAsync"));
+            };
+            if class_of(lua, r)? != "Chat" {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterStringForPlayerAsync"));
+            }
+            chat_filter_string(lua, &args, ChatFilterKind::ForPlayer)
+        })?,
+    )?;
+    lm.set(
+        "FilterAndTranslateStringAsync",
+        lua.create_function(|lua, args: MultiValue| {
+            let me = arg(&args, 0);
+            let Some(r) = opt_inst(&me) else {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterAndTranslateStringAsync"));
+            };
+            if class_of(lua, r)? != "TextService" {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterAndTranslateStringAsync"));
+            }
+            text_filter_string_async(lua, &args, true)
+        })?,
+    )?;
+    // 2. RemoteFunction InvokeServer / InvokeClient argument validation &
+    //    Roblox check order (adapted from roblox-engine-emulator loopback/remotes.rs).
+    if let (Ok(orig_is), Ok(orig_ic)) = (
+        lm.raw_get::<Function>("InvokeServer"),
+        lm.raw_get::<Function>("InvokeClient"),
+    ) {
+        let validate_invoke = lua.create_function(|lua, args: MultiValue| -> mlua::Result<MultiValue> {
+            let is_client_call = matches!(arg(&args, 0), Value::Boolean(true));
+            let remote_v = arg(&args, 1);
+            let Some(remote) = opt_inst(&remote_v) else {
+                let fname = if is_client_call { "InvokeServer" } else { "InvokeClient" };
+                return Err(rt_err(format!("Expected ':' not '.' calling member function {fname}")));
+            };
+            if !rustudio_core::doc::is_a(&class_of(lua, remote)?, "RemoteFunction") {
+                let fname = if is_client_call { "InvokeServer" } else { "InvokeClient" };
+                return Err(rt_err(format!("Expected ':' not '.' calling member function {fname}")));
+            }
+            let skip = if is_client_call { 2 } else { 3 };
+            let height = args.len().saturating_sub(skip) + if is_client_call { 1 } else { 2 };
+            let _payload = capture_remote_payload(lua, &args, skip, height)?;
+            if !is_client_call {
+                let pv = arg(&args, 2);
+                if pv.is_nil() {
+                    return Err(rt_err("Argument 1 missing or nil"));
+                }
+                let Some(pr) = opt_inst(&pv) else {
+                    return Err(rt_err("Unable to cast value to Object"));
+                };
+                let is_player = world(lua)?.d().class_of(pr).is_some_and(|k| k == "Player");
+                if !is_player {
+                    return Err(rt_err("Argument 1 is invalid: expected 'Player' instance type"));
+                }
+            }
+            let parented = !remote_is_parentless(lua, remote)?;
+            let side = world(lua)?.side;
+            if parented && is_client_call && side == Side::Server {
+                return Err(rt_err("InvokeServer can only be called from the client"));
+            }
+            if parented && !is_client_call && side == Side::Client {
+                return Err(rt_err("InvokeClient can only be called from the server"));
+            }
+            ok(Value::Boolean(parented))
+        })?;
+        lua.load(r#"
+            local lm, validate, orig_is, orig_ic = ...
+            lm.InvokeServer = function(self, ...)
+                local parented = validate(true, self, ...)
+                if not coroutine.isyieldable() then error("thread is not yieldable", 0) end
+                if not parented then return coroutine.yield() end
+                return orig_is(self, ...)
+            end
+            lm.InvokeClient = function(self, player, ...)
+                local parented = validate(false, self, player, ...)
+                if not coroutine.isyieldable() then error("thread is not yieldable", 0) end
+                if not parented then return coroutine.yield() end
+                return orig_ic(self, player, ...)
+            end
+        "#)
+        .set_name("=rustudio.services.remotes_post")
+        .call::<()>((lm, validate_invoke, orig_is, orig_ic))?;
+    }
     Ok(())
 }
 
@@ -2794,7 +3903,7 @@ fn hydrate_persisted_ugs(lua: &Lua) -> mlua::Result<()> {
 /// Fires `name` on `r` now, each handler in its own thread, as Roblox does
 /// for events that fire synchronously (Logger.MessageOut).
 fn fire_sync(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) {
-    let key = (r, name.to_string());
+    let key = (r, rbx_dom_weak::ustr(name));
     let (funcs, waiters) = {
         let Ok(mut s) = signals(lua) else { return };
         let funcs: Vec<(Function, u8, Option<Ref>)> =
@@ -2847,14 +3956,16 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         let rs = w.doc.as_ref().and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
         if let Some(rs) = rs {
             // The fire sits in `now` (Immediate places) or `events` (Deferred).
-            if let Some(i) = w.now.iter().position(|e| e.0 == rs && e.1 == "PostSimulation") {
+            let post_sim = rustudio_core::ukey!("PostSimulation");
+            let svc_sim = rustudio_core::ukey!("__svc_sim");
+            if let Some(i) = w.now.iter().position(|e| e.0 == rs && e.1 == post_sim) {
                 let seq = w.now[i].3;
                 let args = w.now[i].2.clone();
-                w.now.insert(i, (rs, "__svc_sim".to_string(), args, seq));
-            } else if let Some(i) = w.events.iter().position(|e| e.0 == rs && e.1 == "PostSimulation") {
+                w.now.insert(i, (rs, svc_sim, args, seq));
+            } else if let Some(i) = w.events.iter().position(|e| e.0 == rs && e.1 == post_sim) {
                 let (seq, depth) = (w.events[i].3, w.events[i].4);
                 let args = w.events[i].2.clone();
-                w.events.insert(i, (rs, "__svc_sim".to_string(), args, seq, depth));
+                w.events.insert(i, (rs, svc_sim, args, seq, depth));
             }
         }
     }

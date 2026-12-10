@@ -275,7 +275,7 @@ pub const SCREENSHOT_FRAMES: u64 = 120;
 /// Studio.ScriptTimeoutLength, ("Lua Debugger");
 /// its GlobalSettings_13.xml holds 10. (Was an estimated 3 s.)
 pub const SCRIPT_TIMEOUT_S: f32 = 10.0;
-pub const MAX_DISPATCH_ROUNDS: usize = 64; // chained signal fires handled per frame
+pub const MAX_DISPATCH_ROUNDS: usize = 128; // chained signal fires handled per frame (> MAX_REENTRANCY = 80)
 
 // Physics
 pub const GRAVITY: f32 = 196.2; // studs/s², Workspace.Gravity default

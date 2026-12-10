@@ -1,6 +1,6 @@
 //! Conversions between Roblox value types and glam, plus ray tests.
 
-use glam::{EulerRot, Mat3, Vec3};
+use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
 
 pub fn v3(v: Vector3) -> Vec3 {
@@ -68,13 +68,9 @@ impl Xform {
         }
     }
 
-    /// The inverse transform (world → this space).
+    /// The inverse transform (world → this space), in Roblox's float32 order.
     pub fn inverse(&self) -> Xform {
-        let rt = self.rot.transpose();
-        Xform {
-            pos: -(rt * self.pos),
-            rot: rt,
-        }
+        cf_inv(self)
     }
 
     pub fn from_cframe(cf: &CFrame) -> Self {
@@ -105,35 +101,27 @@ impl Xform {
 
     /// Orientation in degrees, Roblox order (applied Y, then X, then Z).
     pub fn orientation_deg(&self) -> Vec3 {
-        let (y, x, z) = self.rot.to_euler(EulerRot::YXZ);
+        let (x, y, z) = cf32::to_euler("YXZ", &cf32::rot_of(&self.rot));
         let clean = |a: f32| if a == 0.0 { 0.0 } else { a };
         Vec3::new(clean(x.to_degrees()), clean(y.to_degrees()), clean(z.to_degrees()))
     }
 
     pub fn from_orientation_deg(pos: Vec3, deg: Vec3) -> Self {
-        let rot = Mat3::from_euler(
-            EulerRot::YXZ,
-            deg.y.to_radians(),
-            deg.x.to_radians(),
-            deg.z.to_radians(),
-        );
+        let rad = |a: f32| a * std::f32::consts::PI / 180.0;
+        let rot = cf32::mat3_of(cf32::from_euler("YXZ", rad(deg.x), rad(deg.y), rad(deg.z)));
         Xform { pos, rot }
     }
 
     /// Rotation in degrees, Roblox XYZ Euler order (`BasePart.Rotation`, `Attachment.Rotation`).
     pub fn rotation_deg(&self) -> Vec3 {
-        let (x, y, z) = self.rot.to_euler(EulerRot::XYZ);
+        let (x, y, z) = cf32::to_euler("XYZ", &cf32::rot_of(&self.rot));
         let clean = |a: f32| if a == 0.0 { 0.0 } else { a };
         Vec3::new(clean(x.to_degrees()), clean(y.to_degrees()), clean(z.to_degrees()))
     }
 
     pub fn from_rotation_deg(pos: Vec3, deg: Vec3) -> Self {
-        let rot = Mat3::from_euler(
-            EulerRot::XYZ,
-            deg.x.to_radians(),
-            deg.y.to_radians(),
-            deg.z.to_radians(),
-        );
+        let rad = |a: f32| a * std::f32::consts::PI / 180.0;
+        let rot = cf32::mat3_of(cf32::from_euler("XYZ", rad(deg.x), rad(deg.y), rad(deg.z)));
         Xform { pos, rot }
     }
 
@@ -155,18 +143,566 @@ impl Xform {
 
 #[inline]
 pub fn cf_mul(a: &Xform, b: &Xform) -> Xform {
+    let ra = cf32::rot_of(&a.rot);
+    let rb = cf32::rot_of(&b.rot);
+    let rp = cf32::mat_vec(&ra, [b.pos.x, b.pos.y, b.pos.z]);
     Xform {
-        pos: a.pos + a.rot * b.pos,
-        rot: a.rot * b.rot,
+        pos: Vec3::new(rp[0] + a.pos.x, rp[1] + a.pos.y, rp[2] + a.pos.z),
+        rot: cf32::mat3_of(cf32::mat_mul(&ra, &rb)),
     }
 }
 
 #[inline]
 pub fn cf_inv(a: &Xform) -> Xform {
-    let r = a.rot.transpose();
+    let t = cf32::transpose(&cf32::rot_of(&a.rot));
+    let p = [a.pos.x, a.pos.y, a.pos.z];
+    let pos = [0, 1, 2].map(|i| 0.0 - ((t[i][0] * p[0] + t[i][1] * p[1]) + t[i][2] * p[2]));
     Xform {
-        pos: -(r * a.pos),
-        rot: r,
+        pos: Vec3::from_array(pos),
+        rot: cf32::mat3_of(t),
+    }
+}
+
+/// Roblox single-precision CFrame / rotation arithmetic, matching Roblox's
+/// float32 operation order (adapted from roblox-engine-emulator).
+pub mod cf32 {
+    use super::{Mat3, Vec3, Xform};
+
+    pub type V3 = [f32; 3];
+    pub type Rot = [[f32; 3]; 3];
+    pub type Quat = [f32; 4];
+
+    pub const IDENTITY: Rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    #[inline]
+    pub fn rot_of(m: &Mat3) -> Rot {
+        let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis);
+        [[x.x, y.x, z.x], [x.y, y.y, z.y], [x.z, y.z, z.z]]
+    }
+
+    #[inline]
+    pub fn mat3_of(r: Rot) -> Mat3 {
+        Mat3::from_cols(
+            Vec3::new(r[0][0], r[1][0], r[2][0]),
+            Vec3::new(r[0][1], r[1][1], r[2][1]),
+            Vec3::new(r[0][2], r[1][2], r[2][2]),
+        )
+    }
+
+    #[inline]
+    fn ftz(x: f32) -> f32 {
+        if x.abs() < f32::MIN_POSITIVE { 0.0_f32.copysign(x) } else { x }
+    }
+
+    #[inline]
+    pub fn dot3(a: V3, b: V3) -> f32 {
+        ftz(ftz(ftz(a[0] * b[0]) + ftz(a[1] * b[1])) + ftz(a[2] * b[2]))
+    }
+
+    #[inline]
+    pub fn cross3(a: V3, b: V3) -> V3 {
+        [
+            ftz(ftz(a[1] * b[2]) - ftz(a[2] * b[1])),
+            ftz(ftz(a[2] * b[0]) - ftz(a[0] * b[2])),
+            ftz(ftz(a[0] * b[1]) - ftz(a[1] * b[0])),
+        ]
+    }
+
+    #[inline]
+    pub fn unit3(v: V3) -> V3 {
+        let k = 1.0 / dot3(v, v).sqrt();
+        [v[0] * k, v[1] * k, v[2] * k]
+    }
+
+    #[inline]
+    pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+        a + (b - a) * t
+    }
+
+    #[inline]
+    pub fn column(r: &Rot, j: usize) -> V3 {
+        [r[0][j], r[1][j], r[2][j]]
+    }
+
+    #[inline]
+    pub fn from_columns(x: V3, y: V3, z: V3) -> Rot {
+        [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]]
+    }
+
+    #[inline]
+    pub fn transpose(r: &Rot) -> Rot {
+        from_columns(r[0], r[1], r[2])
+    }
+
+    #[inline]
+    pub fn mat_vec(r: &Rot, v: V3) -> V3 {
+        [dot3(r[0], v), dot3(r[1], v), dot3(r[2], v)]
+    }
+
+    #[inline]
+    pub fn mat_t_vec(r: &Rot, v: V3) -> V3 {
+        [dot3(column(r, 0), v), dot3(column(r, 1), v), dot3(column(r, 2), v)]
+    }
+
+    #[inline]
+    pub fn mat_mul(a: &Rot, b: &Rot) -> Rot {
+        let mut out = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                out[i][j] = dot3(a[i], column(b, j));
+            }
+        }
+        out
+    }
+
+    #[derive(Clone, Copy)]
+    enum Term {
+        Zero,
+        One,
+        Value(f32),
+    }
+
+    fn elementary(axis: u8, s: f32, c: f32) -> [[Term; 3]; 3] {
+        use Term::{One, Value as V, Zero};
+        match axis {
+            b'X' => [[One, Zero, Zero], [Zero, V(c), V(-s)], [Zero, V(s), V(c)]],
+            b'Y' => [[V(c), Zero, V(s)], [Zero, One, Zero], [V(-s), Zero, V(c)]],
+            _ => [[V(c), V(-s), Zero], [V(s), V(c), Zero], [Zero, Zero, One]],
+        }
+    }
+
+    fn term_value(t: Term) -> f32 {
+        match t {
+            Term::Zero => 0.0,
+            Term::One => 1.0,
+            Term::Value(v) => v,
+        }
+    }
+
+    fn sparse_mul(a: &[[Term; 3]; 3], b: &[[Term; 3]; 3]) -> [[Term; 3]; 3] {
+        let mut out = [[Term::Zero; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut total: Option<Term> = None;
+                for k in 0..3 {
+                    let term = match (a[i][k], b[k][j]) {
+                        (Term::Zero, _) | (_, Term::Zero) => continue,
+                        (p, Term::One) => p,
+                        (Term::One, q) => q,
+                        (Term::Value(p), Term::Value(q)) => Term::Value(p * q),
+                    };
+                    total = Some(match total {
+                        None => term,
+                        Some(sum) => Term::Value(term_value(sum) + term_value(term)),
+                    });
+                }
+                out[i][j] = total.unwrap_or(Term::Zero);
+            }
+        }
+        out
+    }
+
+    pub fn from_euler(order: &str, x: f32, y: f32, z: f32) -> Rot {
+        let factor = |axis: u8| {
+            let angle = match axis {
+                b'X' => x,
+                b'Y' => y,
+                _ => z,
+            };
+            elementary(axis, angle.sin(), angle.cos())
+        };
+        let axes = order.as_bytes();
+        let product = sparse_mul(&sparse_mul(&factor(axes[0]), &factor(axes[1])), &factor(axes[2]));
+        product.map(|row| row.map(term_value))
+    }
+
+    pub fn to_euler(order: &str, r: &Rot) -> (f32, f32, f32) {
+        let (half, lock) = (std::f64::consts::FRAC_PI_2 as f32, 0.9999996_f32);
+        match order {
+            "XYZ" => {
+                let m = r[0][2];
+                if m < lock {
+                    if m > -lock {
+                        ((-r[1][2]).atan2(r[2][2]), m.asin(), (-r[0][1]).atan2(r[0][0]))
+                    } else {
+                        (-r[1][0].atan2(r[1][1]), -half, 0.0)
+                    }
+                } else {
+                    (r[1][0].atan2(r[1][1]), half, 0.0)
+                }
+            }
+            "YXZ" => {
+                let m = r[1][2];
+                if m < lock {
+                    if m > -lock {
+                        ((-m).asin(), r[0][2].atan2(r[2][2]), r[1][0].atan2(r[1][1]))
+                    } else {
+                        (half, r[0][1].atan2(r[0][0]), 0.0)
+                    }
+                } else {
+                    (-half, (-r[0][1]).atan2(r[0][0]), 0.0)
+                }
+            }
+            "ZXY" => {
+                let m = r[2][1];
+                if m < lock {
+                    if m > -lock {
+                        (m.asin(), (-r[2][0]).atan2(r[2][2]), (-r[0][1]).atan2(r[1][1]))
+                    } else {
+                        (-half, 0.0, -r[0][2].atan2(r[0][0]))
+                    }
+                } else {
+                    (half, 0.0, r[0][2].atan2(r[0][0]))
+                }
+            }
+            "XZY" => {
+                let m = r[0][1];
+                if m < lock {
+                    if m > -lock {
+                        (r[2][1].atan2(r[1][1]), r[0][2].atan2(r[0][0]), (-m).asin())
+                    } else {
+                        (r[2][0].atan2(r[2][2]), 0.0, half)
+                    }
+                } else {
+                    ((-r[2][0]).atan2(r[2][2]), 0.0, -half)
+                }
+            }
+            "YZX" => {
+                let m = r[1][0];
+                if m < lock {
+                    if m > -lock {
+                        ((-r[1][2]).atan2(r[1][1]), (-r[2][0]).atan2(r[0][0]), m.asin())
+                    } else {
+                        (0.0, -r[2][1].atan2(r[2][2]), -half)
+                    }
+                } else {
+                    (0.0, r[2][1].atan2(r[2][2]), half)
+                }
+            }
+            _ => {
+                let m = r[2][0];
+                if m < lock {
+                    if m > -lock {
+                        (r[2][1].atan2(r[2][2]), (-m).asin(), r[1][0].atan2(r[0][0]))
+                    } else {
+                        (0.0, half, -r[0][1].atan2(r[0][2]))
+                    }
+                } else {
+                    (0.0, -half, (-r[0][1]).atan2(-r[0][2]))
+                }
+            }
+        }
+    }
+
+    pub fn from_axis_angle(axis: V3, angle: f32) -> Rot {
+        let [x, y, z] = unit3(axis);
+        let (s, c) = (angle.sin(), angle.cos());
+        let t = 1.0 - c;
+        let (xx, yy, zz) = (x * x, y * y, z * z);
+        let (xy, xz, yz) = (x * y, x * z, y * z);
+        let (xs, ys, zs) = (x * s, y * s, z * s);
+        [
+            [t * xx + c, t * xy - zs, t * xz + ys],
+            [t * xy + zs, t * yy + c, t * yz - xs],
+            [t * xz - ys, t * yz + xs, t * zz + c],
+        ]
+    }
+
+    pub fn to_axis_angle(r: &Rot) -> (V3, f32) {
+        let cos = (0.5 * (((r[0][0] + r[1][1]) + r[2][2]) - 1.0)).clamp(-1.0, 1.0);
+        let angle = cos.acos();
+        if angle == 0.0 {
+            return ([1.0, 0.0, 0.0], 0.0);
+        }
+        if angle < std::f32::consts::PI {
+            let skew = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
+            if skew == [0.0, 0.0, 0.0] {
+                return (skew, angle);
+            }
+            return (unit3(skew), angle);
+        }
+        let (d0, d1, d2) = (r[0][0], r[1][1], r[2][2]);
+        let axis = if d0 >= d1 && d0 >= d2 {
+            let x = 0.5 * (((d0 - d1) - d2) + 1.0).sqrt();
+            let half = 0.5 / x;
+            [x, half * r[0][1], half * r[0][2]]
+        } else if d1 > d0 && d1 >= d2 {
+            let y = 0.5 * (((d1 - d0) - d2) + 1.0).sqrt();
+            let half = 0.5 / y;
+            [half * r[0][1], y, half * r[1][2]]
+        } else {
+            let z = 0.5 * (((d2 - d0) - d1) + 1.0).sqrt();
+            let half = 0.5 / z;
+            [half * r[0][2], half * r[1][2], z]
+        };
+        (axis, angle)
+    }
+
+    pub fn look_along(direction: V3, up: V3) -> Rot {
+        const PARALLEL: f32 = 2.5e-13;
+        let look = unit3(direction);
+        let mut c = cross3(look, unit3(up));
+        if dot3(c, c) < PARALLEL {
+            c = cross3(look, [1.0, 0.0, 0.0]);
+            if dot3(c, c) < PARALLEL {
+                c = cross3(look, [0.0, 1.0, 0.0]);
+            }
+        }
+        let right = unit3(c);
+        let up = cross3(right, look);
+        from_columns(right, up, [-look[0], -look[1], -look[2]])
+    }
+
+    pub fn look_g3d(direction: V3) -> Rot {
+        let look = unit3(direction);
+        let mut up = [0.0, 1.0, 0.0];
+        let mut d = dot3(look, up);
+        if d.abs() > 0.99 {
+            up = [1.0, 0.0, 0.0];
+            d = dot3(look, up);
+        }
+        let u = unit3([up[0] - look[0] * d, up[1] - look[1] * d, up[2] - look[2] * d]);
+        let z = [-look[0], -look[1], -look[2]];
+        let c = cross3(z, u);
+        let x = unit3([-c[0], -c[1], -c[2]]);
+        let y = cross3(z, x);
+        from_columns(x, y, z)
+    }
+
+    pub fn orthonormalize(r: &Rot) -> Rot {
+        let (c0, c1, c2) = (column(r, 0), column(r, 1), column(r, 2));
+        let q0 = unit3(c0);
+        let d = dot3(q0, c1);
+        let q1 = unit3([c1[0] - d * q0[0], c1[1] - d * q0[1], c1[2] - d * q0[2]]);
+        let (d0, d1) = (dot3(q0, c2), dot3(q1, c2));
+        let q2 = unit3([
+            c2[0] - (d0 * q0[0] + d1 * q1[0]),
+            c2[1] - (d0 * q0[1] + d1 * q1[1]),
+            c2[2] - (d0 * q0[2] + d1 * q1[2]),
+        ]);
+        from_columns(q0, q1, q2)
+    }
+
+    fn quat_from_rot(r: &Rot) -> Quat {
+        let trace = (r[0][0] + r[1][1]) + r[2][2];
+        if trace > 0.0 {
+            let s = (trace + 1.0).sqrt();
+            let k = 0.5 / s;
+            return [(r[2][1] - r[1][2]) * k, (r[0][2] - r[2][0]) * k, (r[1][0] - r[0][1]) * k, s * 0.5];
+        }
+        let mut i = if r[1][1] > r[0][0] { 1 } else { 0 };
+        if r[2][2] > r[i][i] {
+            i = 2;
+        }
+        let (j, k3) = ((i + 1) % 3, (i + 2) % 3);
+        let (first, second) = (j.min(k3), j.max(k3));
+        let s = (((1.0 + r[i][i]) - r[first][first]) - r[second][second]).sqrt();
+        let mut q = [0.0f32; 4];
+        q[i] = s * 0.5;
+        let k = 0.5 / s;
+        q[3] = (r[k3][j] - r[j][k3]) * k;
+        q[j] = (r[j][i] + r[i][j]) * k;
+        q[k3] = (r[k3][i] + r[i][k3]) * k;
+        q
+    }
+
+    #[inline]
+    fn quat_dot(a: Quat, b: Quat) -> f32 {
+        ftz(ftz(ftz(a[0] * b[0]) + ftz(a[1] * b[1])) + ftz(ftz(a[2] * b[2]) + ftz(a[3] * b[3])))
+    }
+
+    pub fn rot_from_quat(q: Quat) -> Rot {
+        let d = quat_dot(q, q);
+        let k = if d < f32::MIN_POSITIVE { f32::INFINITY } else { 1.0 / d.sqrt() };
+        let [x, y, z, w] = q.map(|c| c * k);
+        let (x2, y2, z2) = (x + x, y + y, z + z);
+        let (xx, xy, xz) = (x * x2, x * y2, x * z2);
+        let (yy, yz, zz) = (y * y2, y * z2, z * z2);
+        let (wx, wy, wz) = (w * x2, w * y2, w * z2);
+        [
+            [1.0 - (yy + zz), xy - wz, xz + wy],
+            [xy + wz, 1.0 - (xx + zz), yz - wx],
+            [xz - wy, yz + wx, 1.0 - (xx + yy)],
+        ]
+    }
+
+    pub fn rotation_between(a: V3, b: V3) -> Rot {
+        let length = ftz(dot3(a, a) * dot3(b, b)).sqrt();
+        let w = ftz(length + dot3(a, b));
+        let q = if w < 1e-5 * length {
+            let axis = if a[0].abs() <= a[1].abs() { [0.0, -a[2], a[1]] } else { [-a[2], 0.0, a[0]] };
+            [axis[0], axis[1], axis[2], 0.0]
+        } else {
+            let c = cross3(a, b);
+            [c[0], c[1], c[2], w]
+        };
+        let qd = quat_dot(q, q);
+        let k = if qd < f32::MIN_POSITIVE { f32::INFINITY } else { 1.0 / qd.sqrt() };
+        rot_from_quat(q.map(|c| c * k))
+    }
+
+    pub fn angle_between(a: &Rot, b: &Rot) -> f64 {
+        let prod = |i: usize, j: usize| f64::from(a[i][j]) * f64::from(b[i][j]);
+        let col = |c: usize| (prod(0, c) + prod(1, c)) + prod(2, c);
+        let x = ((((col(0) + col(1)) + col(2)) - 1.0) / 2.0).clamp(-1.0, 1.0);
+        (1.0 - x * x).sqrt().atan2(x)
+    }
+
+    pub fn lerp_rotation(a: &Rot, b: &Rot, t: f32) -> Rot {
+        const BLEND_ABOVE: f32 = 0.99981;
+        if t == 0.0 {
+            return *a;
+        }
+        if t == 1.0 {
+            return *b;
+        }
+        let q0 = quat_from_rot(a);
+        let mut q1 = quat_from_rot(b);
+        let mut c = quat_dot(q0, q1);
+        if c < 0.0 {
+            q1 = q1.map(|v| -v);
+            c = -c;
+        }
+        if c > BLEND_ABOVE {
+            let s = 1.0 - t;
+            let blend = [0, 1, 2, 3].map(|i| q0[i] * s + q1[i] * t);
+            let k = 1.0 / quat_dot(blend, blend).sqrt();
+            return rot_from_quat(blend.map(|v| v * k));
+        }
+        let sin_omega = (1.0 - c * c).sqrt();
+        let omega = c.acos();
+        let k = 1.0 / sin_omega;
+        let w0 = ((1.0 - t) * omega).sin() * k;
+        let w1 = (t * omega).sin() * k;
+        rot_from_quat([0, 1, 2, 3].map(|i| q0[i] * w0 + q1[i] * w1))
+    }
+
+    pub fn fuzzy_eq_position(pa: Vec3, pb: Vec3, eps: f32) -> bool {
+        let eps = eps.abs();
+        for axis in 0..3 {
+            let (x, y) = (pa[axis], pb[axis]);
+            if x == y {
+                continue;
+            }
+            let scale = x.abs() + 1.0;
+            let tol = if scale.is_infinite() { eps } else { eps * scale };
+            if !((x - y).abs() <= tol) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn fuzzy_eq_rotation(ra: &Mat3, rb: &Mat3, eps: f32) -> bool {
+        let eps = eps.abs();
+        let mut sum = 0.0f32;
+        for i in 0..3 {
+            let u = ra.col(i);
+            for j in 0..3 {
+                let v = rb.col(j);
+                let dot = u.x * v.x + u.y * v.y + u.z * v.z;
+                let res = dot - if i == j { 1.0 } else { 0.0 };
+                sum += res * res;
+            }
+        }
+        sum.sqrt() / std::f32::consts::SQRT_2 <= eps
+    }
+
+    pub fn orthonormalized_within(rows: Rot, tolerance: f32) -> Rot {
+        let (c0, c1, c2) = (column(&rows, 0), column(&rows, 1), column(&rows, 2));
+        let off = |a: V3, b: V3, want: f32| (dot3(a, b) - want).abs() > tolerance;
+        if !(off(c0, c0, 1.0)
+            || off(c1, c1, 1.0)
+            || off(c2, c2, 1.0)
+            || off(c0, c1, 0.0)
+            || off(c0, c2, 0.0)
+            || off(c1, c2, 0.0))
+        {
+            return rows;
+        }
+        orthonormalize(&rows)
+    }
+
+    /// Part CFrame storage: orthonormalized only past 1e-5; non-finite becomes identity.
+    pub fn stored_part(xf: Xform) -> Xform {
+        let normal = orthonormalized_within(rot_of(&xf.rot), 1e-5);
+        let rot = if normal.iter().flatten().all(|v| v.is_finite()) {
+            normal
+        } else {
+            IDENTITY
+        };
+        Xform { pos: xf.pos, rot: mat3_of(rot) }
+    }
+
+    /// Joint C0/C1 storage: orthonormalized past 5e-7; keeps NaN on degenerate input.
+    pub fn stored_joint(xf: Xform) -> Xform {
+        let normal = orthonormalized_within(rot_of(&xf.rot), 5e-7);
+        Xform { pos: xf.pos, rot: mat3_of(normal) }
+    }
+
+    fn unit_f32(v: Vec3) -> Vec3 {
+        let len = v.dot(v);
+        if len > 0.0 { v * (1.0 / len.sqrt()) } else { v }
+    }
+
+    fn unit_twice(v: Vec3) -> Vec3 {
+        unit_f32(unit_f32(v))
+    }
+
+    fn axes_frame(x: Vec3, y: Vec3, pos: Vec3) -> Xform {
+        let along = x.dot(y);
+        let y = unit_twice(y - along * x);
+        Xform { pos, rot: Mat3::from_cols(x, y, x.cross(y)) }
+    }
+
+    /// Attachment / Bone CFrame storage (adapted from roblox-engine-emulator).
+    pub fn stored_attachment(held: Xform, written: Xform) -> Xform {
+        const AXIS_MIN: f32 = 1e-4;
+        let moved = Xform { pos: written.pos, rot: held.rot };
+        let axis = written.rot.x_axis;
+        let (turned, against) = if axis.length() < AXIS_MIN || axis == moved.rot.x_axis {
+            (moved, moved.rot.x_axis)
+        } else {
+            let x = unit_twice(axis);
+            let old_y = moved.rot.y_axis;
+            let t = if x.cross(old_y).length() < AXIS_MIN {
+                let y = unit_twice(moved.rot.z_axis.cross(x) + Vec3::ZERO);
+                Xform { pos: moved.pos, rot: Mat3::from_cols(x, y, x.cross(y)) }
+            } else {
+                axes_frame(x, old_y, moved.pos)
+            };
+            let against = (axis.as_dvec3() / axis.as_dvec3().length()).as_vec3();
+            (t, against)
+        };
+        let secondary = written.rot.y_axis;
+        if against.cross(secondary).length() < AXIS_MIN || secondary == turned.rot.y_axis {
+            return turned;
+        }
+        axes_frame(turned.rot.x_axis, secondary, turned.pos)
+    }
+
+    pub fn to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+        let v = r.max(g).max(b);
+        if v == 0.0 {
+            return (0.0, 0.0, v);
+        }
+        let x = r.min(g).min(b);
+        let s = (v - x) / v;
+        if s == 0.0 {
+            return (0.0, s, v);
+        }
+        let d = v - x;
+        let (rn, gn, bn) = ((v - r) / d, (v - g) / d, (v - b) / d);
+        let h = if r == v {
+            if g == x { 5.0 + bn } else { 1.0 - gn }
+        } else if g == v {
+            if b == x { 1.0 + rn } else { 3.0 - bn }
+        } else if r == x {
+            3.0 + gn
+        } else {
+            5.0 - rn
+        };
+        (h / 6.0, s, v)
     }
 }
 

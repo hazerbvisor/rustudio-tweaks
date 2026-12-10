@@ -41,4 +41,4 @@ rustudio-core = { path = "../rustudio-core", features = ["test-support"] }
 # render.rs's `gpu_tests` module builds a device on the machine's adapter,
 # and examples/dof_regression.rs runs a compute pass (an example builds with
 # the dev-dependencies).
-pollster = "0.4"
+pollster = "1"

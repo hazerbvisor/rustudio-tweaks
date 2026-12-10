@@ -163,6 +163,9 @@ pub fn canonical(key: &str) -> Option<&'static str> {
         "GetModelCFrame" => return None,
         "lerp" => "Lerp",
         "getPluginPolicy" => "GetPluginPolicy",
+        "bindAction" => "BindAction",
+        "unbindAction" => "UnbindAction",
+        "bindActionToInputTypes" => "BindActionToInputTypes",
         _ => return None,
     })
 }
@@ -504,16 +507,8 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("ClearComputerMovementModes", "PlayerScripts"),
     ("ClearTouchCameraMovementModes", "PlayerScripts"),
     ("ClearTouchMovementModes", "PlayerScripts"),
-    ("ViewportPointToRay", "Camera"),
-    ("ScreenPointToRay", "Camera"),
-    ("WorldToViewportPoint", "Camera"),
-    ("WorldToScreenPoint", "Camera"),
     ("GetRenderCFrame", "Camera"),
     ("GetPartsObscuringTarget", "Camera"),
-    ("GetLargestCutoffDistance", "Camera"),
-    ("GetRoll", "Camera"),
-    ("SetRoll", "Camera"),
-    ("ZoomToExtents", "Camera"),
     ("AddItem", "Debris"),
     ("Create", "TweenService"),
     ("GetValue", "TweenService"),
@@ -1231,6 +1226,171 @@ fn vec3_arg(args: &MultiValue, i: usize, what: &str) -> mlua::Result<Vec3> {
         .ok_or_else(|| rt_err(format!("{what}: Vector3 expected")))
 }
 
+pub(crate) fn roblox_cast_type(v: &Value) -> String {
+    match v {
+        Value::Nil => "nil".into(),
+        Value::Boolean(_) => "bool".into(),
+        Value::Integer(_) | Value::Number(_) => "double".into(),
+        Value::String(_) => "string".into(),
+        Value::Function(_) => "Function".into(),
+        Value::Thread(_) => "thread".into(),
+        Value::Vector(_) => "Vector3".into(),
+        Value::Buffer(_) => "Buffer".into(),
+        Value::Table(t) => {
+            if t.raw_len() > 0 || t.is_empty() {
+                "Array".into()
+            } else {
+                "Dictionary".into()
+            }
+        }
+        Value::UserData(u) => {
+            if crate::ltypes::cframe_of(u).is_some() {
+                "CoordinateFrame".into()
+            } else if let Ok(item) = u.borrow::<LEnumItem>() {
+                item.enum_type.clone()
+            } else if u.is::<crate::ltypes::LSignal>() {
+                "EventInstance".into()
+            } else if opt_inst(v).is_some() {
+                "Instance".into()
+            } else {
+                crate::ltypes::userdata_type_name(u)
+            }
+        }
+        other => other.type_name().into(),
+    }
+}
+
+fn cast_vec3(v: &Value, idx: usize) -> mlua::Result<Vec3> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    opt_ud::<LVector3>(v)
+        .map(|x| x.0)
+        .ok_or_else(|| rt_err(format!("Unable to cast {} to Vector3", roblox_cast_type(v))))
+}
+
+fn cast_cframe(v: &Value, idx: usize) -> mlua::Result<Xform> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    opt_ud::<LCFrame>(v)
+        .map(|x| x.0)
+        .ok_or_else(|| rt_err(format!("Unable to cast {} to CoordinateFrame", roblox_cast_type(v))))
+}
+
+fn cast_f32_arg(v: &Value, idx: usize) -> mlua::Result<f32> {
+    match v {
+        Value::Nil => Err(rt_err(format!("Argument {idx} missing or nil"))),
+        Value::Number(n) => Ok(*n as f32),
+        Value::Integer(n) => Ok(*n as f32),
+        Value::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        Value::String(s) => s
+            .to_str()
+            .ok()
+            .and_then(|t| t.trim().parse::<f64>().ok())
+            .map(|n| n as f32)
+            .ok_or_else(|| rt_err("Unable to cast string to float")),
+        other => Err(rt_err(format!("Unable to cast {} to float", roblox_cast_type(other)))),
+    }
+}
+
+fn cast_opt_bool(v: &Value) -> mlua::Result<bool> {
+    match v {
+        Value::Nil => Ok(false),
+        Value::Boolean(b) => Ok(*b),
+        Value::Number(n) => Ok(*n != 0.0),
+        Value::Integer(n) => Ok(*n != 0),
+        Value::String(s) => match s.to_str().ok().as_deref() {
+            Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            _ => Err(rt_err("Unable to cast string to bool")),
+        },
+        other => Err(rt_err(format!("Unable to cast {} to bool", roblox_cast_type(other)))),
+    }
+}
+
+fn is_params_proxy(lua: &Lua, v: &Value, expected: &str) -> bool {
+    if !matches!(v, Value::UserData(_)) {
+        return false;
+    }
+    let Ok(all) = lua.named_registry_value::<Table>("rs_params_data") else {
+        return false;
+    };
+    let Ok(map) = all.raw_get::<Table>(expected) else {
+        return false;
+    };
+    map.raw_get::<Value>(v.clone())
+        .is_ok_and(|entry| !matches!(entry, Value::Nil))
+}
+
+fn cast_opt_raycast_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> {
+    match v {
+        Value::Nil => Ok(None),
+        _ if opt_ud::<crate::ltypes::LRaycastParams>(v).is_some() || is_params_proxy(lua, v, "RaycastParams") => Ok(Some(v.clone())),
+        other => Err(rt_err(format!(
+            "Unable to cast {} to RaycastParams",
+            roblox_cast_type(other)
+        ))),
+    }
+}
+
+fn cast_opt_overlap_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> {
+    match v {
+        Value::Nil => Ok(None),
+        _ if opt_ud::<crate::ltypes::LOverlapParams>(v).is_some() || is_params_proxy(lua, v, "OverlapParams") => Ok(Some(v.clone())),
+        other => Err(rt_err(format!(
+            "Unable to cast {} to OverlapParams",
+            roblox_cast_type(other)
+        ))),
+    }
+}
+
+fn cast_ray_arg(v: &Value, idx: usize) -> mlua::Result<(Vec3, Vec3)> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    if let Some(r) = opt_ud::<crate::ltypes::LRay>(v) {
+        return Ok((r.origin, r.direction));
+    }
+    Err(rt_err(format!("Unable to cast {} to Ray", roblox_cast_type(v))))
+}
+
+fn cast_instance_list(v: &Value, arg_present: bool) -> mlua::Result<Vec<Ref>> {
+    if !arg_present {
+        return Err(rt_err("Argument 2 missing or nil"));
+    }
+    let Value::Table(t) = v else {
+        return Err(rt_err(format!(
+            "Expected table argument, got {}",
+            crate::cmeta::type_name(v)
+        )));
+    };
+    let mut out = Vec::new();
+    for pair in t.pairs::<Value, Value>() {
+        let (k, item) = pair?;
+        let is_arr_idx = matches!(k, Value::Integer(i) if i >= 1)
+            || matches!(k, Value::Number(n) if n >= 1.0 && n.fract() == 0.0);
+        if !is_arr_idx {
+            continue;
+        }
+        if matches!(item, Value::Nil) {
+            continue;
+        }
+        let Some(r) = opt_inst(&item) else {
+            return Err(rt_err("Unable to cast value to Object"));
+        };
+        out.push(r);
+    }
+    Ok(out)
+}
+
+fn xform_is_finite(xf: &Xform) -> bool {
+    xf.pos.is_finite()
+        && xf.rot.x_axis.is_finite()
+        && xf.rot.y_axis.is_finite()
+        && xf.rot.z_axis.is_finite()
+}
+
 fn ud_field<T: Clone + 'static>(v: &Value, key: &str) -> Option<T> {
     match v {
         Value::UserData(ud) => ud.get::<Value>(key).ok().and_then(|x| opt_ud::<T>(&x)),
@@ -1759,6 +1919,9 @@ impl QueryGrid {
     /// Parts whose cells meet a box; None when the box covers too many cells
     /// (the caller scans everything instead).
     fn in_box(&self, lo: Vec3, hi: Vec3) -> Option<rustc_hash::FxHashSet<Ref>> {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return None;
+        }
         let (a, b) = Self::cell_range(lo, hi);
         let count = Self::cells_in(a, b);
         if count > mech::QUERY_GRID_SCAN_CELLS as i64 || count <= 0 {
@@ -1789,6 +1952,9 @@ impl QueryGrid {
     /// the always-tested big ones and without removing repeats (a ray
     /// testing a part twice gets the same nearest hit), into a reused buffer.
     fn in_box_into(&self, lo: Vec3, hi: Vec3, out: &mut Vec<(Ref, u32)>) -> bool {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return false;
+        }
         let (a, b) = Self::cell_range(lo, hi);
         let count = Self::cells_in(a, b);
         if count > mech::QUERY_GRID_SCAN_CELLS as i64 || count <= 0 {
@@ -1879,6 +2045,125 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
 /// game frame of the first ray: Place B's 50k parts took 80–90 ms there.
 pub fn warm_queries(lua: &Lua) {
     let _ = query_parts(lua);
+}
+/// Roblox cast error type name (adapted from roblox-engine-emulator
+/// services/mod.rs cast_name & world/camera.rs cast_name).
+pub(crate) fn cast_type_name(v: &Value) -> String {
+    match v {
+        Value::Number(_) | Value::Integer(_) => "double".into(),
+        Value::Boolean(_) => "bool".into(),
+        Value::String(_) => "string".into(),
+        Value::Function(_) => "Function".into(),
+        Value::Table(t) => {
+            if t.raw_len() > 0 || t.is_empty() {
+                "Array".into()
+            } else {
+                "Dictionary".into()
+            }
+        }
+        Value::Thread(_) => "null".into(),
+        Value::Buffer(_) => "buffer".into(),
+        Value::Vector(_) => "Vector3".into(),
+        Value::UserData(u) => {
+            if let Some(e) = opt_ud::<crate::ltypes::LEnumItem>(v) {
+                return e.enum_type.to_string();
+            }
+            if crate::ltypes::cframe_of(u).is_some() {
+                return "CoordinateFrame".into();
+            }
+            let tn = crate::cmeta::type_name(v);
+            match tn.as_str() {
+                "Instance" => "Instance".into(),
+                "RBXScriptSignal" => "EventInstance".into(),
+                "Enum" | "Enums" | "userdata" => "null".into(),
+                "CFrame" => "CoordinateFrame".into(),
+                "Rect" => "Rect2D".into(),
+                _ => tn,
+            }
+        }
+        other => crate::cmeta::type_name(other),
+    }
+}
+
+/// Single ray cast for Camera:GetLargestCutoffDistance: tests only parts already
+/// admitted into QueryCache (so newly parented parts wait until next step or
+/// spatial query), checking live CanCollide, live Transparency <= 0.95, live
+/// transform/size, ignoring CanQuery, ignoring Terrain/WorldModel descendants
+/// and ignore list descendants. Returns hit position along origin + dir * t.
+pub(crate) fn camera_cutoff_ray(
+    lua: &Lua,
+    origin: Vec3,
+    dir: Vec3,
+    ignore: &[Ref],
+) -> mlua::Result<Option<Vec3>> {
+    if !(origin.is_finite() && dir.is_finite()) {
+        return Ok(None);
+    }
+    let len = dir.length();
+    if !len.is_finite() || len < 1e-6 {
+        return Ok(None);
+    }
+    let ray = rustudio_core::math::Ray {
+        origin,
+        dir: dir / len,
+    };
+    let w = world(lua)?;
+    let d = w.d();
+    let Some(ws) = d.workspace() else { return Ok(None) };
+    let Some(mut cache) = lua.app_data_mut::<QueryCache>() else { return Ok(None) };
+    if cache.doc_id != d.id {
+        return Ok(None);
+    }
+    let is_ignored = |part: Ref| -> bool {
+        if ignore.is_empty() {
+            return false;
+        }
+        let mut cur = part;
+        while cur.is_some() {
+            if ignore.contains(&cur) {
+                return true;
+            }
+            cur = d.dom.get_by_ref(cur).map_or(Ref::none(), |i| i.parent());
+        }
+        false
+    };
+    let mut best: Option<f32> = None;
+    let mut dropped: Vec<Ref> = Vec::new();
+    for p in cache.parts.iter() {
+        if !cache.index.contains_key(&p.r) {
+            continue;
+        }
+        if query_root(d, p.r) != Some(ws) {
+            dropped.push(p.r);
+            continue;
+        }
+        if matches!(d.prop(p.r, "CanCollide"), Some(Variant::Bool(false))) {
+            continue;
+        }
+        let transp = match d.prop(p.r, "Transparency") {
+            Some(Variant::Float32(t)) => t,
+            Some(Variant::Float64(t)) => t as f32,
+            _ => 0.0,
+        };
+        if transp > 0.95 {
+            continue;
+        }
+        let Some(xf) = rustudio_render::scene::xform_of(d, p.r) else { continue };
+        let size = rustudio_render::scene::vec3_of(d.prop(p.r, "Size"))
+            .unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+        let Some(t) = ray.enter_obb(&xf, size) else { continue };
+        if t < 0.0 || t > len || best.is_some_and(|bt| t >= bt) {
+            continue;
+        }
+        if is_ignored(p.r) {
+            continue;
+        }
+        best = Some(t);
+    }
+    for r in dropped {
+        cache.index.remove(&r);
+    }
+    Ok(best.map(|t| origin + dir * (t / len)))
 }
 
 fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
@@ -2181,6 +2466,8 @@ impl FilterRefs {
 struct Filter {
     list: FilterRefs,
     include: bool,
+    extra_exclude: Option<FilterRefs>,
+    extra_include: Option<FilterRefs>,
     respect_collide: bool,
     /// Collision groups that don't collide with the query's CollisionGroup
     /// (PhysicsService:CollisionGroupSetCollidable): their parts are passed.
@@ -2195,10 +2482,24 @@ impl Filter {
         Filter {
             list: FilterRefs::empty(),
             include: false,
+            extra_exclude: None,
+            extra_include: None,
             respect_collide: false,
             skip_groups: None,
             ignore_water: false,
         }
+    }
+
+    #[inline]
+    fn matches_any(refs: &FilterRefs, d: &Document, r: Ref) -> bool {
+        let mut cur = r;
+        while let Some(i) = d.dom.get_by_ref(cur) {
+            if refs.contains(&cur) {
+                return true;
+            }
+            cur = i.parent();
+        }
+        false
     }
 
     #[inline]
@@ -2220,19 +2521,33 @@ impl Filter {
                 }
             }
         }
+        // ExcludeInstances / IncludeInstances (adapted from roblox-engine-emulator
+        // world/query.rs): nearest ancestor in either list decides, ExcludeInstances
+        // first on a tie; if none is listed, passes unless IncludeInstances is given.
+        if self.extra_exclude.is_some() || self.extra_include.is_some() {
+            let ex = self.extra_exclude.as_ref();
+            let inc = self.extra_include.as_ref();
+            let mut cur = r;
+            let mut decided = None;
+            while let Some(i) = d.dom.get_by_ref(cur) {
+                if ex.is_some_and(|e| e.contains(&cur)) {
+                    decided = Some(false);
+                    break;
+                }
+                if inc.is_some_and(|e| e.contains(&cur)) {
+                    decided = Some(true);
+                    break;
+                }
+                cur = i.parent();
+            }
+            if !decided.unwrap_or(inc.is_none()) {
+                return false;
+            }
+        }
         if self.list.is_empty() {
             return !self.include;
         }
-        let mut cur = r;
-        let mut inside = false;
-        while let Some(i) = d.dom.get_by_ref(cur) {
-            if self.list.contains(&cur) {
-                inside = true;
-                break;
-            }
-            cur = i.parent();
-        }
-        inside == self.include
+        Self::matches_any(&self.list, d, r) == self.include
     }
 }
 
@@ -2311,6 +2626,8 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
     Filter {
         list: FilterRefs::from_iter_refs(q.filter.iter().filter_map(opt_inst)),
         include: q.is_include(),
+        extra_exclude: None,
+        extra_include: None,
         respect_collide: q.respect_can_collide,
         skip_groups: None,
         ignore_water: q.ignore_water,
@@ -2321,11 +2638,21 @@ fn params_filter(v: &Value) -> Filter {
     let list = FilterRefs::from_iter_refs(refs_in(&ud_value(v, "FilterDescendantsInstances")));
     let include = opt_ud::<LEnumItem>(&ud_value(v, "FilterType"))
         .is_some_and(|e| matches!(e.name.as_str(), "Include" | "Whitelist"));
+    let extra_exclude = match ud_value(v, "ExcludeInstances") {
+        Value::Table(t) => Some(FilterRefs::from_iter_refs(refs_in(&Value::Table(t)))),
+        _ => None,
+    };
+    let extra_include = match ud_value(v, "IncludeInstances") {
+        Value::Table(t) => Some(FilterRefs::from_iter_refs(refs_in(&Value::Table(t)))),
+        _ => None,
+    };
     let respect_collide = matches!(ud_value(v, "RespectCanCollide"), Value::Boolean(true));
     let ignore_water = matches!(ud_value(v, "IgnoreWater"), Value::Boolean(true));
     Filter {
         list,
         include,
+        extra_exclude,
+        extra_include,
         respect_collide,
         skip_groups: None,
         ignore_water,
@@ -2423,9 +2750,12 @@ fn cast_swept_once(
     grow: Vec3,
     probe: Option<(u8, Vec3, glam::Mat3)>,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
+    if !(origin.is_finite() && dir.is_finite() && grow.is_finite()) {
+        return Ok(None);
+    }
     let swept = grow != Vec3::ZERO;
     let len = dir.length();
-    if len < 1e-6 {
+    if !len.is_finite() || len < 1e-6 {
         return Ok(None);
     }
     let ray = rustudio_core::math::Ray {
@@ -2682,7 +3012,7 @@ fn cast_swept_once(
                         }
                         scanned_all = true;
                     }
-                    if best.is_some_and(|(bt, ..)| bt <= t1) {
+                    if best.is_some_and(|(bt, ..)| bt <= t1) || t1 <= t0 {
                         break;
                     }
                     t0 = t1;
@@ -3782,7 +4112,7 @@ pub(crate) fn remove_tag(lua: &Lua, r: Ref, tag: &str) -> mlua::Result<()> {
 pub(crate) fn json_encode(lua: &Lua, v: &Value) -> mlua::Result<String> {
     let mut out = String::new();
     let mut path = Vec::new();
-    json_write(lua, v, &mut out, &mut path)?;
+    json_write(lua, v, &mut out, &mut path, 1)?;
     Ok(out)
 }
 
@@ -3852,6 +4182,7 @@ fn json_write(
     v: &Value,
     out: &mut String,
     path: &mut Vec<*const std::ffi::c_void>,
+    height: usize,
 ) -> mlua::Result<()> {
     match v {
         Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -3865,6 +4196,11 @@ fn json_write(
             out.push('}');
         }
         Value::Table(t) => {
+            // Stack-slot depth limit matching Roblox (300 max; credit roblox-engine-emulator):
+            // checked before cycle detection so deep rings hit the stack limit first.
+            if height > 300 {
+                return Err(rt_err("Max lua stack size reached"));
+            }
             let p = t.to_pointer();
             if path.contains(&p) {
                 return Err(rt_err("tables cannot be cyclic"));
@@ -3877,7 +4213,7 @@ fn json_write(
                     if i > 1 {
                         out.push(',');
                     }
-                    json_write(lua, &t.raw_get::<Value>(i)?, out, path)?;
+                    json_write(lua, &t.raw_get::<Value>(i)?, out, path, height + 1)?;
                 }
                 out.push(']');
             } else {
@@ -3886,19 +4222,24 @@ fn json_write(
                     let (k, v) = pair?;
                     let key = match &k {
                         Value::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
-                        Value::Number(n) => format!("{}", n.trunc() as i64),
+                        Value::Number(n) => {
+                            let i = if n.is_finite() && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
+                                n.trunc() as i64
+                            } else {
+                                i64::MIN
+                            };
+                            i.to_string()
+                        }
                         Value::Integer(i) => i.to_string(),
-                        Value::Boolean(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
+                        Value::Boolean(_) | Value::Thread(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
                             return Err(rt_err("Invalid table key type used"))
                         }
                         // "<Table> (table: 0x…)", "<Vector3> (1, 2, 3)",
                         // "<Instance> (Workspace)", "<Function> (function: 0x…)".
                         _ => {
                             let g = lua.globals();
-                            let ty = g.get::<mlua::Function>("typeof")?.call::<String>(k.clone())?;
                             let text = g.get::<mlua::Function>("tostring")?.call::<String>(k.clone())?;
-                            let mut ty = ty.chars();
-                            let cap: String = ty.next().map(|c| c.to_uppercase().chain(ty).collect()).unwrap_or_default();
+                            let cap = table_key_type_tag(&k);
                             format!("<{cap}> ({text})")
                         }
                     };
@@ -3906,7 +4247,7 @@ fn json_write(
                     first = false;
                     json_string(key.as_bytes(), out);
                     out.push(':');
-                    json_write(lua, &v, out, path)?;
+                    json_write(lua, &v, out, path, height + 2)?;
                 }
                 // An empty table is "[]" in Roblox's JSONEncode.
                 out.push_str(if first { "[]" } else { "}" });
@@ -3918,6 +4259,43 @@ fn json_write(
         _ => out.push_str("null"),
     }
     Ok(())
+}
+
+pub(crate) fn table_key_type_tag(k: &Value) -> String {
+    match k {
+        Value::Table(_) => "Table".into(),
+        Value::Function(_) => "Function".into(),
+        Value::Buffer(_) => "Buffer".into(),
+        Value::Vector(_) => "Vector3".into(),
+        Value::UserData(u) => {
+            if crate::ltypes::cframe_of(u).is_some() {
+                "CoordinateFrame".into()
+            } else if u.is::<LEnumItem>() {
+                "token".into()
+            } else if u.is::<crate::ltypes::LSignal>() {
+                "EventInstance".into()
+            } else if u.is::<crate::runtime::instance_handle::LInstanceHandle>() {
+                "InstanceRef".into()
+            } else if crate::runtime::domains::web_social::user::is_user(u) {
+                "User".into()
+            } else if opt_inst(k).is_some() {
+                "Instance".into()
+            } else {
+                let s = crate::ltypes::userdata_type_name(u);
+                match s.as_str() {
+                    "BrickColor" => "int".into(),
+                    "Rect" => "Rect2D".into(),
+                    "RBXScriptConnection" => "Connection".into(),
+                    "Enum" | "Enums" | "RotationCurveKey" | "FloatCurveKey" | "ValueCurveKey" | "userdata" => "null".into(),
+                    _ => {
+                        let mut ch = s.chars();
+                        ch.next().map(|c| c.to_uppercase().chain(ch).collect()).unwrap_or(s)
+                    }
+                }
+            }
+        }
+        _ => k.type_name().into(),
+    }
 }
 
 pub(crate) fn from_json(lua: &Lua, v: &serde_json::Value) -> mlua::Result<Value> {
@@ -7102,10 +7480,8 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         {
             let filter = Filter {
                 list: FilterRefs::from_iter_refs(target_filter.into_iter()),
-                include: false,
-                respect_collide: false,
-                skip_groups: None,
                 ignore_water: true,
+                ..Filter::none()
             };
             match cast(lua, inp.mouse_ray.0, inp.mouse_ray.1 * 10000.0, &filter)? {
                 Some((part, pt, _, _)) => (Some(part), Some(pt)),
@@ -7206,6 +7582,30 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 return stored_or(lua, r, key, |_| Ok(Value::Boolean(false)))
             }
             "userId" => return index_alias(lua, r, "UserId"),
+            "User" => {
+                let (game_id, uid, is_server) = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    let gid = d
+                        .dom
+                        .get_by_ref(d.dom.root_ref())
+                        .and_then(|i| i.properties.get(&"GameId".into()))
+                        .and_then(|v| match v {
+                            Variant::Int64(n) => Some(*n),
+                            Variant::Int32(n) => Some(*n as i64),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let uid = match d.prop(r, "UserId") {
+                        Some(Variant::Int64(n)) => n,
+                        Some(Variant::Int32(n)) => n as i64,
+                        _ => 0,
+                    };
+                    (gid, uid, w.side == Side::Server)
+                };
+                return crate::runtime::domains::web_social::user::player_user(lua, game_id, uid, is_server)
+                    .map(Some);
+            }
             _ => None,
         };
         if v.is_some() {
@@ -7581,12 +7981,315 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 /// StarterGui:GetCore for a name no CoreScript registered (services.luau
 /// LM.GetCore asks the registry first): the top bar's state, the chat's
 /// settings, else nil.
+/// Per-Lua-state StarterGui SetCore / GetCore state (adapted from
+/// roblox-engine-emulator services/core_settings.rs).
+#[derive(Default)]
+struct CoreGuiState {
+    doc_id: u64,
+    chat_active: Option<Value>,
+    chat_sent: std::collections::VecDeque<Value>,
+    /// PointsNotificationsActive, BadgesNotificationsActive, ResetButtonCallback,
+    /// DevConsoleVisible, AvatarContextMenuEnabled
+    switches: [Option<bool>; 5],
+    events: std::collections::HashMap<String, Ref>,
+}
+
+const CORE_SWITCHES: [(&str, bool); 5] = [
+    ("PointsNotificationsActive", true),
+    ("BadgesNotificationsActive", true),
+    ("ResetButtonCallback", true),
+    ("DevConsoleVisible", false),
+    ("AvatarContextMenuEnabled", false),
+];
+
+const SET_CORE_NAMES: &[&str] = &[
+    "ChatActive", "PointsNotificationsActive", "BadgesNotificationsActive", "ResetButtonCallback",
+    "ChatMakeSystemMessage", "SendNotification", "TopbarEnabled", "DevConsoleVisible",
+    "PromptSendFriendRequest", "PromptUnfriend", "PromptBlockPlayer", "PromptUnblockPlayer",
+    "AvatarContextMenuEnabled", "AvatarContextMenuTarget", "AddAvatarContextMenuOption",
+    "RemoveAvatarContextMenuOption", "AvatarContextMenuTheme", "CoreGuiChatConnections",
+    "ChatWindowSize", "ChatWindowPosition", "ChatBarDisabled", "VREnableControllerModels",
+    "VRLaserPointerMode",
+];
+
+const GET_CORE_NAMES: &[&str] = &[
+    "PointsNotificationsActive", "BadgesNotificationsActive", "AvatarContextMenuEnabled",
+    "ChatActive", "ChatWindowSize", "ChatWindowPosition", "ChatBarDisabled",
+    "GetBlockedUserIds", "PlayerBlockedEvent", "PlayerUnblockedEvent", "PlayerMutedEvent",
+    "PlayerUnmutedEvent", "PlayerFriendedEvent", "PlayerUnfriendedEvent", "DevConsoleVisible",
+    "TopbarEnabled", "ResetButtonCallback", "AvatarContextMenuTarget",
+];
+
+const AVATAR_THEME_KEYS: [(&str, &str); 30] = [
+    ("BackgroundImage", "string"), ("BackgroundTransparency", "number"),
+    ("BackgroundColor", "Color3"), ("BackgroundImageScaleType", "EnumItem"),
+    ("BackgroundImageSliceCenter", "Rect"), ("NameTagColor", "Color3"),
+    ("NameUnderlineColor", "Color3"), ("ButtonFrameColor", "Color3"),
+    ("ButtonFrameTransparency", "number"), ("ButtonColor", "Color3"),
+    ("ButtonTransparency", "number"), ("ButtonHoverColor", "Color3"),
+    ("ButtonHoverTransparency", "number"), ("ButtonUnderlineColor", "Color3"),
+    ("ButtonImage", "string"), ("ButtonImageScaleType", "EnumItem"),
+    ("ButtonImageSliceCenter", "Rect"), ("Font", "EnumItem"),
+    ("TextColor", "Color3"), ("TextScale", "number"),
+    ("ScrollLeftImage", "string"), ("ScrollRightImage", "string"),
+    ("SelectedCharacterIndicator", "Instance"), ("Size", "UDim2"),
+    ("MinSize", "Vector2"), ("MaxSize", "Vector2"),
+    ("AspectRatio", "number"), ("AnchorPoint", "Vector2"),
+    ("OnScreenPosition", "UDim2"), ("OffScreenPosition", "UDim2"),
+];
+
+fn with_core_gui<R>(lua: &Lua, f: impl FnOnce(&mut CoreGuiState) -> R) -> mlua::Result<R> {
+    let doc_id = world(lua)?.d().id;
+    if lua.app_data_ref::<CoreGuiState>().is_none() {
+        lua.set_app_data(CoreGuiState { doc_id, ..Default::default() });
+    }
+    let mut st = lua.app_data_mut::<CoreGuiState>().expect("CoreGuiState");
+    if st.doc_id != doc_id {
+        *st = CoreGuiState { doc_id, ..Default::default() };
+    }
+    Ok(f(&mut st))
+}
+
+/// Formats a number with up to 20 significant digits as Roblox string parameter
+/// casts write it (adapted from roblox-engine-emulator lua/convert.rs).
+pub(crate) fn cast_number_text(number: f64) -> String {
+    if number.is_nan() {
+        return "NAN".into();
+    }
+    if number.is_infinite() {
+        return if number > 0.0 { "INF" } else { "-INF" }.into();
+    }
+    let scientific = format!("{number:.19e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trimmed = |digits: &str| {
+        if digits.contains('.') {
+            digits.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            digits.to_string()
+        }
+    };
+    if (-4..20).contains(&exponent) {
+        trimmed(&format!("{number:.*}", (19 - exponent) as usize))
+    } else {
+        format!("{}e{}{:02}", trimmed(mantissa), if exponent < 0 { '-' } else { '+' }, exponent.abs())
+    }
+}
+/// Formats a Vector3 with 9 significant digits per component as Roblox string
+/// parameter casts write it (adapted from roblox-engine-emulator lua/convert.rs).
+fn cast_f32_g9(x: f32) -> String {
+    let n = x as f64;
+    if n.is_nan() {
+        return "NAN".into();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "INF" } else { "-INF" }.into();
+    }
+    if n == 0.0 {
+        return if n.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    let scientific = format!("{n:.8e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trimmed = |digits: &str| {
+        if digits.contains('.') {
+            digits.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            digits.to_string()
+        }
+    };
+    if (-4..9).contains(&exponent) {
+        trimmed(&format!("{n:.*}", (8 - exponent) as usize))
+    } else {
+        format!("{}e{}{:02}", trimmed(mantissa), if exponent < 0 { '-' } else { '+' }, exponent.abs())
+    }
+}
+
+/// Casts a Lua value to exact bytes for a Roblox string parameter, optionally
+/// emitting the standard warning for non-string/non-number values (adapted from
+/// roblox-engine-emulator lua/convert.rs).
+pub(crate) fn cast_bytes_param(lua: &Lua, value: &Value, arg_idx: usize, warn_non_str: bool) -> mlua::Result<Vec<u8>> {
+    if matches!(value, Value::Nil) {
+        return Err(rt_err(format!("Argument {arg_idx} missing or nil")));
+    }
+    if let Value::String(s) = value {
+        return Ok(s.as_bytes().to_vec());
+    }
+    if let Value::Number(n) = value {
+        return Ok(cast_number_text(*n).into_bytes());
+    }
+    if let Value::Integer(n) = value {
+        return Ok(cast_number_text(*n as f64).into_bytes());
+    }
+    let tf = crate::cmeta::type_name(value);
+    if warn_non_str {
+        let mut msg = format!("argument #{arg_idx} expects a string, but {tf} was passed");
+        let mut frames = Vec::new();
+        for level in 1usize..64 {
+            let info = lua.inspect_stack(level, |d| {
+                let line = d.current_line().unwrap_or(0);
+                let src = d.source().source.map(|s| s.to_string()).unwrap_or_default();
+                (src, line)
+            });
+            let Some((src, line)) = info else { break };
+            if line > 0 && !src.is_empty() && src != "[C]" {
+                let clean = src.strip_prefix('@').or_else(|| src.strip_prefix('=')).unwrap_or(&src);
+                frames.push(format!("    Script '{clean}', Line {line}"));
+            }
+        }
+        if !frames.is_empty() {
+            msg.push_str("\nStack Begin\n");
+            msg.push_str(&frames.join("\n"));
+            msg.push_str("\nStack End");
+        }
+        world(lua)?.output.push((rustudio_core::log::Level::Warn, msg));
+    }
+    Ok(match value {
+        Value::Boolean(b) => b.to_string().into_bytes(),
+        Value::Table(_) => b"{}".to_vec(),
+        Value::Function(_) => b"function".to_vec(),
+        Value::Thread(_) => b"nil".to_vec(),
+        Value::Buffer(b) => format!("buffer {{ Size = {} }}", b.len()).into_bytes(),
+        Value::Vector(v) => format!("{}, {}, {}", cast_f32_g9(v.x()), cast_f32_g9(v.y()), cast_f32_g9(v.z())).into_bytes(),
+        other => match tf.as_str() {
+            "Instance" => b"Instance".to_vec(),
+            "Enum" | "Enums" | "userdata" => b"nil".to_vec(),
+            "RBXScriptSignal" => b"EventInstance".to_vec(),
+            "EnumItem" => opt_ud::<crate::ltypes::LEnumItem>(other)
+                .map(|e| e.name.as_bytes().to_vec())
+                .unwrap_or_default(),
+            _ => lua
+                .globals()
+                .get::<Function>("tostring")?
+                .call::<mlua::String>(other.clone())
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default(),
+        },
+    })
+}
+
+/// Casts a Lua value to a Roblox string parameter, optionally emitting the
+/// standard warning for non-string/non-number values (adapted from
+/// roblox-engine-emulator lua/convert.rs).
+pub(crate) fn cast_string_param(lua: &Lua, value: &Value, arg_idx: usize, warn_non_str: bool) -> mlua::Result<String> {
+    let bytes = cast_bytes_param(lua, value, arg_idx, warn_non_str)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Casts a Lua value to a Roblox int64 method argument (adapted from
+/// roblox-engine-emulator lua/convert.rs int64_argument).
+pub(crate) fn cast_int64_arg(value: &Value, arg_idx: usize) -> mlua::Result<i64> {
+    let number = match value {
+        Value::Nil => return Err(rt_err(format!("Argument {arg_idx} missing or nil"))),
+        Value::Boolean(b) => return Ok(*b as i64),
+        Value::Integer(n) => *n as f64,
+        Value::Number(n) => *n,
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
+            let start = bytes.iter().position(|b| !is_space(b)).unwrap_or(bytes.len());
+            let end = bytes.iter().rposition(|b| !is_space(b)).map_or(start, |i| i + 1);
+            let trimmed = &bytes[start..end];
+            let digits = trimmed.strip_prefix(b"-").unwrap_or(trimmed);
+            let whole = !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
+            return std::str::from_utf8(trimmed)
+                .ok()
+                .filter(|_| whole)
+                .and_then(|t| t.parse::<i64>().ok())
+                .ok_or_else(|| rt_err("Unable to cast string to int64"));
+        }
+        other => {
+            return Err(rt_err(format!("Unable to cast {} to int64", cast_type_name(other))));
+        }
+    };
+    if !number.is_finite() {
+        return Ok(0);
+    }
+    let rounded = number.round();
+    let least = i64::MIN as f64;
+    Ok(if (least..-least).contains(&rounded) { rounded as i64 } else { i64::MIN })
+}
+
+fn set_core_refuse(lua: &Lua, text: &str) -> mlua::Result<()> {
+    world(lua)?.output.push((
+        rustudio_core::log::Level::Error,
+        format!("SetCore: Unexpected error while invoking callback: {text}"),
+    ));
+    Ok(())
+}
+
+fn is_inst_class(lua: &Lua, v: &Value, class: &str) -> bool {
+    opt_inst(v).is_some_and(|r| {
+        world(lua)
+            .ok()
+            .and_then(|w| w.d().class_of(r))
+            .is_some_and(|c| doc::is_a(c.as_str(), class))
+    })
+}
+
+fn set_core_prompt(lua: &Lua, name: &str, val: &Value, themselves: &str) -> mlua::Result<()> {
+    if !is_inst_class(lua, val, "Player") {
+        set_core_refuse(lua, &format!("Invalid argument to {name}"))?;
+    } else {
+        let is_local = opt_inst(val).is_some_and(|p| {
+            world(lua).ok().is_some_and(|w| {
+                let d = w.d();
+                d.find_child(d.dom.root_ref(), "Players")
+                    .and_then(|ps| match d.prop(ps, "LocalPlayer") {
+                        Some(Variant::Ref(lp)) => Some(lp),
+                        _ => None,
+                    })
+                    == Some(p)
+            })
+        });
+        if is_local {
+            set_core_refuse(lua, &format!("{name}: {themselves}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// StarterGui:GetCore for a name no CoreScript registered (services.luau
+/// LM.GetCore asks the registry first).
 pub fn get_core_native(lua: &Lua, key: &Value) -> mlua::Result<Value> {
-    let Value::String(k) = key else { return Ok(Value::Nil) };
-    let Ok(ks) = k.to_str() else { return Ok(Value::Nil) };
-    let ks = ks.to_string();
+    let ks = cast_string_param(lua, key, 1, false)?;
+    let server = world(lua)?.side == Side::Server;
+    if !server && !GET_CORE_NAMES.contains(&ks.as_str()) {
+        return Err(rt_err(format!("GetCore: {ks} has not been registered by the CoreScripts")));
+    }
     if ks == "TopbarEnabled" {
         return Ok(Value::Boolean(!world(lua)?.topbar_off));
+    }
+    if !server {
+        if let Some(idx) = CORE_SWITCHES.iter().position(|(n, _)| *n == ks) {
+            let on = with_core_gui(lua, |st| st.switches[idx].unwrap_or(CORE_SWITCHES[idx].1))?;
+            return Ok(Value::Boolean(on));
+        }
+        if ks == "ChatActive" {
+            let stored = with_core_gui(lua, |st| st.chat_active.clone())?;
+            if let Some(sent) = stored {
+                return super::table_copy::materialize_value(lua, &sent);
+            }
+            return Ok(Value::Boolean(true));
+        }
+        if ks.starts_with("Player") && ks.ends_with("Event") {
+            let existing = with_core_gui(lua, |st| st.events.get(&ks).copied())?;
+            let r = match existing {
+                Some(r) if world(lua)?.d().exists(r) => r,
+                _ => {
+                    let r = create_any(lua, "BindableEvent")?;
+                    world(lua)?.dm().rename(r, "Event");
+                    with_core_gui(lua, |st| {
+                        st.events.insert(ks.clone(), r);
+                    })?;
+                    r
+                }
+            };
+            return inst_value(lua, r);
+        }
+        if ks == "GetBlockedUserIds" {
+            return Ok(Value::Table(lua.create_table()?));
+        }
     }
     if ks.starts_with("Chat") {
         if let Ok(f) = lua.globals().get::<Function>("__rs_pc_get_core") {
@@ -7661,35 +8364,153 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             none()
         }
         "SetCore" => {
-            if let Value::String(k) = arg(args, 1) {
-                if let Ok(ks) = k.to_str() {
-                    let ks = ks.to_string();
-                    if ks == "TopbarEnabled" {
-                        let on = matches!(arg(args, 2), Value::Boolean(true));
+            // Adapted from roblox-engine-emulator (services/core_settings.rs):
+            // Value is captured first (BindableEvent table copy rules), then name is cast.
+            let sent = super::table_copy::capture_value(lua, &arg(args, 2), 2)?;
+            let ks = cast_string_param(lua, &arg(args, 1), 1, true)?;
+            if world(lua)?.side == Side::Server {
+                world(lua)?.output.push((
+                    rustudio_core::log::Level::Warn,
+                    "StarterGui:SetCore must be called from a local script.".into(),
+                ));
+                return none();
+            }
+            if let Ok(f) = lua.globals().get::<Function>("__rs_core_set_core") {
+                let val = super::table_copy::materialize_value(lua, &sent)?;
+                if f.call::<bool>((ks.clone(), val))? {
+                    return none();
+                }
+            }
+            if !world(lua)?.core_scripts.scripts.is_empty() || !SET_CORE_NAMES.contains(&ks.as_str()) {
+                return Err(rt_err(format!("SetCore: {ks} has not been registered by the CoreScripts")));
+            }
+            let val = super::table_copy::materialize_value(lua, &sent)?;
+            match ks.as_str() {
+                "TopbarEnabled" => match val {
+                    Value::Boolean(on) => {
                         world(lua)?.topbar_off = !on;
-                    }
-                    if let Ok(f) = lua.globals().get::<Function>("__rs_core_set_core") {
-                        if f.call::<bool>((ks.clone(), arg(args, 2)))? {
-                            return none();
-                        }
-                    }
-                    // With Roblox's CoreScripts running, every SetCore name is
-                    // one a CoreScript registers; until it has, SetCore fails
-                    // (games retry it in a pcall loop until it succeeds)
-                    // [verified: matches Roblox's error "SetCore: %s has
-                    // not been registered by the CoreScripts"]. Without them
-                    // the engine answers the names it knows itself.
-                    if !world(lua)?.core_scripts.scripts.is_empty() {
-                        return Err(rt_err(format!("SetCore: {ks} has not been registered by the CoreScripts")));
-                    }
-                    if ks == "TopbarEnabled" {
-                        let on = matches!(arg(args, 2), Value::Boolean(true));
                         if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
                             let _ = f.call::<()>((ks, Value::Boolean(on)));
                         }
-                    } else if ks.starts_with("Chat") {
-                        if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
-                            let _ = f.call::<()>((ks, arg(args, 2)));
+                    }
+                    _ => set_core_refuse(lua, "SetCore TopbarEnabled argument must be a boolean")?,
+                },
+                "ChatActive" => {
+                    with_core_gui(lua, |st| st.chat_sent.push_back(sent))?;
+                    let commit = lua.create_function(|lua, ()| {
+                        let next = with_core_gui(lua, |st| {
+                            if let Some(s) = st.chat_sent.pop_front() {
+                                st.chat_active = Some(s.clone());
+                                Some(s)
+                            } else {
+                                None
+                            }
+                        })?;
+                        if let Some(s) = next {
+                            if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
+                                let v = super::table_copy::materialize_value(lua, &s)?;
+                                let _ = f.call::<()>(("ChatActive", v));
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    let task: Table = lua.globals().get("task")?;
+                    let defer: Function = task.get("defer")?;
+                    defer.call::<()>(commit)?;
+                }
+                "AvatarContextMenuTarget" => {
+                    if !matches!(val, Value::Nil) && !is_inst_class(lua, &val, "Player") {
+                        set_core_refuse(lua, "AvatarContextMenuTarget argument must be a Player or nil")?;
+                    }
+                }
+                "PromptSendFriendRequest" => {
+                    set_core_prompt(lua, &ks, &val, "A user can not friend themselves!")?;
+                }
+                "PromptUnfriend" => {
+                    set_core_prompt(lua, &ks, &val, "A user can not unfriend themselves!")?;
+                }
+                "PromptBlockPlayer" | "PromptUnblockPlayer" => {
+                    set_core_prompt(lua, &ks, &val, "A user can not block themselves!")?;
+                }
+                "AddAvatarContextMenuOption" => match &val {
+                    Value::Table(option) => {
+                        let label: Value = option.raw_get(1)?;
+                        let event: Value = option.raw_get(2)?;
+                        if !matches!(label, Value::String(_)) {
+                            set_core_refuse(lua, "AddAvatarContextMenuOption first argument must be a table or Enum.AvatarContextMenuOption")?;
+                        } else if !is_inst_class(lua, &event, "BindableEvent") {
+                            set_core_refuse(lua, "AddAvatarContextMenuOption second table entry must be a BindableEvent")?;
+                        }
+                    }
+                    other => match opt_ud::<crate::ltypes::LEnumItem>(other) {
+                        Some(e) if e.enum_type == "AvatarContextMenuOption" => {}
+                        Some(_) => set_core_refuse(lua, "AddAvatarContextMenuOption given EnumItem is not valid")?,
+                        None => set_core_refuse(lua, "AddAvatarContextMenuOption first argument must be a table or Enum.AvatarContextMenuOption")?,
+                    },
+                },
+                "RemoveAvatarContextMenuOption" => match opt_ud::<crate::ltypes::LEnumItem>(&val) {
+                    Some(e) if e.enum_type == "AvatarContextMenuOption" => {}
+                    Some(_) => set_core_refuse(lua, "RemoveAvatarContextMenuOption given EnumItem is not valid")?,
+                    None if matches!(val, Value::String(_)) => {}
+                    None => set_core_refuse(lua, "RemoveAvatarContextMenuOption first argument must be a string or Enum.AvatarContextMenuOption")?,
+                },
+                "AvatarContextMenuTheme" => match &val {
+                    Value::Table(theme) => {
+                        for entry in theme.pairs::<Value, Value>() {
+                            let (k, v) = entry?;
+                            let key = k.to_string().unwrap_or_default();
+                            let Some((_, expected)) = AVATAR_THEME_KEYS.iter().find(|(n, _)| *n == key) else {
+                                set_core_refuse(lua, &format!("AvatarContextMenuTheme got invalid key: {key}"))?;
+                                break;
+                            };
+                            let given = crate::cmeta::type_name(&v);
+                            if given != *expected {
+                                set_core_refuse(lua, &format!("AvatarContextMenuTheme wrong type for key {key}: {given}. Expected type {expected}"))?;
+                                break;
+                            }
+                        }
+                    }
+                    _ => set_core_refuse(lua, "AvatarContextMenuTheme argument must be a table")?,
+                },
+                "CoreGuiChatConnections" => {
+                    if let Value::Table(conns) = &val {
+                        let is_tbl = |k: &str| -> mlua::Result<bool> {
+                            Ok(matches!(conns.raw_get::<Value>(k)?, Value::Table(_)))
+                        };
+                        if !is_tbl("ChatWindow")? {
+                            set_core_refuse(lua, "Table 'ChatWindow' must be provided!")?;
+                        } else if is_tbl("SetCore")? != is_tbl("GetCore")? {
+                            set_core_refuse(lua, "Both 'SetCore' and 'GetCore' must be tables if provided!")?;
+                        }
+                    }
+                }
+                "ChatMakeSystemMessage" | "ChatWindowPosition" | "ChatWindowSize" | "ChatBarDisabled" => {
+                    if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
+                        let _ = f.call::<()>((ks, val));
+                    }
+                }
+                "SendNotification" | "VREnableControllerModels" | "VRLaserPointerMode" => {}
+                other => {
+                    if let Some(idx) = CORE_SWITCHES.iter().position(|(n, _)| *n == other) {
+                        let on = match (other, &val) {
+                            ("AvatarContextMenuEnabled", v) => Some(!matches!(v, Value::Nil | Value::Boolean(false))),
+                            (_, Value::Boolean(b)) => Some(*b),
+                            ("ResetButtonCallback", v) if is_inst_class(lua, v, "BindableEvent") => Some(true),
+                            ("ResetButtonCallback", _) => {
+                                world(lua)?.output.push((
+                                    rustudio_core::log::Level::Warn,
+                                    "ResetButtonCallback must be set to a BindableEvent or a boolean".into(),
+                                ));
+                                None
+                            }
+                            ("DevConsoleVisible", _) => {
+                                set_core_refuse(lua, "DevConsoleVisible must be given a boolean value.")?;
+                                None
+                            }
+                            _ => None,
+                        };
+                        if let Some(on) = on {
+                            with_core_gui(lua, |st| st.switches[idx] = Some(on))?;
                         }
                     }
                 }
@@ -7807,11 +8628,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(vec3_value(lua, v)?)
         }
         "Raycast" => {
-            let origin = vec3_arg(args, 1, "Raycast")?;
-            let dir = vec3_arg(args, 2, "Raycast")?;
-            let filter = match arg(args, 3) {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+            // Check arguments right-to-left (params, direction, origin), matching Roblox reflection.
+            let params = cast_opt_raycast_params(lua, &arg(args, 3))?;
+            let dir = cast_vec3(&arg(args, 2), 2)?;
+            let origin = cast_vec3(&arg(args, 1), 1)?;
+            let filter = match params {
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
             };
             match cast(lua, origin, dir, &filter)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
@@ -7904,19 +8727,27 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // Blockcast(cframe, size, direction, params), Shapecast(part,
         // direction, params): the shape swept along `direction`.
         "Spherecast" | "Blockcast" | "Shapecast" => {
+            let check_dir = |dir: Vec3| -> mlua::Result<bool> {
+                if dir.x.is_infinite() || dir.y.is_infinite() || dir.z.is_infinite() {
+                    return Err(rt_err("Invalid direction. Must contain finite values."));
+                }
+                let dlen = dir.length();
+                if dlen > mech::SHAPECAST_MAX_DISTANCE {
+                    return Err(rt_err(format!(
+                        "Attempt to shapecast with distance {dlen:.6}. The maximum distance is {}.",
+                        mech::SHAPECAST_MAX_DISTANCE as i32
+                    )));
+                }
+                // NaN direction is not an error in Roblox; it returns nil.
+                Ok(!dir.is_nan())
+            };
             let probe: Option<(u8, Vec3, glam::Mat3)>;
-            let (origin, grow, dir, params) = match name {
-                // Studio's checks (Spherecast, Blockcast
-                // Shapecast), with its messages:
-                // finite inputs, radius ≥ 0, sizes up to FInt
-                // ShapecastMaxSize (512; a sphere's diameter), distance up to
-                // ShapecastMaxDistance (1024).
+            let (origin, grow, dir, params, skip_cast, self_part) = match name {
                 "Spherecast" => {
-                    let o = vec3_arg(args, 1, name)?;
-                    if !o.is_finite() {
-                        return Err(rt_err("Invalid position. Must contain finite values."));
-                    }
-                    let r = num(&arg(args, 2)).unwrap_or(0.0) as f32;
+                    let params = cast_opt_raycast_params(lua, &arg(args, 4))?;
+                    let dir = cast_vec3(&arg(args, 3), 3)?;
+                    let r = cast_f32_arg(&arg(args, 2), 2)?;
+                    let o = cast_vec3(&arg(args, 1), 1)?;
                     if !r.is_finite() {
                         return Err(rt_err("Invalid Radius. Must contain finite values."));
                     }
@@ -7931,34 +8762,78 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             mech::SHAPECAST_MAX_SIZE * 0.5
                         )));
                     }
+                    let dir_ok = check_dir(dir)?;
+                    if !o.is_finite() {
+                        return Err(rt_err("Invalid position. Must contain finite values."));
+                    }
                     probe = Some((rustudio_physics::query_shapes::BALL, Vec3::splat(r + r), glam::Mat3::IDENTITY));
-                    (o, Vec3::splat(r), vec3_arg(args, 3, name)?, arg(args, 4))
+                    (o, Vec3::splat(r), dir, params, !dir_ok, None)
                 }
                 "Blockcast" => {
-                    let cf = opt_ud::<LCFrame>(&arg(args, 1))
-                        .ok_or_else(|| rt_err("Blockcast: CFrame expected"))?;
-                    let side = vec3_arg(args, 2, name)?;
+                    let params = cast_opt_raycast_params(lua, &arg(args, 4))?;
+                    let dir = cast_vec3(&arg(args, 3), 3)?;
+                    let side = cast_vec3(&arg(args, 2), 2)?;
+                    let cf = cast_cframe(&arg(args, 1), 1)?;
+                    if !side.is_finite() {
+                        return Err(rt_err("Invalid size. Must contain finite values."));
+                    }
                     if side.max_element() > mech::SHAPECAST_MAX_SIZE {
                         return Err(rt_err(format!(
-                            "Attempt to blockcast with side length {:.6}. The maximum side length is {:.6}.",
+                            "Attempt to shapecast with side length {:.6}. The maximum side length is {:.6}.",
                             side.max_element(),
                             mech::SHAPECAST_MAX_SIZE
                         )));
                     }
+                    let dir_ok = check_dir(dir)?;
+                    if !xform_is_finite(&cf) {
+                        return Err(rt_err("Invalid CFrame. Must contain finite values."));
+                    }
+                    let neg = side.min_element() < 0.0;
                     let h = side * 0.5;
-                    let r = cf.0.rot;
+                    let r = cf.rot;
                     let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
                     probe = Some((rustudio_physics::query_shapes::BOX, side, r));
-                    (cf.0.pos, ext, vec3_arg(args, 3, name)?, arg(args, 4))
+                    (cf.pos, ext, dir, params, !dir_ok || neg, None)
                 }
                 _ => {
-                    let p = opt_inst(&arg(args, 1))
-                        .ok_or_else(|| rt_err("Shapecast: BasePart expected"))?;
-                    if world(lua)?.d().class_of(p).is_some_and(|c| c == "Terrain") {
+                    let size_ov = match arg(args, 5) {
+                        Value::Nil => None,
+                        ref v => Some(cast_vec3(v, 5)?),
+                    };
+                    let cf_ov = match arg(args, 4) {
+                        Value::Nil => None,
+                        ref v => Some(cast_cframe(v, 4)?),
+                    };
+                    let params = cast_opt_raycast_params(lua, &arg(args, 3))?;
+                    let dir = cast_vec3(&arg(args, 2), 2)?;
+                    let p_val = arg(args, 1);
+                    let p = match &p_val {
+                        Value::Nil => return Err(rt_err("Shapecast argument #1 expects a BasePart")),
+                        _ => match opt_inst(&p_val) {
+                            Some(r) => r,
+                            None => return Err(rt_err("Unable to cast value to Object")),
+                        },
+                    };
+                    let class = world(lua)?.d().class_of(p).map(|c| c.to_string()).unwrap_or_default();
+                    if class == "Terrain" {
                         return Err(rt_err("Shapecasted part cannot be Terrain."));
                     }
-                    let xf = part_xform(lua, p)?;
-                    let size = part_size(lua, p)?;
+                    if !doc::is_a(&class, "BasePart") {
+                        return Err(rt_err("Shapecast argument #1 expects a BasePart"));
+                    }
+                    let xf = cf_ov.unwrap_or(part_xform(lua, p)?);
+                    let size = match size_ov {
+                        Some(s) => {
+                            if s.x < 0.0 || s.y < 0.0 || s.z < 0.0 {
+                                return Err(rt_err("Invalid sizeOverride. Must contain values greater than or equal to 0."));
+                            }
+                            s
+                        }
+                        None => part_size(lua, p)?,
+                    };
+                    if !size.is_finite() {
+                        return Err(rt_err("Invalid size. Must contain finite values."));
+                    }
                     if size.max_element() > mech::SHAPECAST_MAX_SIZE {
                         return Err(rt_err(format!(
                             "Attempt to shapecast with side length {:.6}. The maximum side length is {:.6}.",
@@ -7966,11 +8841,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             mech::SHAPECAST_MAX_SIZE
                         )));
                     }
+                    let dir_ok = check_dir(dir)?;
+                    if !xform_is_finite(&xf) {
+                        return Err(rt_err("Invalid CFrame. Must contain finite values."));
+                    }
                     let kind = {
                         let w = world(lua)?;
-                        let d = w.d();
-                        let class = d.class_of(p).map(|c| c.to_string()).unwrap_or_default();
-                        rustudio_physics::query_shapes::kind_of(d, p, &class)
+                        rustudio_physics::query_shapes::kind_of(w.d(), p, &class)
                     };
                     probe = Some((kind, size, xf.rot));
                     let ball = kind == rustudio_physics::query_shapes::BALL;
@@ -7981,29 +8858,20 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         let r = xf.rot;
                         r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z
                     };
-                    (xf.pos, ext, vec3_arg(args, 2, name)?, arg(args, 3))
+                    (xf.pos, ext, dir, params, !dir_ok, Some(p))
                 }
             };
+            if skip_cast {
+                return one(Value::Nil);
+            }
             let mut filter = match params {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
             };
-            if name == "Shapecast" {
-                if let Some(p) = opt_inst(&arg(args, 1)) {
-                    if !filter.include {
-                        filter.list.insert(p);
-                    }
+            if let Some(p) = self_part {
+                if !filter.include {
+                    filter.list.insert(p);
                 }
-            }
-            if !dir.is_finite() {
-                return Err(rt_err("Invalid direction. Must contain finite values."));
-            }
-            if dir.length() > mech::SHAPECAST_MAX_DISTANCE {
-                return Err(rt_err(format!(
-                    "Attempt to shapecast with distance {:.6}. The maximum distance is {}.",
-                    dir.length(),
-                    mech::SHAPECAST_MAX_DISTANCE as i32
-                )));
             }
             match cast_swept(lua, origin, dir, &filter, grow, probe)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
@@ -8087,24 +8955,40 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, kids)?))
         }
         "FindPartOnRay" | "FindPartOnRayWithIgnoreList" | "FindPartOnRayWithWhitelist" => {
-            let ray = arg(args, 1);
-            let origin = ud_field::<LVector3>(&ray, "Origin")
-                .map(|v| v.0)
-                .ok_or_else(|| rt_err(format!("{name}: Ray expected")))?;
-            let dir = ud_field::<LVector3>(&ray, "Direction")
-                .map(|v| v.0)
-                .unwrap_or(Vec3::ZERO);
-            let list = FilterRefs::from_iter_refs(refs_in(&arg(args, 2)));
-            // FindPartOnRay(ray, ignore, terrainCellsAreCubes, ignoreWater),
-            // ...WithIgnoreList(ray, list, terrainCellsAreCubes, ignoreWater),
-            // ...WithWhitelist(ray, list, ignoreWater).
-            let water_arg = if name == "FindPartOnRayWithWhitelist" { 3 } else { 4 };
+            let (origin, dir, list, ignore_water) = match name {
+                "FindPartOnRay" => {
+                    let ignore_water = cast_opt_bool(&arg(args, 4))?;
+                    let _terrain_cubes = cast_opt_bool(&arg(args, 3))?;
+                    let ig_val = arg(args, 2);
+                    let ig = match &ig_val {
+                        Value::Nil => Vec::new(),
+                        _ => match opt_inst(&ig_val) {
+                            Some(r) => vec![r],
+                            None => return Err(rt_err("Unable to cast value to Object")),
+                        },
+                    };
+                    let (origin, dir) = cast_ray_arg(&arg(args, 1), 1)?;
+                    (origin, dir, FilterRefs::from_iter_refs(ig), ignore_water)
+                }
+                "FindPartOnRayWithIgnoreList" => {
+                    let ignore_water = cast_opt_bool(&arg(args, 4))?;
+                    let _terrain_cubes = cast_opt_bool(&arg(args, 3))?;
+                    let ig = cast_instance_list(&arg(args, 2), args.len() > 2)?;
+                    let (origin, dir) = cast_ray_arg(&arg(args, 1), 1)?;
+                    (origin, dir, FilterRefs::from_iter_refs(ig), ignore_water)
+                }
+                _ => {
+                    let ignore_water = cast_opt_bool(&arg(args, 3))?;
+                    let wl = cast_instance_list(&arg(args, 2), args.len() > 2)?;
+                    let (origin, dir) = cast_ray_arg(&arg(args, 1), 1)?;
+                    (origin, dir, FilterRefs::from_iter_refs(wl), ignore_water)
+                }
+            };
             let filter = Filter {
                 list,
                 include: name == "FindPartOnRayWithWhitelist",
-                respect_collide: false,
-                skip_groups: None,
-                ignore_water: matches!(arg(args, water_arg), Value::Boolean(true)),
+                ignore_water,
+                ..Filter::none()
             };
             match cast(lua, origin, dir, &filter)? {
                 Some((r, p, n, _)) => {
@@ -8149,59 +9033,102 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let filter = Filter {
                 list: listed,
                 include: name.ends_with("WhiteList"),
-                respect_collide: false,
-                skip_groups: None,
-                ignore_water: false,
+                ..Filter::none()
             };
             let max = num(&arg(args, 3)).map(|n| n as usize).unwrap_or(20);
             let parts = overlap(lua, lo, hi, None, &filter, max)?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInBox" => {
-            let cf = opt_ud::<LCFrame>(&arg(args, 1))
-                .ok_or_else(|| rt_err("GetPartBoundsInBox: CFrame expected"))?;
-            let size = vec3_arg(args, 2, "GetPartBoundsInBox")?;
-            let h = size * 0.5;
-            let r = cf.0.rot;
-            let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
-            let filter = match arg(args, 3) {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+            let cf = cast_cframe(&arg(args, 1), 1)?;
+            let size = cast_vec3(&arg(args, 2), 2)?;
+            let params = cast_opt_overlap_params(lua, &arg(args, 3))?;
+            if !xform_is_finite(&cf) {
+                return one(Value::Table(lua.create_table()?));
+            }
+            let r = cf.rot;
+            let axis_aligned = (r.x_axis.abs() - Vec3::X).length_squared() < 1e-6
+                && (r.y_axis.abs() - Vec3::Y).length_squared() < 1e-6
+                && (r.z_axis.abs() - Vec3::Z).length_squared() < 1e-6;
+            let ext = if axis_aligned {
+                Vec3::new(
+                    (size.x * 0.5).max(0.0),
+                    (size.y * 0.5).max(0.0),
+                    (size.z * 0.5).max(0.0),
+                )
+            } else {
+                let h = size * 0.5;
+                let e = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
+                if !e.is_finite() || size.min_element() < 0.0 {
+                    return one(Value::Table(lua.create_table()?));
+                }
+                e
             };
-            let max = num(&ud_value(&arg(args, 3), "MaxParts"))
+            let filter = match params {
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
+            };
+            let max = params
+                .as_ref()
+                .and_then(|p| num(&ud_value(p, "MaxParts")))
                 .filter(|n| *n > 0.0)
                 .map(|n| n as usize)
                 .unwrap_or(usize::MAX);
-            let parts = overlap(lua, cf.0.pos - ext, cf.0.pos + ext, None, &filter, max)?;
+            let parts = overlap(lua, cf.pos - ext, cf.pos + ext, None, &filter, max)?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInRadius" => {
-            let c = vec3_arg(args, 1, "GetPartBoundsInRadius")?;
-            let r = num(&arg(args, 2)).unwrap_or(0.0) as f32;
-            let filter = match arg(args, 3) {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+            let c = cast_vec3(&arg(args, 1), 1)?;
+            let r = cast_f32_arg(&arg(args, 2), 2)?;
+            let params = cast_opt_overlap_params(lua, &arg(args, 3))?;
+            if !c.is_finite() || r.is_nan() || r < 0.0 {
+                return one(Value::Table(lua.create_table()?));
+            }
+            let filter = match params {
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
             };
+            let max = params
+                .as_ref()
+                .and_then(|p| num(&ud_value(p, "MaxParts")))
+                .filter(|n| *n > 0.0)
+                .map(|n| n as usize)
+                .unwrap_or(usize::MAX);
             let parts = overlap(
                 lua,
                 c - Vec3::splat(r),
                 c + Vec3::splat(r),
                 Some((c, r)),
                 &filter,
-                usize::MAX,
+                max,
             )?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartsInPart" => {
-            let p = opt_inst(&arg(args, 1))
-                .ok_or_else(|| rt_err("GetPartsInPart: BasePart expected"))?;
-            let xf = part_xform(lua, p)?;
-            let size = part_size(lua, p)?;
-            let (probe_kind, probe_cvx, is_workspace) = {
+            if args.len() <= 1 {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let p_val = arg(args, 1);
+            let p = match &p_val {
+                Value::Nil => return Err(rt_err("Part parameter must be BasePart")),
+                _ => match opt_inst(&p_val) {
+                    Some(r) => r,
+                    None => return Err(rt_err("Unable to cast value to Object")),
+                },
+            };
+            let (probe_kind, probe_cvx, is_workspace, xf, size) = {
                 let w = world(lua)?;
                 let d = w.d();
-                let class = d.class_of(p).filter(|c| doc::is_a(c, "BasePart"))
-                    .ok_or_else(|| rt_err("GetPartsInPart: BasePart expected"))?;
+                let class = d
+                    .class_of(p)
+                    .filter(|c| doc::is_a(c, "BasePart"))
+                    .ok_or_else(|| rt_err("Part parameter must be BasePart"))?;
+                let _ = cast_opt_overlap_params(lua, &arg(args, 2))?;
+                drop(w);
+                let xf = part_xform(lua, p)?;
+                let size = part_size(lua, p)?;
+                let w = world(lua)?;
+                let d = w.d();
                 let probe_cvx = if class == "MeshPart" || doc::is_a(&class, "PartOperation") {
                     let fidelity = rustudio_physics::physics_mesh::fidelity(d, p);
                     if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) {
@@ -8225,7 +9152,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 } else {
                     None
                 };
-                (rustudio_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this))
+                (rustudio_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this), xf, size)
             };
             let (lo, hi) = part_aabb(&QPart {
                 r: p,
@@ -8363,29 +9290,48 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "HasAppearanceLoaded" | "IsLoaded" => one(Value::Boolean(true)),
         "SetCoreGuiEnabled" | "GetCoreGuiEnabled" => {
-            // StarterGui::setCoreGuiEnabled / getCoreGuiEnabled
-            // client only; All (4) sets every type 0..9; one
-            // type is set, then All becomes `enabled` only if every other
-            // type agrees with it (else false). Get reads the type's own
-            // entry, All included.
-            if world(lua)?.side != Side::Client {
-                return Err(rt_err(format!(
-                    "StarterGui:{name} must be called from a local script."
-                )));
-            }
-            // The item, its name or its value, as Roblox's enum arguments
-            // (an admin script's console: `GetCoreGuiEnabled("Chat")`).
-            let ty = match arg(args, 1) {
-                Value::Nil => return Err(rt_err(format!("{name}: Enum.CoreGuiType expected"))),
-                v => crate::ltypes::enum_arg(Some(&v), "CoreGuiType", "All")?,
+            // Adapted from roblox-engine-emulator (services/mod.rs install_starter_debris):
+            // SetCoreGuiEnabled casts enabled (arg 2) first, then CoreGuiType (arg 1).
+            let parse_core_gui = |v: &Value, idx: usize| -> mlua::Result<LEnumItem> {
+                if matches!(v, Value::Nil) {
+                    return Err(rt_err(format!("Argument {idx} missing or nil")));
+                }
+                let found = match v {
+                    Value::UserData(_) => opt_ud::<LEnumItem>(v).filter(|e| e.enum_type == "CoreGuiType"),
+                    Value::String(s) => s.to_str().ok().and_then(|t| LEnumItem::from_name("CoreGuiType", &t)),
+                    Value::Integer(n) => u32::try_from(*n).ok().and_then(|u| LEnumItem::from_value("CoreGuiType", u)),
+                    Value::Number(n) => n.is_finite().then(|| u32::try_from(n.trunc() as i64).ok().and_then(|u| LEnumItem::from_value("CoreGuiType", u))).flatten(),
+                    _ => None,
+                };
+                found.ok_or_else(|| rt_err(format!("Unable to cast {} to CoreGuiType", cast_type_name(v))))
             };
+            let on = if name == "SetCoreGuiEnabled" {
+                let v = arg(args, 2);
+                match &v {
+                    Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                    Value::Boolean(b) => *b,
+                    Value::Number(n) => *n != 0.0,
+                    Value::Integer(n) => *n != 0,
+                    Value::String(_) => return Err(rt_err("Unable to cast string to bool")),
+                    other => return Err(rt_err(format!("Unable to cast {} to bool", cast_type_name(other)))),
+                }
+            } else {
+                false
+            };
+            let ty = parse_core_gui(&arg(args, 1), 1)?;
+            if world(lua)?.side != Side::Client {
+                world(lua)?.output.push((
+                    rustudio_core::log::Level::Warn,
+                    format!("StarterGui:{name} must be called from a local script."),
+                ));
+                return if name == "GetCoreGuiEnabled" { one(Value::Boolean(false)) } else { none() };
+            }
             let label = |v: u32| LEnumItem::from_value("CoreGuiType", v).map(|e| e.name.to_string());
             let mut w = world(lua)?;
             let ty_name = ty.name.to_string();
             if name == "GetCoreGuiEnabled" {
                 return one(Value::Boolean(!w.core_gui_off.contains(&ty_name)));
             }
-            let on = matches!(arg(args, 2), Value::Boolean(true));
             let chat_was_off = w.core_gui_off.contains("Chat");
             let set = |w: &mut World, t: String| {
                 if on {
@@ -8575,35 +9521,64 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "AddTag" | "RemoveTag" | "HasTag" | "GetTags" => {
             // Instance:AddTag("t") or CollectionService:AddTag(inst, "t").
+            // On CollectionService, a non-Instance first argument (or 1-arg Add/Remove/Has)
+            // falls through to Instance's own tag method on CollectionService itself.
             let on_service = inst_meta(lua, this)?.0 == "CollectionService";
-            let (target, tag_at) = if on_service {
-                (
-                    opt_inst(&arg(args, 1))
-                        .ok_or_else(|| rt_err(format!("{name}: Instance expected")))?,
-                    2,
-                )
-            } else {
-                (this, 1)
-            };
-            match name {
-                "GetTags" => {
-                    let tags = tags_of(lua, target)?;
-                    one(Value::Table(lua.create_sequence_from(tags)?))
+            if name == "GetTags" {
+                let target = if on_service {
+                    opt_inst(&arg(args, 1)).unwrap_or(this)
+                } else {
+                    this
+                };
+                let tags = tags_of(lua, target)?;
+                return one(Value::Table(lua.create_sequence_from(tags)?));
+            }
+            if on_service {
+                if args.len() < 2 {
+                    return Err(rt_err("Argument 1 missing or nil"));
                 }
-                _ => {
-                    let tag = arg_str(args, tag_at, "string")?;
-                    match name {
-                        "AddTag" => add_tag(lua, target, &tag).and_then(|_| none()),
-                        "RemoveTag" => remove_tag(lua, target, &tag).and_then(|_| none()),
-                        _ => one(Value::Boolean(
-                            tags_of(lua, target)?.iter().any(|t| *t == tag),
-                        )),
+                let a1 = arg(args, 1);
+                if let Some(inst) = opt_inst(&a1) {
+                    if args.len() >= 3 {
+                        let a2 = arg(args, 2);
+                        if matches!(a2, Value::Nil) {
+                            return if name == "HasTag" { one(Value::Boolean(false)) } else { none() };
+                        }
+                        let tag = cast_string_param(lua, &a2, 2, true)?;
+                        return match name {
+                            "AddTag" => add_tag(lua, inst, &tag).and_then(|_| none()),
+                            "RemoveTag" => remove_tag(lua, inst, &tag).and_then(|_| none()),
+                            _ => one(Value::Boolean(tags_of(lua, inst)?.iter().any(|t| *t == tag))),
+                        };
                     }
+                    // 1-arg CollectionService:HasTag(inst): falls back to Instance:HasTag(self=CS, tag=inst)
+                    let tag = cast_string_param(lua, &a1, 1, true)?;
+                    return match name {
+                        "AddTag" => add_tag(lua, this, &tag).and_then(|_| none()),
+                        "RemoveTag" => remove_tag(lua, this, &tag).and_then(|_| none()),
+                        _ => one(Value::Boolean(tags_of(lua, this)?.iter().any(|t| *t == tag))),
+                    };
                 }
+                // Non-Instance arg1: nil is a no-op; anything else coerces as Instance's tag arg #1.
+                if matches!(a1, Value::Nil) {
+                    return if name == "HasTag" { one(Value::Boolean(false)) } else { none() };
+                }
+                let tag = cast_string_param(lua, &a1, 1, true)?;
+                return match name {
+                    "AddTag" => add_tag(lua, this, &tag).and_then(|_| none()),
+                    "RemoveTag" => remove_tag(lua, this, &tag).and_then(|_| none()),
+                    _ => one(Value::Boolean(tags_of(lua, this)?.iter().any(|t| *t == tag))),
+                };
+            }
+            let tag = cast_string_param(lua, &arg(args, 1), 1, true)?;
+            match name {
+                "AddTag" => add_tag(lua, this, &tag).and_then(|_| none()),
+                "RemoveTag" => remove_tag(lua, this, &tag).and_then(|_| none()),
+                _ => one(Value::Boolean(tags_of(lua, this)?.iter().any(|t| *t == tag))),
             }
         }
         "GetTagged" => {
-            let tag = arg_str(args, 1, "string")?;
+            let tag = cast_string_param(lua, &arg(args, 1), 1, true)?;
             let found = tagged(lua, &tag)?;
             one(Value::Table(list(lua, found)?))
         }
@@ -8612,7 +9587,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(lua.create_sequence_from(all)?))
         }
         "GetInstanceAddedSignal" | "GetInstanceRemovedSignal" => {
-            let tag = arg_str(args, 1, "string")?;
+            let tag = cast_string_param(lua, &arg(args, 1), 1, true)?;
+            if tag.is_empty() {
+                return Err(rt_err(format!("Empty tag string provided to {name}")));
+            }
             let ev = if name == "GetInstanceAddedSignal" {
                 format!("TagAdded:{tag}")
             } else {
@@ -8652,21 +9630,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, found)?))
         }
         "GetPlayerByUserId" => {
-            let id = match arg(args, 1) {
-                Value::Integer(i) => i as i64,
-                Value::Number(n) => n as i64,
-                Value::String(s) => s
-                    .to_str()
-                    .ok()
-                    .and_then(|t| {
-                        let t = t.trim();
-                        t.parse::<i64>()
-                            .ok()
-                            .or_else(|| t.parse::<f64>().ok().map(|f| f as i64))
-                    })
-                    .unwrap_or(-1),
-                _ => -1,
-            };
+            let id = crate::runtime::domains::web_social::user::parse_user_arg(&arg(args, 1), 1)?;
             let found = {
                 let w = world(lua)?;
                 let d = w.d();
@@ -8717,17 +9681,20 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             })?))
         }
         "UrlEncode" => {
-            let s = arg_str(args, 1, "string")?;
-            let enc: String = s
-                .bytes()
-                .map(|b| {
-                    if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                        (b as char).to_string()
-                    } else {
-                        format!("%{b:02X}")
-                    }
-                })
-                .collect();
+            let v = arg(args, 1);
+            let bytes: Vec<u8> = match &v {
+                Value::String(s) => s.as_bytes().to_vec(),
+                _ => cast_string_param(lua, &v, 1, true)?.into_bytes(),
+            };
+            let mut enc = String::with_capacity(bytes.len());
+            for b in bytes {
+                if b.is_ascii_alphanumeric() {
+                    enc.push(b as char);
+                } else {
+                    use std::fmt::Write;
+                    let _ = write!(enc, "%{b:02X}");
+                }
+            }
             one(Value::String(lua.create_string(enc)?))
         }
         "GetMouseLocation" => {
@@ -8769,6 +9736,17 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::String(lua.create_string(id)?))
         }
         "GetKeyframeSequenceAsync" => {
+            let v = arg(args, 1);
+            match &v {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                Value::String(_) => {}
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to ContentId",
+                        cast_type_name(other)
+                    )));
+                }
+            }
             let r = create_any(lua, "KeyframeSequence")?;
             one(inst_value(lua, r)?)
         }
@@ -8776,11 +9754,19 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             // A MeshPart showing the mesh, sized to the mesh's own bounds.
             // A Content: a URI, or an EditableMesh (editable.rs snapshots it
             // as a generated mesh, sized to its bounds).
+            let on_insert = inst_meta(lua, this)?.0 == "InsertService";
             let mut editable_size = None;
             // (an EditableMesh source: linked to the part, skinned when boned)
             let mut editable_src: Option<rbx_dom_weak::types::Content> = None;
             let content = match arg(args, 1) {
                 Value::String(s) => s.to_str()?.to_string(),
+                Value::Nil if on_insert => return Err(rt_err("Argument 1 missing or nil")),
+                other if on_insert => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to ContentId",
+                        cast_type_name(&other)
+                    )));
+                }
                 Value::Number(n) => format!("rbxassetid://{}", n as u64),
                 Value::Integer(n) => format!("rbxassetid://{}", n as u64),
                 v => match opt_ud::<super::editable::LContent>(&v) {
@@ -9190,7 +10176,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         "GetTestArgs" => none(),
         _ => {
             let class = inst_meta(lua, this)?.0;
-            super::stubs::unimplemented_call(lua, this, &class, name)
+            super::stubs::unimplemented_call(lua, this, &class, name, args)
         }
     }
 }

@@ -596,11 +596,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             one(opt_ref_value(lua, found)?)
         }
         "GetUserThumbnailAsync" => {
-            let id = match arg(args, 1) {
-                Value::Number(n) => n as i64,
-                Value::Integer(n) => n as i64,
-                _ => return Err(rt_err("Argument 1 missing or nil")),
-            };
+            let id = crate::runtime::domains::web_social::user::parse_user_arg(&arg(args, 1), 1)?;
             let kind = opt_ud::<LEnumItem>(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
             let size = opt_ud::<LEnumItem>(&arg(args, 3)).ok_or_else(|| rt_err("Argument 3 missing or nil"))?;
             let t = match kind.name.as_str() {
@@ -1154,8 +1150,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             }
             Ok(Some(v))
         }
-        // The User value of a Studio test player (tostring as Studio prints it).
-        ("Player", "User") => Ok(Some(Value::String(lua.create_string("U1.AQAAAAAAAAAAAAAAAAAAAAA")?))),
         ("Player", "ChatAvailabilityStatus") => stored_or(lua, r, key, None, || Ok(Value::String(lua.create_string("AllUsers")?))),
         ("Player", "ChatMode") => stored_or(lua, r, key, Some("ChatMode"), || enum_val(lua, "ChatMode", "TextAndMenu")),
         ("Player", "ThirdPartyTextChatRestrictionStatus") => stored_or(lua, r, key, Some("ChatRestrictionStatus"), || enum_val(lua, "ChatRestrictionStatus", "NotRestricted")),
@@ -1977,24 +1971,35 @@ local function player_locale(p)
     return ok and l or "en-us"
 end
 M.GetTranslatorForPlayerAsync = function(self, player)
-    if typeof(player) ~= "Instance" or not player:IsA("Player") then error("Unable to cast value to Object", 0) end
+    if player == nil then error("Argument 1 missing or nil", 0) end
+    if typeof(player) ~= "Instance" then error("Unable to cast value to Object", 0) end
     task.wait()
     -- (Studio, measured: an unpublished place has no cloud tables.)
     if game.GameId == 0 then error("Publishing the game is required to use GetTranslatorForPlayerAsync API.", 0) end
+    if not player:IsA("Player") then error("Instance was not a player", 0) end
     return __rs_pc_translator(nil, player_locale(player))
 end
 M.GetTranslatorForPlayer = function(self, player)
-    if typeof(player) ~= "Instance" or not player:IsA("Player") then error("Unable to cast value to Object", 0) end
+    if player == nil then error("Player cannot be nil", 0) end
+    if typeof(player) ~= "Instance" then error("Unable to cast value to Object", 0) end
+    if not player:IsA("Player") then error("Instance was not a player", 0) end
     return __rs_pc_translator(nil, player_locale(player))
 end
 M.GetTranslatorForLocaleAsync = function(self, locale)
-    if type(locale) ~= "string" then error("Argument 1 missing or nil", 0) end
+    if locale == nil then error("Argument 1 missing or nil", 0) end
+    local s
+    if type(locale) == "string" then s = locale
+    elseif type(locale) == "table" then s = "{}"
+    else s = tostring(locale) end
+    if #s < 2 then error("Too few characters in locale id!", 0) end
     task.wait()
-    return __rs_pc_translator(nil, locale)
+    return __rs_pc_translator(nil, s)
 end
 -- The player's country from their locale (Studio's test player: US).
 M.GetCountryRegionForPlayerAsync = function(self, player)
-    if typeof(player) ~= "Instance" or not player:IsA("Player") then error("Unable to cast value to Object", 0) end
+    if player == nil then error("Argument 1 missing or nil", 0) end
+    if typeof(player) ~= "Instance" then error("Unable to cast value to Object", 0) end
+    if not player:IsA("Player") then error("Instance was not a player", 0) end
     task.wait()
     local l = player_locale(player)
     local region = l:match("%-(%a%a)$")

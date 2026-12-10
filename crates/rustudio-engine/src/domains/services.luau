@@ -193,7 +193,10 @@ local function prop_check(self, fname, prop)
 end
 
 function M.IsPropertyModified(self, prop)
-	prop_check(self, "IsPropertyModified", prop)
+	local ro = prop_check(self, "IsPropertyModified", prop)
+	if self.ClassName == "Path" and ro then
+		fail(string.format("Invalid argument to IsPropertyModified(): %s.%s is read-only", self.ClassName, prop))
+	end
 	local d = default_instance(self.ClassName)
 	if not d then return false end
 	if prop == "Name" then return self.Name ~= d.Name end
@@ -205,6 +208,9 @@ function M.IsPropertyModified(self, prop)
 end
 
 function M.ResetPropertyToDefault(self, prop)
+	if self.ClassName == "Path" then
+		fail("ResetPropertyToDefault() cannot be used on Path instances")
+	end
 	local ro = prop_check(self, "ResetPropertyToDefault", prop)
 	if ro then
 		fail(string.format("Invalid argument to ResetPropertyToDefault(): %s.%s is read-only", self.ClassName, prop))
@@ -537,8 +543,14 @@ q_match_complex = function(inst, steps, root, ctx)
 	return q_steps(inst, steps, #steps, root, ctx)
 end
 
-function M.QueryDescendants(self, selector)
-	if type(selector) ~= "string" then fail("Argument 1 missing or nil") end
+function M.QueryDescendants(self, ...)
+	if select("#", ...) < 1 then error("missing argument #2 (string expected)", 2) end
+	local selector = ...
+	if type(selector) == "number" then
+		selector = tostring(selector)
+	elseif type(selector) ~= "string" then
+		error("invalid argument #2 (string expected, got " .. typeof(selector) .. ")", 2)
+	end
 	local ok, sels = pcall(q_parse, selector)
 	if not ok then
 		-- The selector isn't in the error (Roblox's text has none); log it.

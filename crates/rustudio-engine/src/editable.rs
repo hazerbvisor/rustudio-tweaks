@@ -248,17 +248,56 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     t.set(
         "fromAssetId",
-        lua.create_function(|_, id: Value| {
-            let n = num(&id).ok_or_else(|| rt_err("Content.fromAssetId: number expected"))?;
-            Ok(LContent(Content::from(format!("rbxassetid://{}", n as u64))))
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if args.is_empty() {
+                return Err(rt_err("Invalid number of arguments."));
+            }
+            let v = &args[0];
+            let n = match v {
+                Value::Number(n) => Some(*n),
+                Value::Integer(n) => Some(*n as f64),
+                Value::String(_) => lua.coerce_number(v.clone())?,
+                _ => None,
+            };
+            let Some(n) = n else {
+                return Err(crate::cmeta::located(format!(
+                    "invalid argument #1 to 'fromAssetId' (number expected, got {})",
+                    crate::cmeta::type_name(v)
+                )));
+            };
+            if !n.is_finite() {
+                return Err(rt_err("Invalid id. Expected a finite value."));
+            }
+            const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+            let rounded = n.round();
+            let id = if rounded > LIMIT || rounded < -LIMIT {
+                0
+            } else if rounded == LIMIT {
+                i64::MIN
+            } else {
+                rounded as i64
+            };
+            Ok(LContent(Content::from(format!("rbxassetid://{id}"))))
         })?,
     )?;
     t.set(
         "fromObject",
-        lua.create_function(|_, obj: Value| {
-            let r = opt_inst(&obj).filter(|r| is_editable_image(*r) || is_editable_mesh(*r)).ok_or_else(|| {
-                rt_err("Content.fromObject: EditableImage or EditableMesh expected")
-            })?;
+        lua.create_function(|_, args: mlua::Variadic<Value>| {
+            if args.is_empty() {
+                return Err(rt_err("Invalid number of arguments."));
+            }
+            let obj = &args[0];
+            if obj.is_nil() {
+                return Err(rt_err("Expected Object, got nil."));
+            }
+            let r = opt_inst(obj)
+                .filter(|r| is_editable_image(*r) || is_editable_mesh(*r))
+                .ok_or_else(|| {
+                    crate::cmeta::located(format!(
+                        "invalid argument #1 to 'fromObject' (Object expected, got {})",
+                        crate::cmeta::type_name(obj)
+                    ))
+                })?;
             Ok(LContent(Content::from_referent(r)))
         })?,
     )?;
@@ -603,31 +642,53 @@ fn rgba_of(color: &Value, transparency: &Value) -> [f32; 4] {
 /// ImageCombineType: BlendSourceOver 1 (default), Overwrite 2, Add 3,
 /// Multiply 4, AlphaBlend 5, Subtract 7.
 fn blend(dst: &mut [u8], src: [f32; 4], mode: u32) {
-    let d = [dst[0] as f32 / 255.0, dst[1] as f32 / 255.0, dst[2] as f32 / 255.0, dst[3] as f32 / 255.0];
-    let a = src[3];
-    let out = match mode {
-        2 => src,
-        3 => [d[0] + src[0] * a, d[1] + src[1] * a, d[2] + src[2] * a, d[3]],
-        4 => [
-            d[0] * (1.0 - a + src[0] * a),
-            d[1] * (1.0 - a + src[1] * a),
-            d[2] * (1.0 - a + src[2] * a),
-            d[3],
-        ],
-        7 => [d[0] - src[0] * a, d[1] - src[1] * a, d[2] - src[2] * a, d[3]],
+    blend_ex(dst, src, mode, false);
+}
+
+fn blend_ex(dst: &mut [u8], src: [f32; 4], mode: u32, solid: bool) {
+    let byte = |x: f32| (x * 255.0).clamp(0.0, 255.0) as u8;
+    let unit = |b: u8| f32::from(b) / 255.0;
+    let d = [unit(dst[0]), unit(dst[1]), unit(dst[2]), unit(dst[3])];
+    let (sa, da) = (src[3], d[3]);
+    let src_bytes = || [
+        (src[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (src[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (src[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (src[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+    ];
+    let out: [u8; 4] = match mode {
+        2 => src_bytes(), // Overwrite
+        5 => {
+            // AlphaBlend: every channel (alpha too) = s * sa + d * (1 - sa)
+            let inv = 1.0 - sa;
+            [0, 1, 2, 3].map(|i| byte(d[i].mul_add(inv, src[i] * sa)))
+        }
+        3 | 7 => {
+            // Add (3) / Subtract (7) in bytes
+            let s = src_bytes();
+            let sign: i32 = if mode == 3 { 1 } else { -1 };
+            let c = |i: usize| (i32::from(dst[i]) + sign * (i32::from(s[i]) * i32::from(s[3]) / 255)).clamp(0, 255) as u8;
+            [c(0), c(1), c(2), (i32::from(dst[3]) + sign * i32::from(s[3])).clamp(0, 255) as u8]
+        }
+        4 => {
+            // Multiply: (s * d + 254) / 255
+            let s = src_bytes();
+            [0, 1, 2, 3].map(|i| ((u32::from(s[i]) * u32::from(dst[i]) + 254) / 255) as u8)
+        }
         _ => {
-            let oa = a + d[3] * (1.0 - a);
-            if oa <= 1e-6 {
-                [0.0; 4]
+            // BlendSourceOver (1)
+            let inv = 1.0 - sa;
+            let oa = da.mul_add(inv, sa);
+            if oa <= 0.0 {
+                let kept = if solid { src_bytes() } else { [dst[0], dst[1], dst[2], dst[3]] };
+                [kept[0], kept[1], kept[2], 0]
             } else {
-                let f = |s: f32, t: f32| (s * a + t * d[3] * (1.0 - a)) / oa;
-                [f(src[0], d[0]), f(src[1], d[1]), f(src[2], d[2]), oa]
+                let c = |i: usize| byte((d[i] * da).mul_add(inv, src[i] * sa) / oa);
+                [c(0), c(1), c(2), byte(oa)]
             }
         }
     };
-    for k in 0..4 {
-        dst[k] = (out[k].clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
+    dst[0..4].copy_from_slice(&out);
 }
 
 fn edit_pixels<R>(r: Ref, f: impl FnOnce(u32, u32, &mut Vec<u8>) -> R) -> mlua::Result<R> {
@@ -793,26 +854,63 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         "DrawImage" | "DrawImageTransformed" => {
             // DrawImage(position, image, combineType);
             // DrawImageTransformed(position, scale, rotation, image, options).
-            let (pos, scale, rot, img_v, mode, pivot) = if name == "DrawImage" {
-                (v2(&arg(args, 1)).unwrap_or(Vec2::ZERO), Vec2::ONE, 0.0f32, arg(args, 2), combine_arg(&arg(args, 3)), None)
+            let (pos, scale, rot, img_v, mode, pivot, pixelated) = if name == "DrawImage" {
+                (
+                    v2(&arg(args, 1)).unwrap_or(Vec2::ZERO),
+                    Vec2::ONE,
+                    0.0f32,
+                    arg(args, 2),
+                    combine_arg(&arg(args, 3)),
+                    None,
+                    true,
+                )
             } else {
                 let opts = arg(args, 5);
+                let combine_v = field(&opts, "CombineType");
+                let mode = if combine_v.is_nil() {
+                    5 // Enum.ImageCombineType.AlphaBlend
+                } else {
+                    combine_arg(&combine_v)
+                };
+                let samp_v = field(&opts, "SamplingMode");
+                let pixelated = opt_ud::<LEnumItem>(&samp_v)
+                    .is_some_and(|e| e.enum_type == "ResamplerMode" && e.name == "Pixelated");
                 (
                     v2(&arg(args, 1)).unwrap_or(Vec2::ZERO),
                     v2(&arg(args, 2)).unwrap_or(Vec2::ONE),
                     num(&arg(args, 3)).unwrap_or(0.0) as f32,
                     arg(args, 4),
-                    combine_arg(&field(&opts, "CombineType")),
+                    mode,
                     Some(v2(&field(&opts, "PivotPoint"))),
+                    pixelated,
                 )
             };
-            let src_r = opt_inst(&img_v).ok_or_else(|| rt_err(format!("{name}: EditableImage expected")))?;
+            let src_r = opt_inst(&img_v).ok_or_else(|| {
+                rt_err(if name == "DrawImageTransformed" {
+                    "EditableImage:DrawImageTransformed expects non-nil srcImage".to_string()
+                } else {
+                    format!("{name}: EditableImage expected")
+                })
+            })?;
             let (sw, sh, spx) = with(|s| s.images.get(&src_r).map(|i| (i.w, i.h, i.px.clone())))
-                .ok_or_else(|| rt_err(format!("{name}: EditableImage expected")))?;
+                .ok_or_else(|| {
+                    rt_err(if name == "DrawImageTransformed" {
+                        "EditableImage:DrawImageTransformed expects non-nil srcImage".to_string()
+                    } else {
+                        format!("{name}: EditableImage expected")
+                    })
+                })?;
             edit_pixels(this, |w, h, px| {
                 let src_px = |x: i64, y: i64| -> [f32; 4] {
-                    let o = ((y * sw as i64 + x) * 4) as usize;
-                    [spx[o] as f32 / 255.0, spx[o + 1] as f32 / 255.0, spx[o + 2] as f32 / 255.0, spx[o + 3] as f32 / 255.0]
+                    let cx = x.clamp(0, sw as i64 - 1);
+                    let cy = y.clamp(0, sh as i64 - 1);
+                    let o = ((cy * sw as i64 + cx) * 4) as usize;
+                    [
+                        spx[o] as f32 / 255.0,
+                        spx[o + 1] as f32 / 255.0,
+                        spx[o + 2] as f32 / 255.0,
+                        spx[o + 3] as f32 / 255.0,
+                    ]
                 };
                 match pivot {
                     None => {
@@ -830,27 +928,57 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                     Some(pv) => {
                         // `pos` is where the source's pivot lands (centre by default).
                         let pv = pv.unwrap_or(Vec2::new(sw as f32, sh as f32) * 0.5);
-                        let (sn, cs) = rot.to_radians().sin_cos();
-                        let fwd = |p: Vec2| {
-                            let q = (p - pv) * scale;
-                            pos + Vec2::new(q.x * cs - q.y * sn, q.x * sn + q.y * cs)
-                        };
-                        let corners = [fwd(Vec2::ZERO), fwd(Vec2::new(sw as f32, 0.0)), fwd(Vec2::new(0.0, sh as f32)), fwd(Vec2::new(sw as f32, sh as f32))];
-                        let lo = corners.iter().fold(Vec2::splat(f32::MAX), |a, c| a.min(*c)).floor().max(Vec2::ZERO);
-                        let hi = corners.iter().fold(Vec2::splat(f32::MIN), |a, c| a.max(*c)).ceil().min(Vec2::new(w as f32, h as f32));
-                        if scale.x.abs() < 1e-6 || scale.y.abs() < 1e-6 {
+                        let (sn, cs) = (rot as f64).to_radians().sin_cos();
+                        let (sx, sy) = (scale.x as f64, scale.y as f64);
+                        if sx.abs() < 1e-12 || sy.abs() < 1e-12 {
                             return;
                         }
-                        for y in lo.y as i64..hi.y as i64 {
-                            for x in lo.x as i64..hi.x as i64 {
-                                let d = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - pos;
-                                let q = Vec2::new(d.x * cs + d.y * sn, -d.x * sn + d.y * cs) / scale + pv;
-                                let (sx, sy) = (q.x.floor() as i64, q.y.floor() as i64);
-                                if sx < 0 || sy < 0 || sx >= sw as i64 || sy >= sh as i64 {
+                        let fwd = |p: (f64, f64)| -> (f64, f64) {
+                            let lx = (p.0 - pv.x as f64) * sx;
+                            let ly = (p.1 - pv.y as f64) * sy;
+                            (pos.x as f64 + lx * cs - ly * sn, pos.y as f64 + lx * sn + ly * cs)
+                        };
+                        let corners = [
+                            fwd((0.0, 0.0)),
+                            fwd((sw as f64, 0.0)),
+                            fwd((0.0, sh as f64)),
+                            fwd((sw as f64, sh as f64)),
+                        ];
+                        let min_x = corners.iter().fold(f64::INFINITY, |a, c| a.min(c.0)).floor().max(0.0) as i64;
+                        let min_y = corners.iter().fold(f64::INFINITY, |a, c| a.min(c.1)).floor().max(0.0) as i64;
+                        let max_x = (corners.iter().fold(f64::NEG_INFINITY, |a, c| a.max(c.0)).ceil() as i64 + 1).min(w as i64);
+                        let max_y = (corners.iter().fold(f64::NEG_INFINITY, |a, c| a.max(c.1)).ceil() as i64 + 1).min(h as i64);
+                        for y in min_y..max_y {
+                            for x in min_x..max_x {
+                                let dx = x as f64 + 0.5 - pos.x as f64;
+                                let dy = y as f64 + 0.5 - pos.y as f64;
+                                let u = (dx * cs + dy * sn) / sx + pv.x as f64;
+                                let v = (-dx * sn + dy * cs) / sy + pv.y as f64;
+                                if u < 0.0 || v < 0.0 || u >= sw as f64 || v >= sh as f64 {
                                     continue;
                                 }
+                                let sample = if pixelated {
+                                    src_px(u.floor() as i64, v.floor() as i64)
+                                } else {
+                                    let fu = u - 0.5;
+                                    let fv = v - 0.5;
+                                    let iu = fu.floor() as i64;
+                                    let iv = fv.floor() as i64;
+                                    let tu = fu - iu as f64;
+                                    let tv = fv - iv as f64;
+                                    let c1 = src_px(iu, iv);
+                                    let c2 = src_px(iu + 1, iv);
+                                    let c3 = src_px(iu, iv + 1);
+                                    let c4 = src_px(iu + 1, iv + 1);
+                                    let mix = |i: usize| -> f32 {
+                                        let top = c1[i] as f64 * (1.0 - tu) + c2[i] as f64 * tu;
+                                        let bot = c3[i] as f64 * (1.0 - tu) + c4[i] as f64 * tu;
+                                        ((top * (1.0 - tv) + bot * tv) * 255.0 + 0.5).floor() as f32 / 255.0
+                                    };
+                                    [mix(0), mix(1), mix(2), mix(3)]
+                                };
                                 let o = ((y * w as i64 + x) * 4) as usize;
-                                blend(&mut px[o..o + 4], src_px(sx, sy), mode);
+                                blend(&mut px[o..o + 4], sample, mode);
                             }
                         }
                     }

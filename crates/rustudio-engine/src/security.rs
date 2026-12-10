@@ -221,12 +221,7 @@ fn parse(text: &str) -> Option<Rules> {
                 None => (0, 0),
             };
             let (rc, wc) = match m.get("Capabilities") {
-                // Write-side Capabilities alone are unmeasured (RunState's
-                // write fails on its Read list): not enforced.
-                Some(serde_json::Value::Object(o)) => (sandbox_of(o.get("Read")), {
-                    let _ = o.get("Write");
-                    0
-                }),
+                Some(serde_json::Value::Object(o)) => (sandbox_of(o.get("Read")), sandbox_of(o.get("Write"))),
                 Some(l) => (sandbox_of(Some(l)), 0),
                 None => (0, 0),
             };
@@ -895,13 +890,6 @@ pub fn seal(lua: &Lua) -> mlua::Result<()> {
         checked(lua, r)
     })?;
     g.set("DebuggerManager", crate::cmeta::wrap(lua, debugger_manager, true)?)?;
-    // Instance.new as Roblox's: a C function whose failures (WritePlayer,
-    // "Unable to create…") reach pcall as plain strings.
-    if let Ok(inst) = g.get::<Table>("Instance") {
-        if let Ok(Value::Function(f)) = inst.raw_get::<Value>("new") {
-            inst.raw_set("new", crate::cmeta::wrap(lua, f, false)?)?;
-        }
-    }
     for k in ["__rs_identity", "__rs_sec_event", "__rs_sec_event_names", "__rs_plugin_asset"] {
         g.raw_set(k, Value::Nil)?;
     }

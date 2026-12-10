@@ -1333,14 +1333,57 @@ fn arg(args: &MultiValue, i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Nil)
 }
 
+fn leading_number(text: &[u8]) -> Option<f64> {
+    // Adapted from roblox-engine-emulator (lua/convert.rs leading_number).
+    let start = text.iter().position(|b| !matches!(b, b' ' | b'\t'..=b'\r'))?;
+    let text = &text[start..];
+    let sign = usize::from(matches!(text.first(), Some(b'+' | b'-')));
+    let body = &text[sign..];
+    let starts = |w: &[u8]| body.len() >= w.len() && body[..w.len()].eq_ignore_ascii_case(w);
+    let val = if starts(b"inf") {
+        f64::INFINITY
+    } else if starts(b"nan") {
+        f64::NAN
+    } else if starts(b"0x") && body.get(2).is_some_and(u8::is_ascii_hexdigit) {
+        body[2..]
+            .iter()
+            .map_while(|b| (*b as char).to_digit(16))
+            .fold(0.0, |sum, d| sum * 16.0 + f64::from(d))
+    } else {
+        let digits = |from: usize| body[from..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let whole = digits(0);
+        let point = usize::from(body.get(whole) == Some(&b'.'));
+        let frac = if point == 1 { digits(whole + 1) } else { 0 };
+        if whole + frac == 0 {
+            return None;
+        }
+        let mut end = whole + point + frac;
+        if matches!(body.get(end), Some(b'e' | b'E')) {
+            let exp = end + 1 + usize::from(matches!(body.get(end + 1), Some(b'+' | b'-')));
+            let cnt = if exp <= body.len() { digits(exp) } else { 0 };
+            if cnt > 0 {
+                end = exp + cnt;
+            }
+        }
+        std::str::from_utf8(&body[..end]).ok()?.parse::<f64>().ok()?
+    };
+    Some(if sign == 1 && text[0] == b'-' { -val } else { val })
+}
+
 fn cast_float(v: &Value) -> mlua::Result<Option<f32>> {
     match v {
         Value::Nil => Ok(None),
         Value::Number(n) => Ok(Some(*n as f32)),
         Value::Integer(n) => Ok(Some(*n as f32)),
-        Value::String(_) => Err(rt_err("Unable to cast string to float")),
-        Value::Boolean(_) => Err(rt_err("Unable to cast bool to float")),
-        _ => Err(rt_err("Unable to cast value to float")),
+        Value::Boolean(b) => Ok(Some(if *b { 1.0 } else { 0.0 })),
+        Value::String(s) => match leading_number(&s.as_bytes()) {
+            Some(n) => Ok(Some(n as f32)),
+            None => Err(rt_err("Unable to cast string to float")),
+        },
+        other => Err(rt_err(format!(
+            "Unable to cast {} to float",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
     }
 }
 
@@ -1348,49 +1391,127 @@ fn cast_bool(v: &Value) -> mlua::Result<Option<bool>> {
     match v {
         Value::Nil => Ok(None),
         Value::Boolean(b) => Ok(Some(*b)),
-        Value::String(_) => Err(rt_err("Unable to cast string to bool")),
-        _ => Err(rt_err("Unable to cast value to bool")),
+        Value::Number(n) => Ok(Some(*n != 0.0)),
+        Value::Integer(n) => Ok(Some(*n != 0)),
+        Value::String(s) if s.as_bytes().eq_ignore_ascii_case(b"true") => Ok(Some(true)),
+        Value::String(s) if s.as_bytes().eq_ignore_ascii_case(b"false") => Ok(Some(false)),
+        other => Err(rt_err(format!(
+            "Unable to cast {} to bool",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
     }
 }
 
-fn agent_of(v: &Value) -> mlua::Result<Agent> {
+fn cast_int(v: &Value) -> mlua::Result<i32> {
+    match v {
+        Value::Nil => Err(rt_err("Argument 1 missing or nil")),
+        Value::Number(n) => Ok(*n as i32),
+        Value::Integer(n) => Ok(*n as i32),
+        Value::Boolean(b) => Ok(i32::from(*b)),
+        Value::String(s) => {
+            let ok = s.to_str().ok().and_then(|t| {
+                if t.contains('+') {
+                    return None;
+                }
+                t.trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']).parse::<i32>().ok()
+            });
+            ok.ok_or_else(|| rt_err("Unable to cast string to int"))
+        }
+        other => Err(rt_err(format!(
+            "Unable to cast {} to int",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+fn cast_dict<'a>(v: &'a Value) -> mlua::Result<&'a mlua::Table> {
+    match v {
+        Value::Table(t) if t.raw_len() == 0 => Ok(t),
+        other => Err(rt_err(format!(
+            "Unable to cast {} to Dictionary",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+fn agent_of(lua: &Lua, v: &Value) -> mlua::Result<Agent> {
+    // Adapted from roblox-engine-emulator (services/pathfinding.rs check_parameters).
     let mut a = Agent::default();
-    let Value::Table(t) = v else { return Ok(a) };
-    if let Some(x) = cast_float(&t.get::<Value>("AgentRadius")?)? {
-        a.radius = x.max(0.0);
+    if matches!(v, Value::Nil) {
+        return Ok(a);
     }
-    if let Some(x) = cast_float(&t.get::<Value>("AgentHeight")?)? {
-        a.height = x.max(0.0);
+    let t = cast_dict(v)?;
+    let _ = crate::runtime::table_copy::capture_value(lua, v, 2)?;
+    let entry = |name: &str| -> mlua::Result<Option<Value>> {
+        let val: Value = t.raw_get(name)?;
+        Ok((!matches!(val, Value::Nil)).then_some(val))
+    };
+    if let Some(val) = entry("AgentCanJump")? {
+        if let Some(x) = cast_bool(&val)? { a.can_jump = x; }
     }
-    if let Some(x) = cast_bool(&t.get::<Value>("AgentCanJump")?)? {
-        a.can_jump = x;
+    if let Some(val) = entry("AgentCanClimb")? {
+        if let Some(x) = cast_bool(&val)? { a.can_climb = x; }
     }
-    if let Some(x) = cast_bool(&t.get::<Value>("AgentCanClimb")?)? {
-        a.can_climb = x;
-    }
-    if let Some(x) = cast_float(&t.get::<Value>("WaypointSpacing")?)? {
-        a.spacing = x;
-    }
-    if let Some(x) = cast_bool(&t.get::<Value>("SupportPartialPath")?)? {
-        a.partial = x;
-    }
-    if let Value::Table(ps) = t.get::<Value>("PathSettings")? {
-        if let Some(x) = cast_bool(&ps.get::<Value>("SupportPartialPath")?)? {
-            a.partial = x;
+    if let Some(val) = entry("PathSettings")? {
+        let ps = cast_dict(&val)?;
+        let partial: Value = ps.raw_get("SupportPartialPath")?;
+        if !matches!(partial, Value::Nil) {
+            if let Some(x) = cast_bool(&partial)? { a.partial = x; }
         }
     }
-    if let Value::Table(c) = t.get::<Value>("Costs")? {
+    if let Some(val) = entry("AgentRadius")? {
+        if let Some(x) = cast_float(&val)? { a.radius = x.max(0.0); }
+    }
+    if let Some(val) = entry("AgentHeight")? {
+        if let Some(x) = cast_float(&val)? { a.height = x.max(0.0); }
+    }
+    if let Some(val) = entry("Costs")? {
+        let c = cast_dict(&val)?;
+        let mut wrong: Option<String> = None;
         for pair in c.pairs::<Value, Value>() {
-            let (k, v) = pair?;
-            let key = match &k {
-                Value::String(s) => s.to_str()?.to_string(),
-                Value::UserData(_) => ud_of::<LEnumItem>(&k).map(|e| e.name).unwrap_or_default(),
-                _ => continue,
+            let (k, pv) = pair?;
+            let key_str = match &k {
+                Value::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
+                Value::Number(n) => format!("{}", n.trunc() as i64),
+                Value::Integer(n) => n.to_string(),
+                Value::Vector(v) => format!(
+                    "<Vector3> ({}, {}, {})",
+                    crate::runtime::ext::cast_number_text(v.x() as f64),
+                    crate::runtime::ext::cast_number_text(v.y() as f64),
+                    crate::runtime::ext::cast_number_text(v.z() as f64),
+                ),
+                Value::UserData(_) => {
+                    if let Some(e) = ud_of::<LEnumItem>(&k) {
+                        format!("<token> (Enum.{}.{})", e.enum_type, e.name)
+                    } else if let Some(r) = opt_inst(&k) {
+                        let name = world(lua)
+                            .ok()
+                            .and_then(|w| w.d().dom.get_by_ref(r).map(|i| i.name.clone()))
+                            .unwrap_or_default();
+                        format!("<Instance> ({name})")
+                    } else {
+                        String::new()
+                    }
+                }
+                _ => String::new(),
             };
-            if let Some(x) = cast_float(&v)? {
-                a.costs.insert(key, x);
+            match &pv {
+                Value::Number(n) => { a.costs.insert(key_str, *n as f32); }
+                Value::Integer(n) => { a.costs.insert(key_str, *n as f32); }
+                Value::Boolean(b) => { a.costs.insert(key_str, if *b { 1.0 } else { 0.0 }); }
+                _ => {
+                    if wrong.as_ref().is_none_or(|held| key_str < *held) {
+                        wrong = Some(key_str);
+                    }
+                }
             }
         }
+        if let Some(bad) = wrong {
+            return Err(rt_err(format!("The cost for {bad} should be a number.")));
+        }
+    }
+    if let Some(val) = entry("WaypointSpacing")? {
+        if let Some(x) = cast_float(&val)? { a.spacing = x; }
     }
     Ok(a)
 }
@@ -1408,6 +1529,26 @@ fn new_path(lua: &Lua, agent: Agent) -> mlua::Result<Ref> {
 
 fn v3(v: &Value) -> Option<Vec3> {
     ud_of::<LVector3>(v).map(|v| v.0)
+}
+
+fn cast_vec3_arg(v: &Value, idx: usize) -> mlua::Result<Vec3> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    if let Some(vec) = v3(v) {
+        return Ok(vec);
+    }
+    if let Value::String(s) = v {
+        let bytes = s.as_bytes();
+        let mut parts = bytes.split(|b| matches!(b, b',' | b';')).map(|p| leading_number(p).unwrap_or(0.0) as f32);
+        if let (Some(x), Some(y), Some(z)) = (parts.next(), parts.next(), parts.next()) {
+            return Ok(Vec3::new(x, y, z));
+        }
+    }
+    Err(rt_err(format!(
+        "Unable to cast {} to Vector3",
+        crate::runtime::ext::cast_type_name(v)
+    )))
 }
 
 /// Starts a path request (`finish_job` lands it): the request's id.
@@ -1569,7 +1710,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
     let class = world(lua).ok()?.d().class_of(this)?;
     Some((|| match (class.as_str(), name) {
         ("PathfindingService", "CreatePath") => {
-            let a = agent_of(&arg(args, 1))?;
+            let a = agent_of(lua, &arg(args, 1))?;
             one(inst_value(lua, new_path(lua, a)?)?)
         }
         ("Path", "GetWaypoints") => {
@@ -1606,28 +1747,34 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
 fn nav_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
         "FindPathAsync" | "ComputeRawPathAsync" | "ComputeSmoothPathAsync" => {
-            let s = v3(&arg(args, 0)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let e = v3(&arg(args, 1)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
             if name != "FindPathAsync" {
-                let max = cast_float(&arg(args, 2))?.ok_or_else(|| rt_err("Argument 3 missing or nil"))?;
-                if s.distance(e) > max.min(MAX_REQUEST) {
-                    return Err(rt_err("PathfindingService: path request is too long."));
-                }
+                let _ = cast_float(&arg(args, 2))?.ok_or_else(|| rt_err("Argument 3 missing or nil"))?;
+            }
+            let e = cast_vec3_arg(&arg(args, 1), 2)?;
+            let s = cast_vec3_arg(&arg(args, 0), 1)?;
+            if s.distance(e) > MAX_REQUEST {
+                return Err(rt_err("PathfindingService: path request is too long."));
             }
             let r = new_path(lua, Agent::default())?;
             let id = compute(lua, r, s, e)?;
             Ok(MultiValue::from_iter([Value::Number(id as f64), inst_value(lua, r)?]))
         }
         "ComputeAsync" => {
-            let s = v3(&arg(args, 0)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let e = v3(&arg(args, 1)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
+            let e = cast_vec3_arg(&arg(args, 1), 2)?;
+            let s = cast_vec3_arg(&arg(args, 0), 1)?;
+            if s.distance(e) > MAX_REQUEST {
+                return Err(rt_err("PathfindingService: path request is too long."));
+            }
             let id = compute(lua, this, s, e)?;
             Ok(MultiValue::from_iter([Value::Number(id as f64)]))
         }
         "CheckOcclusionAsync" => {
-            let start = cast_float(&arg(args, 0))?.ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let data = paths(lua, |p| p.get(&this).cloned()).ok_or_else(|| rt_err("Start point value is invalid"))?;
-            if start < 1.0 || start as usize > data.waypoints.len() {
+            let start = cast_int(&arg(args, 0))?;
+            let data = paths(lua, |p| p.get(&this).cloned());
+            let Some(data) = data.filter(|d| !d.waypoints.is_empty()) else {
+                return Ok(MultiValue::from_iter([Value::Boolean(false), Value::Number(-1.0)]));
+            };
+            if start < 1 || start as usize > data.waypoints.len() {
                 return Err(rt_err("Start point value is invalid"));
             }
             let near = occlusion_world(lua, &data)?;
@@ -1691,12 +1838,16 @@ local done = __geo_nav_done
 for _, name in {"FindPathAsync", "ComputeRawPathAsync", "ComputeSmoothPathAsync", "ComputeAsync", "CheckOcclusionAsync"} do
     M[name] = function(self, ...)
         local r = table.pack(nav(name, self, ...))
-        task.wait()
         if not r[1] then error(r[2], 0) end
         local job = r[2]
-        if job then
-            while not done(job) do task.wait() end
+        if not job then
+            return table.unpack(r, 3, r.n)
         end
+        if not coroutine.isyieldable() then
+            error("thread is not yieldable", 0)
+        end
+        task.wait()
+        while not done(job) do task.wait() end
         return table.unpack(r, 3, r.n)
     end
 end

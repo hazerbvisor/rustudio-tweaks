@@ -501,7 +501,16 @@ function ACP.RegisterActiveAnimationClip(self, clip) return provider_reg(self, c
 -- The clip behind an AnimationId: a registered one as it is, an asset
 -- through InsertService (Studio: "Animation failed to load, assetId: …").
 function ACP.GetAnimationClipAsync(self, id)
-    id = tostring(id)
+    if id == nil then error("Argument 1 missing or nil", 0) end
+    if type(id) ~= "string" then
+        local k = typeof(id)
+        if k == "number" then k = "double"
+        elseif k == "boolean" then k = "bool"
+        elseif k == "table" then k = "Array"
+        elseif k == "EnumItem" then k = tostring(id.EnumType)
+        end
+        error("Unable to cast " .. k .. " to ContentId", 0)
+    end
     local clip = __rs_anim_registered(id)
     if clip then return clip end
     local n = tonumber(string.match(id, "(%d+)%s*$"))

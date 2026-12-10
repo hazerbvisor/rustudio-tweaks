@@ -2078,23 +2078,36 @@ local function conds_of(q)
 end
 methods["StyleQuery.GetCondition"] = function(q, name) return conds_of(q)[tostring(name)] end
 methods["StyleQuery.GetConditions"] = function(q) return copy(conds_of(q)) end
-methods["StyleQuery.SetCondition"] = function(q, name, v)
-    conds_of(q)[tostring(name)] = v
-    query_gen += 1
-    styles_dirty = true
-    sheets_dirty = true
+do
+    local QUERY_CONDITIONS = { MinSize = true, MaxSize = true, AspectRatioRange = true, PreferredInput = true, PreferredTextSize = true, ReducedMotionEnabled = true, ViewportDisplaySize = true }
+    methods["StyleQuery.SetCondition"] = function(q, name, v)
+        if q == nil then error("Argument 1 missing or nil", 0) end
+        local key = tostring(name)
+        if not QUERY_CONDITIONS[key] then return end
+        conds_of(q)[key] = v
+        query_gen += 1
+        styles_dirty = true
+        sheets_dirty = true
+    end
+    methods["StyleQuery.SetConditions"] = function(q, t)
+        if q == nil then error("Argument 1 missing or nil", 0) end
+        if type(t) ~= "table" then
+            local tn = type(t) == "number" and "double" or type(t) == "boolean" and "bool" or typeof(t)
+            error("Unable to cast " .. tn .. " to Dictionary", 0)
+        end
+        local o = {}
+        for k, v in t do
+            if type(k) ~= "string" then error("Unable to cast Array to Dictionary", 0) end
+            if QUERY_CONDITIONS[k] then o[k] = v end
+        end
+        query_conds[q] = o
+        query_gen += 1
+        styles_dirty = true
+        sheets_dirty = true
+    end
 end
-methods["StyleQuery.SetConditions"] = function(q, t)
-    if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
-    local o = {}
-    for k, v in t do o[tostring(k)] = v end
-    query_conds[q] = o
-    query_gen += 1
-    styles_dirty = true
-    sheets_dirty = true
-end
--- Active when it is in a styled tree and its size conditions hold for the
--- screen (MinSize / MaxSize / AspectRatioRange).
+-- Active when its size conditions hold for the given size (MinSize / MaxSize /
+-- AspectRatioRange).
 local function query_active(q, screen)
     if not screen then return false end
     local any = false
@@ -2109,15 +2122,21 @@ local function query_active(q, screen)
             if ar < v.Min or ar > v.Max then return false end
         elseif k == "ReducedMotionEnabled" then
             if v ~= (get["GuiService.ReducedMotionEnabled"]() == true) then return false end
+        elseif k == "PreferredInput" then
+            if v ~= svc("UserInputService").PreferredInput then return false end
+        elseif k == "PreferredTextSize" then
+            if v ~= get["GuiService.PreferredTextSize"]() then return false end
+        elseif k == "ViewportDisplaySize" then
+            if v ~= get["GuiService.ViewportDisplaySize"]() then return false end
         end
     end
     return any
 end
+-- A query is active against its GuiBase2d parent's size; anywhere else it is never active.
 get["StyleQuery.IsActive"] = function(q)
-    local sheet = q:FindFirstAncestorWhichIsA("StyleSheet")
-    if not sheet or not G.is_client() then return false end
-    local w, h = G.view()
-    return query_active(q, Vector2.new(w, h - 58))
+    local parent = q.Parent
+    if not parent or not parent:IsA("GuiBase2d") or not G.is_client() then return false end
+    return query_active(q, parent.AbsoluteSize)
 end
 
 -- Selectors: "A, B" lists of compounds joined by descendant (space) or
@@ -2454,7 +2473,6 @@ function step_styles(style_rev, w, h, hover_sig)
     styles_dirty = false
     last_style_rev, last_style_w, last_style_h, last_hover_sig = style_rev, w, h, hover_sig
     styles_need_hover = false
-    local screen = Vector2.new(w, h - 58)
     -- Rules per sheet, cached across restyles until a sheet/rule/derive/query changes.
     local function sheet_rules(sheet)
         local mm = sheet_cache[sheet]
@@ -2492,7 +2510,9 @@ function step_styles(style_rev, w, h, hover_sig)
         for i, e in rules do
             specs[i] = { sel = e.sel, parent = e.parent_idx, active = true, emit = false }
         end
-        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {} }
+        local has_query = false
+        for _, e in rules do if e.query then has_query = true end end
+        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {}, has_query = has_query }
         sheet_cache[sheet] = mm
         return mm
     end
@@ -2532,14 +2552,14 @@ function step_styles(style_rev, w, h, hover_sig)
         if not al.skip and not ran_set[al.link] then
             table.insert(ran, al.link)
             ran_set[al.link] = true
-            if mm.spec_key ~= spec_key then
+            if mm.spec_key ~= spec_key or mm.has_query then
                 mm.spec_key = spec_key
                 local changed = false
                 local specs = mm.specs
                 for i, e in mm.rules do
                     local s = specs[i]
                     local q = e.query
-                    local active = not q or query_active(q, screen)
+                    local active = not q or get["StyleQuery.IsActive"](q)
                     local props = rule_props[e.rule]
                     local emit = props ~= nil and next(props) ~= nil
                     if s.active ~= active or s.emit ~= emit then
@@ -2828,6 +2848,8 @@ methods["ParticleEmitter2D.Clear"] = function(self) G.p2d(self, 0) end
 -- read back as nothing (a car game looks its actions up by name each step:
 -- the throttle cut out while W was still down).
 local action_state = {}
+-- The context and GUI membership a held press was fired under.
+local action_press = {}
 local action_type = setmetatable({}, { __mode = "k" })
 local function zero_of(t)
     if t == Enum.InputActionType.Bool then return false end
@@ -2843,9 +2865,27 @@ local function state_of(a)
     return s
 end
 local function action_live(a)
-    local ctx = a.Parent
-    return a.Enabled and isa(ctx, "InputContext") and ctx.Enabled and a:IsDescendantOf(game)
+    if not a.Enabled then return false end
+    local p = a.Parent
+    while p ~= nil do
+        if isa(p, "InputContext") then
+            return p.Enabled and not G.is_destroyed(p)
+        end
+        p = p.Parent
+    end
+    return a:IsDescendantOf(game)
 end
+local function under_gui(a)
+    local p = a.Parent
+    while p ~= nil do
+        if isa(p, "InputContext") then
+            return p:FindFirstAncestorWhichIsA("BasePlayerGui") ~= nil
+        end
+        p = p.Parent
+    end
+    return false
+end
+
 local function set_state(a, v)
     local old = state_of(a)
     if old == v then return end
@@ -2856,7 +2896,10 @@ local function set_state(a, v)
     fire(a, "StateChanged", v)
 end
 methods["InputAction.GetState"] = function(a)
-    if not action_live(a) then return zero_of(a.Type) end
+    local r = action_press[a]
+    local c = a.Parent
+    while c ~= nil and not isa(c, "InputContext") do c = c.Parent end
+    if not action_live(a) or (r and (c ~= r.ctx or under_gui(a) ~= r.gui)) then return zero_of(a.Type) end
     return state_of(a)
 end
 -- Server Authority (input_stream.rs): "input actions that are under a
@@ -2879,24 +2922,37 @@ __rs_ias_set_remote_state = function(a, v)
     if a.Parent == nil or not a:IsDescendantOf(game:GetService("Players")) then return end
     set_state(a, v)
 end
-methods["InputAction.Fire"] = function(a, v)
+local function fire_action(a, v, who)
+    if v == nil then error("Argument 1 missing or nil", 0) end
     local t = a.Type
-    if t == Enum.InputActionType.Bool and type(v) ~= "boolean" then
-        error("Action:Fire() on InputActionType.Bool should be called with a bool state", 0)
+    local want, ok
+    if t == Enum.InputActionType.Bool then
+        want, ok = "bool", type(v) == "boolean"
+    elseif t == Enum.InputActionType.Direction1D then
+        want, ok = "number", type(v) == "number"
+        if ok then v = f32(v) end
+    elseif t == Enum.InputActionType.Direction2D or t == Enum.InputActionType.ViewportPosition then
+        want, ok = "Vector2", typeof(v) == "Vector2"
+    else
+        want, ok = "Vector3", typeof(v) == "Vector3"
+    end
+    if not ok then
+        error(who .. ":Fire() on InputActionType." .. t.Name .. " should be called with a " .. want .. " state", 0)
     end
     if not action_live(a) then return end
-    local ok = (t == Enum.InputActionType.Bool and type(v) == "boolean")
-        or (t == Enum.InputActionType.Direction1D and type(v) == "number")
-        or ((t == Enum.InputActionType.Direction2D or t == Enum.InputActionType.ViewportPosition) and typeof(v) == "Vector2")
-        or (t == Enum.InputActionType.Direction3D and typeof(v) == "Vector3")
-    if ok then set_state(a, v) end
+    local c = a.Parent
+    while c ~= nil and not isa(c, "InputContext") do c = c.Parent end
+    action_press[a] = v ~= zero_of(a.Type) and { ctx = c, gui = under_gui(a) } or nil
+    set_state(a, v)
 end
+methods["InputAction.Fire"] = function(a, v) fire_action(a, v, "Action") end
 methods["InputBinding.Fire"] = function(b, v)
     if b.Type ~= Enum.InputBindingType.Scriptable then
         error("InputBinding:Fire() can only be called when Type is Scriptable", 0)
     end
     local a = b.Parent
-    if isa(a, "InputAction") then methods["InputAction.Fire"](a, v) end
+    while a ~= nil and not isa(a, "InputAction") do a = a.Parent end
+    if a ~= nil then fire_action(a, v, "InputBinding") end
 end
 -- Type changes reset the state to the new type's zero (Released first when
 -- a Bool action takes over from a non-zero state).
@@ -4419,7 +4475,21 @@ local function prune()
     if press and not pcall(function() return press.a.Parent end) then press = nil end
     if focused and not pcall(function() return focused.Parent end) then focused = nil G.set_focus(nil) end
     if equipped_tool and not pcall(function() return equipped_tool.Parent end) then equipped_tool = nil end
-    drop_gone(styled, style_targets, rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids, action_state)
+    drop_gone(styled, style_targets, rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids)
+    -- A pressed action that is no longer live, or whose context changed or
+    -- moved into or out of a BasePlayerGui, releases here, firing Released
+    -- and StateChanged.
+    local held = {}
+    for a, s in action_state do
+        local r = action_press[a]
+        local c = a.Parent
+        while c ~= nil and not isa(c, "InputContext") do c = c.Parent end
+        if s ~= zero_of(a.Type) and (not action_live(a) or (r and (c ~= r.ctx or under_gui(a) ~= r.gui))) then held[#held + 1] = a end
+    end
+    for _, a in held do set_state(a, zero_of(a.Type)) end
+    -- Entries of actions that left the DOM (destroyed with their context)
+    -- drop only after the release above has fired their Released.
+    drop_gone(action_state, action_press)
     prune_styles()
 end
 

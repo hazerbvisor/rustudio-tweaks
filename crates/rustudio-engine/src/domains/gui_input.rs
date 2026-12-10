@@ -562,6 +562,19 @@ fn default_of(lua: &Lua, expr: &str) -> mlua::Result<Value> {
 }
 
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
+    // Path2D.Thickness clamps to [0, 100] on write; a non-number falls through to the type check.
+    if key == "Thickness" && rustudio_core::doc::is_a(class, "Path2D") {
+        let n = match value {
+            Value::Integer(i) => Some(*i as f64),
+            Value::Number(n) => Some(*n),
+            _ => None,
+        };
+        if let Some(n) = n {
+            store_prop(lua, r, key, Variant::Float32(n.clamp(0.0, 100.0) as f32))?;
+            lua.remove_app_data::<EditStepCache>();
+            return Ok(true);
+        }
+    }
     if let Some(s) = stored(class, key) {
         let existing = world(lua)?.d().prop(r, key);
         let en = (!s.3.is_empty()).then_some(s.3);
@@ -1601,6 +1614,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 (h.finish() & 0x001f_ffff_ffff_ffff) as i64
             };
             Ok((tree_rev as i64, style_rev as i64, vw as f64, vh as f64, hover_sig))
+        })?,
+    )?;
+    // Whether an instance was destroyed and not restored. A destroyed context
+    // keeps Enabled = true, so input-action liveness asks this too.
+    g.set(
+        "is_destroyed",
+        lua.create_function(|lua, v: Value| {
+            let Some(r) = opt_inst(&v) else { return Ok(false) };
+            Ok(world(lua)?.destroyed.contains(&r))
         })?,
     )?;
     g.set(

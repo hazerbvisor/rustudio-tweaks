@@ -528,12 +528,13 @@ fn pathfinding_through_mesh_geometry() {
     let out = run_with(&format!("{PATH_SETUP}{}", r#"
 local wall=part(Vector3.new(100,12,2),Vector3.new(0,6,0))
 local hole=part(Vector3.new(8,8,6),Vector3.new(0,4,0))
-local u=wall:SubtractAsync({hole}) wall:Destroy() hole:Destroy()
+wall.Parent=nil hole.Parent=nil
 for _,fid in {Enum.CollisionFidelity.Default,Enum.CollisionFidelity.Hull,Enum.CollisionFidelity.Box,Enum.CollisionFidelity.PreciseConvexDecomposition} do
- local v=u:Clone() v.CollisionFidelity=fid v.Parent=workspace
+ local v=wall:SubtractAsync({hole},fid) v.Parent=workspace
  local p=PS:CreatePath({WaypointSpacing=math.huge}) p:ComputeAsync(Vector3.new(0,3,-20),Vector3.new(0,3,20)) print(fid.Name,p.Status.Name,fmt(p))
  v:Destroy()
 end
+local u=wall:SubtractAsync({hole}) wall:Destroy() hole:Destroy()
 local v=u:Clone() v.CanCollide=false v.Parent=workspace
 local p=PS:CreatePath({WaypointSpacing=math.huge}) p:ComputeAsync(Vector3.new(0,3,-20),Vector3.new(20,3,20)) print("nocollide",p.Status.Name,fmt(p))
 v:Destroy()
