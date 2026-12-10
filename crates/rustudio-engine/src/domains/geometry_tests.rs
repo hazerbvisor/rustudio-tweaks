@@ -33,10 +33,10 @@ local AS=game:GetService("AssetService")
 local em=AS:CreateEditableMesh()
 local a=em:AddVertex(Vector3.new(0,0,0)) local b=em:AddVertex(Vector3.new(1,0,0)) local c=em:AddVertex(Vector3.new(0,1,0)) local d=em:AddVertex(Vector3.new(1,1,0))
 print("ids",a,b,em:IdDebugString(a))
-print(pcall(function() return em:AddFace(a,b,d,c) end))
-local f=em:AddFace({a,b,d,c})
+print(pcall(function() return em:AddFace({a,b,d,c}) end))
+local f=em:AddFace(a,b,d,c)
 print("quad",f,table.concat(em:GetFaceNormals(f),","))
-print(pcall(function() return em:AddFace({a,b}) end))
+print(pcall(function() return em:AddFace(a,b) end))
 local t=em:AddTriangle(a,b,c)
 print("counts",#em:GetNormals(),#em:GetUVs(),#em:GetColors())
 em:Triangulate()
@@ -60,13 +60,13 @@ print("fixed", em.FixedSize)
 "#);
     for want in [
         "ids 4294967297 4294967298 v1",
-        "Unable to cast double to Array",
+        "AddFace takes vertex IDs as separate arguments, e.g. AddFace(v0, v1, v2).",
         "quad 21474836481 8589934593,8589934594,8589934595,8589934596",
         "AddFace called with 2 vertices, currently only supports 3 or 4 vertices",
         "counts 4 4 4",
         "face f2 4294967297,4294967298,4294967299",
-        "face f3 4294967297,4294967298,4294967300",
-        "face f1,2 4294967300,4294967299,4294967297",
+        "face f1,2 4294967297,4294967298,4294967300",
+        "face f3 4294967300,4294967299,4294967297",
         "false Invalid id",
         "Expected Vertex id, received value that doesn't appear to be an id",
         "Expected Vertex id, received Face id",
@@ -223,7 +223,7 @@ local dec=AS:CreateEditableImage({Size=Vector2.new(2,2)})
 dec:DrawRectangle(Vector2.zero,Vector2.new(2,2),Color3.new(1,0,0),0,Enum.ImageCombineType.Overwrite)
 local em=AS:CreateEditableMesh()
 local a=em:AddVertex(Vector3.new(-1,-1,0)) local b=em:AddVertex(Vector3.new(1,-1,0)) local c=em:AddVertex(Vector3.new(1,1,0)) local d=em:AddVertex(Vector3.new(-1,1,0))
-local f=em:AddFace({a,b,c,d})
+local f=em:AddFace(a,b,c,d)
 local uvs=em:GetFaceUVs(f) em:SetUV(uvs[1],Vector2.new(0,1)) em:SetUV(uvs[2],Vector2.new(1,1)) em:SetUV(uvs[3],Vector2.new(1,0)) em:SetUV(uvs[4],Vector2.new(0,0))
 print(pcall(function() img:SampleImageProjected(em,dec,{},{}) end))
 img:DrawImageProjected(em,{Direction=Vector3.new(0,0,-1),Position=Vector3.new(0,0,1),Size=Vector3.new(1,1,4),Up=Vector3.new(0,1,0)},{Decal=dec,ColorBlendType=Enum.ImageCombineType.BlendSourceOver,AlphaBlendType=Enum.ImageAlphaType.Default,BlendIntensity=1,FadeAngle=90})

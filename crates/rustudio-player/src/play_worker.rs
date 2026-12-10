@@ -488,8 +488,111 @@ mod tests {
         assert!(!game.is_play_starting());
         assert!(!game.is_playing());
     }
-}
 
+    /// ThreadedPlay mirrors the client document into a new `Document` with a
+    /// distinct `doc.id`. StyleSheet properties written on the worker thread
+    /// must still be visible when `Gui::draw` lays out the mirrored `game.doc`
+    /// on the main thread (CoreGui Escape Menu, Chat, PlayerList).
+    #[test]
+    fn styled_properties_render_on_mirrored_play_document() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let mut game = Game::new(None);
+        let sg_parent = game.doc.find_child(game.doc.dom.root_ref(), "StarterGui").unwrap();
+        let sg = game.doc.dom.insert(sg_parent, InstanceBuilder::new("ScreenGui").with_name("StyledTestGui"));
+        let sheet = game.doc.dom.insert(sg, InstanceBuilder::new("StyleSheet").with_name("Sheet"));
+        let _rule = game.doc.dom.insert(
+            sheet,
+            InstanceBuilder::new("StyleRule").with_name("Rule").with_property("Selector", ".StyledBtn"),
+        );
+        let _link = game.doc.dom.insert(
+            sg,
+            InstanceBuilder::new("StyleLink").with_property("StyleSheet", sheet),
+        );
+        let _frame = game.doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_name("Btn")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
+        );
+        let _script = game.doc.dom.insert(
+            sg,
+            InstanceBuilder::new("LocalScript").with_name("Apply").with_property(
+                "Source",
+                r#"
+local sg = script.Parent
+sg:WaitForChild("Sheet"):WaitForChild("Rule"):SetProperties({ Size = UDim2.fromOffset(180, 44) })
+sg:WaitForChild("Btn"):AddTag("StyledBtn")
+"#,
+            ),
+        );
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        let mut found = None;
+        let ctx = egui::Context::default();
+        let mut gui = rustudio_engine::gui::Gui::default();
+        let mut store = rustudio_core::assets::AssetStore::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        for _ in 0..40 {
+            game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter();
+                gui.draw(
+                    ui.ctx(),
+                    painter,
+                    rustudio_engine::gui::DrawIn {
+                        render_state: None,
+                        doc: &game.doc,
+                        cam: &game.cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: rustudio_engine::gui::Roots::View,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            for inst in game.doc.dom.descendants_of(game.doc.dom.root_ref()) {
+                if inst.name == "Btn" && inst.class == "Frame" {
+                    if let Some(b) = gui.layout.get(&inst.referent()) {
+                        if (b.size[0] - 180.0).abs() < 1.0 && (b.size[1] - 44.0).abs() < 1.0 {
+                            found = Some(b.size);
+                            break;
+                        }
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let diag = {
+            let sh = rustudio_engine::gui::share();
+            let btns: Vec<_> = game
+                .doc
+                .dom
+                .descendants_of(game.doc.dom.root_ref())
+                .into_iter()
+                .filter(|i| i.name == "Btn" && i.class == "Frame")
+                .map(|i| (i.referent(), gui.layout.get(&i.referent()).map(|b| b.size)))
+                .collect();
+            format!(
+                "mirror_doc_id={} aliases={:?} styled_docs={:?} btns={:?} log={:?}",
+                game.doc.id,
+                sh.styled_doc_alias,
+                sh.styled_by_doc.iter().map(|(&k, v)| (k, v.len())).collect::<Vec<_>>(),
+                btns,
+                game.log.iter().map(|l| &l.text).collect::<Vec<_>>(),
+            )
+        };
+        game.stop_play(&mut ());
+        assert!(
+            found.is_some(),
+            "ThreadedPlay mirror must inherit StyleSheet properties from the live client doc ({diag})"
+        );
+    }
+}
 use egui::Rect;
 use rbx_dom_weak::{Instance, InstanceBuilder, Ustr, types::{Ref, Variant}};
 use rustudio_core::{doc::{Document, Mark, Marks, Reader}, log::LogLine};
@@ -1346,9 +1449,11 @@ impl Publication {
             }
         };
         let replaced = frame.snapshot.replaces_document();
+        let src_doc_id = frame.snapshot.source_document_id();
         let editor_camera = (frame.showing == Side::Server).then(|| game.cam.clone());
         frame.snapshot.apply(receiver, &mut game.doc, &mut game.cam)
             .expect("Play publications arrive in order");
+        rustudio_engine::gui::alias_styled_doc(game.doc.id, src_doc_id);
         if let Some(camera) = editor_camera {
             game.cam = camera;
         }
@@ -1389,8 +1494,10 @@ impl Publication {
                     }
                     win.name = cf.name;
                     if let Some(snap) = cf.snapshot {
+                        let src_doc_id = snap.source_document_id();
                         let _ = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam);
                         let _ = win.doc.marks_for(Reader::RenderSnapshot);
+                        rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
                     }
                     win.mouse_behavior = cf.mouse_behavior;
                     win.mouse_icon = cf.mouse_icon;

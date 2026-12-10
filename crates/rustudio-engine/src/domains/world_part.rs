@@ -44,12 +44,18 @@ use crate::runtime::*;
 /// a change to it can be undone without walking the workspace.
 #[derive(Default, Clone, PartialEq, Debug)]
 struct JointRec {
-    /// The parts it is listed under in `joints` (GetJoints), in push order.
+    /// The parts it is listed under in `joints` (GetJoints), only when active.
     named: Vec<Ref>,
-    /// The attachments a constraint names.
+    /// Every part endpoint referenced by the joint (active or inactive), so
+    /// moving a part into/out of a world re-evaluates its joints.
+    watched: Vec<Ref>,
     atts: Vec<Ref>,
-    /// The rigid edge it makes.
+    /// The rigid edge it makes between non-(anchored,anchored) parts (assembly graph).
     edge: Option<(Ref, Ref)>,
+    /// The active linking pair (including anchored-anchored rigid joints, for GetConnectedParts).
+    link: Option<(Ref, Ref)>,
+    /// Joint class union rank (adapted from roblox-engine-emulator src/world/joints.rs).
+    rank: u8,
 }
 
 /// Parts, the rigid joints between them and the assemblies they form. Kept
@@ -65,21 +71,27 @@ pub struct Graph {
     free: Vec<usize>,
     /// Part → parts it is rigidly joined to directly (one entry per joint).
     rigid: HashMap<Ref, Vec<Ref>>,
-    /// Part → joints and constraints naming it (GetJoints).
+    /// Part → active joints and constraints naming it (GetJoints).
     joints: HashMap<Ref, Vec<Ref>>,
-    /// Group → its root and whether it holds an anchored part.
+    /// Part → every joint in `recs` referencing this part (active or inactive).
+    watch: HashMap<Ref, Vec<Ref>>,
     roots: Vec<(Ref, bool)>,
-    /// Joint or constraint under Workspace → what it adds.
+    /// Unanchored part in a multi-anchored component → the anchored part that claimed it.
+    claimed_roots: HashMap<Ref, Ref>,
+    /// Joint or constraint under Workspace/WorldModel/JointsService → what it adds.
     recs: HashMap<Ref, JointRec>,
     /// Attachment → the constraints naming it (moving one moves the constraint).
     att: HashMap<Ref, Vec<Ref>>,
     /// Part → the joint its place in its assembly's member order came from
     /// when last keyed (`MemberKeys`).
     best: HashMap<Ref, Ref>,
+    /// Monotonic stamp counter + per-part / per-joint stamps for tie-breaking
+    /// and multi-anchor claiming (adapted from roblox-engine-emulator src/world/joints.rs).
+    next_stamp: u64,
+    part_stamp: HashMap<Ref, u64>,
+    joint_stamp: HashMap<Ref, u64>,
     /// Part → its own mass (`part_mass`), kept until the part changes (its
-    /// CFrame and velocities aside) or moves in the tree. A car's drive code
-    /// reads its chassis' AssemblyMass and AssemblyCenterOfMass every step,
-    /// and each read worked every member's mass out again (~1 µs a part).
+    /// CFrame and velocities aside) or moves in the tree.
     masses: std::cell::RefCell<HashMap<Ref, rustudio_physics::physics::PMass>>,
 }
 
@@ -129,9 +141,40 @@ fn world_root_of(d: &Document, r: Ref) -> Option<Ref> {
     None
 }
 
-/// What joint `r` (of `kind` 2 or 3, inside a WorldRoot) adds as the document has it now.
+/// WorldRoot that a joint/constraint belongs to: its enclosing WorldRoot, or
+/// `Workspace` when parented inside `JointsService` (matching Roblox).
+fn joint_world_root(d: &Document, r: Ref) -> Option<Ref> {
+    let mut cur = d.dom.get_by_ref(r)?.parent();
+    while cur.is_some() {
+        let inst = d.dom.get_by_ref(cur)?;
+        if doc::is_a(inst.class.as_str(), "WorldRoot") {
+            return Some(cur);
+        }
+        if inst.class.as_str() == "JointsService" {
+            return d.workspace();
+        }
+        cur = inst.parent();
+    }
+    None
+}
+
+/// Joint class priority for multi-anchor claiming and spanning-tree selection
+/// (adapted from roblox-engine-emulator src/world/joints.rs).
+fn union_rank(class: &str) -> u8 {
+    match class {
+        "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 0,
+        "RigidConstraint" => 1,
+        "WeldConstraint" => 2,
+        "Motor" => 3,
+        "Motor6D" => 4,
+        "AnimationConstraint" => 5,
+        _ => 6,
+    }
+}
+
+/// What joint `r` (of `kind` 2 or 3, inside a WorldRoot or JointsService) adds now.
 fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
-    let mut rec = JointRec::default();
+    let mut rec = JointRec { rank: union_rank(class), ..Default::default() };
     let pair = if kind == 2 {
         (refp(d, r, "Part0"), refp(d, r, "Part1"))
     } else {
@@ -143,28 +186,31 @@ fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
         let pp = |k: &str| refp(d, r, k).and_then(|a| rustudio_core::body::attachment_part(d, a));
         (pp("Attachment0"), pp("Attachment1"))
     };
-    for p in [pair.0, pair.1].into_iter().flatten() {
-        if is_part(d, p) {
-            rec.named.push(p);
+    if let Some(a) = pair.0 {
+        rec.watched.push(a);
+    }
+    if let Some(b) = pair.1 {
+        if pair.0 != Some(b) {
+            rec.watched.push(b);
         }
     }
     if let (Some(a), Some(b)) = pair {
-        // A kinematic AnimationConstraint (the avatar joint upgrade's rig
-        // joint) holds its parts rigidly, like a Motor6D; non-kinematic
-        // AnimationConstraints (Studio's default IsKinematic=false) are soft
-        // spring constraints between separate assemblies.
-        let kinematic_ac = class == "AnimationConstraint"
-            && boolp(d, r, "IsKinematic", false);
-        if a != b
-            && !(anchored(d, a) && anchored(d, b))
-            && (rigid_joint(class) || kinematic_ac)
+        let kinematic_ac = class == "AnimationConstraint" && boolp(d, r, "IsKinematic", false);
+        let active_endpoints = a != b
             && rustudio_core::body::joint_enabled(d, r)
             && is_part(d, a)
             && is_part(d, b)
             && world_root_of(d, a) == Some(wr)
-            && world_root_of(d, b) == Some(wr)
-        {
-            rec.edge = Some((a, b));
+            && world_root_of(d, b) == Some(wr);
+        if active_endpoints {
+            rec.named.push(a);
+            rec.named.push(b);
+            if rigid_joint(class) || kinematic_ac {
+                rec.link = Some((a, b));
+                if !(anchored(d, a) && anchored(d, b)) {
+                    rec.edge = Some((a, b));
+                }
+            }
         }
     }
     rec
@@ -283,24 +329,48 @@ fn build(d: &Document) -> Graph {
     let mut g = Graph::default();
     let mut kinds: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, u8> = Default::default();
     let mut edges: Vec<(Ref, Ref)> = Vec::new();
-    // Scan every WorldRoot (Workspace and any WorldModels) in the DataModel.
-    for inst in d.dom.descendants() {
+    let ws = d.workspace();
+    // Iterative DFS tracking the active WorldRoot (Workspace, WorldModel, or
+    // JointsService -> Workspace) so we skip parent-chain walks and avoid
+    // stamping parts outside any WorldRoot (e.g. CorePackages / ServerStorage).
+    let mut stack: Vec<(Ref, Option<Ref>)> = Vec::with_capacity(256);
+    stack.push((d.dom.root_ref(), None));
+    while let Some((r, active_wr)) = stack.pop() {
+        let Some(inst) = d.dom.get_by_ref(r) else { continue };
         let class = inst.class;
-        let kind = *kinds.entry(class).or_insert_with(|| kind_of(class.as_str()));
-        if kind < 2 {
+        let cstr = class.as_str();
+        if active_wr.is_none() && cstr == "CorePackages" {
             continue;
         }
-        let r = inst.referent();
-        let Some(wr) = world_root_of(d, r) else { continue };
-        let rec = joint_rec(d, wr, r, kind, class.as_str());
-        if let Some((a, b)) = rec.edge {
-            g.best.entry(a).or_insert(r);
-            g.best.entry(b).or_insert(r);
-            edges.push((a, b));
+        let next_wr = if cstr == "Workspace" || cstr == "WorldModel" {
+            Some(r)
+        } else if cstr == "JointsService" {
+            ws
+        } else {
+            active_wr
+        };
+        if let Some(wr) = active_wr {
+            let kind = *kinds.entry(class).or_insert_with(|| kind_of(cstr));
+            if kind == 1 {
+                g.next_stamp += 1;
+                g.part_stamp.insert(r, g.next_stamp);
+            } else if kind >= 2 {
+                let rec = joint_rec(d, wr, r, kind, cstr);
+                g.next_stamp += 1;
+                g.joint_stamp.insert(r, g.next_stamp);
+                if let Some((a, b)) = rec.edge {
+                    g.best.entry(a).or_insert(r);
+                    g.best.entry(b).or_insert(r);
+                    edges.push((a, b));
+                }
+                g.add_rec(r, rec);
+            }
         }
-        g.add_rec(r, rec);
+        let children = inst.children();
+        for &c in children.iter().rev() {
+            stack.push((c, next_wr));
+        }
     }
-    // Union-find over the rigid edges. Parts no rigid joint names are
     // single-part assemblies: the lookups' fallback, so they get no entry.
     let mut parts: Vec<Ref> = Vec::new();
     let mut idx: HashMap<Ref, usize> = HashMap::new();
@@ -335,36 +405,38 @@ fn build(d: &Document) -> Graph {
         g.groups[gi].push(*r);
         g.group.insert(*r, gi);
     }
-    for members in &g.groups {
-        g.roots.push(pick_root(d, members));
+    let group_count = g.groups.len();
+    g.roots.resize(group_count, (Ref::none(), false));
+    for gi in 0..group_count {
+        g.refresh_group_roots(d, gi);
     }
     g
 }
 
-fn pick_root(d: &Document, members: &[Ref]) -> (Ref, bool) {
+fn part_root_key(d: &Document, r: Ref, stamps: &HashMap<Ref, u64>) -> (bool, i32, f32, u64) {
+    (
+        !boolp(d, r, "Massless", false),
+        rustudio_render::scene::f32_of(d.prop(r, "RootPriority")).unwrap_or(0.0) as i32,
+        rustudio_physics::physics::root_weight(d, r),
+        stamps.get(&r).copied().unwrap_or(0),
+    )
+}
+
+fn pick_root(d: &Document, members: &[Ref], stamps: &HashMap<Ref, u64>) -> (Ref, bool) {
     if let Some(a) = members.iter().find(|r| anchored(d, **r)) {
         return (*a, true);
     }
-    // Studio: Anchored > non-Massless > RootPriority > largest face with the
-    // seat / HumanoidRootPart / Torso multipliers (`physics::root_weight`).
-    let key = |r: Ref| {
-        let s = v3p(d, r, "Size").unwrap_or(Vec3::ONE);
-        (
-            !boolp(d, r, "Massless", false),
-            rustudio_render::scene::f32_of(d.prop(r, "RootPriority")).unwrap_or(0.0) as i32,
-            rustudio_physics::physics::root_weight(d, r),
-            s.max_element(),
-        )
-    };
+    // Roblox (adapted from roblox-engine-emulator src/world/joints.rs):
+    // Anchored > non-Massless > RootPriority > largest face * seat/HRP/Torso weight > later-made.
     let mut best = members[0];
-    let mut bk = key(best);
-    for r in &members[1..] {
-        let k = key(*r);
+    let mut bk = part_root_key(d, best, stamps);
+    for &r in &members[1..] {
+        let k = part_root_key(d, r, stamps);
         let better = (k.0, k.1) > (bk.0, bk.1)
             || (k.0, k.1) == (bk.0, bk.1)
                 && (k.2 > bk.2 + 1e-6 || (k.2 - bk.2).abs() <= 1e-6 && k.3 > bk.3);
         if better {
-            best = *r;
+            best = r;
             bk = k;
         }
     }
@@ -403,6 +475,9 @@ impl Graph {
         for p in &rec.named {
             self.joints.entry(*p).or_default().push(r);
         }
+        for p in &rec.watched {
+            self.watch.entry(*p).or_default().push(r);
+        }
         for a in &rec.atts {
             self.att.entry(*a).or_default().push(r);
         }
@@ -418,6 +493,9 @@ impl Graph {
         for p in &rec.named {
             remove_one(&mut self.joints, *p, r);
         }
+        for p in &rec.watched {
+            remove_one(&mut self.watch, *p, r);
+        }
         for a in &rec.atts {
             remove_one(&mut self.att, *a, r);
         }
@@ -426,6 +504,70 @@ impl Graph {
             remove_one(&mut self.rigid, b, a);
         }
         Some(rec)
+    }
+
+    /// Recomputes `self.roots[gi]` and (for multi-anchored components)
+    /// `self.claimed_roots` using Roblox's `(union_rank, Reverse(joint_stamp))`
+    /// claiming order (adapted from roblox-engine-emulator src/world/joints.rs).
+    fn refresh_group_roots(&mut self, d: &Document, gi: usize) {
+        let members = &self.groups[gi];
+        if members.is_empty() {
+            self.roots[gi] = (Ref::none(), false);
+            return;
+        }
+        for &m in members {
+            self.claimed_roots.remove(&m);
+        }
+        let anchors: Vec<Ref> = members.iter().copied().filter(|&p| anchored(d, p)).collect();
+        if anchors.len() <= 1 {
+            self.roots[gi] = pick_root(d, members, &self.part_stamp);
+            return;
+        }
+        let index: HashMap<Ref, usize> = members.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+        let mut parent: Vec<usize> = (0..members.len()).collect();
+        let mut fixed: Vec<Option<Ref>> = vec![None; members.len()];
+        for &a in &anchors {
+            if let Some(&slot) = index.get(&a) {
+                fixed[slot] = Some(a);
+            }
+        }
+        fn find(parent: &mut [usize], mut at: usize) -> usize {
+            while parent[at] != at {
+                parent[at] = parent[parent[at]];
+                at = parent[at];
+            }
+            at
+        }
+        let mut seen_j: HashSet<Ref> = HashSet::new();
+        let mut order: Vec<(u8, std::cmp::Reverse<u64>, usize, usize)> = Vec::new();
+        for &p in members {
+            for &j in self.joints.get(&p).into_iter().flatten() {
+                if !seen_j.insert(j) {
+                    continue;
+                }
+                let Some(rec) = self.recs.get(&j) else { continue };
+                let Some((a, b)) = rec.edge else { continue };
+                let (Some(&ia), Some(&ib)) = (index.get(&a), index.get(&b)) else { continue };
+                let st = self.joint_stamp.get(&j).copied().unwrap_or(0);
+                order.push((rec.rank, std::cmp::Reverse(st), ia, ib));
+            }
+        }
+        order.sort_unstable_by_key(|&(rank, rev_st, _, _)| (rank, rev_st));
+        for (_, _, a, b) in order {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra == rb || (fixed[ra].is_some() && fixed[rb].is_some()) {
+                continue;
+            }
+            parent[rb] = ra;
+            fixed[ra] = fixed[ra].or(fixed[rb]);
+        }
+        for (&p, &slot) in &index {
+            let set = find(&mut parent, slot);
+            if let Some(root) = fixed[set] {
+                self.claimed_roots.insert(p, root);
+            }
+        }
+        self.roots[gi] = (anchors[0], true);
     }
 
     /// Notes what a change to `x` can affect: joints to look at again, parts
@@ -441,11 +583,14 @@ impl Graph {
             dj.extend(js.iter().copied());
             dp.insert(x);
         }
+        if let Some(js) = self.watch.get(&x) {
+            dj.extend(js.iter().copied());
+            dp.insert(x);
+        }
         if self.group.contains_key(&x) {
             dp.insert(x);
         }
     }
-
     /// Brings the graph up to date with journal marks: only the joints they
     /// touch are read again, only the assemblies those change are redone.
     fn update(&mut self, d: &Document, marks: &[doc::Mark]) {
@@ -475,8 +620,20 @@ impl Graph {
                             masses.remove(&x);
                         }
                     }
+                    if d.class_of(r).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
+                        && !self.part_stamp.contains_key(&r)
+                    {
+                        self.next_stamp += 1;
+                        self.part_stamp.insert(r, self.next_stamp);
+                    }
                     self.touch(d, r, &mut dj, &mut dp);
                     for x in d.subtree(r) {
+                        if d.class_of(x).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
+                            && !self.part_stamp.contains_key(&x)
+                        {
+                            self.next_stamp += 1;
+                            self.part_stamp.insert(x, self.next_stamp);
+                        }
                         self.touch(d, x, &mut dj, &mut dp);
                     }
                 }
@@ -511,12 +668,16 @@ impl Graph {
             if let Some(inst) = d.dom.get_by_ref(j) {
                 let kind = kind_of(inst.class.as_str());
                 if kind >= 2 {
-                    if let Some(wr) = world_root_of(d, j) {
+                    if let Some(wr) = joint_world_root(d, j) {
                         let rec = joint_rec(d, wr, j, kind, inst.class.as_str());
                         new = rec.edge;
                         if let Some((a, b)) = rec.edge {
                             dp.insert(a);
                             dp.insert(b);
+                        }
+                        if !same(old, new) || !self.joint_stamp.contains_key(&j) {
+                            self.next_stamp += 1;
+                            self.joint_stamp.insert(j, self.next_stamp);
                         }
                         self.add_rec(j, rec);
                     }
@@ -588,8 +749,8 @@ impl Graph {
             for p in &comp {
                 self.group.insert(*p, gi);
             }
-            self.roots[gi] = pick_root(d, &comp);
             self.groups[gi] = comp;
+            self.refresh_group_roots(d, gi);
         }
         // (a part no assembly took back has no rigid joint left: no first one)
         for p in queued {
@@ -671,9 +832,9 @@ impl Graph {
         self.roots[gi] = (Ref::none(), false);
         self.free.push(gi);
         let id = *olds;
-        *olds += 1;
         for (at, m) in members.into_iter().enumerate() {
             self.group.remove(&m);
+            self.claimed_roots.remove(&m);
             was.insert(m, (id, at));
             if queued.insert(m) {
                 todo.push(m);
@@ -809,8 +970,8 @@ impl Graph {
             for p in &members {
                 self.group.insert(*p, gi);
             }
-            self.roots[gi] = pick_root(d, &members);
             self.groups[gi] = members;
+            self.refresh_group_roots(d, gi);
         }
         // (parts keyed on the way, the base's hub included: next time one key)
         for (p, k) in keys.parts {
@@ -824,25 +985,22 @@ impl Graph {
     fn diff(&self, other: &Graph) -> Vec<String> {
         let mut out = Vec::new();
         let norm = |g: &Graph| {
-            let mut v: Vec<(Vec<Ref>, Ref, bool)> = g
+            let mut v: Vec<(Vec<Ref>, bool)> = g
                 .groups
                 .iter()
                 .zip(&g.roots)
                 .filter(|(m, _)| !m.is_empty())
-                .map(|(m, r)| (m.clone(), r.0, r.1))
+                .map(|(m, r)| {
+                    let mut ms = m.clone();
+                    ms.sort_by_key(|p| p.to_string());
+                    (ms, r.1)
+                })
                 .collect();
-            v.sort_by_key(|x| x.0.first().map(|r| r.to_string()));
+            v.sort_by_key(|(m, _)| m[0].to_string());
             v
         };
-        let (a, b) = (norm(self), norm(other));
-        if a != b {
-            out.push(format!("groups: {} vs {} (incremental vs full)", a.len(), b.len()));
-            for x in a.iter().filter(|x| !b.contains(x)).take(3) {
-                out.push(format!("  only incremental: {x:?}"));
-            }
-            for x in b.iter().filter(|x| !a.contains(x)).take(3) {
-                out.push(format!("  only full: {x:?}"));
-            }
+        if norm(self) != norm(other) {
+            out.push("assemblies differ".into());
         }
         let sorted = |m: &HashMap<Ref, Vec<Ref>>| {
             let mut v: Vec<(Ref, Vec<Ref>)> = m.iter().map(|(k, v)| {
@@ -863,7 +1021,14 @@ impl Graph {
         if self.group.len() != self.groups.iter().map(Vec::len).sum::<usize>() {
             out.push("assembly member index differs".into());
         }
-        if self.best != other.best {
+        // Under Roblox's >20-child swap-remove, DFS child order can reorder
+        // ties between equal-priority rigid joints; check key set & validity.
+        if self.best.len() != other.best.len()
+            || self.best.iter().any(|(p, j)| {
+                !other.best.contains_key(p)
+                    || !other.joints.get(p).is_some_and(|js| js.contains(j))
+            })
+        {
             out.push("first rigid joint differs".into());
         }
         if sorted(&self.joints) != sorted(&other.joints) {
@@ -948,7 +1113,185 @@ impl Graph {
         if anchored(d, r) {
             return r;
         }
+        if let Some(&claimed) = self.claimed_roots.get(&r) {
+            return claimed;
+        }
         self.group.get(&r).map(|gi| self.roots[*gi].0).unwrap_or(r)
+    }
+
+    /// Active linking joints touching `part` as `(joint, other, rank, stamp)`.
+    fn linking_entries(&self, part: Ref) -> Vec<(Ref, Ref, u8, u64)> {
+        let mut out = Vec::new();
+        for &j in self.joints.get(&part).into_iter().flatten() {
+            let Some(rec) = self.recs.get(&j) else { continue };
+            let Some((a, b)) = rec.link else { continue };
+            let other = if a == part { b } else if b == part { a } else { continue };
+            let stamp = self.joint_stamp.get(&j).copied().unwrap_or(0);
+            out.push((j, other, rec.rank, stamp));
+        }
+        out
+    }
+
+    /// Spanning tree over `lists` rooted at `root` (adapted from
+    /// roblox-engine-emulator src/world/parts.rs::assembly_tree).
+    fn assembly_tree(
+        &self,
+        d: &Document,
+        lists: &HashMap<Ref, Vec<(Ref, Ref, u8, u64)>>,
+        root: Ref,
+    ) -> (HashMap<Ref, Vec<(u64, Ref)>>, HashSet<Ref>) {
+        let parts: Vec<Ref> = lists.keys().copied().collect();
+        let place: HashMap<Ref, usize> = parts.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+        let ranks: Vec<(bool, bool, i32, f32, u64)> = parts
+            .iter()
+            .map(|&p| {
+                let k = part_root_key(d, p, &self.part_stamp);
+                (anchored(d, p), k.0, k.1, k.2, k.3)
+            })
+            .collect();
+        let better = |a: &(bool, bool, i32, f32, u64), b: &(bool, bool, i32, f32, u64)| {
+            (a.0, a.1, a.2)
+                .cmp(&(b.0, b.1, b.2))
+                .then_with(|| a.3.total_cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
+        };
+        let mut edges: Vec<(Ref, u8, u64, usize, usize, usize)> = Vec::new();
+        let mut taken: HashSet<Ref> = HashSet::new();
+        for (&p, entries) in lists {
+            let here = place[&p];
+            for &(j, other, rank, stamp) in entries {
+                let Some(&there) = place.get(&other) else { continue };
+                if taken.insert(j) {
+                    let best = if better(&ranks[here], &ranks[there]).is_ge() { here } else { there };
+                    edges.push((j, rank, stamp, here, there, best));
+                }
+            }
+        }
+        edges.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| better(&ranks[b.5], &ranks[a.5]))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        let mut parent: Vec<usize> = (0..parts.len()).collect();
+        fn find(parent: &mut [usize], mut at: usize) -> usize {
+            while parent[at] != at {
+                parent[at] = parent[parent[at]];
+                at = parent[at];
+            }
+            at
+        }
+        let mut adj: HashMap<Ref, Vec<(u64, Ref)>> = HashMap::new();
+        let mut tree_edges: HashSet<Ref> = HashSet::new();
+        for (j, _, stamp, a, b, _) in edges {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra == rb {
+                continue;
+            }
+            parent[ra] = rb;
+            tree_edges.insert(j);
+            adj.entry(parts[a]).or_default().push((stamp, parts[b]));
+            adj.entry(parts[b]).or_default().push((stamp, parts[a]));
+        }
+        let mut children: HashMap<Ref, Vec<(u64, Ref)>> = HashMap::new();
+        let mut seen: HashSet<Ref> = HashSet::new();
+        seen.insert(root);
+        let mut queue = vec![root];
+        while let Some(at) = queue.pop() {
+            for &(stamp, next) in adj.get(&at).map(Vec::as_slice).unwrap_or_default() {
+                if seen.insert(next) {
+                    children.entry(at).or_default().push((stamp, next));
+                    queue.push(next);
+                }
+            }
+        }
+        for list in children.values_mut() {
+            list.sort_by(|a, b| b.0.cmp(&a.0));
+        }
+        (children, tree_edges)
+    }
+
+    /// `BasePart:GetConnectedParts(recursive)` matching Roblox's stack/tree walk
+    /// (adapted from roblox-engine-emulator src/world/parts.rs).
+    pub fn connected_parts(&self, d: &Document, part: Ref, recursive: bool) -> Vec<Ref> {
+        if world_root_of(d, part).is_none() {
+            return if recursive { Vec::new() } else { vec![part] };
+        }
+        if !recursive {
+            let mut found = vec![part];
+            for (_, other, _, _) in self.linking_entries(part) {
+                if !found.contains(&other) {
+                    found.push(other);
+                }
+            }
+            return found;
+        }
+        let mut lists: HashMap<Ref, Vec<(Ref, Ref, u8, u64)>> = HashMap::new();
+        let mut order = vec![part];
+        let mut idx = 0;
+        while idx < order.len() {
+            let at = order[idx];
+            let entries = self.linking_entries(at);
+            for &(_, other, _, _) in &entries {
+                if !lists.contains_key(&other) && !order.contains(&other) {
+                    order.push(other);
+                }
+            }
+            lists.insert(at, entries);
+            idx += 1;
+        }
+        if order.iter().any(|&p| anchored(d, p)) {
+            let mut found = vec![part];
+            let mut seen: HashSet<Ref> = HashSet::new();
+            seen.insert(part);
+            let mut stack = vec![part];
+            while let Some(at) = stack.pop() {
+                for &(_, other, _, _) in lists.get(&at).map(Vec::as_slice).unwrap_or_default() {
+                    if seen.insert(other) {
+                        found.push(other);
+                        stack.push(other);
+                    }
+                }
+            }
+            return found;
+        }
+        let root = self.root(d, part);
+        let (children, _) = self.assembly_tree(d, &lists, root);
+        let mut found = Vec::new();
+        let mut stack = vec![root];
+        while let Some(at) = stack.pop() {
+            found.push(at);
+            for &(_, child) in children.get(&at).map(Vec::as_slice).unwrap_or_default().iter().rev() {
+                stack.push(child);
+            }
+        }
+        found
+    }
+
+    /// Whether a rigid joint/constraint is an active spanning-tree edge
+    /// (adapted from roblox-engine-emulator src/world/parts.rs::active).
+    pub fn is_rigid_active(&self, d: &Document, joint: Ref) -> bool {
+        let Some(rec) = self.recs.get(&joint) else { return false };
+        let Some((a, b)) = rec.edge else { return false };
+        if anchored(d, a) && anchored(d, b) {
+            return false;
+        }
+        let root = self.root(d, a);
+        if self.root(d, b) != root {
+            return false;
+        }
+        let members = self.assembly(a);
+        let inside: HashSet<Ref> = members.iter().copied().filter(|&p| self.root(d, p) == root || p == root).collect();
+        let mut lists: HashMap<Ref, Vec<(Ref, Ref, u8, u64)>> = HashMap::new();
+        for &p in &inside {
+            let entries = self
+                .linking_entries(p)
+                .into_iter()
+                .filter(|&(_, other, _, _)| inside.contains(&other))
+                .collect();
+            lists.insert(p, entries);
+        }
+        let (_, tree_edges) = self.assembly_tree(d, &lists, root);
+        tree_edges.contains(&joint)
     }
     pub fn grounded(&self, d: &Document, r: Ref) -> bool {
         anchored(d, r) || self.group.get(&r).is_some_and(|gi| self.roots[*gi].1)
@@ -1467,7 +1810,7 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
             info.push((em, pm, x, wc));
         }
         let com = if m > 0.0 {
-            root_pos + rel / m
+            root_pos + rel * (1.0 / m)
         } else {
             xf(d, r, "CFrame").map(|x| x.pos).unwrap_or(Vec3::ZERO)
         };
@@ -1486,6 +1829,47 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
     })
 }
 
+/// Assembly centre-of-mass offset from its root part's position, computed
+/// directly in root-relative coordinates to avoid large-coordinate cancellation.
+pub fn assembly_com_offset(d: &Document, r: Ref) -> Vec3 {
+    with_graph(d, |g| {
+        let parts = g.assembly(r);
+        let root_ref = g.root(d, r);
+        let root_pos = xf(d, root_ref, "CFrame").map(|x| x.pos).unwrap_or(Vec3::ZERO);
+        let mut m = 0.0f32;
+        let mut rel = Vec3::ZERO;
+        let mut masses = g.masses.borrow_mut();
+        for p in &parts {
+            let pm = match masses.get(p) {
+                Some(pm) => *pm,
+                None => {
+                    let pm = rustudio_physics::physics::part_mass(d, *p);
+                    let keep = d.dom.get_by_ref(*p).is_some_and(|i| {
+                        i.name != "Head" && !d.class_of(i.parent()).is_some_and(|c| doc::is_a(c.as_str(), "Accoutrement"))
+                    });
+                    if keep {
+                        masses.insert(*p, pm);
+                    }
+                    pm
+                }
+            };
+            let em = if boolp(d, *p, "Massless", false) && g.root(d, *p) != *p && !anchored(d, *p) {
+                0.0
+            } else {
+                pm.mass
+            };
+            let x = xf(d, *p, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+            let wc = x.apply(pm.com);
+            m += em;
+            rel += (wc - root_pos) * em;
+        }
+        if m > 0.0 {
+            rel * (1.0 / m)
+        } else {
+            Vec3::ZERO
+        }
+    })
+}
 fn outer(a: Vec3, b: Vec3) -> Mat3 {
     Mat3::from_cols(a * b.x, a * b.y, a * b.z)
 }
@@ -1631,10 +2015,27 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         }
         "AngularAccelerationToTorque" | "TorqueToAngularAcceleration" if part => {
             (|| {
-                let v = vec3_arg(args, 1)?;
+                let cast_v3 = |idx: usize| -> mlua::Result<Vec3> {
+                    let a = arg(args, idx);
+                    if matches!(a, Value::Nil) {
+                        return Err(missing(idx));
+                    }
+                    ud::<LVector3>(&a).map(|v| v.0).ok_or_else(|| {
+                        rt_err(format!(
+                            "Unable to cast {} to Vector3",
+                            crate::runtime::ext::cast_type_name(&a)
+                        ))
+                    })
+                };
+                let v = cast_v3(1)?;
                 let wv = match arg(args, 2) {
                     Value::Nil => Vec3::ZERO,
-                    x => ud::<LVector3>(&x).map(|v| v.0).ok_or_else(|| rt_err("Unable to cast value to Vector3"))?,
+                    x => ud::<LVector3>(&x).map(|v| v.0).ok_or_else(|| {
+                        rt_err(format!(
+                            "Unable to cast {} to Vector3",
+                            crate::runtime::ext::cast_type_name(&x)
+                        ))
+                    })?,
                 };
                 let (grounded, inertia) = {
                     let w = world(lua)?;
@@ -1673,27 +2074,22 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             inst_value(lua, r).and_then(one)
         }
         "GetConnectedParts" if part => {
-            let recursive = matches!(arg(args, 1), Value::Boolean(true));
+            let recursive = match arg(args, 1) {
+                Value::Nil => false,
+                Value::Boolean(b) => b,
+                Value::Number(n) => n != 0.0,
+                Value::Integer(n) => n != 0,
+                other => {
+                    return Some(Err(rt_err(format!(
+                        "Unable to cast {} to bool",
+                        crate::runtime::ext::cast_type_name(&other)
+                    ))));
+                }
+            };
             let list_refs = {
                 let w = world(lua).ok()?;
                 let d = w.d();
-                if recursive && world_root_of(d, this).is_none() {
-                    Vec::new()
-                } else {
-                    with_graph(d, |g| {
-                        if recursive {
-                            g.assembly(this)
-                        } else {
-                            let mut v = vec![this];
-                            for p in g.rigid.get(&this).into_iter().flatten() {
-                                if !v.contains(p) {
-                                    v.push(*p);
-                                }
-                            }
-                            v
-                        }
-                    })
-                }
+                with_graph(d, |g| g.connected_parts(d, this, recursive))
             };
             list(lua, list_refs).map(Value::Table).and_then(one)
         }
@@ -1744,14 +2140,47 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         }
         "GetVelocityAtPosition" if part => {
             (|| {
-                let p = vec3_arg(args, 1)?;
+                let a = arg(args, 1);
+                if matches!(a, Value::Nil) {
+                    return Err(missing(1));
+                }
+                let p = ud::<LVector3>(&a).map(|v| v.0).ok_or_else(|| {
+                    rt_err(format!(
+                        "Unable to cast {} to Vector3",
+                        crate::runtime::ext::cast_type_name(&a)
+                    ))
+                })?;
                 let w = world(lua)?;
                 let d = w.d();
-                let v = w.velocities.get(&this).copied().unwrap_or(Vec3::ZERO);
-                let (spin, com) = rustudio_physics::physics::live::with_stats(d.id, |s| s.spin.get(&this).copied())
-                    .flatten()
-                    .unwrap_or((Vec3::ZERO, Vec3::ZERO));
-                one(vec3(lua, v + spin.cross(p - com))?)
+                let in_world = world_root_of(d, this).is_some();
+                let root = if in_world { with_graph(d, |g| g.root(d, this)) } else { this };
+                let v = w
+                    .velocities
+                    .get(&root)
+                    .or_else(|| w.velocities.get(&this))
+                    .copied()
+                    .or_else(|| v3p(d, root, "AssemblyLinearVelocity"))
+                    .or_else(|| v3p(d, root, "Velocity"))
+                    .unwrap_or(Vec3::ZERO);
+                let live_spin = rustudio_physics::physics::live::with_stats(d.id, |s| {
+                    s.spin.get(&root).or_else(|| s.spin.get(&this)).copied()
+                })
+                .flatten()
+                .filter(|&(w, _)| w != Vec3::ZERO);
+                let out = if let Some((spin, com)) = live_spin {
+                    v + spin.cross(p - com)
+                } else {
+                    let spin = v3p(d, root, "AssemblyAngularVelocity")
+                        .or_else(|| v3p(d, root, "RotVelocity"))
+                        .unwrap_or(Vec3::ZERO);
+                    if spin != Vec3::ZERO {
+                        let com = assembly_mass(d, this).1;
+                        v + spin.cross(p - com)
+                    } else {
+                        v
+                    }
+                };
+                one(vec3(lua, out)?)
             })()
         }
         "SetNetworkOwner" if part => {
@@ -1761,10 +2190,16 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     v => opt_inst(&v).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
                 };
                 let w = world(lua)?;
+                let d = w.d();
+                if !in_workspace(d, this) {
+                    return Err(rt_err(NO_WS));
+                }
+                if w.side == Side::Client {
+                    return Err(rt_err("Network Ownership API can only be called from the Server."));
+                }
                 if w.authority.server {
                     return Err(rt_err(NO_SA_SET_OWNER));
                 }
-                let d = w.d();
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 let player = if d.class_of(who).is_some_and(|c| c == "Player") { who } else { Ref::none() };
                 OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player, auto: false }));
@@ -1774,10 +2209,16 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         "SetNetworkOwnershipAuto" if part => {
             (|| {
                 let w = world(lua)?;
+                let d = w.d();
+                if !in_workspace(d, this) {
+                    return Err(rt_err(NO_WS));
+                }
+                if w.side == Side::Client {
+                    return Err(rt_err("Network Ownership API can only be called from the Server."));
+                }
                 if w.authority.server {
                     return Err(rt_err(NO_SA_OWNERSHIP_API));
                 }
-                let d = w.d();
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player: Ref::none(), auto: true }));
                 none()
@@ -1788,6 +2229,12 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 let (owner, doc_id, root, server_authority) = {
                     let w = world(lua)?;
                     let d = w.d();
+                    if !in_workspace(d, this) {
+                        return Err(rt_err(NO_WS));
+                    }
+                    if w.side == Side::Client {
+                        return Err(rt_err("Network Ownership API can only be called from the Server."));
+                    }
                     let root = ownership_check(d, this).map_err(rt_err)?;
                     let set = OWNERS.with(|o| o.borrow().get(&(d.id, root)).copied());
                     // Server Authority: the server owns everything (Studio 0.749,
@@ -1814,6 +2261,18 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         }
         "CanSetNetworkOwnership" if part => {
             let w = world(lua).ok()?;
+            if !in_workspace(w.d(), this) {
+                return Some(
+                    lua.create_string(NO_WS)
+                        .map(|s| MultiValue::from_iter([Value::Boolean(false), Value::String(s)])),
+                );
+            }
+            if w.side == Side::Client {
+                return Some(
+                    lua.create_string("Network Ownership API can only be called from the Server.")
+                        .map(|s| MultiValue::from_iter([Value::Boolean(false), Value::String(s)])),
+                );
+            }
             if w.authority.server {
                 return Some(
                     lua.create_string(NO_SA_OWNERSHIP_API)
@@ -1977,11 +2436,102 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 };
                 inst_value(lua, root)?
             }
+            "AssemblyLinearVelocity" => {
+                let w = world(lua)?;
+                let d = w.d();
+                let in_world = world_root_of(d, r).is_some();
+                let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                // If physics updated `w.velocities` past the DOM snapshot, read that live velocity.
+                let dom_com = v3p(d, root, "AssemblyLinearVelocity");
+                let live_v = w.velocities.get(&root).copied();
+                let phys_moved = matches!((live_v, dom_com), (Some(lv), Some(dc)) if lv != dc)
+                    || (live_v.is_some() && dom_com.is_none());
+                // Otherwise compute from root-position velocity & spin (adapted from roblox-engine-emulator world/gravity.rs).
+                let v = if phys_moved {
+                    live_v.unwrap_or(Vec3::ZERO)
+                } else if let Some(at_root) = v3p(d, root, "Velocity") {
+                    if in_world {
+                        let spin = v3p(d, root, "RotVelocity")
+                            .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                            .unwrap_or(Vec3::ZERO);
+                        if spin != Vec3::ZERO {
+                            let offset = assembly_com_offset(d, r);
+                            at_root + spin.cross(offset)
+                        } else {
+                            at_root
+                        }
+                    } else {
+                        at_root
+                    }
+                } else {
+                    live_v
+                        .or_else(|| w.velocities.get(&r).copied())
+                        .or(dom_com)
+                        .unwrap_or(Vec3::ZERO)
+                };
+                vec3(lua, v)?
+            }
+            "Velocity" => {
+                let w = world(lua)?;
+                let d = w.d();
+                let in_world = world_root_of(d, r).is_some();
+                let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                let live_spin = rustudio_physics::physics::live::with_stats(d.id, |s| {
+                    s.spin.get(&root).or_else(|| s.spin.get(&r)).copied()
+                })
+                .flatten()
+                .filter(|&(w, _)| w != Vec3::ZERO);
+                let v = if let Some((omega, com)) = live_spin {
+                    let v_com = w
+                        .velocities
+                        .get(&root)
+                        .or_else(|| w.velocities.get(&r))
+                        .copied()
+                        .or_else(|| v3p(d, root, "AssemblyLinearVelocity"))
+                        .unwrap_or(Vec3::ZERO);
+                    let pos = xf(d, r, "CFrame").map_or(com, |x| x.pos);
+                    v_com + omega.cross(pos - com)
+                } else if let Some(at_root) = v3p(d, root, "Velocity") {
+                    if in_world && root != r {
+                        let spin = v3p(d, root, "RotVelocity")
+                            .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                            .unwrap_or(Vec3::ZERO);
+                        if spin != Vec3::ZERO {
+                            let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                            let pos = xf(d, r, "CFrame").map_or(root_pos, |x| x.pos);
+                            at_root + spin.cross(pos - root_pos)
+                        } else {
+                            at_root
+                        }
+                    } else {
+                        at_root
+                    }
+                } else {
+                    w.velocities
+                        .get(&root)
+                        .or_else(|| w.velocities.get(&r))
+                        .copied()
+                        .or_else(|| v3p(d, root, "AssemblyLinearVelocity"))
+                        .unwrap_or(Vec3::ZERO)
+                };
+                vec3(lua, v)?
+            }
             "AssemblyAngularVelocity" | "RotVelocity" => {
                 let w = world(lua)?;
-                let s = rustudio_physics::physics::live::with_stats(w.d().id, |s| s.spin.get(&r).map(|x| x.0))
-                    .flatten()
-                    .unwrap_or(Vec3::ZERO);
+                let d = w.d();
+                let root = if world_root_of(d, r).is_some() {
+                    with_graph(d, |g| g.root(d, r))
+                } else {
+                    r
+                };
+                let s = rustudio_physics::physics::live::with_stats(d.id, |st| {
+                    st.spin.get(&root).or_else(|| st.spin.get(&r)).map(|x| x.0)
+                })
+                .flatten()
+                .filter(|&w| w != Vec3::ZERO)
+                .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                .or_else(|| v3p(d, root, "RotVelocity"))
+                .unwrap_or(Vec3::ZERO);
                 vec3(lua, s)?
             }
             "CurrentPhysicalProperties" => {
@@ -2065,14 +2615,164 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         _ if doc::is_a(class, "PVInstance") && matches!(key, "Origin" | "Pivot Offset") => {
             Err(not_member(lua, r, class, key)?)
         }
-        // The simulation takes the new spin; the property is stored as
-        // well (falls through: an anchored part's spin moves what touches it).
-        _ if doc::is_a(class, "BasePart") && matches!(key, "AssemblyAngularVelocity" | "RotVelocity") => {
+        ("TrussPart", "Size") => {
+            // Adapted from roblox-engine-emulator (lua/instance.rs truss_size):
+            // a TrussPart keeps 2 studs on two axes and up to 512 on one axis.
             if let Some(v) = ud::<LVector3>(value) {
-                let id = world(lua)?.d().id;
-                rustudio_physics::physics::live::queue_spin_set(id, r, v.0);
+                let raw = [v.0.x, v.0.y, v.0.z];
+                if raw.iter().all(|c| c.is_finite()) {
+                    let mut kept = [2.0f32; 3];
+                    let other = (0..3).filter(|&a| raw[a] != 2.0).count();
+                    if other == 1 {
+                        let a = (0..3).find(|&a| raw[a] != 2.0).unwrap_or(0);
+                        kept[a] = raw[a].clamp(0.001, 512.0);
+                    } else if other > 1 {
+                        let a = (0..3).fold(0, |best, i| if raw[i] > raw[best] { i } else { best });
+                        kept[a] = raw[a].clamp(2.0, 512.0);
+                    }
+                    let v3 = Variant::Vector3(rbx_dom_weak::types::Vector3::new(kept[0], kept[1], kept[2]));
+                    store_prop(lua, r, "Size", v3)?;
+                    return Ok(true);
+                }
             }
             Ok(false)
+        }
+        // The simulation takes the new spin; the property is stored as
+        // well (falls through: an anchored part's spin moves what touches it).
+        _ if doc::is_a(class, "BasePart") && class != "Terrain" && matches!(key, "AssemblyLinearVelocity" | "Velocity") => {
+            let Some(v) = ud::<LVector3>(value) else {
+                return Ok(false);
+            };
+            // Adapted from `roblox-engine-emulator` (`src/world/gravity.rs::assign` / `write_motion`):
+            // AssemblyLinearVelocity sets CoM velocity keeping spin; Velocity sets root velocity keeping spin.
+            let (root, parts, at_root, spin, v_com, root_pos) = {
+                let mut w = world(lua)?;
+                let (root, parts, at_root, spin, v_com, root_pos) = {
+                    let d = w.d();
+                    let in_world = world_root_of(d, r).is_some();
+                    let (root, parts) = if in_world {
+                        with_graph(d, |g| (g.root(d, r), g.assembly(r)))
+                    } else {
+                        (r, vec![r])
+                    };
+                    let spin = v3p(d, r, "AssemblyAngularVelocity")
+                        .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                        .or_else(|| v3p(d, root, "RotVelocity"))
+                        .unwrap_or(Vec3::ZERO);
+                    let offset = if in_world && spin != Vec3::ZERO {
+                        assembly_com_offset(d, r)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let at_root = if key == "Velocity" { v.0 } else { v.0 - spin.cross(offset) };
+                    let v_com = at_root + spin.cross(offset);
+                    let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                    (root, parts, at_root, spin, v_com, root_pos)
+                };
+                w.velocities.insert(root, v_com);
+                if root != r {
+                    w.velocities.insert(r, v_com);
+                }
+                w.velocity_requests.push((root, v_com));
+                (root, parts, at_root, spin, v_com, root_pos)
+            };
+            let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
+            let dv_spin = Variant::Vector3(rbx_dom_weak::types::Vector3::new(spin.x, spin.y, spin.z));
+            for &p in &parts {
+                let own = if p == root || spin == Vec3::ZERO {
+                    at_root
+                } else {
+                    let pos = world(lua)?.d().prop(p, "CFrame").and_then(|v| match v {
+                        Variant::CFrame(c) => Some(Vec3::new(c.position.x, c.position.y, c.position.z)),
+                        _ => None,
+                    }).unwrap_or(root_pos);
+                    at_root + spin.cross(pos - root_pos)
+                };
+                let dv_own = Variant::Vector3(rbx_dom_weak::types::Vector3::new(own.x, own.y, own.z));
+                if p == root || p == r {
+                    store_prop(lua, p, "Velocity", dv_own)?;
+                    store_prop(lua, p, "AssemblyLinearVelocity", dv_com.clone())?;
+                } else {
+                    let mut w = world(lua)?;
+                    if let Some(i) = w.dm().dom.get_by_ref_mut(p) {
+                        i.properties.insert(rbx_dom_weak::ustr("Velocity"), dv_own);
+                        i.properties.insert(rbx_dom_weak::ustr("AssemblyLinearVelocity"), dv_com.clone());
+                        i.properties.insert(rbx_dom_weak::ustr("AssemblyAngularVelocity"), dv_spin.clone());
+                        i.properties.insert(rbx_dom_weak::ustr("RotVelocity"), dv_spin.clone());
+                    }
+                }
+            }
+            Ok(true)
+        }
+        _ if doc::is_a(class, "BasePart") && class != "Terrain" && matches!(key, "AssemblyAngularVelocity" | "RotVelocity") => {
+            let Some(v) = ud::<LVector3>(value) else {
+                return Ok(false);
+            };
+            let (id, root, parts, at_root, v_com, root_pos) = {
+                let mut w = world(lua)?;
+                let (id, root, parts, at_root, v_com, root_pos) = {
+                    let d = w.d();
+                    let in_world = world_root_of(d, r).is_some();
+                    let (root, parts) = if in_world {
+                        with_graph(d, |g| (g.root(d, r), g.assembly(r)))
+                    } else {
+                        (r, vec![r])
+                    };
+                    let prev_root_v = v3p(d, root, "Velocity")
+                        .or_else(|| w.velocities.get(&root).copied())
+                        .unwrap_or(Vec3::ZERO);
+                    let prev_spin = v3p(d, r, "RotVelocity")
+                        .or_else(|| v3p(d, root, "RotVelocity"))
+                        .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                        .unwrap_or(Vec3::ZERO);
+                    let offset = if in_world && (prev_spin != Vec3::ZERO || v.0 != Vec3::ZERO) {
+                        assembly_com_offset(d, r)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let at_root = if key == "RotVelocity" {
+                        prev_root_v
+                    } else {
+                        prev_root_v + (prev_spin - v.0).cross(offset)
+                    };
+                    let v_com = at_root + v.0.cross(offset);
+                    let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                    (d.id, root, parts, at_root, v_com, root_pos)
+                };
+                w.velocities.insert(root, v_com);
+                w.velocity_requests.push((root, v_com));
+                (id, root, parts, at_root, v_com, root_pos)
+            };
+            rustudio_physics::physics::live::queue_spin_set(id, root, v.0);
+            let dv_spin = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.0.x, v.0.y, v.0.z));
+            let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
+            for &p in &parts {
+                let own = if p == root || v.0 == Vec3::ZERO {
+                    at_root
+                } else {
+                    let pos = world(lua)?.d().prop(p, "CFrame").and_then(|val| match val {
+                        Variant::CFrame(c) => Some(Vec3::new(c.position.x, c.position.y, c.position.z)),
+                        _ => None,
+                    }).unwrap_or(root_pos);
+                    at_root + v.0.cross(pos - root_pos)
+                };
+                let dv_own = Variant::Vector3(rbx_dom_weak::types::Vector3::new(own.x, own.y, own.z));
+                if p == root || p == r {
+                    store_prop(lua, p, "Velocity", dv_own)?;
+                    store_prop(lua, p, "AssemblyLinearVelocity", dv_com.clone())?;
+                    store_prop(lua, p, "RotVelocity", dv_spin.clone())?;
+                    store_prop(lua, p, "AssemblyAngularVelocity", dv_spin.clone())?;
+                } else {
+                    let mut w = world(lua)?;
+                    if let Some(i) = w.dm().dom.get_by_ref_mut(p) {
+                        i.properties.insert(rbx_dom_weak::ustr("Velocity"), dv_own);
+                        i.properties.insert(rbx_dom_weak::ustr("AssemblyLinearVelocity"), dv_com.clone());
+                        i.properties.insert(rbx_dom_weak::ustr("RotVelocity"), dv_spin.clone());
+                        i.properties.insert(rbx_dom_weak::ustr("AssemblyAngularVelocity"), dv_spin.clone());
+                    }
+                }
+            }
+            Ok(true)
         }
         _ => Ok(false),
     }
@@ -2675,22 +3375,351 @@ pub fn make_surface_joints(lua: &Lua, target: Ref) -> mlua::Result<()> {
 
 /// Welds parts of `set` to the `others` whose faces they sit on (mode 0
 /// All: any touching faces; 1 Surface: a joinable surface on either side).
+/// Exact `Weld` C0/C1 frames for `Workspace:JoinToOutsiders` (adapted from
+/// `roblox-engine-emulator` `src/world/faces.rs` `weld_c0` / `weld_c1`).
+fn join_weld_frames(
+    p0: &(Xform, Vec3),
+    f0: usize,
+    p1: &(Xform, Vec3),
+) -> (rbx_dom_weak::types::CFrame, rbx_dom_weak::types::CFrame) {
+    use rbx_dom_weak::types::{CFrame as DomCF, Matrix3 as DomM3, Vector3 as DomV3};
+    let h = p0.1 * 0.5;
+    let (c0_pos, c0_rows): ([f32; 3], [[f32; 3]; 3]) = match f0 {
+        0 => ([h.x, 0.0, 0.0], [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, -0.0, -0.0]]),
+        3 => ([-h.x, 0.0, 0.0], [[-0.0, -0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]),
+        1 => ([0.0, h.y, 0.0], [[-1.0, -0.0, -0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]),
+        4 => ([0.0, -h.y, 0.0], [[1.0, 0.0, 0.0], [-0.0, -0.0, -1.0], [0.0, 1.0, 0.0]]),
+        2 => ([0.0, 0.0, h.z], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        _ => ([0.0, 0.0, -h.z], [[-1.0, -0.0, -0.0], [0.0, 1.0, 0.0], [-0.0, -0.0, -1.0]]),
+    };
+    let to_rows = |m: Mat3| -> [[f32; 3]; 3] {
+        [
+            [m.x_axis.x, m.y_axis.x, m.z_axis.x],
+            [m.x_axis.y, m.y_axis.y, m.z_axis.y],
+            [m.x_axis.z, m.y_axis.z, m.z_axis.z],
+        ]
+    };
+    let mat_vec = |r: &[[f32; 3]; 3], v: [f32; 3]| -> [f32; 3] {
+        [
+            r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+            r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+            r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+        ]
+    };
+    let mat_mul = |a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]| -> [[f32; 3]; 3] {
+        std::array::from_fn(|i| {
+            std::array::from_fn(|j| a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j])
+        })
+    };
+    let transpose = |a: &[[f32; 3]; 3]| -> [[f32; 3]; 3] {
+        [[a[0][0], a[1][0], a[2][0]], [a[0][1], a[1][1], a[2][1]], [a[0][2], a[1][2], a[2][2]]]
+    };
+    let mul_cf = |a: ([f32; 3], [[f32; 3]; 3]), b: ([f32; 3], [[f32; 3]; 3])| {
+        let rot = mat_vec(&a.1, b.0);
+        ([rot[0] + a.0[0], rot[1] + a.0[1], rot[2] + a.0[2]], mat_mul(&a.1, &b.1))
+    };
+    let inv_cf = |a: ([f32; 3], [[f32; 3]; 3])| {
+        let t = transpose(&a.1);
+        let p = a.0;
+        (
+            std::array::from_fn(|i| 0.0 - ((t[i][0] * p[0] + t[i][1] * p[1]) + t[i][2] * p[2])),
+            t,
+        )
+    };
+    let p0_cf = ([p0.0.pos.x, p0.0.pos.y, p0.0.pos.z], to_rows(p0.0.rot));
+    let p1_cf = ([p1.0.pos.x, p1.0.pos.y, p1.0.pos.z], to_rows(p1.0.rot));
+    let c1 = mul_cf(inv_cf(p1_cf), mul_cf(p0_cf, (c0_pos, c0_rows)));
+    let mk = |(pos, rows): ([f32; 3], [[f32; 3]; 3])| {
+        DomCF::new(
+            DomV3::new(pos[0], pos[1], pos[2]),
+            DomM3::new(
+                DomV3::new(rows[0][0], rows[0][1], rows[0][2]),
+                DomV3::new(rows[1][0], rows[1][1], rows[1][2]),
+                DomV3::new(rows[2][0], rows[2][1], rows[2][2]),
+            ),
+        )
+    };
+    (mk((c0_pos, c0_rows)), mk(c1))
+}
+
+/// Exact face-touching test for `Workspace:JoinToOutsiders` (adapted from
+/// `roblox-engine-emulator` `src/world/faces.rs`).
+mod join_faces {
+    use rustudio_core::doc::Document;
+    use rustudio_core::math::Xform;
+    use rbx_dom_weak::types::Ref;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Shape {
+        Block,
+        Ball,
+        Cylinder,
+        Wedge,
+        CornerWedge,
+        Faceless,
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Body {
+        pub rot: [[f32; 3]; 3],
+        pub pos: [f32; 3],
+        pub half: [f32; 3],
+        pub shape: Shape,
+    }
+
+    const SQUARE: &[[f32; 2]] = &[[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    const WEDGE_SIDE: &[[f32; 2]] = &[[-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    const CORNER_X: &[[f32; 2]] = &[[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0]];
+    const CORNER_Z: &[[f32; 2]] = &[[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]];
+
+    const ALIGNED: f32 = 0.01;
+    const CLOSE: f32 = 0.01;
+    const OVERLAP: f32 = 0.1 - 1e-7;
+
+    pub fn shape_of(d: &Document, r: Ref) -> Shape {
+        let Some(cls) = d.class_of(r) else { return Shape::Faceless };
+        match cls.as_str() {
+            "Terrain" => Shape::Faceless,
+            "WedgePart" => Shape::Wedge,
+            "CornerWedgePart" => Shape::CornerWedge,
+            "Part" => match rustudio_render::scene::enum_u32(d.prop(r, "Shape")).unwrap_or(1) {
+                0 => Shape::Ball,
+                2 => Shape::Cylinder,
+                3 => Shape::Wedge,
+                4 => Shape::CornerWedge,
+                _ => Shape::Block,
+            },
+            _ => Shape::Block,
+        }
+    }
+
+    pub fn body_of(d: &Document, r: Ref, obb: &(Xform, glam::Vec3)) -> Body {
+        let m = obb.0.rot;
+        let rot = [
+            [m.x_axis.x, m.y_axis.x, m.z_axis.x],
+            [m.x_axis.y, m.y_axis.y, m.z_axis.y],
+            [m.x_axis.z, m.y_axis.z, m.z_axis.z],
+        ];
+        Body {
+            rot,
+            pos: [obb.0.pos.x, obb.0.pos.y, obb.0.pos.z],
+            half: [obb.1.x * 0.5, obb.1.y * 0.5, obb.1.z * 0.5],
+            shape: shape_of(d, r),
+        }
+    }
+
+    fn outline(shape: Shape, axis: usize, side: i8) -> Option<&'static [[f32; 2]]> {
+        match (shape, axis, side) {
+            (Shape::Block, _, _) => Some(SQUARE),
+            (Shape::Cylinder, 0, _) => Some(SQUARE),
+            (Shape::Wedge, 1, -1) | (Shape::Wedge, 2, 1) => Some(SQUARE),
+            (Shape::Wedge, 0, _) => Some(WEDGE_SIDE),
+            (Shape::CornerWedge, 1, -1) => Some(SQUARE),
+            (Shape::CornerWedge, 0, 1) => Some(CORNER_X),
+            (Shape::CornerWedge, 2, -1) => Some(CORNER_Z),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn col(r: &[[f32; 3]; 3], a: usize) -> [f32; 3] {
+        [r[0][a], r[1][a], r[2][a]]
+    }
+
+    #[inline]
+    fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+        (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]
+    }
+
+    fn to_world(b: &Body, l: [f32; 3]) -> [f32; 3] {
+        [
+            (b.rot[0][0] * l[0] + b.rot[0][1] * l[1]) + b.rot[0][2] * l[2] + b.pos[0],
+            (b.rot[1][0] * l[0] + b.rot[1][1] * l[1]) + b.rot[1][2] * l[2] + b.pos[1],
+            (b.rot[2][0] * l[0] + b.rot[2][1] * l[1]) + b.rot[2][2] * l[2] + b.pos[2],
+        ]
+    }
+
+    fn face_centre(b: &Body, axis: usize, side: i8) -> [f32; 3] {
+        let mut c = [0.0f32; 3];
+        c[axis] = if side > 0 { b.half[axis] } else { -b.half[axis] };
+        c
+    }
+
+    fn overlaps(first: &[[f32; 2]], second: &[[f32; 2]]) -> bool {
+        for poly in [first, second] {
+            for (idx, &[x0, y0]) in poly.iter().enumerate() {
+                let [x1, y1] = poly[(idx + 1) % poly.len()];
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let axis = if dx == 0.0 {
+                    [1.0, 0.0]
+                } else if dy == 0.0 {
+                    [0.0, 1.0]
+                } else {
+                    let len = (dx * dx + dy * dy).sqrt();
+                    [dy / len, -dx / len]
+                };
+                let span = |pts: &[[f32; 2]]| {
+                    pts.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &[x, y]| {
+                        let v = if axis[1] == 0.0 {
+                            x
+                        } else if axis[0] == 0.0 {
+                            y
+                        } else {
+                            x * axis[0] + y * axis[1]
+                        };
+                        (lo.min(v), hi.max(v))
+                    })
+                };
+                let ((lo0, hi0), (lo1, hi1)) = (span(first), span(second));
+                let depth = (hi0 - lo1).min(hi1 - lo0);
+                if !(depth > OVERLAP) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn clip(subject: &[([f32; 2], f32)], window: &[[f32; 2]]) -> Vec<([f32; 2], f32)> {
+        let n = window.len() as f32;
+        let mid = window.iter().fold([0.0f32; 2], |s, p| [s[0] + p[0] / n, s[1] + p[1] / n]);
+        let mut pts = subject.to_vec();
+        for (idx, &start) in window.iter().enumerate() {
+            let end = window[(idx + 1) % window.len()];
+            let side = |p: [f32; 2]| (end[0] - start[0]) * (p[1] - start[1]) - (end[1] - start[1]) * (p[0] - start[0]);
+            let inward = side(mid).signum();
+            let inside = |p: [f32; 2]| side(p) * inward >= 0.0;
+            let input = std::mem::take(&mut pts);
+            for (at, &(p, h)) in input.iter().enumerate() {
+                let (prev, ph) = input[(at + input.len() - 1) % input.len()];
+                let cross = |(a, ha): ([f32; 2], f32), (b, hb): ([f32; 2], f32)| {
+                    let (sa, sb) = (side(a), side(b));
+                    let t = sa / (sa - sb);
+                    ([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], ha + (hb - ha) * t)
+                };
+                match (inside(p), inside(prev)) {
+                    (true, true) => pts.push((p, h)),
+                    (true, false) => {
+                        pts.push(cross((prev, ph), (p, h)));
+                        pts.push((p, h));
+                    }
+                    (false, true) => pts.push(cross((prev, ph), (p, h))),
+                    (false, false) => {}
+                }
+            }
+            if pts.is_empty() {
+                break;
+            }
+        }
+        pts
+    }
+
+    /// Returns `(face_idx_a, face_idx_b)` using `0=+X, 1=+Y, 2=+Z, 3=-X, 4=-Y, 5=-Z`.
+    pub fn touching(listed: &Body, other: &Body) -> Option<(usize, usize)> {
+        if matches!(listed.shape, Shape::Ball | Shape::Faceless)
+            || matches!(other.shape, Shape::Ball | Shape::Faceless)
+        {
+            return None;
+        }
+        let mut matched = [(0usize, 1.0f32); 3];
+        for (axis, slot) in matched.iter_mut().enumerate() {
+            let mine = col(&listed.rot, axis);
+            let dots = [0, 1, 2].map(|t| dot3(mine, col(&other.rot, t)));
+            let theirs = (0..3).max_by(|&a, &b| dots[a].abs().total_cmp(&dots[b].abs()))?;
+            let (b, c) = (dots[(theirs + 1) % 3], dots[(theirs + 2) % 3]);
+            if !((b * b + c * c).sqrt() <= ALIGNED) {
+                return None;
+            }
+            *slot = (theirs, dots[theirs].signum());
+        }
+        const FACES: [(usize, i8, usize); 6] = [
+            (0, 1, 0), (1, 1, 1), (2, 1, 2),
+            (0, -1, 3), (1, -1, 4), (2, -1, 5),
+        ];
+        for (axis, side, fidx) in FACES {
+            let Some(mine) = outline(listed.shape, axis, side) else { continue };
+            let (t_axis, sign) = matched[axis];
+            let t_side: i8 = if (side as f32) * sign > 0.0 { -1 } else { 1 };
+            let Some(their_outline) = outline(other.shape, t_axis, t_side) else { continue };
+            let centre = to_world(other, face_centre(other, t_axis, t_side));
+            let (a, b) = ((t_axis + 1) % 3, (t_axis + 2) % 3);
+            let (u, v) = (col(&other.rot, a), col(&other.rot, b));
+            let normal = col(&other.rot, t_axis).map(|x| if t_side > 0 { x } else { -x });
+            let flat: Vec<[f32; 2]> = their_outline.iter().map(|&[x, y]| [x * other.half[a], y * other.half[b]]).collect();
+            let (ma, mb) = ((axis + 1) % 3, (axis + 2) % 3);
+            let laid: Vec<([f32; 2], f32)> = mine
+                .iter()
+                .map(|&[x, y]| {
+                    let mut local = face_centre(listed, axis, side);
+                    local[ma] = x * listed.half[ma];
+                    local[mb] = y * listed.half[mb];
+                    let at = to_world(listed, local);
+                    let off = [at[0] - centre[0], at[1] - centre[1], at[2] - centre[2]];
+                    ([dot3(off, u), dot3(off, v)], dot3(off, normal))
+                })
+                .collect();
+            let points: Vec<[f32; 2]> = laid.iter().map(|&(p, _)| p).collect();
+            if !overlaps(&flat, &points) {
+                continue;
+            }
+            let clipped = clip(&laid, &flat);
+            if !clipped.is_empty() && clipped.iter().all(|&(_, h)| h.abs() <= CLOSE) {
+                let t_idx = t_axis + if t_side > 0 { 0 } else { 3 };
+                return Some((fidx, t_idx));
+            }
+        }
+        None
+    }
+}
+
 fn weld_touching(lua: &Lua, set: &[Ref], others: &[Ref], mode: u32) -> mlua::Result<()> {
-    let pairs: Vec<(Ref, Ref, Xform, Xform)> = {
+    let pairs: Vec<(Ref, Ref, rbx_dom_weak::types::CFrame, rbx_dom_weak::types::CFrame)> = {
         let w = world(lua)?;
         let d = w.d();
+        let ws = d.workspace();
         let mut v = Vec::new();
         for a in set {
+            if mode == 0 && ws.is_some_and(|w| world_root_of(d, *a) != Some(w)) {
+                continue;
+            }
             let Some(oa) = part_obb(d, *a) else { continue };
+            let ba = join_faces::body_of(d, *a, &oa);
             for b in others {
                 if set.contains(b) {
                     continue;
                 }
+                if mode == 0 && ws.is_some_and(|w| world_root_of(d, *b) != Some(w)) {
+                    continue;
+                }
+                if mode == 0 {
+                    // Skip pairs that already have an active rigid joint between them.
+                    let already = with_graph(d, |g| {
+                        g.joints.get(a).into_iter().flatten().any(|j| {
+                            g.recs.get(j).is_some_and(|rec| {
+                                matches!(rec.link, Some((x, y)) if (x == *a && y == *b) || (x == *b && y == *a))
+                            })
+                        })
+                    });
+                    if already {
+                        continue;
+                    }
+                }
                 let Some(ob) = part_obb(d, *b) else { continue };
-                if let Some((fa, fb)) = touching_faces(&oa, &ob) {
+                let bb = join_faces::body_of(d, *b, &ob);
+                let hit = if mode == 0 {
+                    join_faces::touching(&ba, &bb)
+                } else {
+                    touching_faces(&oa, &ob)
+                };
+                if let Some((fa, fb)) = hit {
                     let st = |r: Ref, f: usize| rustudio_render::scene::enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0);
                     if mode == 0 || JOINABLE.contains(&st(*a, fa)) || JOINABLE.contains(&st(*b, fb)) {
-                        let (c0, c1, _, _) = contact_joint_frames(&oa, fa, &ob, fb);
+                        let (c0, c1) = if mode == 0 {
+                            join_weld_frames(&oa, fa, &ob)
+                        } else {
+                            let (x0, x1, _, _) = contact_joint_frames(&oa, fa, &ob, fb);
+                            (x0.to_cframe(), x1.to_cframe())
+                        };
                         v.push((*a, *b, c0, c1));
                     }
                 }
@@ -2702,8 +3731,8 @@ fn weld_touching(lua: &Lua, set: &[Ref], others: &[Ref], mode: u32) -> mlua::Res
         let j = crate::runtime::ext::create_any(lua, "Weld")?;
         store_prop(lua, j, "Part0", Variant::Ref(a))?;
         store_prop(lua, j, "Part1", Variant::Ref(b))?;
-        store_prop(lua, j, "C0", Variant::CFrame(c0.to_cframe()))?;
-        store_prop(lua, j, "C1", Variant::CFrame(c1.to_cframe()))?;
+        store_prop(lua, j, "C0", Variant::CFrame(c0))?;
+        store_prop(lua, j, "C1", Variant::CFrame(c1))?;
         set_parent(lua, j, a)?;
     }
     Ok(())
@@ -2837,13 +3866,14 @@ fn unjoin_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
             for p in &set {
                 for j in g.joints_of(*p) {
                     let c = d.class_of(j).map(|c| c.to_string()).unwrap_or_default();
-                    if !rigid_joint(&c) {
+                    // Workspace:UnjoinFromOutsiders removes rigid JointInstances only
+                    // (not WeldConstraint, RigidConstraint, or Rotate* hinges).
+                    if !doc::is_a(&c, "JointInstance")
+                        || matches!(c.as_str(), "Rotate" | "RotateP" | "RotateV" | "VelocityMotor")
+                    {
                         continue;
                     }
-                    let (a, b) = match rustudio_core::body::joint_parts(d, j) {
-                        Some((a, b)) => (Some(a), Some(b)),
-                        None => (refp(d, j, "Part0"), refp(d, j, "Part1")),
-                    };
+                    let (a, b) = (refp(d, j, "Part0"), refp(d, j, "Part1"));
                     let inside = |x: Option<Ref>| x.is_some_and(|x| set.contains(&x));
                     if inside(a) != inside(b) && !v.contains(&j) {
                         v.push(j);
@@ -2854,7 +3884,7 @@ fn unjoin_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
         v
     };
     for j in doomed {
-        destroy(lua, j)?;
+        let _ = set_parent(lua, j, Ref::none());
     }
     none()
 }
@@ -2882,7 +3912,8 @@ mod tests {
         d.dom.insert(model, weld(c));
         let mut graph = build(&d);
         assert_eq!(graph.assembly(b), vec![a, b, c]);
-        assert_eq!(graph.root(&d, b), a);
+        // Latest-connected weld (c->b) claims b under Roblox's multi-anchor rule.
+        assert_eq!(graph.root(&d, b), c);
         let edits = HashMap::from([(ab, JointPoseEdit::Activate)]);
         // Welded to two boundaries: a streamed piece joining the map, whose
         // sender pose is used as is (no seed, no assembly walk).

@@ -150,11 +150,17 @@ pub fn parse_user_arg(v: &Value, index: usize) -> mlua::Result<i64> {
         Value::UserData(u) if crate::ltypes::cframe_of(u).is_some() => {
             return Err(rt_err("Unable to cast CoordinateFrame to User"));
         }
+        Value::Thread(_) => return Err(rt_err("Unable to cast null to User")),
         other => {
-            return Err(rt_err(format!(
-                "Unable to cast {} to User",
-                crate::cmeta::type_name(other)
-            )));
+            let raw = crate::cmeta::type_name(other);
+            let ty = match raw.as_str() {
+                "userdata" | "Enum" | "Enums" => "null",
+                "Rect" => "Rect2D",
+                "RBXScriptSignal" => "EventInstance",
+                "InstanceHandle" => "InstanceRef",
+                t => t,
+            };
+            return Err(rt_err(format!("Unable to cast {ty} to User")));
         }
     };
     if !number.is_finite() {

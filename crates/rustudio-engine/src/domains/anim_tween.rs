@@ -122,37 +122,31 @@ fn bounce_out(mut t: f64) -> f64 {
     }
 }
 
+#[inline]
+fn f32r(x: f64) -> f64 {
+    (x as f32) as f64
+}
+
+/// Adapted from `roblox-engine-emulator` (`src/services/tween.rs`):
+/// bit-exact Studio `TweenService:GetValue` easing curves (float32 alpha & rounding).
 fn ease_in(style: &str, t: f64) -> f64 {
-    use std::f64::consts::PI;
+    const HALF_PI: f64 = std::f64::consts::PI / 2.0;
     match style {
         "Linear" => t,
-        "Sine" => 1.0 - (t * PI / 2.0).cos(),
-        "Cubic" => t * t * t,
-        "Quart" => t.powi(4),
-        "Quint" => t.powi(5),
-        "Exponential" => {
-            if t == 0.0 {
-                0.0
-            } else {
-                2f64.powf(10.0 * (t - 1.0))
-            }
-        }
-        "Circular" => 1.0 - (1.0 - t * t).max(0.0).sqrt(),
+        "Sine" => f32r(1.0 - (t * HALF_PI).cos()),
+        "Cubic" => f32r(t * t * t),
+        "Quart" => f32r(t * t * t * t),
+        "Quint" => f32r(t * t * t * t * t),
+        "Exponential" => f32r(2f64.powf(f32r(f32r(t - 1.0) * 10.0))),
+        "Circular" => f32r(1.0 - f32r(f32r(1.0 - f32r(t * t)).max(0.0).sqrt())),
         "Back" => {
-            let s = 1.70158;
-            t * t * ((s + 1.0) * t - s)
+            let s = f32r(1.70158);
+            let s1 = f32r(s + 1.0);
+            f32r(f32r(t * t) * f32r(f32r(s1 * t) - s))
         }
-        // Studio's TweenService Elastic: period 4/13 (t_ease: every row
-        // matches; the textbook 0.3 is off by up to 0.02).
-        "Elastic" => {
-            if t == 0.0 || t == 1.0 {
-                return t;
-            }
-            let u = 1.0 - t;
-            -(2f64.powf(-10.0 * u)) * ((u - 1.0 / 13.0) * 6.5 * PI).sin()
-        }
-        "Bounce" => 1.0 - bounce_out(1.0 - t),
-        _ => t * t, // Quad
+        "Elastic" => f32r((13.0 * HALF_PI * t).sin() * 2f64.powf(f32r(f32r(t - 1.0) * 10.0))),
+        "Bounce" => f32r(1.0 - bounce_out(f32r(1.0 - t))),
+        _ => f32r(t * t), // Quad
     }
 }
 
@@ -161,20 +155,23 @@ pub fn ease(alpha: f64, style: &str, dir: &str) -> f64 {
     if alpha.is_nan() {
         return f64::NAN;
     }
-    let a = alpha.clamp(0.0, 1.0);
-    if style == "Linear" {
-        return a;
+    let t = f32r(alpha);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
     }
     let out = match dir {
-        "In" => ease_in(style, a),
+        "In" => ease_in(style, t),
         "InOut" => {
-            if a < 0.5 {
-                ease_in(style, a * 2.0) / 2.0
+            if t < 0.5 {
+                f32r(ease_in(style, f32r(t * 2.0)) * 0.5)
             } else {
-                1.0 - ease_in(style, (1.0 - a) * 2.0) / 2.0
+                f32r(1.0 - f32r(ease_in(style, f32r(f32r(1.0 - t) * 2.0)) * 0.5))
             }
         }
-        _ => 1.0 - ease_in(style, 1.0 - a),
+        _ => f32r(1.0 - ease_in(style, f32r(1.0 - t))),
     };
     if out == 0.0 { 0.0 } else { out }
 }
@@ -521,13 +518,29 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "__rs_tween_ease",
         lua.create_function(|_, (a, s, d): (f64, Value, Value)| {
-            let style = enum_name(&s, "Quad");
+            let resolve = |v: &Value, ty: &str, dflt: &str| -> String {
+                if let Some(e) = ud::<LEnumItem>(v) {
+                    return e.name;
+                }
+                match v {
+                    Value::String(st) => st.to_str().ok().map(|x| x.to_string()).unwrap_or_else(|| dflt.to_string()),
+                    Value::Integer(n) => LEnumItem::from_value(ty, *n as u32)
+                        .map(|e| e.name)
+                        .unwrap_or_else(|| dflt.to_string()),
+                    Value::Number(n) => LEnumItem::from_value(ty, n.trunc() as u32)
+                        .map(|e| e.name)
+                        .unwrap_or_else(|| dflt.to_string()),
+                    _ => dflt.to_string(),
+                }
+            };
+            let style = resolve(&s, "EasingStyle", "Quad");
             if matches!(style.as_str(), "Spring" | "Bezier") {
                 return Err(rt_err(
                     "TweenService:GetValue does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier",
                 ));
             }
-            Ok(ease(a, &style, &enum_name(&d, "Out")))
+            let dir = resolve(&d, "EasingDirection", "Out");
+            Ok(ease(a, &style, &dir))
         })?,
     )?;
     Ok(())

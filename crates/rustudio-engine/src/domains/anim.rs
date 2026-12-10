@@ -550,7 +550,7 @@ fn fire_hum_state_events(lua: &Lua, hum: Ref, from: &'static str, to: &'static s
     let state_event = |s: &str| -> Option<&'static str> {
         match s {
             "FallingDown" => Some("FallingDown"),
-            "Ragdoll" => Some("Ragdoll"),
+            "Ragdoll" | "Physics" => Some("Ragdoll"),
             "GettingUp" => Some("GettingUp"),
             "Jumping" => Some("Jumping"),
             "Swimming" => Some("Swimming"),
@@ -780,21 +780,21 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
         }
         let _ = fresh;
         if let Some(to) = next {
-            if cur_state == "Seated" && sit_set {
+            if (cur_state == "Seated" || to == "Dead") && sit_set {
                 store_prop(lua, h, "Sit", Variant::Bool(false))?;
             }
-            if cur_state == "PlatformStanding" && ps_set {
+            if (cur_state == "PlatformStanding" || to == "Dead") && ps_set {
                 store_prop(lua, h, "PlatformStand", Variant::Bool(false))?;
             }
             if jump_set {
                 store_prop(lua, h, "Jump", Variant::Bool(false))?;
             }
             if to == "Dead" {
-                if lost_neck && health > 0.0 {
+                if health > 0.0 {
                     store_prop(lua, h, "Health", Variant::Float32(0.0))?;
                     world(lua)?.fire(h, "HealthChanged", vec![Value::Number(0.0)]);
                 }
-                if break_joints && was_healthy {
+                if break_joints && was_healthy && moves {
                     let parent = world(lua)?.d().dom.get_by_ref(h).map(|i| i.parent());
                     if let Some(model) = parent {
                         if model.is_some() {
@@ -815,8 +815,9 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
                         }
                     }
                 }
-                if side == Side::Server {
+                if side == Side::Server && health < 0.0 {
                     store_prop(lua, h, "Health", Variant::Float32(0.0))?;
+                    world(lua)?.fire(h, "HealthChanged", vec![Value::Number(0.0)]);
                 }
             }
             with_hums(lua, |st| {
@@ -985,10 +986,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                 Value::Nil => None,
                 other => {
                     let Some(r) = opt_inst(other) else {
-                        return Err(rt_err(format!(
-                            "Unable to cast {} to Object",
-                            crate::runtime::ext::cast_type_name(other)
-                        )));
+                        return Err(rt_err("Unable to cast value to Object"));
                     };
                     Some(r)
                 }
@@ -1023,7 +1021,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                 };
                 (bp, loc)
             };
-            store_prop(lua, this, "WalkToPart", Variant::Ref(base_part.unwrap_or(Ref::none())))?;
+            let prev_part = match world(lua)?.d().prop(this, "WalkToPart") {
+                Some(Variant::Ref(r)) if !r.is_none() => Some(r),
+                _ => None,
+            };
+            if prev_part != base_part {
+                store_prop(lua, this, "WalkToPart", Variant::Ref(base_part.unwrap_or(Ref::none())))?;
+            }
             let prev_pt = rustudio_render::scene::vec3_of(world(lua)?.d().prop(this, "WalkToPoint"));
             store_prop(
                 lua,
@@ -1119,12 +1123,21 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
             let index = match arg_at(args, 1) {
                 Value::Number(n) => n as i64,
                 Value::Integer(n) => n as i64,
+                Value::String(ref s) => {
+                    let txt = s.to_string_lossy();
+                    txt.trim().parse::<f64>().map(|n| n as i64).map_err(|_| {
+                        rt_err("Unable to cast string to int")
+                    })?
+                }
                 Value::Nil if !name.starts_with("GetNode") => 0,
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
                 ref v => {
-                    return Err(rt_err(format!(
-                        "Unable to cast {} to int",
+                    let ty = if matches!(v, Value::Table(_)) {
+                        "Array".to_string()
+                    } else {
                         anim_types::cast_name(v)
-                    )))
+                    };
+                    return Err(rt_err(format!("Unable to cast {ty} to int")));
                 }
             };
             let st = state(lua).ik.get(&this).cloned();
@@ -1179,10 +1192,14 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             if class == "VelocityMotor" {
                 return Ok(Some(Value::Boolean(false)));
             }
-            if w.mode == RunMode::Edit && matches!(class, "Rotate" | "RotateV" | "RotateP") {
+            let d = w.d();
+            if !matches!(class, "Rotate" | "RotateV" | "RotateP") {
+                let on = super::world::part::with_graph(d, |g| g.is_rigid_active(d, r));
+                return Ok(Some(Value::Boolean(on)));
+            }
+            if w.mode == RunMode::Edit {
                 return Ok(Some(Value::Boolean(false)));
             }
-            let d = w.d();
             let part = |k: &str| match d.prop(r, k) {
                 Some(Variant::Ref(p))
                     if p.is_some()
@@ -1556,21 +1573,38 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
 ///   w_part1 = w_part0 + R_part0 * (axis_angle(delta.rot) / dt)
 /// Skipped when Part1 is anchored or joined to an anchored part via an enabled joint.
 fn apply_joint_velocities(lua: &Lua, arg: &Value) -> mlua::Result<()> {
+    if matches!(arg, Value::Nil) {
+        return Err(rt_err("Argument 1 missing or nil"));
+    }
     let Value::Table(tbl) = arg else {
-        return Ok(());
+        return Err(rt_err("motors must be an array."));
     };
-    let mut motors: Vec<Ref> = Vec::new();
+    let mut max_idx: usize = 0;
+    let mut count: usize = 0;
     for pair in tbl.pairs::<Value, Value>() {
-        let (_, v) = pair?;
-        if let Some(r) = opt_inst(&v) {
-            motors.push(r);
-        } else if let Value::Table(sub) = v {
-            if let Ok(first) = sub.get::<Value>(1) {
-                if let Some(r) = opt_inst(&first) {
-                    motors.push(r);
-                }
-            }
+        let (k, _) = pair?;
+        let idx = match k {
+            Value::Integer(i) if i >= 1 => i as usize,
+            Value::Number(n) if n >= 1.0 && n.fract() == 0.0 => n as usize,
+            _ => return Err(rt_err("motors must be an array.")),
+        };
+        max_idx = max_idx.max(idx);
+        count += 1;
+    }
+    if count != max_idx {
+        return Err(rt_err("motors must be an array."));
+    }
+    let mut motors: Vec<Ref> = Vec::with_capacity(count);
+    for i in 1..=count {
+        let v: Value = tbl.raw_get(i)?;
+        let Some(r) = opt_inst(&v) else {
+            return Err(rt_err(format!("Value at index {i} was not an instance.")));
+        };
+        let is_m6d = world(lua)?.d().class_of(r).is_some_and(|c| c == "Motor6D");
+        if !is_m6d {
+            return Err(rt_err(format!("Value at index {i} was not a Motor6D.")));
         }
+        motors.push(r);
     }
     if motors.is_empty() {
         return Ok(());

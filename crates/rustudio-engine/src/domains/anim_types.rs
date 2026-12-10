@@ -126,6 +126,24 @@ impl UserData for LValueCurveKey {
             this.interp = enum_arg(Some(&v), "KeyInterpolationMode", "Cubic")?;
             Ok(())
         });
+        f.add_field_method_get("LeftTangent", |_, _| Ok(Value::Nil));
+        f.add_field_method_set("LeftTangent", |_, this, _v: Value| {
+            if this.interp.name != "Cubic" {
+                return Err(rt_err(
+                    "Attempting to set a left tangent value on a curve key for which the interpolation mode is not Cubic",
+                ));
+            }
+            Ok(())
+        });
+        f.add_field_method_get("RightTangent", |_, _| Ok(Value::Nil));
+        f.add_field_method_set("RightTangent", |_, this, _v: Value| {
+            if this.interp.name != "Cubic" {
+                return Err(rt_err(
+                    "Attempting to set a right tangent value on a curve key for which the interpolation mode is not Cubic",
+                ));
+            }
+            Ok(())
+        });
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {

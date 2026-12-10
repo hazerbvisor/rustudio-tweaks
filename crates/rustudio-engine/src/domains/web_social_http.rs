@@ -366,9 +366,50 @@ for _,method in {'CanSendGameInviteAsync','CanSendCallInviteAsync'} do
         task.wait();return true
     end
 end
+local function __ws_cast_user_int64(u)
+    if u == nil then error('Argument 1 missing or nil', 0) end
+    local tu = typeof(u)
+    if tu == 'boolean' then return u and 1 or 0 end
+    if tu == 'number' then
+        if u ~= u or u == math.huge or u == -math.huge or u >= 9223372036854775808 or u < -9223372036854775808 then
+            return -9223372036854775808
+        end
+        return if u >= 0 then math.floor(u + 0.5) else math.ceil(u - 0.5)
+    end
+    if tu == 'string' then
+        local tr = string.match(u, '^%s*(.-)%s*$')
+        local neg, dig = string.match(tr, '^(%-?)(%d+)$')
+        if not dig then error('Unable to cast string to int64', 0) end
+        local st = string.gsub(dig, '^0+', '')
+        local lim = if neg == '-' then '9223372036854775808' else '9223372036854775807'
+        if #st > #lim or (#st == #lim and st > lim) then error('Unable to cast string to int64', 0) end
+        return tonumber(neg .. (if st == '' then '0' else st))
+    end
+    if tu == 'table' then
+        for k in pairs(u) do
+            if type(k) ~= 'number' or k < 1 or k ~= math.floor(k) then error('Unable to cast Dictionary to int64', 0) end
+        end
+        error('Unable to cast Array to int64', 0)
+    end
+    if tu == 'function' then error('Unable to cast Function to int64', 0) end
+    if tu == 'EnumItem' then error('Unable to cast ' .. tostring(u.EnumType) .. ' to int64', 0) end
+    error('Unable to cast ' .. tu .. ' to int64', 0)
+end
 M.GetNonChatStringForBroadcastAsync=function(self) return __ws_filter_text(self) end
-M.GetNonChatStringForUserAsync=function(self,user) if tonumber(user)==nil then error('Argument 1 missing or nil',2) end;return __ws_filter_text(self) end
-M.GetChatForUserAsync=function(self,user) if tonumber(user)==nil then error('Argument 1 missing or nil',2) end;return __ws_filter_text(self) end
+M.GetNonChatStringForUserAsync=function(self,user)
+    local uid = __ws_cast_user_int64(user)
+    if not game:GetService('Players'):GetPlayerByUserId(uid) then
+        error('The target user must be connected to the current server', 0)
+    end
+    return __ws_filter_text(self)
+end
+M.GetChatForUserAsync=function(self,user)
+    local uid = __ws_cast_user_int64(user)
+    if not game:GetService('Players'):GetPlayerByUserId(uid) then
+        error('The target user must be connected to the current server', 0)
+    end
+    return __ws_filter_text(self)
+end
 -- __ws_filter's refusals reach scripts as the engine's plain message (a
 -- Rust error raised under this wrapper carried mlua's "runtime error:"
 -- prefix and a traceback into pcall).
@@ -768,6 +809,8 @@ local function subscription_id(id)
     if not prefix or #prefix>5 or #digits>19 or #id>25 then error('Invalid SubscriptionId',0)end
 end
 M.GetSubscriptionProductInfoAsync=function(self,id)
+    local ok,rs=pcall(function() return game:GetService('RunService') end)
+    if ok and rs and rs:IsServer() and not rs:IsClient() then error('Can only call GetSubscriptionProductInfoAsync from Script with RunContext = Client',0) end
     subscription_id(id)
     local v=fetch('GetSubscriptionProductInfoAsync',id).subscriptionProductInfo
     if not v then error('Product info not found for subscription: '..id,0) end

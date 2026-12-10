@@ -26,7 +26,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
 pub const SOURCE: &str = r###"
 local localMode, create, registerPages, now, encode = ...
 local M=__rs_lua_methods
-local handles, namespaces={},{}
+local handles, namespaces, by_key={}, {}, {}
 local serial=0
 local function copy(v, seen)
     if type(v)~='table' then
@@ -52,16 +52,31 @@ end
 local function purge(data)
     local t=now();for k,r in pairs(data) do if r.expires<=t then data[k]=nil end end
 end
-local function open(class,name,invisibility)
+local function open(self,class,name,invisibility)
+    if name==nil then error('Argument 1 missing or nil',0) end
+    if class=='MemoryStoreDistributedCounter' and (not localMode or typeof(self)=='Instance') then
+        error('MemoryStoreDistributedCounter is not enabled.',0)
+    end
     if not localMode then
-        if class=='MemoryStoreDistributedCounter' then error('MemoryStoreDistributedCounter is not enabled.',0) end
         if game.PlaceId==0 then error('You must publish this place to use MemoryStoreService.',0) end
         error('rustudio: session MemoryStore backend is not implemented',0)
     end
-    if type(name)~='string'then error('Unable to cast value to string',0)end
+    name=tostring(name)
     local namespace=class..':'..name
+    if by_key[namespace] then
+        local obj=by_key[namespace]
+        if handles[obj] and invisibility~=nil then handles[obj].invisibility=invisibility end
+        return obj
+    end
     local data=namespaces[namespace] or {};namespaces[namespace]=data
-    local obj=create(class);handles[obj]={data=data,invisibility=invisibility or 30,class=class,name=name};return obj
+    local obj=create(class)
+    if typeof(self)=='Instance' then
+        obj.Name='Instance'
+        pcall(function() obj.Parent=self end)
+    end
+    handles[obj]={data=data,invisibility=invisibility or 30,class=class,name=name}
+    by_key[namespace]=obj
+    return obj
 end
 local function count(v,max)
     if type(v)~='number' or v%1~=0 or v<1 or v>max then error('InvalidRequest: Invalid count.',0) end
@@ -75,13 +90,19 @@ local function wrap(class,name,fn)
         error(name..' is not implemented for '..self.ClassName,0)
     end
 end
-wrap('MemoryStoreService','GetQueue',function(_,name,invisibility)
-    if not localMode then return open('MemoryStoreQueue',name,invisibility) end
-    if invisibility~=nil and (type(invisibility)~='number' or invisibility<0 or invisibility>43200 or invisibility~=invisibility) then error('InvalidRequest: Invalid invisibility timeout.',0) end
-    return open('MemoryStoreQueue',name,invisibility)
+wrap('MemoryStoreService','GetQueue',function(self,name,invisibility)
+    if name==nil then error('Argument 1 missing or nil',0) end
+    if invisibility~=nil then
+        if type(invisibility)~='number' then
+            local tn = type(invisibility)=='boolean' and 'bool' or typeof(invisibility)
+            error('Unable to cast '..tn..' to int',0)
+        end
+        if localMode and (invisibility<0 or invisibility>43200 or invisibility~=invisibility) then error('InvalidRequest: Invalid invisibility timeout.',0) end
+    end
+    return open(self,'MemoryStoreQueue',name,invisibility)
 end)
 for method,class in pairs({GetSortedMap='MemoryStoreSortedMap',GetHashMap='MemoryStoreHashMap',GetDistributedCounter='MemoryStoreDistributedCounter'}) do
-    wrap('MemoryStoreService',method,function(_,name)return open(class,name)end)
+    wrap('MemoryStoreService',method,function(self,name)return open(self,class,name)end)
 end
 local tokens,lastBudget=1000,now()
 local population={}

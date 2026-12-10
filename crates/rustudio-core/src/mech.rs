@@ -1321,76 +1321,73 @@ pub struct PhysicalProperties {
 /// default value, so this is an estimate.
 pub const DEFAULT_ACOUSTIC_ABSORPTION: f32 = 1.0;
 
-/// (material, density, elasticity, friction, elasticityWeight, frictionWeight)
-/// from the "Materials" page of the Roblox creator docs.
-const MATERIAL_PHYSICS: &[(&str, f32, f32, f32, f32, f32)] = &[
-    ("Asphalt", 2.36, 0.2, 0.8, 1.0, 0.3),
-    ("Basalt", 2.691, 0.15, 0.7, 1.0, 0.3),
-    ("Brick", 1.922, 0.15, 0.8, 1.0, 0.3),
-    ("Cardboard", 0.7, 0.05, 0.5, 2.0, 1.0),
-    ("Carpet", 1.1, 0.25, 0.4, 2.0, 1.0),
-    ("CeramicTiles", 2.4, 0.2, 0.51, 1.0, 1.0),
-    ("ClayRoofTiles", 2.0, 0.2, 0.51, 1.0, 1.0),
-    ("Cobblestone", 2.691, 0.17, 0.5, 1.0, 1.0),
-    ("Concrete", 2.403, 0.2, 0.7, 1.0, 0.3),
-    ("CorrodedMetal", 7.85, 0.2, 0.7, 1.0, 1.0),
-    ("CrackedLava", 2.691, 0.15, 0.65, 1.0, 1.0),
-    ("DiamondPlate", 7.85, 0.25, 0.35, 1.0, 1.0),
-    ("Fabric", 0.7, 0.05, 0.35, 1.0, 1.0),
-    ("Foil", 2.7, 0.25, 0.4, 1.0, 1.0),
-    ("ForceField", 2.403, 0.2, 0.25, 1.0, 1.0),
-    ("Glacier", 0.919, 0.15, 0.05, 1.0, 2.0),
-    ("Glass", 2.403, 0.2, 0.25, 1.0, 1.0),
-    ("Granite", 2.691, 0.2, 0.4, 1.0, 1.0),
-    ("Grass", 0.9, 0.1, 0.4, 1.5, 1.0),
-    ("Ground", 0.9, 0.1, 0.45, 1.0, 1.0),
-    ("Ice", 0.919, 0.15, 0.02, 1.0, 3.0),
-    ("LeafyGrass", 0.9, 0.1, 0.4, 2.0, 2.0),
-    ("Leather", 0.86, 0.25, 0.35, 1.0, 1.0),
-    ("Limestone", 2.691, 0.15, 0.5, 1.0, 1.0),
-    ("Marble", 2.563, 0.17, 0.2, 1.0, 1.0),
-    ("Metal", 7.85, 0.25, 0.4, 1.0, 1.0),
-    ("Mud", 0.9, 0.07, 0.3, 4.0, 3.0),
-    ("Neon", 0.7, 0.2, 0.3, 1.0, 1.0),
-    ("Pavement", 2.691, 0.17, 0.5, 1.0, 0.3),
-    ("Pebble", 2.403, 0.17, 0.4, 1.5, 1.0),
-    ("Plaster", 0.75, 0.2, 0.6, 1.0, 0.3),
-    ("Plastic", 0.7, 0.5, 0.3, 1.0, 1.0),
-    ("Rock", 2.691, 0.17, 0.5, 1.0, 1.0),
-    ("RoofShingles", 2.36, 0.2, 0.8, 1.0, 0.3),
-    ("Rubber", 1.3, 0.95, 1.5, 2.0, 3.0),
-    ("Salt", 2.165, 0.05, 0.5, 1.0, 1.0),
-    ("Sand", 1.602, 0.05, 0.5, 2.5, 5.0),
-    ("Sandstone", 2.691, 0.15, 0.5, 1.0, 5.0),
-    ("SmoothPlastic", 0.7, 0.5, 0.2, 1.0, 1.0),
-    ("Slate", 2.691, 0.2, 0.4, 1.0, 1.0),
-    ("Snow", 0.9, 0.03, 0.3, 4.0, 3.0),
-    ("Wood", 0.35, 0.2, 0.48, 1.0, 1.0),
-    ("WoodPlanks", 0.35, 0.2, 0.48, 1.0, 1.0),
+/// (material, density, friction, elasticity, frictionWeight, elasticityWeight, acousticAbsorption)
+/// matching Studio 0.747's PhysicalProperties.new(material) table
+/// (credit: roblox-engine-emulator / lune-roblox).
+const MATERIAL_PHYSICS: &[(&str, [f32; 6])] = &[
+    ("Plastic", [0.7, 0.3, 0.5, 1.0, 1.0, 0.3]),
+    ("SmoothPlastic", [0.7, 0.2, 0.5, 1.0, 1.0, 0.2]),
+    ("Neon", [0.7, 0.3, 0.2, 1.0, 1.0, 0.3]),
+    ("Wood", [0.35, 0.48, 0.2, 1.0, 1.0, 0.25]),
+    ("WoodPlanks", [0.35, 0.48, 0.2, 1.0, 1.0, 0.25]),
+    ("Marble", [2.563, 0.2, 0.17, 1.0, 1.0, 0.01]),
+    ("Basalt", [2.691, 0.7, 0.15, 0.3, 1.0, 0.2]),
+    ("Slate", [2.691, 0.4, 0.2, 1.0, 1.0, 0.03]),
+    ("CrackedLava", [2.691, 0.65, 0.15, 1.0, 1.0, 0.35]),
+    ("Concrete", [2.403, 0.7, 0.2, 0.3, 1.0, 0.05]),
+    ("Limestone", [2.691, 0.5, 0.15, 1.0, 1.0, 0.15]),
+    ("Granite", [2.691, 0.4, 0.2, 1.0, 1.0, 0.2]),
+    ("Pavement", [2.691, 0.5, 0.17, 0.3, 1.0, 0.6]),
+    ("Brick", [1.922, 0.8, 0.15, 0.3, 1.0, 0.35]),
+    ("Pebble", [2.403, 0.4, 0.17, 1.0, 1.5, 0.4]),
+    ("Cobblestone", [2.691, 0.5, 0.17, 1.0, 1.0, 0.45]),
+    ("Rock", [2.691, 0.5, 0.17, 1.0, 1.0, 0.15]),
+    ("Sandstone", [2.691, 0.5, 0.15, 5.0, 1.0, 0.2]),
+    ("CorrodedMetal", [7.85, 0.7, 0.2, 1.0, 1.0, 0.15]),
+    ("DiamondPlate", [7.85, 0.35, 0.25, 1.0, 1.0, 0.05]),
+    ("Foil", [2.7, 0.4, 0.25, 1.0, 1.0, 0.1]),
+    ("Metal", [7.85, 0.4, 0.25, 1.0, 1.0, 0.1]),
+    ("Grass", [0.9, 0.4, 0.1, 1.0, 1.5, 0.7]),
+    ("LeafyGrass", [0.9, 0.4, 0.1, 2.0, 2.0, 0.75]),
+    ("Sand", [1.602, 0.5, 0.05, 5.0, 2.5, 0.55]),
+    ("Fabric", [0.7, 0.35, 0.05, 1.0, 1.0, 0.65]),
+    ("Snow", [0.9, 0.3, 0.03, 3.0, 4.0, 0.8]),
+    ("Mud", [0.9, 0.3, 0.07, 3.0, 4.0, 0.65]),
+    ("Ground", [0.9, 0.45, 0.1, 1.0, 1.0, 0.6]),
+    ("Asphalt", [2.36, 0.8, 0.2, 0.3, 1.0, 0.4]),
+    ("Salt", [2.165, 0.5, 0.05, 1.0, 1.0, 0.15]),
+    ("Ice", [0.919, 0.02, 0.15, 3.0, 1.0, 0.2]),
+    ("Glacier", [0.919, 0.05, 0.15, 2.0, 1.0, 0.7]),
+    ("Glass", [2.403, 0.25, 0.2, 1.0, 1.0, 0.1]),
+    ("ForceField", [2.403, 0.25, 0.2, 1.0, 1.0, 0.0]),
+    ("Air", [0.01, 0.01, 0.01, 1.0, 1.0, 0.01]),
+    ("Water", [1.0, 0.005, 0.01, 1.0, 1.0, 0.01]),
+    ("Cardboard", [0.7, 0.5, 0.05, 1.0, 2.0, 0.55]),
+    ("Carpet", [1.1, 0.4, 0.25, 1.0, 2.0, 0.65]),
+    ("CeramicTiles", [2.4, 0.51, 0.2, 1.0, 1.0, 0.04]),
+    ("ClayRoofTiles", [2.0, 0.51, 0.2, 1.0, 1.0, 0.3]),
+    ("RoofShingles", [2.36, 0.8, 0.2, 0.3, 1.0, 0.3]),
+    ("Leather", [0.86, 0.35, 0.25, 1.0, 1.0, 0.65]),
+    ("Plaster", [0.75, 0.6, 0.2, 0.3, 1.0, 0.3]),
+    ("Rubber", [1.3, 1.5, 0.95, 3.0, 2.0, 0.5]),
 ];
 
 impl PhysicalProperties {
     /// Default physical properties of a material (by Enum.Material name).
-    /// Materials missing from the docs table (e.g. Air, Water, newer
-    /// materials) fall back to Plastic — an estimate.
+    /// Materials missing from the table fall back to Plastic.
     pub fn for_material(name: &str) -> Self {
-        let row = MATERIAL_PHYSICS
-            .iter()
-            .find(|r| r.0 == name)
-            .or_else(|| MATERIAL_PHYSICS.iter().find(|r| r.0 == "Plastic"))
-            .copied();
-        let (_, density, elasticity, friction, ew, fw) =
-            row.unwrap_or(("Plastic", 0.7, 0.5, 0.3, 1.0, 1.0));
-        let acoustic_absorption = match name {
-            "Plastic" => 0.3,
-            _ => DEFAULT_ACOUSTIC_ABSORPTION,
-        };
+        let [density, friction, elasticity, friction_weight, elasticity_weight, acoustic_absorption] =
+            MATERIAL_PHYSICS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or(&MATERIAL_PHYSICS[0])
+                .1;
         PhysicalProperties {
             density,
             friction,
             elasticity,
-            friction_weight: fw,
-            elasticity_weight: ew,
+            friction_weight,
+            elasticity_weight,
             acoustic_absorption,
             default: false,
         }

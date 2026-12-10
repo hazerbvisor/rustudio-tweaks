@@ -11,7 +11,7 @@ use rustudio_core::mech;
 
 fn safe_font_size(size: f32) -> f32 {
     if size.is_finite() {
-        size.max(mech::GUI_MIN_FONT_SIZE)
+        size.clamp(mech::GUI_MIN_FONT_SIZE, 2048.0)
     } else {
         mech::GUI_MIN_FONT_SIZE
     }
@@ -448,8 +448,8 @@ fn apply_cell_constraints(
     }
     if let Some(c) = child_of_class(d, lay, "UIAspectRatioConstraint") {
         let ratio = num(d, c, "AspectRatio", 1.0).max(1e-3);
-        if enum_u32(d.prop(c, "AspectType")) == Some(1) {
-            if enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
+        if enum_u32(eff_prop(d, c, "AspectType")) == Some(1) {
+            if enum_u32(eff_prop(d, c, "DominantAxis")) == Some(1) {
                 cw = ch * ratio;
             } else {
                 ch = cw / ratio;
@@ -536,8 +536,8 @@ fn grid_item_span(
         let ratio = num(d, ar, "AspectRatio", 1.0).max(1e-3);
         let cur_w = sx as f32 * cw + sx.saturating_sub(1) as f32 * px;
         let cur_h = sy as f32 * ch + sy.saturating_sub(1) as f32 * py;
-        if enum_u32(d.prop(ar, "AspectType")) == Some(1) {
-            if enum_u32(d.prop(ar, "DominantAxis")) == Some(1) {
+        if enum_u32(eff_prop(d, ar, "AspectType")) == Some(1) {
+            if enum_u32(eff_prop(d, ar, "DominantAxis")) == Some(1) {
                 let target_w = cur_h * ratio;
                 if target_w > cur_w + 1e-3 {
                     sx = (((target_w + px) / (cw + px).max(1e-3)) - 1e-3).ceil().max(1.0) as usize;
@@ -789,6 +789,9 @@ impl Aff {
 pub(super) struct Item {
     pub shape: Shape,
     pub clip: Rect,
+    /// Canvas-space half-planes `[nx, ny, d]` (`nx*x + ny*y + d >= 0` inside)
+    /// from rotated `ClipsDescendants` / `CanvasGroup` ancestors, if any.
+    pub rot_clips: Option<Arc<[[f32; 3]]>>,
     pub aff: Aff,
     pub z: i32,
     pub seq: usize,
@@ -935,6 +938,7 @@ impl Walk<'_, '_> {
         self.items.push(Item {
             shape,
             clip: dn.clip,
+            rot_clips: self.gui.rot_clips_arc.clone(),
             aff: dn.aff,
             z: dn.z,
             seq: self.seq,
@@ -1056,12 +1060,12 @@ impl Walk<'_, '_> {
         if let Some(lay) = grid_layout.or(table_layout).or(page_layout).or(list_layout) {
             let mut order: Vec<Ref> = direct_kids;
             // SortOrder: Name 0, Custom 1, LayoutOrder 2.
-            let sort_order = enum_u32(d.prop(lay, "SortOrder")).unwrap_or(2);
+            let sort_order = enum_u32(eff_prop(d, lay, "SortOrder")).unwrap_or(2);
             sort_layout_order(d, lay, sort_order, &mut order);
-            let halign = enum_u32(d.prop(lay, "HorizontalAlignment")).unwrap_or(1); // Center 0, Left 1, Right 2
-            let valign = enum_u32(d.prop(lay, "VerticalAlignment")).unwrap_or(1); // Center 0, Top 1, Bottom 2
+            let halign = enum_u32(eff_prop(d, lay, "HorizontalAlignment")).unwrap_or(1); // Center 0, Left 1, Right 2
+            let valign = enum_u32(eff_prop(d, lay, "VerticalAlignment")).unwrap_or(1); // Center 0, Top 1, Bottom 2
             let default_dir = if Some(lay) == page_layout { 0 } else { 1 };
-            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(default_dir) == 1;
+            let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(default_dir) == 1;
             if Some(lay) == grid_layout {
                 let cell = udim2(d, lay, "CellSize");
                 let pad = udim2(d, lay, "CellPadding");
@@ -1076,7 +1080,7 @@ impl Walk<'_, '_> {
                 let px = pad[0] * content.width() + pad[1] * scale;
                 let py = pad[2] * content.height() + pad[3] * scale;
                 let max_cells = num(d, lay, "FillDirectionMaxCells", 0.0) as usize;
-                let start_corner = enum_u32(d.prop(lay, "StartCorner")).unwrap_or(0); // TL 0, TR 1, BL 2, BR 3
+                let start_corner = enum_u32(eff_prop(d, lay, "StartCorner")).unwrap_or(0); // TL 0, TR 1, BL 2, BR 3
                 let fit = if vertical {
                     ((content.height() + py) / (ch + py).max(1e-3) + 0.001).floor()
                 } else {
@@ -1160,7 +1164,7 @@ impl Walk<'_, '_> {
                 self.boxes.push((lay, lay_box));
             } else if Some(lay) == table_layout {
                 // MajorAxis: RowMajor 0, ColumnMajor 1; XOR with FillDirection (Vertical 1 vs Horizontal 0).
-                let major_col = (enum_u32(d.prop(lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
+                let major_col = (enum_u32(eff_prop(d, lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
                 let fill_cols = boolp(d, lay, "FillEmptySpaceColumns", false);
                 let fill_rows = boolp(d, lay, "FillEmptySpaceRows", false);
                 let pad = udim2(d, lay, "Padding");
@@ -1248,7 +1252,7 @@ impl Walk<'_, '_> {
                         if let Some(ar) = child_of_class(d, *cell, "UIAspectRatioConstraint") {
                             let ratio = num(d, ar, "AspectRatio", 1.0).max(1e-3);
                             let (c_idx, r_idx) = if major_col { (si, ci) } else { (ci, si) };
-                            let dom = enum_u32(d.prop(ar, "DominantAxis")).unwrap_or(0);
+                            let dom = enum_u32(eff_prop(d, ar, "DominantAxis")).unwrap_or(0);
                             if dom == 1 {
                                 let w = row_h[r_idx] * ratio;
                                 if w > col_w[c_idx] + 1e-3 {
@@ -1431,12 +1435,12 @@ impl Walk<'_, '_> {
                 // Stretch 4) sets the items within their line.
                 let is_list = Some(lay) == list_layout;
                 let wraps = is_list && boolp(d, lay, "Wraps", false);
-                let hflex = if is_list { enum_u32(d.prop(lay, "HorizontalFlex")).unwrap_or(0) } else { 0 };
-                let vflex = if is_list { enum_u32(d.prop(lay, "VerticalFlex")).unwrap_or(0) } else { 0 };
+                let hflex = if is_list { enum_u32(eff_prop(d, lay, "HorizontalFlex")).unwrap_or(0) } else { 0 };
+                let vflex = if is_list { enum_u32(eff_prop(d, lay, "VerticalFlex")).unwrap_or(0) } else { 0 };
                 let (main_flex, cross_flex) = if vertical { (vflex, hflex) } else { (hflex, vflex) };
                 // Center 0, Left / Top 1, Right / Bottom 2 on each axis.
                 let (main_align, cross_align) = if vertical { (valign, halign) } else { (halign, valign) };
-                let line_align = match if is_list { enum_u32(d.prop(lay, "ItemLineAlignment")).unwrap_or(0) } else { 0 } {
+                let line_align = match if is_list { enum_u32(eff_prop(d, lay, "ItemLineAlignment")).unwrap_or(0) } else { 0 } {
                     // Automatic: the alignment across the fill axis — and
                     // Fill across stretches the items to their line.
                     0 if cross_flex == 1 => 4,
@@ -1472,7 +1476,7 @@ impl Walk<'_, '_> {
                         Some(item) => {
                             self.gui.walk_reads.push((item, self.cur));
                             let (g, s) = flex_ratios(d, item);
-                            let a = enum_u32(d.prop(item, "ItemLineAlignment")).unwrap_or(0);
+                            let a = enum_u32(eff_prop(d, item, "ItemLineAlignment")).unwrap_or(0);
                             (g, s, a)
                         }
                         None => if main_flex == 1 { (1.0, 1.0, 0) } else { (0.0, 0.0, 0) },
@@ -1503,8 +1507,8 @@ impl Walk<'_, '_> {
                     let aspect = child_of_class(d, *k, "UIAspectRatioConstraint").map(|ar| {
                         self.gui.walk_reads.push((ar, self.cur));
                         let ratio = num(d, ar, "AspectRatio", 1.0).max(1e-3);
-                        let at = enum_u32(d.prop(ar, "AspectType")).unwrap_or(0);
-                        let dom = enum_u32(d.prop(ar, "DominantAxis")).unwrap_or(0);
+                        let at = enum_u32(eff_prop(d, ar, "AspectType")).unwrap_or(0);
+                        let dom = enum_u32(eff_prop(d, ar, "DominantAxis")).unwrap_or(0);
                         // Couple cross constraints into main bounds when aspect ratio links axes.
                         let cross_to_main = |c: f32| if vertical { c / ratio } else { c * ratio };
                         if mn_c > 0.0 {
@@ -1527,7 +1531,7 @@ impl Walk<'_, '_> {
                         if gsum > 0.0 {
                             for (i, k) in order.iter().enumerate() {
                                 let fi = &flex_items[i];
-                                if fi.gr > 0.0 && enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                                if fi.gr > 0.0 && enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
                                     let w = (sizes[i].x + free * fi.gr / gsum).clamp(fi.min_main, fi.max_main);
                                     sizes[i].y = if reading {
                                         Sizer::new(d, super::FaceText).height_at_width(*k, w, content, scale, 0)
@@ -1542,7 +1546,7 @@ impl Walk<'_, '_> {
                         if wsum > 0.0 {
                             for (i, k) in order.iter().enumerate() {
                                 let fi = &flex_items[i];
-                                if fi.sr > 0.0 && enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                                if fi.sr > 0.0 && enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
                                     let w = (sizes[i].x + free * (sizes[i].x * fi.sr) / wsum).clamp(fi.min_main, fi.max_main);
                                     sizes[i].y = if reading {
                                         Sizer::new(d, super::FaceText).height_at_width(*k, w, content, scale, 0)
@@ -2189,7 +2193,7 @@ impl<M: AutoText> Sizer<'_, M> {
             inner.width()
         };
         if let Some(lay) = child_of_class(d, r, "UIListLayout") {
-            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(1) == 1;
+            let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(1) == 1;
             let p = udim(d, lay, "Padding");
             let gap =
                 p[0] * if vertical {
@@ -2211,7 +2215,7 @@ impl<M: AutoText> Sizer<'_, M> {
             // at their new width.
             if !vertical && !main_auto && !wraps {
                 let used = sizes.iter().map(|s| s.x).sum::<f32>() + gap * kids.len().saturating_sub(1) as f32;
-                let fill = enum_u32(d.prop(lay, "HorizontalFlex")) == Some(1);
+                let fill = enum_u32(eff_prop(d, lay, "HorizontalFlex")) == Some(1);
                 self.flex_heights(&kids, &mut sizes, inner, room - used, fill, scale, depth + 1);
             }
             let lines = list_lines(&sizes, vertical, wraps, room, gap);
@@ -2226,7 +2230,7 @@ impl<M: AutoText> Sizer<'_, M> {
         } else if let Some(lay) = child_of_class(d, r, "UIGridLayout") {
             // A grid holds its cells (CellSize, not the children's Size), in
             // as many lines as the fill axis fits (as `children` places them).
-            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(1) == 1;
+            let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(1) == 1;
             let cell = udim2(d, lay, "CellSize");
             let cp = udim2(d, lay, "CellPadding");
             let (cw, ch) = apply_cell_constraints(
@@ -2260,7 +2264,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 if max_cells > 0 {
                     per_line = per_line.min(max_cells);
                 }
-                let sort_order = enum_u32(d.prop(lay, "SortOrder")).unwrap_or(2);
+                let sort_order = enum_u32(eff_prop(d, lay, "SortOrder")).unwrap_or(2);
                 let mut ordered = kids;
                 sort_layout_order(d, lay, sort_order, &mut ordered);
                 let spans: Vec<(usize, usize)> = ordered
@@ -2284,9 +2288,9 @@ impl<M: AutoText> Sizer<'_, M> {
                 ));
             }
         } else if let Some(lay) = child_of_class(d, r, "UITableLayout") {
-            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(1) == 1;
-            let major_col = (enum_u32(d.prop(lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
-            let sort_order = enum_u32(d.prop(lay, "SortOrder")).unwrap_or(2);
+            let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(1) == 1;
+            let major_col = (enum_u32(eff_prop(d, lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
+            let sort_order = enum_u32(eff_prop(d, lay, "SortOrder")).unwrap_or(2);
             let pad = udim2(d, lay, "Padding");
             let pad_x = pad[0] * inner.width() + pad[1] * scale;
             let pad_y = pad[2] * inner.height() + pad[3] * scale;
@@ -2431,7 +2435,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 if gr > 0.0 {
                     let (mn, mx) = bounds(*k);
                     s.x = (s.x + room * gr / sum).clamp(mn, mx);
-                    if enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                    if enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
                         s.y = self.height_at_width(*k, s.x, parent, scale, depth);
                     }
                 }
@@ -2445,7 +2449,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 if sr > 0.0 {
                     let (mn, mx) = bounds(*k);
                     s.x = (s.x + room * (s.x * sr) / wsum).clamp(mn, mx);
-                    if enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                    if enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
                         s.y = self.height_at_width(*k, s.x, parent, scale, depth);
                     }
                 }
@@ -2488,7 +2492,7 @@ impl<M: AutoText> Sizer<'_, M> {
         let d = self.d;
         let s = udim2(d, r, "Size");
         // SizeConstraint (RelativeXY 0, RelativeXX 1, RelativeYY 2).
-        let (sw, sh) = match enum_u32(d.prop(r, "SizeConstraint")) {
+        let (sw, sh) = match enum_u32(eff_prop(d, r, "SizeConstraint")) {
             Some(1) => (parent.width(), parent.width()),
             Some(2) => (parent.height(), parent.height()),
             _ => (parent.width(), parent.height()),
@@ -2510,8 +2514,8 @@ impl<M: AutoText> Sizer<'_, M> {
                 let sx = if size.x < 0.0 { -1.0 } else { 1.0 };
                 let sy = if size.y < 0.0 { -1.0 } else { 1.0 };
                 let (mut ax, mut ay) = (size.x.abs(), size.y.abs());
-                if enum_u32(d.prop(c, "AspectType")) == Some(1) {
-                    if enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
+                if enum_u32(eff_prop(d, c, "AspectType")) == Some(1) {
+                    if enum_u32(eff_prop(d, c, "DominantAxis")) == Some(1) {
                         ax = ay * ratio;
                     } else {
                         ay = ax / ratio;
@@ -2539,7 +2543,7 @@ impl<M: AutoText> Sizer<'_, M> {
         };
         apply_constraints(&mut size);
         // AutomaticSize: None 0, X 1, Y 2, XY 3 (runs after UISizeConstraint/AspectRatio, matching Studio).
-        let auto = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0);
+        let auto = enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
         if auto != 0 && depth < 24 {
             let px = udim2(d, r, "Position");
             let anchor = anchor_point(d, r);
@@ -2638,6 +2642,7 @@ impl Walk<'_, '_> {
         }
         let key = self.memo_key(parent, laid, &dn);
         let memo_hit = !self.gui.memo_off
+            && self.gui.rot_clips.is_empty()
             && self.gui.memo.get(&k).is_some_and(|m| {
                 m.key == key
                     && m.segs.iter().all(|s| match s {
@@ -2691,7 +2696,7 @@ impl Walk<'_, '_> {
             self.cur = cur;
             self.close_own();
             let rec = self.rec.pop().unwrap();
-            if self.gui.no_cache.is_none() {
+            if self.gui.no_cache.is_none() && self.gui.rot_clips.is_empty() {
                 self.gui.memo.insert(k, Memo { key, segs: rec.segs });
             } else {
                 self.gui.memo.remove(&k);
@@ -2816,7 +2821,7 @@ impl Walk<'_, '_> {
             let short = rect.width().min(rect.height());
             let keys = ["TopLeftRadius", "TopRightRadius", "BottomRightRadius", "BottomLeftRadius"];
             std::array::from_fn(|i| {
-                let u = match d.prop(c, keys[i]) {
+                let u = match eff_prop(d, c, keys[i]) {
                     Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
                     _ => base,
                 };
@@ -2825,12 +2830,12 @@ impl Walk<'_, '_> {
         });
         let is_button = doc::is_a(&class, "GuiButton");
         let frame_style = if class == "Frame" {
-            rustudio_render::scene::enum_u32(d.prop(r, "Style")).unwrap_or(0)
+            rustudio_render::scene::enum_u32(eff_prop(d, r, "Style")).unwrap_or(0)
         } else {
             0
         };
         let button_style = if is_button {
-            rustudio_render::scene::enum_u32(d.prop(r, "Style")).unwrap_or(0)
+            rustudio_render::scene::enum_u32(eff_prop(d, r, "Style")).unwrap_or(0)
         } else {
             0
         };
@@ -2877,6 +2882,8 @@ impl Walk<'_, '_> {
                 std::mem::take(&mut self.rec),
                 self.gui.walk_reads.len(),
                 self.gui.walk_kids.len(),
+                std::mem::take(&mut self.gui.rot_clips),
+                self.gui.rot_clips_arc.take(),
             )
         });
         let cg_hits_start = self.hits.len();
@@ -2953,7 +2960,7 @@ impl Walk<'_, '_> {
             if d.class_of(s).is_none_or(|k| k != "UIStroke") || !boolp(d, s, "Enabled", true) {
                 continue;
             }
-            if text_class && enum_u32(d.prop(s, "ApplyStrokeMode")).unwrap_or(0) == 0 {
+            if text_class && enum_u32(eff_prop(d, s, "ApplyStrokeMode")).unwrap_or(0) == 0 {
                 text_stroke.get_or_insert(s);
                 continue;
             }
@@ -2965,7 +2972,7 @@ impl Walk<'_, '_> {
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         let border = num(d, r, "BorderSizePixel", 0.0) * me.scale;
         // BorderMode: Outline 0, Middle 1, Inset 2.
-        let border_mode = enum_u32(d.prop(r, "BorderMode")).unwrap_or(0);
+        let border_mode = enum_u32(eff_prop(d, r, "BorderMode")).unwrap_or(0);
         let border_active = border > 0.0 && corner.is_none() && !has_frame_style && !matches!(button_style, 1..=5);
         let border_inset = if border_active {
             match border_mode {
@@ -3116,7 +3123,7 @@ impl Walk<'_, '_> {
         if text_class {
             let text_base = if border_inset > 0.0 { collapse_inverted(rect.shrink(border_inset)) } else { rect };
             let text_rect = padded(d, r, text_base, me.scale);
-            let fill_grad = (!culled).then(|| gradient.map(|g| GradLut::new(d, g, rect))).flatten();
+            let fill_grad = (!culled).then(|| gradient.map(|g| Grad::new(d, g, rect))).flatten();
             let drawn_before = self.items.len();
             let seq_before = self.seq;
             let (tb, fits) = self.text(r, &class, text_rect, &draw_me, text_stroke, fill_grad, rect);
@@ -3157,14 +3164,14 @@ impl Walk<'_, '_> {
                 child_of_class(d, r, "UIPageLayout").and_then(|pl| {
                     let wheel = boolp(d, pl, "ScrollWheelInputEnabled", true);
                     let touch = boolp(d, pl, "TouchInputEnabled", true);
-                    let vertical = enum_u32(d.prop(pl, "FillDirection")).unwrap_or(0) == 1;
+                    let vertical = enum_u32(eff_prop(d, pl, "FillDirection")).unwrap_or(0) == 1;
                     (wheel || touch).then_some((pl, wheel, touch, vertical))
                 })
             })
             .flatten();
         let active = boolp(d, r, "Active", false);
         let draggable = interactable && active && boolp(d, r, "Draggable", false);
-        let scroll_vpos = if scrolling { enum_u32(d.prop(r, "VerticalScrollBarPosition")).unwrap_or(0) } else { 0 };
+        let scroll_vpos = if scrolling { enum_u32(eff_prop(d, r, "VerticalScrollBarPosition")).unwrap_or(0) } else { 0 };
         let scroll_th = if scrolling {
             let th_raw = num(d, r, "ScrollBarThickness", 12.0);
             if (me.scale - 1.0).abs() > 1e-4 && th_raw > 0.0 {
@@ -3213,7 +3220,8 @@ impl Walk<'_, '_> {
             content = content.shrink(6.0 * me.scale);
         }
         let mut child_me = draw_me;
-        if (boolp(d, r, "ClipsDescendants", false) || scrolling || is_canvas_group) && child_me.aff.is_id() {
+        let mut rot_clip_restore: Option<(usize, Option<Arc<[[f32; 3]]>>)> = None;
+        if boolp(d, r, "ClipsDescendants", false) || scrolling || is_canvas_group {
             let mut clip_box = rect;
             if !offscreen_canvas {
                 if let Some((safe_c, screen_c)) = self.fullscreen_ext {
@@ -3226,11 +3234,45 @@ impl Walk<'_, '_> {
                     }
                 }
             }
-            child_me.clip = child_me.clip.intersect(clip_box);
+            if child_me.aff.is_id() {
+                child_me.clip = child_me.clip.intersect(clip_box);
+            } else {
+                let prev_len = self.gui.rot_clips.len();
+                let prev_arc = self.gui.rot_clips_arc.clone();
+                let pts = [
+                    child_me.aff.apply(clip_box.left_top()),
+                    child_me.aff.apply(clip_box.right_top()),
+                    child_me.aff.apply(clip_box.right_bottom()),
+                    child_me.aff.apply(clip_box.left_bottom()),
+                ];
+                let center = Pos2::new(
+                    (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25,
+                    (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25,
+                );
+                for k in 0..4 {
+                    let a = pts[k];
+                    let b = pts[(k + 1) % 4];
+                    let (mut nx, mut ny) = (-(b.y - a.y), b.x - a.x);
+                    let len = (nx * nx + ny * ny).sqrt();
+                    if len > 1e-6 {
+                        nx /= len;
+                        ny /= len;
+                        let mut d = -(nx * a.x + ny * a.y);
+                        if nx * center.x + ny * center.y + d < 0.0 {
+                            nx = -nx;
+                            ny = -ny;
+                            d = -d;
+                        }
+                        self.gui.rot_clips.push([nx, ny, d]);
+                    }
+                }
+                self.gui.rot_clips_arc = (!self.gui.rot_clips.is_empty()).then(|| Arc::from(self.gui.rot_clips.as_slice()));
+                rot_clip_restore = Some((prev_len, prev_arc));
+            }
         }
         if scrolling {
             // CanvasSize.Scale multiplies the ScrollingFrame's parent content size.
-            let cs = match d.prop(r, "CanvasSize") {
+            let cs = match eff_prop(d, r, "CanvasSize") {
                 Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
                 _ => [0.0, 0.0, 2.0, 0.0],
             };
@@ -3238,7 +3280,7 @@ impl Walk<'_, '_> {
                 cs[0] * parent.width() + cs[1] * me.scale,
                 cs[2] * parent.height() + cs[3] * me.scale,
             );
-            let acs = enum_u32(d.prop(r, "AutomaticCanvasSize")).unwrap_or(0);
+            let acs = enum_u32(eff_prop(d, r, "AutomaticCanvasSize")).unwrap_or(0);
             let held = if acs != 0 {
                 self.content_size_in(r, rect.size(), me.scale, acs, 0, rect.width())
             } else {
@@ -3255,7 +3297,7 @@ impl Walk<'_, '_> {
             let sf_border = num(d, r, "BorderSizePixel", 1.0).max(0.0);
             let gutter = if th > 0.0 { th + sf_border * me.scale } else { 0.0 };
             // ScrollingDirection: X 1, Y 2, XY 4 (default).
-            let sd = enum_u32(d.prop(r, "ScrollingDirection")).unwrap_or(4);
+            let sd = enum_u32(eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
             let can_x = sd != 2;
             let can_y = sd != 1;
             // Coupled scrollbar visibility: showing one bar shrinks the orthogonal window
@@ -3269,8 +3311,8 @@ impl Walk<'_, '_> {
                 show_v = true;
             }
             // ScrollBarInset: None 0, ScrollBar 1, Always 2.
-            let vi = enum_u32(d.prop(r, "VerticalScrollBarInset")).unwrap_or(0);
-            let hi = enum_u32(d.prop(r, "HorizontalScrollBarInset")).unwrap_or(0);
+            let vi = enum_u32(eff_prop(d, r, "VerticalScrollBarInset")).unwrap_or(0);
+            let hi = enum_u32(eff_prop(d, r, "HorizontalScrollBarInset")).unwrap_or(0);
             let vpos = scroll_vpos; // Right 0, Left 1
             let inset_v = if vi == 2 || (vi == 1 && show_v) { gutter } else { 0.0 };
             let inset_h = if hi == 2 || (hi == 1 && show_h) { gutter } else { 0.0 };
@@ -3372,9 +3414,15 @@ impl Walk<'_, '_> {
         } else {
             self.children(r, content, child_me);
         }
-        if let Some((saved_items, saved_rec, reads_from, kids_from)) = cg_saved {
+        if let Some((prev_len, prev_arc)) = rot_clip_restore {
+            self.gui.rot_clips.truncate(prev_len);
+            self.gui.rot_clips_arc = prev_arc;
+        }
+        if let Some((saved_items, saved_rec, reads_from, kids_from, saved_rot_clips, saved_rot_arc)) = cg_saved {
             let sub_items = std::mem::replace(&mut self.items, saved_items);
             self.rec = saved_rec;
+            self.gui.rot_clips = saved_rot_clips;
+            self.gui.rot_clips_arc = saved_rot_arc;
             let extra_reads: Vec<(Ref, Ref)> = self.gui.walk_reads[reads_from..]
                 .iter()
                 .map(|&(x, _)| (x, r))
@@ -3425,7 +3473,7 @@ impl Walk<'_, '_> {
         let tint = me.tint;
         let c = rgba([ic[0] * tint[0], ic[1] * tint[1], ic[2] * tint[2]], (1.0 - st) * me.alpha);
         let image = |prop: &str, dflt: &str| {
-            let has = d.dom.get_by_ref(r).is_some_and(|i| i.properties.contains_key(&rbx_dom_weak::ustr(prop)));
+            let has = has_eff_prop(d, r, prop);
             if has { text_prop(d, r, prop) } else { dflt.to_string() }
         };
         let cap = th.min(len * 0.5);
@@ -3644,7 +3692,7 @@ impl Walk<'_, '_> {
         if id.is_empty() || it >= 1.0 {
             return;
         }
-        let pixelated = !video && enum_u32(d.prop(r, "ResampleMode")).unwrap_or(0) == 1;
+        let pixelated = !video && enum_u32(eff_prop(d, r, "ResampleMode")).unwrap_or(0) == 1;
         let tex_res = if pixelated {
             self.gui.texture_nearest(self.ctx, self.input.store, self.input.doc_dir, &id)
         } else {
@@ -3700,7 +3748,7 @@ impl Walk<'_, '_> {
         let col = |p: Pos2| if grad.is_some() { Color32::WHITE } else { paint(p) };
         let mut meshes: Vec<Mesh> = Vec::new();
         // ScaleType: Stretch 0, Slice 1, Tile 2, Fit 3, Crop 4.
-        let scale_type = enum_u32(d.prop(r, "ScaleType")).unwrap_or(0);
+        let scale_type = enum_u32(eff_prop(d, r, "ScaleType")).unwrap_or(0);
         // Minified Stretch / Fit / Crop images sample a mip copy (skipped for Pixelated).
         let tex = if !pixelated && matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
             let ppp = self.ctx.pixels_per_point();
@@ -3723,7 +3771,7 @@ impl Walk<'_, '_> {
             1 => {
                 let abs_w = src_w.abs();
                 let abs_h = src_h.abs();
-                let sc = match d.prop(r, "SliceCenter") {
+                let sc = match eff_prop(d, r, "SliceCenter") {
                     Some(Variant::Rect(rc)) => Rect::from_min_max(
                         Pos2::new(rc.min.x, rc.min.y),
                         Pos2::new(rc.max.x, rc.max.y),
@@ -3833,7 +3881,7 @@ impl Walk<'_, '_> {
         rect: Rect,
         me: &Down,
         ui_stroke: Option<Ref>,
-        fill_grad: Option<GradLut>,
+        fill_grad: Option<Grad>,
         box_rect: Rect,
     ) -> (Option<[f32; 2]>, bool) {
         let d = self.input.doc;
@@ -3862,11 +3910,11 @@ impl Walk<'_, '_> {
         let line_height = num(d, r, "LineHeight", 1.0);
         let tsc = child_of_class(d, r, "UITextSizeConstraint");
         // TextTruncate: None 0, AtEnd 1, SplitWord 2.
-        let trunc_mode = enum_u32(d.prop(r, "TextTruncate")).unwrap_or(0);
+        let trunc_mode = enum_u32(eff_prop(d, r, "TextTruncate")).unwrap_or(0);
         let truncate = trunc_mode != 0;
         // TextXAlignment: Left 0, Right 1, Center 2. TextYAlignment: Top 0, Center 1, Bottom 2.
-        let xa = enum_u32(d.prop(r, "TextXAlignment")).unwrap_or(2);
-        let ya = enum_u32(d.prop(r, "TextYAlignment")).unwrap_or(1);
+        let xa = enum_u32(eff_prop(d, r, "TextXAlignment")).unwrap_or(2);
+        let ya = enum_u32(eff_prop(d, r, "TextYAlignment")).unwrap_or(1);
         let tint = me.tint;
         let alpha = me.alpha;
         let ui_scale = me.scale;
@@ -4180,7 +4228,7 @@ impl Walk<'_, '_> {
         let ui = ui_stroke.and_then(|s| {
             let st = num(d, s, "Transparency", 0.0);
             let th = num(d, s, "Thickness", 1.0)
-                * if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 { size.min(100.0) } else { me.scale };
+                * if enum_u32(eff_prop(d, s, "StrokeSizingMode")).unwrap_or(0) == 1 { size.min(100.0) } else { me.scale };
             (th > 0.0 && st < 1.0).then_some((s, th, st))
         });
         let has_rich_stroke = rich
@@ -4191,7 +4239,7 @@ impl Walk<'_, '_> {
             });
         if ui.is_some() || has_rich_stroke {
             let (base_sc, base_th, base_st, base_join, stroke_grad) = if let Some((s, th, st)) = ui {
-                let j = match StrokeJoin::from_enum(enum_u32(d.prop(s, "LineJoinMode")).unwrap_or(0)) {
+                let j = match StrokeJoin::from_enum(enum_u32(eff_prop(d, s, "LineJoinMode")).unwrap_or(0)) {
                     StrokeJoin::Round => OutlineJoin::Round,
                     StrokeJoin::Bevel => OutlineJoin::Bevel,
                     StrokeJoin::Miter => OutlineJoin::Miter,
@@ -4254,8 +4302,8 @@ impl Walk<'_, '_> {
                 Some(ring) => {
                     let ring = match stroke_grad {
                         Some(g) => {
-                            let gl = GradLut::new(d, g, box_rect);
-                            recolor_galley(&ring, pos, None, |p, c| gl.tint(p, c))
+                            let gl = Grad::new(d, g, box_rect);
+                            recolor_galley_grad(&ring, pos, &gl)
                         }
                         None => ring,
                     };
@@ -4302,7 +4350,7 @@ impl Walk<'_, '_> {
             }
         }
         let fill = match &fill_grad {
-            Some(gl) => recolor_galley(&galley, pos, None, |p, c| gl.tint(p, c)),
+            Some(gl) => recolor_galley_grad(&galley, pos, gl),
             None => galley.clone(),
         };
         self.push(Shape::Text(TextShape::new(pos, fill, rgba(col, (1.0 - tt) * me.alpha))), &text_down);
@@ -4519,7 +4567,7 @@ fn resolve_run_font(base: &(String, u32, bool), run: &Run) -> (String, u32, bool
 /// None (0) -> (0, 0), Grow (1) -> (1, 0), Shrink (2) -> (0, 1),
 /// Fill (3) -> (1, 1), Custom (4) -> (GrowRatio, ShrinkRatio).
 fn flex_ratios(d: &Document, f: Ref) -> (f32, f32) {
-    match enum_u32(d.prop(f, "FlexMode")).unwrap_or(0) {
+    match enum_u32(eff_prop(d, f, "FlexMode")).unwrap_or(0) {
         1 => (1.0, 0.0),
         2 => (0.0, 1.0),
         3 => (1.0, 1.0),

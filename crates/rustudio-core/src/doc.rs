@@ -1184,7 +1184,16 @@ pub fn is_creatable(class: &str) -> bool {
 /// What `Instance.new` accepts: Studio creates deprecated classes too
 /// (FunctionalTest, Hint, Message); only the Insert Object list hides them.
 pub fn is_script_creatable(class: &str) -> bool {
-    if matches!(class, "AudioStreamReader" | "AudioStreamWriter") {
+    if matches!(
+        class,
+        "AudioStreamReader"
+            | "AudioStreamWriter"
+            | "HeightmapImporterService"
+            | "MemoryStoreService"
+            | "ProximityPromptService"
+            | "TestService"
+            | "VirtualInputManager"
+    ) {
         return true;
     }
     match db().classes.get(class) {
@@ -1416,6 +1425,7 @@ impl Document {
 
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
+        self.revision += 1;
         self.journal.filtered = [const { None }; FILTERED_READERS];
         self.journal.styles = None;
         self.style_revision += 1;

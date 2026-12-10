@@ -53,7 +53,7 @@ pub(super) struct Cell {
     occluders: Vec<OccluderBox>,
     occluder_cells: Vec<OccluderCell>,
     /// The box its batches cover.
-    bounds: Option<(Vec3, Vec3)>,
+    pub(super) bounds: Option<(Vec3, Vec3)>,
 }
 
 /// The cells, the free regions of the static buffer and the builds in

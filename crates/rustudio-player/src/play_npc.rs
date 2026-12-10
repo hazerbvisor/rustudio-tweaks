@@ -38,9 +38,10 @@ pub(crate) struct Npc {
     floor_material: u32,
     /// Humanoid.Jump / :ChangeState(Jumping) asked for a jump.
     jump: bool,
+    /// Whether a Neck joint connecting Torso/UpperTorso and Head was present
+    /// while `RequiresNeck` was true (for neck-removal death parity).
+    had_neck: bool,
     parts: Vec<Ref>,
-    /// What the body is made of as the document had it when last looked at
-    /// (None: look again). Kept until the change journal says something it
     /// was read from changed (`Npcs::journal`).
     view: Option<NpcView>,
     /// The rig's own pose (no Transforms), relative to the root: fixed for
@@ -85,6 +86,7 @@ struct NpcView {
 }
 
 pub(super) enum NpcEvent {
+    Prop(Ref, &'static str),
     State(Ref, State, State),
     Running(Ref, f32),
     Move(Ref, &'static str, f32),
@@ -99,6 +101,12 @@ pub(crate) struct Npcs {
     pub(super) dead: rustc_hash::FxHashSet<Ref>,
     scan_in: u32,
     pub(super) events: Vec<NpcEvent>,
+    /// Events already dispatched on the server in PreAnimation, queued for client replication.
+    pub(super) client_events: Vec<NpcEvent>,
+    /// Pending `Humanoid:ChangeState(s)` requests for server NPCs.
+    pub(super) forced: rustc_hash::FxHashMap<Ref, String>,
+    /// Per-NPC disabled HumanoidStateType names (`Humanoid:SetStateEnabled`).
+    pub(super) states_off: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<String>>,
     /// Descendant of a driven model → (the model, whether it is a BasePart).
     member_of: rustc_hash::FxHashMap<Ref, (Ref, bool)>,
     /// Every Humanoid seen under Workspace since the last full scan (some may
@@ -283,6 +291,7 @@ impl Game {
                 last_root: None,
                 floor_material: mech::MATERIAL_AIR,
                 jump: false,
+                had_neck: false,
                 parts: parts.clone(),
                 view: None,
                 rest: None,
@@ -347,6 +356,10 @@ impl Game {
                     }
             });
             s.physics.prune_humanoids(&self.doc);
+        }
+        self.npc_journal();
+        {
+            let Some(s) = self.play.as_mut() else { return };
             if s.npcs.scan_in == 0 {
                 s.npcs.scan_in = SCAN_EVERY;
                 self.npc_scan();
@@ -354,10 +367,8 @@ impl Game {
                 s.npcs.scan_in -= 1;
             }
         }
-        self.npc_journal();
         let models: Vec<Ref> = self.play.as_ref().map(|s| s.npcs.by_model.keys().copied().collect()).unwrap_or_default();
         let gravity = self.play.as_ref().map(|s| s.physics.gravity).unwrap_or(mech::GRAVITY);
-        // The ownership boundary: characters a script kept on the server
         // (SetNetworkOwner(nil) on their root) against the player's.
         {
             let kept = rustudio_engine::runtime::domains::world::part::server_owned_roots(self.doc.id);
@@ -377,12 +388,83 @@ impl Game {
                 self.npc_remove(model);
                 continue;
             }
+            let eval_sm = !matches!(
+                self.doc.prop_key(humanoid, rustudio_core::ukey!("EvaluateStateMachine")),
+                Some(Variant::Bool(false))
+            );
+            if !eval_sm {
+                if let Some(s) = self.play.as_mut() {
+                    s.physics.set_humanoid_ctl(model, None);
+                }
+                continue;
+            }
             let health = match self.doc.prop_key(humanoid, rustudio_core::ukey!("Health")) {
                 Some(Variant::Float32(v)) => v,
                 Some(Variant::Float64(v)) => v as f32,
                 _ => 100.0,
             };
-            if health <= 0.0 {
+            let dead_disabled = self
+                .play
+                .as_ref()
+                .is_some_and(|s| s.npcs.states_off.get(&humanoid).is_some_and(|o| o.contains("Dead")));
+            let requires_neck = !matches!(
+                self.doc.prop_key(humanoid, rustudio_core::ukey!("RequiresNeck")),
+                Some(Variant::Bool(false))
+            );
+            let has_neck = if requires_neck {
+                let r15 = rustudio_render::scene::enum_u32(self.doc.prop(humanoid, "RigType")) == Some(1);
+                let torso_name = if r15 { "UpperTorso" } else { "Torso" };
+                let find_part = |nm: &str| {
+                    self.doc.dom.get_by_ref(model).and_then(|p| {
+                        p.children().iter().copied().find(|&c| {
+                            self.doc
+                                .dom
+                                .get_by_ref(c)
+                                .is_some_and(|i| i.name == nm && doc::is_a(i.class.as_str(), "BasePart"))
+                        })
+                    })
+                };
+                match (find_part(torso_name), find_part("Head")) {
+                    (Some(torso), Some(head)) => self.doc.dom.descendants_of(model).any(|desc| {
+                        if desc.class == "NoCollisionConstraint" {
+                            return false;
+                        }
+                        let (p0, p1) = if doc::is_a(desc.class.as_str(), "JointInstance")
+                            || desc.class == "WeldConstraint"
+                        {
+                            let p0 = match self.doc.prop(desc.referent(), "Part0") {
+                                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                                _ => None,
+                            };
+                            let p1 = match self.doc.prop(desc.referent(), "Part1") {
+                                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                                _ => None,
+                            };
+                            (p0, p1)
+                        } else if doc::is_a(desc.class.as_str(), "Constraint") {
+                            let ap = |k: &str| match self.doc.prop(desc.referent(), k) {
+                                Some(Variant::Ref(a)) if a.is_some() => rustudio_core::body::attachment_part(&self.doc, a),
+                                _ => None,
+                            };
+                            (ap("Attachment0"), ap("Attachment1"))
+                        } else {
+                            (None, None)
+                        };
+                        (p0 == Some(torso) && p1 == Some(head)) || (p0 == Some(head) && p1 == Some(torso))
+                    }),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let lost_neck = if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
+                let lost = requires_neck && n.had_neck && !has_neck;
+                n.had_neck = has_neck;
+                lost
+            } else {
+                false
+            };
+            if (health <= 0.0 || lost_neck) && !dead_disabled {
                 self.kill_npc(humanoid);
                 continue;
             }
@@ -509,6 +591,7 @@ impl Game {
         };
         // Humanoids whose Jump latch the state machine used up this frame.
         let mut jump_spent: Vec<Ref> = Vec::new();
+        let mut sit_spent: Vec<Ref> = Vec::new();
         for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
             let h_inst = self.doc.dom.get_by_ref(humanoid);
             let f = |name: rbx_dom_weak::Ustr, d: f32| {
@@ -584,7 +667,18 @@ impl Game {
             n.had_floor = floor.is_some();
             n.floor_part = floor.and_then(|f| f.1);
             let full_hip = n.shape.root_size.y * 0.5 + view.legs + hip_height;
-            let jump = std::mem::take(&mut n.jump) || jump_prop;
+            let forced = s.npcs.forced.remove(&humanoid);
+            let off = s.npcs.states_off.get(&humanoid);
+            let is_off = |name: &str| off.is_some_and(|set| set.contains(name));
+            let jump_allowed = jump_velocity > 0.0 && !is_off("Jumping");
+            let jump = (std::mem::take(&mut n.jump) || jump_prop) && jump_allowed;
+            let unseat_jump = jump && sit && n.hum.state == State::Seated;
+            if unseat_jump {
+                sit_spent.push(humanoid);
+                s.npcs.events.push(NpcEvent::Prop(humanoid, "Sit"));
+            }
+            let sit_eff = sit && !unseat_jump && !is_off("Seated");
+            let platform_eff = platform && !is_off("PlatformStanding");
             let (in_water, submerged) = s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, n.shape.root_size);
             let inp = FrameIn {
                 dt,
@@ -595,9 +689,9 @@ impl Game {
                 camera_relative: None,
                 jump,
                 jump_velocity,
-                sit,
+                sit: sit_eff,
                 has_seat: false,
-                platform_stand: platform,
+                platform_stand: platform_eff,
                 dead: false,
                 anchored: false,
                 floor: floor.map(|f| f.0),
@@ -613,13 +707,37 @@ impl Game {
                 root_w,
                 torso_up: Some(root_xf.rot.y_axis),
             };
-            let change = n.hum.frame(&inp).changed;
-            // Humanoid.Jump is a latch, not a held input: Studio sets it back
-            // to false as the jump starts (Jumping), and a Jump set in the air
-            // is dropped on landing (Landed) without a second jump. Left true
-            // it would jump again on every landing.
-            if jump_prop && matches!(change, Some((_, State::Jumping | State::Landed))) {
+            let mut want_die = false;
+            let change = if let Some(req) = forced {
+                let norm = match req.as_str() {
+                    "RunningNoPhysics" | "StrafingNoPhysics" => "Running",
+                    other => other,
+                };
+                if norm == "Dead" {
+                    if !is_off("Dead") {
+                        want_die = true;
+                    }
+                    None
+                } else if let Some(to) = State::from_name(norm) {
+                    n.hum.force_state(to, &inp)
+                } else {
+                    None
+                }
+            } else if n.hum.state == State::Physics {
+                None
+            } else {
+                n.hum.frame_enabled(&inp, |st| !is_off(st.enum_name())).changed
+            };
+            if want_die {
+                self.kill_npc(humanoid);
+                continue;
+            }
+            // Humanoid.Jump is a latch, not a held input: Studio clears it to
+            // false as the jump starts (Jumping), transitions into Freefall, or
+            // lands (Landed).
+            if jump_prop && matches!(change, Some((_, State::Jumping | State::Landed | State::Freefall))) {
                 jump_spent.push(humanoid);
+                s.npcs.events.push(NpcEvent::Prop(humanoid, "Jump"));
             }
             // (the arbiter answers for the new state and targets: see hum_pre)
             let level = match s.physics.humanoid_body(model) {
@@ -627,7 +745,7 @@ impl Game {
                 None => 1,
             };
             if let Some((from, to)) = change {
-                n.last_speed = -1.0;
+                n.last_speed = if to == State::Running { 0.0 } else { -1.0 };
                 s.npcs.events.push(NpcEvent::State(humanoid, from, to));
             }
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
@@ -675,6 +793,13 @@ impl Game {
             self.doc.mark_prop(humanoid, ustr("Jump"));
             self.record(RepOp::Prop(humanoid, "Jump".into()));
         }
+        for humanoid in sit_spent {
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                inst.properties.insert(ustr("Sit"), Variant::Bool(false));
+            }
+            self.doc.mark_prop(humanoid, ustr("Sit"));
+            self.record(RepOp::Prop(humanoid, "Sit".into()));
+        }
     }
 
     /// What changed in the document since the last frame: the characters
@@ -696,15 +821,50 @@ impl Game {
             // The scan's Humanoids: new ones arrive by tree changes.
             npcs.cands_pos = self.doc.journal_end();
             match (&marks, npcs.cands.as_mut()) {
-                (doc::Marks::All, _) => npcs.cands = None,
+                (doc::Marks::All, _) => {
+                    npcs.cands = None;
+                    npcs.scan_in = 0;
+                }
                 (doc::Marks::Some(list), Some(cands)) => {
                     for m in list {
-                        if let doc::Mark::Tree(t) = *m {
-                            cands.extend(self.doc.subtree(t).into_iter().filter(|r| self.doc.class_of(*r).is_some_and(|c| c == "Humanoid")));
+                        match *m {
+                            doc::Mark::Tree(t) => {
+                                for r in self.doc.subtree(t) {
+                                    if self.doc.class_of(r).is_some_and(|c| c == "Humanoid") {
+                                        if cands.insert(r) {
+                                            npcs.scan_in = 0;
+                                        } else {
+                                            // Re-parented existing Humanoid into Workspace: rescan promptly.
+                                            let model = self.doc.dom.get_by_ref(r).map(|i| i.parent());
+                                            if model.is_some_and(|m| !npcs.by_model.contains_key(&m)) {
+                                                npcs.scan_in = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            doc::Mark::Prop(r, name) if name.as_str() == "Anchored" => {
+                                if matches!(self.doc.prop_key(r, name), Some(Variant::Bool(false))) {
+                                    let model = self.doc.dom.get_by_ref(r).map(|i| i.parent());
+                                    if model.is_some_and(|m| !npcs.by_model.contains_key(&m)) {
+                                        npcs.scan_in = 0;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
-                _ => {}
+                (doc::Marks::Some(list), None) => {
+                    for m in list {
+                        if let doc::Mark::Tree(t) = *m {
+                            if self.doc.subtree(t).into_iter().any(|r| self.doc.class_of(r).is_some_and(|c| c == "Humanoid")) {
+                                npcs.scan_in = 0;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             let mut dirty: Vec<Ref> = Vec::new();
             match marks {

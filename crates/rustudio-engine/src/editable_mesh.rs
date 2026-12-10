@@ -256,6 +256,27 @@ impl Default for Mesh {
 
 /// Studio's id error: the wrong kind, or not an id at all.
 fn want(id: f64, kind: u64) -> mlua::Error {
+    if id == 0.0 {
+        return rt_err("Invalid id");
+    }
+    if id < 0.0 || !id.is_finite() {
+        return rt_err(format!(
+            "Unexpected EditableMesh id type. Expected {} id, received Unknown id",
+            kind_name(kind)
+        ));
+    }
+    let raw = id as u64;
+    let raw_kind = (raw >> 32) % 8;
+    let low = raw & 0xffff_ffff;
+    if raw_kind == 7 {
+        return rt_err(format!(
+            "Unexpected EditableMesh id type. Expected {} id, received Unknown id",
+            kind_name(kind)
+        ));
+    }
+    if raw_kind == kind && low == 0 {
+        return rt_err("Invalid id");
+    }
     match parse(id) {
         Some((k, _, _)) if k != kind => rt_err(format!(
             "Unexpected EditableMesh id type. Expected {} id, received {} id",
@@ -268,6 +289,19 @@ fn want(id: f64, kind: u64) -> mlua::Error {
             kind_name(kind)
         )),
     }
+}
+
+fn check_fixed(m: &Mesh) -> mlua::Result<()> {
+    if m.fixed {
+        return Err(rt_err(
+            "EditableMesh is fixed-size, adding or removing elements is not allowed in-experience",
+        ));
+    }
+    Ok(())
+}
+
+fn second_diagonal(p: [Vec3; 4]) -> bool {
+    (p[1] - p[3]).length_squared() < (p[0] - p[2]).length_squared()
 }
 
 impl Mesh {
@@ -358,12 +392,42 @@ impl Mesh {
         self.normals.get(id).filter(|n| !n.auto).map(|n| n.v)
     }
 
-    /// Triangles as (face id, [corner index; 3]) (quads split 0-1-2, 0-2-3).
+    /// Triangles as (face id, [corner index; 3]) (quads split along shorter diagonal).
     pub fn tris(&self) -> Vec<(u64, &Face, [usize; 3])> {
         let mut out = Vec::new();
         for (id, f) in self.faces.iter() {
-            for i in 1..f.v.len().saturating_sub(1) {
-                out.push((id, f, [0, i, i + 1]));
+            if f.v.len() == 4 {
+                let p = |i: usize| self.pos(f.v[i]).unwrap_or(Vec3::ZERO);
+                if second_diagonal([p(0), p(1), p(2), p(3)]) {
+                    out.push((id, f, [1, 2, 3]));
+                    out.push((id, f, [3, 0, 1]));
+                } else {
+                    out.push((id, f, [0, 1, 2]));
+                    out.push((id, f, [2, 3, 0]));
+                }
+            } else if f.v.len() >= 3 {
+                out.push((id, f, [0, 1, 2]));
+            }
+        }
+        out
+    }
+
+    /// Query triangles (FindClosestPointOnSurface, RaycastLocal): quad fan from
+    /// shorter diagonal start (adapted from `roblox-engine-emulator` `src/meshes.rs`).
+    fn query_tris(&self) -> Vec<(u64, &Face, [usize; 3])> {
+        let mut out = Vec::new();
+        for (id, f) in self.faces.iter() {
+            if f.v.len() == 4 {
+                let p = |i: usize| self.pos(f.v[i]).unwrap_or(Vec3::ZERO);
+                if second_diagonal([p(0), p(1), p(2), p(3)]) {
+                    out.push((id, f, [1, 2, 3]));
+                    out.push((id, f, [1, 3, 0]));
+                } else {
+                    out.push((id, f, [0, 1, 2]));
+                    out.push((id, f, [0, 2, 3]));
+                }
+            } else if f.v.len() >= 3 {
+                out.push((id, f, [0, 1, 2]));
             }
         }
         out
@@ -1043,14 +1107,108 @@ fn corner_list_mut(f: &mut Face, which: usize) -> &mut Vec<u64> {
 
 /// Enum.MeshAttribute: Vertex 0, Normal 1, Color 2, UV 3, Face 4 → kind.
 fn mesh_attr_kind(v: &Value) -> mlua::Result<u64> {
-    let e = enum_of(v).filter(|e| e.enum_type == "MeshAttribute").ok_or_else(|| rt_err("Enum.MeshAttribute expected"))?;
-    Ok(match e.value {
-        0 => K_VERTEX,
-        1 => K_NORMAL,
-        2 => K_COLOR,
-        3 => K_UV,
-        _ => K_FACE,
-    })
+    if let Some(e) = enum_of(v) {
+        if e.enum_type != "MeshAttribute" {
+            return Err(rt_err(format!("Invalid type '{}' for enum 'MeshAttribute'", e.enum_type)));
+        }
+        return Ok(match e.value {
+            0 => K_VERTEX,
+            1 => K_NORMAL,
+            2 => K_COLOR,
+            3 => K_UV,
+            _ => K_FACE,
+        });
+    }
+    Err(rt_err("Invalid value for enum 'MeshAttribute'"))
+}
+
+fn lua_typeof(v: &Value) -> &'static str {
+    match v {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "boolean",
+        Value::Integer(_) | Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Table(_) => "table",
+        Value::Function(_) => "function",
+        Value::Thread(_) => "thread",
+        Value::Buffer(_) => "buffer",
+        Value::Vector(_) => "Vector3",
+        Value::UserData(_) => "userdata",
+        _ => "userdata",
+    }
+}
+
+fn luau_int64_arg(v: &Value, arg_pos: usize, method: Option<&str>) -> mlua::Result<i64> {
+    match v {
+        Value::Integer(n) => Ok(*n),
+        Value::Number(n) => Ok(n.round() as i64),
+        other => {
+            let to = match method {
+                Some(m) => format!(" to '{m}'"),
+                None => String::new(),
+            };
+            Err(rt_err(format!(
+                "invalid argument #{arg_pos}{to} (int64 expected, got {})",
+                lua_typeof(other)
+            )))
+        }
+    }
+}
+
+fn elem_id_num(v: &Value, method: &str, label: &str, idx: usize) -> mlua::Result<f64> {
+    match v {
+        Value::Number(n) => Ok(n.trunc()),
+        Value::Integer(n) => Ok(*n as f64),
+        Value::String(s) => s
+            .to_str()
+            .ok()
+            .and_then(|st| st.trim().parse::<f64>().ok())
+            .map(|n| n.trunc())
+            .ok_or_else(|| rt_err(format!("{method}: {label} at index {idx} is not a number"))),
+        _ => Err(rt_err(format!("{method}: {label} at index {idx} is not a number"))),
+    }
+}
+
+fn loose_id(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => n.trunc(),
+        Value::Integer(n) => *n as f64,
+        Value::String(s) => s
+            .to_str()
+            .ok()
+            .and_then(|st| st.trim().parse::<f64>().ok())
+            .map_or(0.0, |n| n.trunc()),
+        _ => 0.0,
+    }
+}
+
+/// Vertex id resolution for AddTriangle / AddFace (adapted from `roblox-engine-emulator` `src/meshes.rs`).
+fn triangle_vertex(m: &Mesh, raw: i64) -> mlua::Result<u64> {
+    let invalid = || rt_err(format!("Unable to add new triangle, vertex id {raw} is invalid"));
+    if raw <= 0 {
+        return Err(invalid());
+    }
+    let u = raw as u64;
+    let kind = (u >> 32) % 8;
+    if kind == 7 {
+        return Err(rt_err("Unexpected Attribute Type"));
+    }
+    if kind == K_VERTEX {
+        if m.verts.get(u).is_some() {
+            return Ok(u);
+        }
+        return Err(invalid());
+    }
+    if kind == K_NORMAL {
+        if let Some(slot) = m.normals.slot(u) {
+            if m.verts.items.get(slot).and_then(|x| x.as_ref()).is_some() {
+                let vid = mk(K_VERTEX, slot, m.verts.gens[slot]);
+                return Ok(vid);
+            }
+        }
+        return Err(invalid());
+    }
+    Err(invalid())
 }
 
 impl Mesh {
@@ -1081,35 +1239,42 @@ impl Mesh {
     }
 
     fn corner(&self, v: f64, f: f64) -> mlua::Result<(u64, usize)> {
-        let v = self.check(v, K_VERTEX)?;
         let fid = self.check(f, K_FACE)?;
+        let v_id = if parse(v).is_some_and(|(k, _, _)| k == K_VERTEX) { Some(v as u64) } else { None };
         let face = self.faces.get(fid).expect("checked");
-        let k = face.v.iter().position(|x| *x == v).ok_or_else(|| rt_err("Vertex is not part of face"))?;
+        let k = v_id
+            .and_then(|vv| face.v.iter().position(|x| *x == vv))
+            .ok_or_else(|| rt_err("vertexId not found on requested face"))?;
         Ok((fid, k))
     }
 
-    /// Faces / vertices whose corners use `id` (an attribute of any kind).
-    fn users(&self, id: u64) -> (Vec<u64>, Vec<u64>) {
-        let Some((kind, _, _)) = parse(id as f64) else { return (vec![], vec![]) };
-        let Some(which) = attr_slot(kind) else { return (vec![], vec![]) };
-        let mut faces = Vec::new();
-        let mut verts: Vec<u64> = Vec::new();
-        for (fid, f) in self.faces.iter() {
+    fn pair_corner(&self, method: &str, idx: usize, v: f64, f: f64) -> mlua::Result<(u64, usize)> {
+        let v = self.check(v, K_VERTEX)?;
+        let fid = self.check(f, K_FACE)?;
+        let face = self.faces.get(fid).expect("checked");
+        let k = face
+            .v
+            .iter()
+            .position(|x| *x == v)
+            .ok_or_else(|| rt_err(format!("{method}: vertexId not found on requested face at index {idx}")))?;
+        Ok((fid, k))
+    }
+
+    /// Corners using attribute `id` in LIFO face order (adapted from `roblox-engine-emulator`).
+    fn attr_corners_lifo(&self, id: u64) -> Vec<(u64, u64)> {
+        let Some((kind, _, _)) = parse(id as f64) else { return vec![] };
+        let Some(which) = attr_slot(kind) else { return vec![] };
+        let faces: Vec<(u64, &Face)> = self.faces.iter().collect();
+        let mut out = Vec::new();
+        for (fid, f) in faces.into_iter().rev() {
             let l = corner_list(f, which);
-            let mut hit = false;
-            for (k, x) in l.iter().enumerate() {
-                if *x == id {
-                    hit = true;
-                    if !verts.contains(&f.v[k]) {
-                        verts.push(f.v[k]);
-                    }
+            for k in (0..l.len()).rev() {
+                if l[k] == id {
+                    out.push((fid, f.v[k]));
                 }
             }
-            if hit {
-                faces.push(fid);
-            }
         }
-        (faces, verts)
+        out
     }
 
     fn vertex_corners(&self, v: u64, which: usize) -> Vec<u64> {
@@ -1214,22 +1379,22 @@ fn ray_tri(o: Vec3, d: Vec3, t: [Vec3; 3]) -> Option<(f32, Vec3)> {
     let e2 = t[2] - t[0];
     let p = d.cross(e2);
     let det = e1.dot(p);
-    if det.abs() < 1e-12 {
+    if det == 0.0 || !det.is_finite() {
         return None;
     }
     let inv = 1.0 / det;
     let s = o - t[0];
     let u = s.dot(p) * inv;
-    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+    if !(0.0..=1.0).contains(&u) {
         return None;
     }
     let q = s.cross(e1);
     let v = d.dot(q) * inv;
-    if v < -1e-6 || u + v > 1.0 + 1e-6 {
+    if v < 0.0 || u + v > 1.0 {
         return None;
     }
     let tt = e2.dot(q) * inv;
-    (tt >= 0.0).then_some((tt, Vec3::new(1.0 - u - v, u, v)))
+    (0.0..1.0).contains(&tt).then_some((tt, Vec3::new(1.0 - u - v, u, v)))
 }
 
 /// One EditableMesh method on `m`. Returns Ok(None) for a name that isn't
@@ -1299,55 +1464,91 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
     let id1 = idv(&a1);
     let r = match name {
         "AddVertex" => {
+            check_fixed(m)?;
             let p = v3(&a1).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             one(Value::Number(m.add_vertex(p) as f64))
         }
         "AddNormal" => {
+            check_fixed(m)?;
             let n = v3(&a1);
             one(Value::Number(m.add_normal(n) as f64))
         }
         "AddUV" => {
+            check_fixed(m)?;
             let p = v2(&a1).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             one(Value::Number(m.add_uv(p) as f64))
         }
         "AddColor" => {
+            check_fixed(m)?;
             let c = ud::<LColor3>(&a1).map(|c| c.0).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             let a = num(&a2).ok_or_else(|| rt_err("Argument 2 missing or nil"))? as f32;
             one(Value::Number(m.add_color(c, a) as f64))
         }
         "AddTriangle" => {
-            let vs = [id1, idv(&a2), idv(&a3)];
+            check_fixed(m)?;
+            let vs = [loose_id(&a1) as i64, loose_id(&a2) as i64, loose_id(&a3) as i64];
             let mut ok = Vec::with_capacity(3);
             for v in vs {
-                ok.push(m.check(v, K_VERTEX)?);
+                ok.push(triangle_vertex(m, v)?);
             }
             one(Value::Number(m.add_face(&ok)? as f64))
         }
         "AddFace" => {
-            let t = table_arg(&a1, name, 1)?;
-            let vs: Vec<f64> = ids_of(&Value::Table(t));
-            if vs.len() != 3 && vs.len() != 4 {
+            // Adapted from `roblox-engine-emulator` `src/meshes.rs` AddFace.
+            check_fixed(m)?;
+            if matches!(a1, Value::Table(_)) {
+                return Err(rt_err(
+                    "AddFace takes vertex IDs as separate arguments, e.g. AddFace(v0, v1, v2).",
+                ));
+            }
+            let count = args.len().saturating_sub(1);
+            if count != 3 && count != 4 {
                 return Err(rt_err(format!(
-                    "AddFace called with {} vertices, currently only supports 3 or 4 vertices",
-                    vs.len()
+                    "AddFace called with {count} vertices, currently only supports 3 or 4 vertices"
                 )));
             }
-            let mut ok = Vec::with_capacity(4);
-            for v in vs {
-                ok.push(m.check(v, K_VERTEX)?);
+            let mut ids = Vec::with_capacity(count);
+            for at in 1..=count {
+                ids.push(luau_int64_arg(&arg(args, at), at + 1, None)?);
+            }
+            let mut ok = Vec::with_capacity(count);
+            for v in ids {
+                ok.push(triangle_vertex(m, v)?);
             }
             one(Value::Number(m.add_face(&ok)? as f64))
         }
         "RemoveFace" => {
-            let f = m.check(id1, K_FACE)?;
-            m.faces.remove(f);
+            check_fixed(m)?;
+            if !matches!(parse(id1), Some((K_FACE, _, _))) {
+                return Err(want(id1, K_FACE));
+            }
+            let fid = id1 as u64;
+            if m.faces.get(fid).is_none() {
+                return Err(rt_err("Invalid faceId"));
+            }
+            m.faces.remove(fid);
             none()
         }
         "BatchRemove" => {
-            let ids = ids_of(&a1);
-            let mut ok = Vec::new();
-            for id in ids {
-                ok.push(m.check(id, K_FACE)?);
+            check_fixed(m)?;
+            if args.len() != 2 {
+                return Err(rt_err("BatchRemove: expects 1 argument (faceIds)"));
+            }
+            let Value::Table(t) = &a1 else {
+                return Err(rt_err("BatchRemove: faceIds must be an array"));
+            };
+            let mut ok = Vec::with_capacity(t.raw_len());
+            for i in 1..=t.raw_len() {
+                let raw: Value = t.raw_get(i)?;
+                let id = loose_id(&raw);
+                if !matches!(parse(id), Some((K_FACE, _, _))) {
+                    return Err(want(id, K_FACE));
+                }
+                let fid = id as u64;
+                if m.faces.get(fid).is_none() {
+                    return Err(rt_err("Invalid faceId"));
+                }
+                ok.push(fid);
             }
             for f in ok {
                 m.faces.remove(f);
@@ -1355,6 +1556,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "RemoveUnused" => {
+            check_fixed(m)?;
             let mut used: HashSet<u64> = HashSet::new();
             for (_, f) in m.faces.iter() {
                 used.extend(f.v.iter().chain(&f.n).chain(&f.uv).chain(&f.c));
@@ -1372,21 +1574,22 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                     removed.push(id);
                 }
             }
-            for id in m.uvs.ids() {
-                if !used.contains(&id) {
-                    m.uvs.remove(id);
-                    removed.push(id);
-                }
-            }
             for id in m.colors.ids() {
                 if !used.contains(&id) {
                     m.colors.remove(id);
                     removed.push(id);
                 }
             }
+            for id in m.uvs.ids() {
+                if !used.contains(&id) {
+                    m.uvs.remove(id);
+                    removed.push(id);
+                }
+            }
             one(list(lua, removed)?)
         }
         "Clear" => {
+            check_fixed(m)?;
             let (n, gen, fixed, live) = (m.n, m.gen, m.fixed, m.live);
             *m = Mesh { n, gen, fixed, live, ..Default::default() };
             none()
@@ -1453,6 +1656,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "GetFaceVertices" | "GetFaceNormals" | "GetFaceUVs" | "GetFaceColors" => {
+            if args.len() != 2 {
+                return Err(rt_err("EditableMesh function: expects 1 argument"));
+            }
+            if !matches!(a1, Value::Integer(_) | Value::Number(_)) {
+                return Err(rt_err(format!("invalid argument #2 to '{name}' (int64 expected, got {})", a1.type_name())));
+            }
             let f = m.face(id1)?;
             let l = match name {
                 "GetFaceVertices" => &f.v,
@@ -1462,33 +1671,72 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             };
             one(list(lua, l.clone())?)
         }
-        "SetFaceVertices" | "SetFaceNormals" | "SetFaceUVs" | "SetFaceColors" => {
+        "SetFaceVertices" => {
             let fid = m.check(id1, K_FACE)?;
-            let kind = match name {
-                "SetFaceVertices" => K_VERTEX,
-                "SetFaceNormals" => K_NORMAL,
-                "SetFaceUVs" => K_UV,
-                _ => K_COLOR,
+            let Value::Table(t) = &a2 else {
+                return Err(rt_err("SetFaceVertices: second argument should be an array"));
             };
-            let ids = ids_of(&a2);
-            let n = m.faces.get(fid).expect("checked").v.len();
-            if ids.len() != n {
-                return Err(rt_err(format!("Expected {n} ids, received {}", ids.len())));
+            let len = t.raw_len();
+            if len != 3 && len != 4 {
+                return Err(rt_err("SetFaceVertices: only 3 or 4 vertices supported"));
             }
-            let mut ok = Vec::with_capacity(n);
-            for id in ids {
-                ok.push(m.check(id, kind)?);
+            let mut ok = Vec::with_capacity(len);
+            for i in 1..=len {
+                let raw: Value = t.raw_get(i)?;
+                let id = loose_id(&raw);
+                ok.push(m.check(id, K_VERTEX)?);
             }
-            let f = m.faces.get_mut(fid).expect("checked");
-            match kind {
-                K_VERTEX => f.v = ok,
-                K_NORMAL => f.n = ok,
-                K_UV => f.uv = ok,
-                _ => f.c = ok,
+            let old_len = m.faces.get(fid).expect("checked").v.len();
+            if len > old_len {
+                let extra_v = ok[3];
+                let dn = m.vertex_default(extra_v, 0);
+                let du = m.vertex_default(extra_v, 1);
+                let dc = m.vertex_default(extra_v, 2);
+                let f = m.faces.get_mut(fid).expect("checked");
+                f.v = ok;
+                f.n.push(dn);
+                f.uv.push(du);
+                f.c.push(dc);
+            } else {
+                let f = m.faces.get_mut(fid).expect("checked");
+                f.v = ok;
+                f.n.truncate(len);
+                f.uv.truncate(len);
+                f.c.truncate(len);
+            }
+            none()
+        }
+        "SetFaceNormals" | "SetFaceUVs" | "SetFaceColors" => {
+            let (kind, which) = match name {
+                "SetFaceNormals" => (K_NORMAL, 0),
+                "SetFaceUVs" => (K_UV, 1),
+                _ => (K_COLOR, 2),
+            };
+            let fid = m.check(id1, K_FACE)?;
+            let Value::Table(t) = &a2 else {
+                return Err(rt_err("EditableMesh function: second argument should be a table"));
+            };
+            let need = m.faces.get(fid).expect("checked").v.len();
+            let len = t.raw_len();
+            if len != need {
+                return Err(rt_err("Number of attributes provided does not match face"));
+            }
+            for i in 1..=len {
+                let raw: Value = t.raw_get(i)?;
+                let id = loose_id(&raw);
+                let checked = m.check(id, kind)?;
+                let f = m.faces.get_mut(fid).expect("checked");
+                corner_list_mut(f, which)[i - 1] = checked;
             }
             none()
         }
         "GetVertexFaces" => {
+            if args.len() != 2 {
+                return Err(rt_err("EditableMesh function: expects 1 argument"));
+            }
+            if !matches!(a1, Value::Integer(_) | Value::Number(_)) {
+                return Err(rt_err(format!("invalid argument #2 to '{name}' (int64 expected, got {})", a1.type_name())));
+            }
             let v = m.check(id1, K_VERTEX)?;
             one(list(lua, m.vertex_faces_lifo(v, true))?)
         }
@@ -1530,34 +1778,40 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         "RaycastLocal" => {
             let o = v3(&a1).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             let d = v3(&a2).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
-            let mut best: Option<(f32, u64, Vec3)> = None;
-            for (fid, f, k) in m.tris() {
-                let Some(p) = k.iter().map(|&i| m.pos(f.v[i])).collect::<Option<Vec<_>>>() else { continue };
-                if let Some((t, bary)) = ray_tri(o, d, [p[0], p[1], p[2]]) {
+            let mut best: Option<(f32, u64, Vec3, [u64; 3])> = None;
+            for (fid, f, k) in m.query_tris() {
+                let (Some(p0), Some(p1), Some(p2)) = (m.pos(f.v[k[0]]), m.pos(f.v[k[1]]), m.pos(f.v[k[2]])) else { continue };
+                if let Some((t, bary)) = ray_tri(o, d, [p0, p1, p2]) {
                     if best.is_none_or(|b| t < b.0) {
-                        best = Some((t, fid, bary));
+                        best = Some((t, fid, bary, [f.v[k[0]], f.v[k[1]], f.v[k[2]]]));
                     }
                 }
             }
             match best {
-                None => one(Value::Nil),
-                Some((t, f, b)) => Ok(MultiValue::from_iter([Value::Number(f as f64), v3v(lua, o + d * t)?, v3v(lua, b)?])),
+                None => none(),
+                Some((t, f, b, vs)) => Ok(MultiValue::from_iter([
+                    Value::Number(f as f64),
+                    v3v(lua, o + d * t)?,
+                    v3v(lua, b)?,
+                    Value::Number(vs[0] as f64),
+                    Value::Number(vs[1] as f64),
+                    Value::Number(vs[2] as f64),
+                ])),
             }
         }
         "FindClosestPointOnSurface" => {
             let p = v3(&a1).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             let mut best: Option<(f32, u64, Vec3, Vec3, [u64; 3])> = None;
-            for (fid, f, k) in m.tris() {
-                let Some(q) = k.iter().map(|&i| m.pos(f.v[i])).collect::<Option<Vec<_>>>() else { continue };
-                let (c, bary) = Mesh::closest_on_tri(p, q[0], q[1], q[2]);
+            for (fid, f, k) in m.query_tris() {
+                let (Some(q0), Some(q1), Some(q2)) = (m.pos(f.v[k[0]]), m.pos(f.v[k[1]]), m.pos(f.v[k[2]])) else { continue };
+                let (c, bary) = Mesh::closest_on_tri(p, q0, q1, q2);
                 let d = c.distance_squared(p);
-                // Ties go to the later face (Studio picks the newest).
-                if best.is_none_or(|b| d <= b.0) {
+                if best.is_none_or(|b| d < b.0) {
                     best = Some((d, fid, c, bary, [f.v[k[0]], f.v[k[1]], f.v[k[2]]]));
                 }
             }
             match best {
-                None => one(Value::Nil),
+                None => return Err(rt_err("EditableMesh Error: Empty Result")),
                 Some((_, f, c, b, vs)) => Ok(MultiValue::from_iter([
                     Value::Number(f as f64),
                     v3v(lua, c)?,
@@ -1574,11 +1828,13 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(Value::Number(best.map(|b| b.0).unwrap_or(0) as f64))
         }
         "FindVerticesWithinSphere" => {
+            let r = num(&a2).ok_or_else(|| rt_err("Argument 2 missing or nil"))? as f32;
             let c = v3(&a1).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let r = num(&a2).unwrap_or(0.0) as f32;
-            one(list(lua, m.verts.iter().filter(|(_, v)| v.p.distance(c) <= r).map(|(i, _)| i))?)
+            let reach = r * r;
+            one(list(lua, m.verts.iter().filter(|(_, v)| v.p.distance_squared(c) <= reach).map(|(i, _)| i))?)
         }
         "BatchAdd" => {
+            check_fixed(m)?;
             let kind = mesh_attr_kind(&a1)?;
             let t = table_arg(&a2, name, 2)?;
             let vals: Vec<Value> = t.sequence_values::<Value>().filter_map(Result::ok).collect();
@@ -1609,6 +1865,15 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(list(lua, out)?)
         }
         "BatchSetValues" => {
+            if args.len() != 3 {
+                return Err(rt_err("BatchSetValues: expects 2 arguments (ids, values)"));
+            }
+            if !matches!(a1, Value::Table(_)) {
+                return Err(rt_err("BatchSetValues: ids must be an array"));
+            }
+            if !matches!(a2, Value::Table(_)) {
+                return Err(rt_err("BatchSetValues: values must be an array"));
+            }
             let ids = ids_of(&a1);
             let vals: Vec<Value> = match &a2 {
                 Value::Table(t) => t.clone().sequence_values::<Value>().filter_map(Result::ok).collect(),
@@ -1638,6 +1903,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "BatchGetValues" => {
+            if args.len() != 2 {
+                return Err(rt_err("BatchGetValues: expects 1 argument (ids)"));
+            }
+            if !matches!(a1, Value::Table(_)) {
+                return Err(rt_err("BatchGetValues: ids must be an array"));
+            }
             let ids = ids_of(&a1);
             let t = lua.create_table()?;
             for (i, id) in ids.iter().enumerate() {
@@ -1656,35 +1927,21 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(Value::Table(t))
         }
         "BatchGetVertexAttributes" => {
+            const METHOD: &str = "BatchGetVertexAttributes";
+            if args.len() != 3 {
+                return Err(rt_err(format!("{METHOD}: expects 2 arguments (attr, vertexIds)")));
+            }
             let kind = mesh_attr_kind(&a1)?;
             if kind == K_VERTEX {
-                return Err(rt_err(
-                    "BatchGetVertexAttributes: Enum.MeshAttribute.Vertex is not supported",
-                ));
+                return Err(rt_err(format!("{METHOD}: Enum.MeshAttribute.Vertex is not supported")));
             }
-            let arr = table_arg(&a2, "BatchGetVertexAttributes", 2)?;
+            let Value::Table(arr) = &a2 else {
+                return Err(rt_err(format!("{METHOD}: ids must be an array")));
+            };
             let t = lua.create_table()?;
             for i in 1..=arr.raw_len() {
                 let raw: Value = arr.raw_get(i)?;
-                let v_num = match &raw {
-                    Value::Number(n) => *n,
-                    Value::Integer(n) => *n as f64,
-                    Value::String(s) => s
-                        .to_str()
-                        .ok()
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .ok_or_else(|| {
-                            rt_err(format!("BatchGetVertexAttributes: id at index {i} is not a number"))
-                        })?,
-                    _ => {
-                        return Err(rt_err(format!(
-                            "BatchGetVertexAttributes: id at index {i} is not a number"
-                        )));
-                    }
-                };
-                if v_num == 0.0 {
-                    return Err(rt_err("Invalid id"));
-                }
+                let v_num = elem_id_num(&raw, METHOD, "id", i)?;
                 let v = m.check(v_num, K_VERTEX)?;
                 let x = match attr_slot(kind) {
                     Some(w) => list(lua, m.vertex_corners(v, w))?,
@@ -1695,28 +1952,59 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(Value::Table(t))
         }
         "BatchGetFaceAttributes" => {
+            const METHOD: &str = "BatchGetFaceAttributes";
+            if args.len() != 3 {
+                return Err(rt_err(format!("{METHOD}: expects 2 arguments (attr, faceIds)")));
+            }
             let kind = mesh_attr_kind(&a1)?;
+            if kind == K_FACE {
+                return Err(rt_err(format!("{METHOD}: Enum.MeshAttribute.Face is not supported")));
+            }
+            let Value::Table(arr) = &a2 else {
+                return Err(rt_err(format!("{METHOD}: ids must be an array")));
+            };
             let t = lua.create_table()?;
-            for (i, f) in ids_of(&a2).into_iter().enumerate() {
-                let f = m.face(f)?;
+            for i in 1..=arr.raw_len() {
+                let raw: Value = arr.raw_get(i)?;
+                let f_num = elem_id_num(&raw, METHOD, "id", i)?;
+                let f = m.face(f_num)?;
                 let l = match attr_slot(kind) {
                     Some(w) => corner_list(f, w).clone(),
                     None => f.v.clone(),
                 };
-                t.raw_set(i + 1, list(lua, l)?)?;
+                t.raw_set(i, list(lua, l)?)?;
             }
             one(Value::Table(t))
         }
         "BatchGetVertexFaceAttributes" => {
-            let kind = mesh_attr_kind(&a1)?;
-            let vs = ids_of(&a2);
-            let fs = ids_of(&a3);
-            if vs.len() != fs.len() {
-                return Err(rt_err("Number of vertex ids and face ids must match"));
+            const METHOD: &str = "BatchGetVertexFaceAttributes";
+            if args.len() != 4 {
+                return Err(rt_err(format!("{METHOD}: expects 3 arguments (attr, vertexIds, faceIds)")));
             }
-            let mut out = Vec::new();
-            for (v, f) in vs.into_iter().zip(fs) {
-                let (fid, k) = m.corner(v, f)?;
+            let kind = mesh_attr_kind(&a1)?;
+            if kind == K_VERTEX {
+                return Err(rt_err(format!("{METHOD}: Enum.MeshAttribute.Vertex is not supported")));
+            }
+            if kind == K_FACE {
+                return Err(rt_err(format!("{METHOD}: Enum.MeshAttribute.Face is not supported")));
+            }
+            let Value::Table(vt) = &a2 else {
+                return Err(rt_err(format!("{METHOD}: vertexIds must be an array")));
+            };
+            let Value::Table(ft) = &a3 else {
+                return Err(rt_err(format!("{METHOD}: faceIds must be an array")));
+            };
+            let n = vt.raw_len();
+            if n != ft.raw_len() {
+                return Err(rt_err(format!("{METHOD}: vertexIds and faceIds arrays must be the same length")));
+            }
+            let mut out = Vec::with_capacity(n);
+            for i in 1..=n {
+                let vr: Value = vt.raw_get(i)?;
+                let fr: Value = ft.raw_get(i)?;
+                let v = elem_id_num(&vr, METHOD, "vertexId", i)?;
+                let f = elem_id_num(&fr, METHOD, "faceId", i)?;
+                let (fid, k) = m.pair_corner(METHOD, i, v, f)?;
                 let face = m.faces.get(fid).expect("checked");
                 out.push(match attr_slot(kind) {
                     Some(w) => corner_list(face, w)[k],
@@ -1726,47 +2014,114 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(list(lua, out)?)
         }
         "BatchSetFaceAttributes" => {
-            let fs = ids_of(&a1);
-            let arrays: Vec<Value> = match &a2 {
-                Value::Table(t) => t.clone().sequence_values::<Value>().filter_map(Result::ok).collect(),
-                _ => Vec::new(),
-            };
-            if fs.len() != arrays.len() {
-                return Err(rt_err("Number of face ids and attribute id arrays must match"));
+            const METHOD: &str = "BatchSetFaceAttributes";
+            if args.len() != 3 {
+                return Err(rt_err(format!("{METHOD}: expects 2 arguments (faceIds, attributeIdArrays)")));
             }
-            for (f, arr) in fs.into_iter().zip(arrays) {
-                let fid = m.check(f, K_FACE)?;
-                let ids = ids_of(&arr);
-                let n = m.faces.get(fid).expect("checked").v.len();
-                if ids.len() != n {
-                    return Err(rt_err(format!("Expected {n} ids, received {}", ids.len())));
+            let Value::Table(ft) = &a1 else {
+                return Err(rt_err(format!("{METHOD}: faceIds must be an array")));
+            };
+            let Value::Table(at) = &a2 else {
+                return Err(rt_err(format!("{METHOD}: attributeIdArrays must be an array of arrays")));
+            };
+            let n = ft.raw_len();
+            if n != at.raw_len() {
+                return Err(rt_err(format!("{METHOD}: faceIds and attributeIdArrays must be the same length")));
+            }
+            if n == 0 {
+                return Ok(Some(MultiValue::new()));
+            }
+            let first_arr: Value = at.raw_get(1)?;
+            let Value::Table(first_t) = first_arr else {
+                return Err(rt_err(format!("{METHOD}: element 1 of attributeIdArrays is not an array")));
+            };
+            let kind = if first_t.raw_len() > 0 {
+                let first_v: Value = first_t.raw_get(1)?;
+                let id0 = elem_id_num(&first_v, METHOD, "attributeId", 1)
+                    .map_err(|_| rt_err(format!("{METHOD}: attributeId at face 1 corner 1 is not a number")))?;
+                parse(id0).map(|p| p.0).unwrap_or(0)
+            } else {
+                0
+            };
+            if !matches!(kind, K_VERTEX | K_NORMAL | K_COLOR | K_UV) {
+                return Err(rt_err(format!("{METHOD}: unsupported attribute ID type")));
+            }
+            for i in 1..=n {
+                let fr: Value = ft.raw_get(i)?;
+                let f_num = elem_id_num(&fr, METHOD, "faceId", i)?;
+                let fid = m.check(f_num, K_FACE)?;
+                let arr_v: Value = at.raw_get(i)?;
+                let Value::Table(inner) = arr_v else {
+                    return Err(rt_err(format!("{METHOD}: element {i} of attributeIdArrays is not an array")));
+                };
+                let corners = m.faces.get(fid).expect("checked").v.len();
+                let ilen = inner.raw_len();
+                if ilen != corners {
+                    return Err(rt_err(format!("{METHOD}: inner array at index {i} has {ilen} elements but face has {corners} corners")));
                 }
-                let kind = parse(ids[0]).map(|p| p.0).unwrap_or(0);
-                let mut ok = Vec::new();
-                for id in &ids {
-                    ok.push(m.check(*id, if kind == 0 { K_NORMAL } else { kind })?);
-                }
-                let face = m.faces.get_mut(fid).expect("checked");
-                match attr_slot(kind) {
-                    Some(w) => *corner_list_mut(face, w) = ok,
-                    None => face.v = ok,
+                if kind == K_VERTEX {
+                    let mut ok = Vec::with_capacity(corners);
+                    for c in 1..=corners {
+                        let cv: Value = inner.raw_get(c)?;
+                        let id = elem_id_num(&cv, METHOD, "attributeId", c)
+                            .map_err(|_| rt_err(format!("{METHOD}: attributeId at face {i} corner {c} is not a number")))?;
+                        ok.push(m.check(id, K_VERTEX)?);
+                    }
+                    m.faces.get_mut(fid).expect("checked").v = ok;
+                } else {
+                    let w = attr_slot(kind).unwrap();
+                    for c in 1..=corners {
+                        let cv: Value = inner.raw_get(c)?;
+                        let id = elem_id_num(&cv, METHOD, "attributeId", c)
+                            .map_err(|_| rt_err(format!("{METHOD}: attributeId at face {i} corner {c} is not a number")))?;
+                        let checked = m.check(id, kind)?;
+                        corner_list_mut(m.faces.get_mut(fid).expect("checked"), w)[c - 1] = checked;
+                    }
                 }
             }
             none()
         }
         "BatchSetVertexFaceAttributes" => {
-            let vs = ids_of(&a1);
-            let fs = ids_of(&a2);
-            let xs = ids_of(&a3);
-            if vs.len() != fs.len() || vs.len() != xs.len() {
-                return Err(rt_err("Number of vertex ids, face ids and attribute ids must match"));
+            const METHOD: &str = "BatchSetVertexFaceAttributes";
+            if args.len() != 4 {
+                return Err(rt_err(format!("{METHOD}: expects 3 arguments (vertexIds, faceIds, attributeIds)")));
             }
-            for ((v, f), x) in vs.into_iter().zip(fs).zip(xs) {
-                let (fid, k) = m.corner(v, f)?;
-                let kind = parse(x).map(|p| p.0).unwrap_or(0);
-                let which = attr_slot(kind).ok_or_else(|| want(x, K_NORMAL))?;
-                let x = m.check(x, kind)?;
-                corner_list_mut(m.faces.get_mut(fid).expect("checked"), which)[k] = x;
+            let Value::Table(vt) = &a1 else {
+                return Err(rt_err(format!("{METHOD}: vertexIds must be an array")));
+            };
+            let n = vt.raw_len();
+            let Value::Table(ft) = &a2 else {
+                return Err(rt_err(format!("{METHOD}: faceIds must be an array the same size as vertexIds")));
+            };
+            if ft.raw_len() != n {
+                return Err(rt_err(format!("{METHOD}: faceIds must be an array the same size as vertexIds")));
+            }
+            let Value::Table(xt) = &a3 else {
+                return Err(rt_err(format!("{METHOD}: attributeIds must be an array the same size as vertexIds")));
+            };
+            if xt.raw_len() != n {
+                return Err(rt_err(format!("{METHOD}: attributeIds must be an array the same size as vertexIds")));
+            }
+            if n == 0 {
+                return Ok(Some(MultiValue::new()));
+            }
+            let first_x: Value = xt.raw_get(1)?;
+            let x0 = elem_id_num(&first_x, METHOD, "attributeId", 1)?;
+            let kind = if x0 >= 0.0 { ((x0 as u64) >> 32) % 8 } else { 0 };
+            if !matches!(kind, K_NORMAL | K_COLOR | K_UV) {
+                return Err(rt_err(format!("{METHOD}: unsupported attribute ID type {kind}")));
+            }
+            let which = attr_slot(kind).unwrap();
+            for i in 1..=n {
+                let vr: Value = vt.raw_get(i)?;
+                let fr: Value = ft.raw_get(i)?;
+                let xr: Value = xt.raw_get(i)?;
+                let v = elem_id_num(&vr, METHOD, "vertexId", i)?;
+                let f = elem_id_num(&fr, METHOD, "faceId", i)?;
+                let x = elem_id_num(&xr, METHOD, "attributeId", i)?;
+                let (fid, k) = m.pair_corner(METHOD, i, v, f)?;
+                let checked = m.check(x, kind)?;
+                corner_list_mut(m.faces.get_mut(fid).expect("checked"), which)[k] = checked;
             }
             none()
         }
@@ -1791,6 +2146,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "GetVertexNormals" | "GetVertexUVs" | "GetVertexColors" => {
+            if args.len() != 2 {
+                return Err(rt_err("EditableMesh function: expects 1 argument"));
+            }
+            if !matches!(a1, Value::Integer(_) | Value::Number(_)) {
+                return Err(rt_err(format!("invalid argument #2 to '{name}' (int64 expected, got {})", a1.type_name())));
+            }
             let v = m.check(id1, K_VERTEX)?;
             let w = match name {
                 "GetVertexNormals" => 0,
@@ -1801,6 +2162,10 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "GetFacesWithColor" | "GetFacesWithNormal" | "GetFacesWithUV" | "GetVerticesWithColor"
         | "GetVerticesWithNormal" | "GetVerticesWithUV" => {
+            if args.len() != 2 {
+                return Err(rt_err("EditableMesh function: expects 1 argument"));
+            }
+            let raw = luau_int64_arg(&a1, 2, Some(name))? as f64;
             let kind = if name.ends_with("Color") {
                 K_COLOR
             } else if name.ends_with("Normal") {
@@ -1808,53 +2173,169 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             } else {
                 K_UV
             };
-            let id = m.check(id1, kind)?;
-            let (faces, verts) = m.users(id);
-            one(list(lua, if name.starts_with("GetFaces") { faces } else { verts })?)
+            let id = m.check(raw, kind)?;
+            let corners = m.attr_corners_lifo(id);
+            let out: Vec<u64> = corners
+                .into_iter()
+                .map(|(f, v)| if name.starts_with("GetFaces") { f } else { v })
+                .collect();
+            one(list(lua, out)?)
         }
         "GetFacesWithAttribute" | "GetVerticesWithAttribute" => {
-            let kind = parse(id1).map(|p| p.0).filter(|k| attr_slot(*k).is_some()).ok_or_else(|| want(id1, K_NORMAL))?;
-            let id = m.check(id1, kind)?;
-            let (faces, verts) = m.users(id);
-            one(list(lua, if name.starts_with("GetFaces") { faces } else { verts })?)
+            let want_faces = name == "GetFacesWithAttribute";
+            if args.len() < 2 || a1.is_nil() {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            if !matches!(a1, Value::Integer(_) | Value::Number(_)) {
+                let kind_name = match &a1 {
+                    Value::Table(t) if t.raw_len() > 0 => "Array",
+                    Value::Table(_) => "Dictionary",
+                    Value::Boolean(_) => "bool",
+                    Value::String(_) => "string",
+                    _ => a1.type_name(),
+                };
+                return Err(rt_err(format!("Unable to cast {kind_name} to int64")));
+            }
+            let raw = luau_int64_arg(&a1, 2, Some(name))? as f64;
+            let kind = parse(raw).map(|p| p.0).unwrap_or(0);
+            let mut out: Vec<u64> = Vec::new();
+            let mut push = |id: u64| {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            };
+            match kind {
+                K_VERTEX => {
+                    let v = m.check(raw, K_VERTEX)?;
+                    if want_faces {
+                        for fid in m.vertex_faces_lifo(v, false) {
+                            push(fid);
+                        }
+                    } else if !m.vertex_faces_lifo(v, false).is_empty() {
+                        push(v);
+                    }
+                }
+                K_FACE if !want_faces => {
+                    let fid = m.check(raw, K_FACE)?;
+                    for &v in &m.faces.get(fid).expect("checked").v {
+                        push(v);
+                    }
+                }
+                K_NORMAL | K_COLOR | K_UV => {
+                    let id = m.check(raw, kind)?;
+                    let corners = m.attr_corners_lifo(id);
+                    if want_faces {
+                        if let Some(&(first_f, first_v)) = corners.first() {
+                            push(first_f);
+                            for fid in m.vertex_faces_lifo(first_v, false) {
+                                push(fid);
+                            }
+                        }
+                    } else {
+                        let mut vs: Vec<u64> = corners.into_iter().map(|(_, v)| v).collect();
+                        vs.sort_unstable();
+                        vs.dedup();
+                        for v in vs {
+                            push(v);
+                        }
+                    }
+                }
+                _ => return Err(rt_err("Invalid attribute type index used")),
+            }
+            one(list(lua, out)?)
         }
         "IdDebugString" => {
-            let s = match parse(id1) {
-                Some((k, slot, g)) if g > 1 => format!("{}{},{}", kind_letter(k), slot + 1, g),
-                Some((k, slot, _)) => format!("{}{}", kind_letter(k), slot + 1),
-                None => format!("?{}", id1 as i64),
+            let id: i64 = match &a1 {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                Value::Integer(n) => *n,
+                Value::Number(n) => n.round() as i64,
+                Value::String(s) => s
+                    .to_str()
+                    .ok()
+                    .and_then(|st| st.trim().parse::<f64>().ok())
+                    .map(|n| n.round() as i64)
+                    .ok_or_else(|| rt_err("Unable to cast string to int64"))?,
+                other => return Err(rt_err(format!("Unable to cast {} to int64", lua_type_name(other)))),
+            };
+            let s = if id == 0 || id == i64::MIN {
+                "Invalid".to_string()
+            } else {
+                let u = id as u64;
+                let low = (u & 0xffff_ffff) as u32;
+                let high = (u >> 32) as u32;
+                let kind = (high % 8) as u64;
+                let gen = high / 8;
+                let letter = match kind {
+                    0 => "?",
+                    1 => "v",
+                    2 => "n",
+                    3 => "c",
+                    4 => "u",
+                    5 => "f",
+                    6 => "b",
+                    _ => "",
+                };
+                if gen != 0 {
+                    format!("{letter}{low},{}", (gen.wrapping_add(1)) & 0x1fff_ffff)
+                } else {
+                    format!("{letter}{low}")
+                }
             };
             one(Value::String(lua.create_string(&s)?))
         }
         "MergeVertices" => {
-            let tol = num(&a1).ok_or_else(|| rt_err("Argument 1 missing or nil"))? as f32;
-            let vs: Vec<(u64, Vec3)> = m.verts.iter().map(|(i, v)| (i, v.p)).collect();
-            let mut map: Vec<(u64, u64)> = Vec::new();
-            let mut gone: HashSet<u64> = HashSet::new();
-            for (i, (a, pa)) in vs.iter().enumerate() {
-                if gone.contains(a) {
-                    continue;
-                }
-                for (b, pb) in &vs[i + 1..] {
-                    if !gone.contains(b) && pa.distance(*pb) <= tol {
-                        gone.insert(*b);
-                        map.push((*b, *a));
+            // Adapted from `roblox-engine-emulator` `src/meshes.rs::merge_vertices`.
+            let tol = match &a1 {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                Value::Number(n) => *n as f32,
+                Value::Integer(n) => *n as f32,
+                Value::Boolean(b) => if *b { 1.0 } else { 0.0 },
+                Value::String(s) => s
+                    .to_str()
+                    .ok()
+                    .and_then(|st| st.trim().parse::<f32>().ok())
+                    .ok_or_else(|| rt_err("Unable to cast string to float"))?,
+                other => return Err(rt_err(format!("Unable to cast {} to float", lua_type_name(other)))),
+            };
+            let reach = tol * tol;
+            // Slot order: lower slot index first.
+            let mut vs: Vec<(usize, u64, Vec3)> = m
+                .verts
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(s, v)| v.as_ref().map(|v| (s, mk(K_VERTEX, s, m.verts.gens[s]), v.p)))
+                .collect();
+            vs.sort_unstable_by_key(|(s, _, _)| *s);
+            let mut targets: Vec<(u64, u64)> = Vec::new();
+            for i in 0..vs.len() {
+                let (_, a, pa) = vs[i];
+                for &(_, b, pb) in &vs[..i] {
+                    if pa.distance_squared(pb) <= reach {
+                        targets.push((a, b));
+                        break;
                     }
                 }
             }
-            let lookup: HashMap<u64, u64> = map.iter().copied().collect();
+            let lookup: HashMap<u64, u64> = targets.iter().copied().collect();
             for s in m.faces.order.clone() {
                 if let Some(f) = m.faces.items[s as usize].as_mut() {
                     for v in f.v.iter_mut() {
-                        if let Some(t) = lookup.get(v) {
-                            *v = *t;
+                        if let Some(&t) = lookup.get(v) {
+                            *v = t;
                         }
                     }
                 }
             }
+            let mut taken: HashMap<u64, usize> = HashMap::new();
+            for &(_, to) in &targets {
+                *taken.entry(to).or_insert(0) += 1;
+            }
             let t = lua.create_table()?;
-            for (a, b) in map {
-                t.raw_set(a as f64, b as f64)?;
+            for (from, to) in targets {
+                if taken.get(&to).copied().unwrap_or(0) >= 2 {
+                    t.raw_set(format!("{from}"), to as f64)?;
+                }
             }
             one(Value::Table(t))
         }
@@ -1864,19 +2345,31 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 if f.v.len() != 4 {
                     continue;
                 }
+                let p = |i: usize| m.pos(f.v[i]).unwrap_or(Vec3::ZERO);
+                let (k1, k2) = if second_diagonal([p(0), p(1), p(2), p(3)]) {
+                    ([1, 2, 3], [3, 0, 1])
+                } else {
+                    ([0, 1, 2], [2, 3, 0])
+                };
                 let pick = |l: &Vec<u64>, k: [usize; 3]| k.iter().map(|&i| l[i]).collect::<Vec<_>>();
                 let tri = |k: [usize; 3]| Face { v: pick(&f.v, k), n: pick(&f.n, k), uv: pick(&f.uv, k), c: pick(&f.c, k) };
-                m.faces.add(tri([0, 1, 2]));
                 m.faces.remove(fid);
-                m.faces.add(tri([2, 3, 0]));
+                m.faces.add(tri(k1));
+                m.faces.add(tri(k2));
             }
             none()
         }
         // ---------------------------------------------------------- bones
         "AddBone" => {
             let t = match &a1 {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
                 Value::Table(t) => t.clone(),
-                _ => return Err(rt_err("Argument 1 missing or nil")),
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to Dictionary",
+                        crate::runtime::ext::cast_type_name(other)
+                    )));
+                }
             };
             for pair in t.clone().pairs::<Value, Value>() {
                 let (k, _) = pair?;
@@ -1888,19 +2381,35 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                     return Err(rt_err(format!("Unexpected entry in table: {k}")));
                 }
             }
-            let name = match t.get::<Value>("Name")? {
-                Value::String(s) => s.to_str()?.to_string(),
-                _ => return Err(rt_err("Missing bone Name value")),
+            let name_raw = match t.get::<Value>("Name")? {
+                Value::Nil => return Err(rt_err("Missing bone Name value")),
+                Value::String(s) => s.as_bytes().to_vec(),
+                _ => return Err(rt_err("Variant cast failed")),
             };
-            let cframe = cf(&t.get::<Value>("CFrame")?).ok_or_else(|| rt_err("Missing bone CFrame value"))?;
+            let name_bytes = name_raw.split(|&b| b == 0).next().unwrap_or(&[]);
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            let cframe = match t.get::<Value>("CFrame")? {
+                Value::Nil => return Err(rt_err("Missing bone CFrame value")),
+                v => cf(&v).ok_or_else(|| rt_err("Variant cast failed"))?,
+            };
             let virt = match t.get::<Value>("Virtual")? {
+                Value::Nil => return Err(rt_err("Missing bone Virtual value")),
                 Value::Boolean(b) => b,
-                _ => return Err(rt_err("Missing bone Virtual value")),
+                _ => return Err(rt_err("Variant cast failed")),
             };
             let parent = match t.get::<Value>("ParentId")? {
                 Value::Nil => 0,
                 v => m.check(idv(&v), K_BONE)?,
             };
+            if name.is_empty() {
+                return Err(rt_err("EditableMesh Error: Bone name missing"));
+            }
+            if name.len() > 100 {
+                return Err(rt_err("EditableMesh Error: Bone name too long"));
+            }
+            if m.bones.iter().any(|(_, b)| b.name == name) {
+                return Err(rt_err("EditableMesh Error: Bone name already exists in the mesh"));
+            }
             one(Value::Number(m.bones.add(Bone { name, cf: cframe, parent, virt }) as f64))
         }
         "RemoveBone" => {
@@ -1951,16 +2460,33 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "SetBoneIsVirtual" => {
             let b = m.check(id1, K_BONE)?;
-            let v = matches!(a2, Value::Boolean(true));
+            let v = !matches!(a2, Value::Nil | Value::Boolean(false));
             m.bones.get_mut(b).expect("checked").virt = v;
             none()
         }
         "SetBoneName" => {
             let b = m.check(id1, K_BONE)?;
-            let s = match &a2 {
-                Value::String(s) => s.to_str()?.to_string(),
-                _ => return Err(rt_err("Argument 2 missing or nil")),
+            let raw = match &a2 {
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                Value::String(s) => s.as_bytes().to_vec(),
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to string",
+                        crate::runtime::ext::cast_type_name(other)
+                    )));
+                }
             };
+            let bytes = raw.split(|&c| c == 0).next().unwrap_or(&[]);
+            let s = String::from_utf8_lossy(bytes).into_owned();
+            if s.is_empty() {
+                return Err(rt_err("EditableMesh Error: Bone name missing"));
+            }
+            if s.len() > 100 {
+                return Err(rt_err("EditableMesh Error: Bone name too long"));
+            }
+            if m.bones.iter().any(|(id, bone)| id != b && bone.name == s) {
+                return Err(rt_err("EditableMesh Error: Bone name already exists in the mesh"));
+            }
             m.bones.get_mut(b).expect("checked").name = s;
             none()
         }
@@ -1972,7 +2498,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             let mut at = p;
             while at != 0 {
                 if at == b {
-                    return Err(rt_err("Setting this parent would create a cycle"));
+                    return Err(rt_err("EditableMesh Error: Invalid bone parent"));
                 }
                 at = m.bones.get(at).map(|x| x.parent).unwrap_or(0);
             }
@@ -1987,7 +2513,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             let v = m.check(id1, K_VERTEX)?;
             let t = lua.create_table()?;
             for (i, w) in m.verts.get(v).expect("checked").weights.iter().enumerate() {
-                t.raw_set(i + 1, *w as f64 / 255.0)?;
+                t.raw_set(i + 1, (*w as f32 / 255.0) as f64)?;
             }
             one(Value::Table(t))
         }
@@ -2024,25 +2550,57 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(Value::Table(t))
         }
         "GetFacsPose" => {
-            let a = enum_of(&a1).filter(|e| e.enum_type == "FacsActionUnit").ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let pose = m.facs.get(&a.value).cloned().unwrap_or_default();
+            let a = facs_arg(&a1)?;
+            let pose = m.facs.get(&a).cloned().unwrap_or_default();
             pose_out(lua, &pose)
         }
         "SetFacsPose" => {
-            let a = enum_of(&a1).filter(|e| e.enum_type == "FacsActionUnit").ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            if m.fixed {
+                return Err(rt_err("EditableMesh is fixed-size, adding or removing elements is not allowed in-experience"));
+            }
+            let a = facs_arg(&a1)?;
             let pose = pose_in(m, &a2, &a3)?;
-            m.facs.insert(a.value, pose);
+            if pose.is_empty() {
+                m.facs.remove(&a);
+            } else {
+                m.facs.insert(a, pose);
+            }
             none()
         }
         "SetFacsBonePose" => {
-            let a = enum_of(&a1).filter(|e| e.enum_type == "FacsActionUnit").ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            if m.fixed {
+                return Err(rt_err("EditableMesh is fixed-size, adding or removing elements is not allowed in-experience"));
+            }
+            let a = facs_arg(&a1)?;
             let b = m.check(idv(&a2), K_BONE)?;
             m.check_virtual(b)?;
-            let x = cf(&a3).ok_or_else(|| rt_err("Argument 3 missing or nil"))?;
-            let pose = m.facs.entry(a.value).or_default();
-            match pose.iter_mut().find(|(y, _)| *y == b) {
-                Some(p) => p.1 = x,
-                None => pose.push((b, x)),
+            let x = match &a3 {
+                Value::Nil => return Err(rt_err("Argument 3 missing or nil")),
+                other => cf(other).ok_or_else(|| {
+                    rt_err(format!(
+                        "Unable to cast {} to CoordinateFrame",
+                        crate::runtime::ext::cast_type_name(other)
+                    ))
+                })?,
+            };
+            let pose = m.facs.entry(a).or_default();
+            let is_id = x.pos.length_squared() == 0.0
+                && (x.rot.x_axis - Vec3::X).length_squared() < 1e-12
+                && (x.rot.y_axis - Vec3::Y).length_squared() < 1e-12
+                && (x.rot.z_axis - Vec3::Z).length_squared() < 1e-12;
+            if is_id {
+                pose.retain(|(y, _)| *y != b);
+                if pose.is_empty() {
+                    m.facs.remove(&a);
+                }
+            } else {
+                match pose.iter_mut().find(|(y, _)| *y == b) {
+                    Some(p) => p.1 = x,
+                    None => {
+                        pose.push((b, x));
+                        pose.sort_by_key(|(id, _)| *id);
+                    }
+                }
             }
             none()
         }
@@ -2063,11 +2621,18 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             pose_out(lua, &pose)
         }
         "SetFacsCorrectivePose" => {
+            if m.fixed {
+                return Err(rt_err("EditableMesh is fixed-size, adding or removing elements is not allowed in-experience"));
+            }
             let acts = corrective_key(&a1)?;
             let pose = pose_in(m, &a2, &a3)?;
-            match m.correctives.iter_mut().find(|(k, _)| *k == acts) {
-                Some(c) => c.1 = pose,
-                None => m.correctives.push((acts, pose)),
+            if pose.is_empty() {
+                m.correctives.retain(|(k, _)| k != &acts);
+            } else {
+                match m.correctives.iter_mut().find(|(k, _)| *k == acts) {
+                    Some(c) => c.1 = pose,
+                    None => m.correctives.push((acts, pose)),
+                }
             }
             none()
         }
@@ -2076,39 +2641,116 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
     r.map(Some)
 }
 
+fn facs_arg(v: &Value) -> mlua::Result<u32> {
+    if let Some(e) = enum_of(v) {
+        if e.enum_type == "FacsActionUnit" {
+            return Ok(e.value);
+        }
+        return Err(rt_err(format!("Unable to cast {} to FacsActionUnit", e.enum_type)));
+    }
+    match v {
+        Value::Nil => Err(rt_err("Argument 1 missing or nil")),
+        Value::Integer(n) if *n >= 0 && LEnumItem::from_value("FacsActionUnit", *n as u32).is_some() => Ok(*n as u32),
+        Value::Number(n) if n.is_finite() => {
+            let t = n.trunc();
+            if t >= 0.0 && t <= u32::MAX as f64 && LEnumItem::from_value("FacsActionUnit", t as u32).is_some() {
+                Ok(t as u32)
+            } else {
+                Err(rt_err("Unable to cast double to FacsActionUnit"))
+            }
+        }
+        Value::Integer(_) | Value::Number(_) => Err(rt_err("Unable to cast double to FacsActionUnit")),
+        Value::String(s) => {
+            let name = s.to_str()?.to_string();
+            rustudio_core::doc::db()
+                .enums
+                .get("FacsActionUnit")
+                .and_then(|e| e.items.get(name.as_str()).copied())
+                .ok_or_else(|| rt_err("Unable to cast string to FacsActionUnit"))
+        }
+        other => Err(rt_err(format!(
+            "Unable to cast {} to FacsActionUnit",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
 fn corrective_key(v: &Value) -> mlua::Result<Vec<u32>> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err("Argument 1 missing or nil"));
+    }
     let mut acts: Vec<u32> = match v {
         Value::Table(t) => t
             .clone()
             .sequence_values::<Value>()
             .filter_map(Result::ok)
-            .filter_map(|v| enum_of(&v).filter(|e| e.enum_type == "FacsActionUnit").map(|e| e.value))
+            .filter_map(|v| facs_arg(&v).ok())
             .collect(),
         _ => Vec::new(),
     };
     if !(2..=3).contains(&acts.len()) {
         return Err(rt_err("Correctives must have 2 or 3 FACS controls"));
     }
+    let orig_len = acts.len();
     acts.sort_unstable();
     acts.dedup();
+    if acts.len() != orig_len {
+        return Err(rt_err("Unable to use actions together in a corrective"));
+    }
     Ok(acts)
 }
 
 fn pose_in(m: &Mesh, bones: &Value, cframes: &Value) -> mlua::Result<Vec<(u64, Xform)>> {
-    let bs = ids_of(bones);
-    let cs: Vec<Value> = match cframes {
-        Value::Table(t) => t.clone().sequence_values::<Value>().filter_map(Result::ok).collect(),
-        _ => Vec::new(),
+    let bt = match bones {
+        Value::Table(t) => t,
+        other => {
+            return Err(rt_err(format!(
+                "Unable to cast {} to Array",
+                crate::runtime::ext::cast_type_name(other)
+            )));
+        }
     };
+    let ct = match cframes {
+        Value::Table(t) => t,
+        other => {
+            return Err(rt_err(format!(
+                "Unable to cast {} to Array",
+                crate::runtime::ext::cast_type_name(other)
+            )));
+        }
+    };
+    let bs: Vec<Value> = bt.clone().sequence_values::<Value>().filter_map(Result::ok).collect();
+    let cs: Vec<Value> = ct.clone().sequence_values::<Value>().filter_map(Result::ok).collect();
     if bs.len() != cs.len() {
-        return Err(rt_err("Number of bone ids and CFrames must match"));
+        return Err(rt_err(format!(
+            "boneIds and cframes size mismatch ({} and {})",
+            bs.len(),
+            cs.len()
+        )));
     }
-    let mut out = Vec::new();
-    for (b, c) in bs.into_iter().zip(cs) {
-        let b = m.check(b, K_BONE)?;
+    let mut out: Vec<(u64, Xform)> = Vec::new();
+    for (bv, c) in bs.into_iter().zip(cs) {
+        let bid = match bv {
+            Value::Integer(n) => n as f64,
+            Value::Number(n) => n,
+            _ => return Err(rt_err("Variant cast failed")),
+        };
+        let b = m.check(bid, K_BONE)?;
         m.check_virtual(b)?;
-        out.push((b, cf(&c).ok_or_else(|| rt_err("CFrame expected"))?));
+        let x = cf(&c).ok_or_else(|| rt_err("Variant cast failed"))?;
+        let is_id = x.pos.length_squared() == 0.0
+            && (x.rot.x_axis - Vec3::X).length_squared() < 1e-12
+            && (x.rot.y_axis - Vec3::Y).length_squared() < 1e-12
+            && (x.rot.z_axis - Vec3::Z).length_squared() < 1e-12;
+        if is_id {
+            out.retain(|(id, _)| *id != b);
+        } else if let Some(entry) = out.iter_mut().find(|(id, _)| *id == b) {
+            entry.1 = x;
+        } else {
+            out.push((b, x));
+        }
     }
+    out.sort_by_key(|(id, _)| *id);
     Ok(out)
 }
 
