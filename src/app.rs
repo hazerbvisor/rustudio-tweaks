@@ -261,6 +261,10 @@ pub struct Editor {
     pub(crate) lock_return_tool: Option<Tool>,
     /// Roblox dragger stem active before entering `Tool::Lock`, restored on exit.
     pub(crate) lock_return_dragger: Option<&'static str>,
+    /// Native interactive Weld placement mode (matching Roblox Studio's
+    /// `ConstraintTool.rbxm`): `None` = inactive, `Some(None)` = waiting for
+    /// `Part0`, `Some(Some(part0))` = waiting for `Part1`.
+    pub weld_place: Option<Option<Ref>>,
     /// Model tab Collisions: handle moves / scales stop where parts would
     /// overlap (TransformHandlesImplementation._safelyTransformParts).
     pub collisions: bool,
@@ -823,6 +827,7 @@ impl RustudioApp {
             tool: initial_tool,
             lock_return_tool: None,
             lock_return_dragger: None,
+            weld_place: None,
             collisions: mech::COLLISIONS_ON_BY_DEFAULT,
             join_surfaces: mech::JOIN_SURFACES_ON_BY_DEFAULT,
             physical_drag: mech::PHYSICAL_DRAG_BY_DEFAULT,
@@ -1483,6 +1488,7 @@ impl Editor {
         self.props.number_seq_editor = None;
         self.props.color_seq_editor = None;
         self.props.ref_pick = None;
+        self.weld_place = None;
         self.part_comments.reset_for_document();
         self.last_selection.clear();
         self.marquee_base.clear();
@@ -3596,6 +3602,7 @@ impl Editor {
         if self.tool == Tool::Lock {
             self.exit_lock_tool();
         } else {
+            self.weld_place = None;
             self.drag = None;
         self.pinch_scale = None;
             self.part_drag = None;

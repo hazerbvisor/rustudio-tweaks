@@ -5373,6 +5373,7 @@ impl Editor {
                 .account
                 .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
         }
+        self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_web_game_host(|game, host| game.start_play(mode, host, clear_output, live_ids));
@@ -5392,6 +5393,7 @@ impl Editor {
         self.game
             .account
             .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
+        self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);
@@ -5474,6 +5476,7 @@ impl Editor {
     pub fn stop_play(&mut self) {
         self.with_web_game_host(|game, host| game.stop_play(host));
         self.flush_pending_asset_retries_for_play();
+        self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.finish_stopped_plugin_playtest();

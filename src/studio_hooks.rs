@@ -140,6 +140,7 @@ impl Editor {
                 rustudio_core::studio_content::spawn_background_install_if_missing();
             }
         }
+        self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_game_host(|game, host| {
@@ -175,6 +176,7 @@ impl Editor {
                 .account
                 .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
         }
+        self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);
@@ -251,6 +253,7 @@ impl Editor {
     pub fn stop_play(&mut self) {
         self.with_game_host(|game, host| game.stop_play(host));
         self.flush_pending_asset_retries_for_play();
+        self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.finish_stopped_plugin_playtest();
