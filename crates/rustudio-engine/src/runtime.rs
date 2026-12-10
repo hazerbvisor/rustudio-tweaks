@@ -1591,6 +1591,15 @@ pub(super) fn prop_hidden_from_scripts(class: &str, name: &str) -> bool {
         })
 }
 
+/// A property the reflection database hides (Scriptability::None) that game
+/// scripts read anyway: only Instance.Capabilities, the one checked
+/// [verified: Studio 0.750, a Script and a LocalScript read a
+/// SecurityCapabilities]. Instance is the API dump's only class with a
+/// Capabilities member.
+fn script_reads_hidden_prop(name: &str) -> bool {
+    name == "Capabilities"
+}
+
 fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>, bool)> {
     // Decal.ColorMapContent is a non-serialized view of the stored texture.
     // Route it through the real Content property, not the string-valued stub.
@@ -3577,7 +3586,7 @@ fn prop_get_plain(
     // Instance.Attributes): a child of that name answers, as in Studio.
     // A game's `require(Packages.Attributes)` got nil here and its
     // whole player setup failed (2026-11-21).
-    if prop.is_some_and(|p| p.hidden) && !security::internal(lua) {
+    if prop.is_some_and(|p| p.hidden) && !security::internal(lua) && !script_reads_hidden_prop(key) {
         return Ok(None);
     }
     let (enum_name, value, defaulted) = match prop {
@@ -13166,6 +13175,24 @@ mod tests {
         rt.lua.load(r#"
             assert(_G.a:GetState() == true and #_G.log == 0, `after a tree change: {_G.a:GetState()} {table.concat(_G.log, ",")}`)
         "#).exec().unwrap();
+    }
+
+    /// Instance.Capabilities reads from a game script as a
+    /// SecurityCapabilities [verified: Studio 0.750, Script and LocalScript].
+    /// Writing it stays refused.
+    #[test]
+    fn a_game_script_reads_instance_capabilities() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let got: String = security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load(r#"
+                local f, m = Instance.new("Folder"), Instance.new("Model")
+                local wrote = pcall(function() f.Capabilities = m.Capabilities end)
+                return typeof(f.Capabilities) .. " " .. typeof(m.Capabilities) .. " " .. tostring(wrote)
+            "#).set_name("=Workspace.Script").eval()
+        }).unwrap();
+        assert_eq!(got, "SecurityCapabilities SecurityCapabilities false");
     }
 
     #[test]
