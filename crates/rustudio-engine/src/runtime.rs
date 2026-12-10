@@ -6615,6 +6615,36 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     if world(lua)?.destroyed.contains(&r) {
         return Ok(());
     }
+    // Reject parent-locked services and singletons before firing `Destroying`
+    // or recording replication ops.
+    if !matches!(class_str.as_str(), "PlayerGui" | "PlayerScripts" | "Translator") {
+        let w = world(lua)?;
+        let root = w.d().dom.root_ref();
+        let (old, inst_name) = w
+            .d()
+            .dom
+            .get_by_ref(r)
+            .map(|i| (i.parent(), i.name.clone()))
+            .unwrap_or((Ref::none(), String::new()));
+        if is_class_parent_locked(&class_str, old == root, security::internal(lua)) {
+            return Err(rt_err(format!("Cannot change Parent of type {class_str}")));
+        }
+        let is_service = doc::is_service(&class_str);
+        let inst_locked = old.is_some()
+            && ((old == root && is_service && INSTANCE_LOCKED_SERVICES.contains(&class_str.as_str()))
+                || matches!(class_str.as_str(), "PlayerMouse" | "GetTextBoundsParams"));
+        if inst_locked {
+            let cur = w
+                .d()
+                .dom
+                .get_by_ref(old)
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| "NULL".into());
+            return Err(rt_err(format!(
+                "The Parent property of {inst_name} is locked, current parent: {cur}, new parent NULL"
+            )));
+        }
+    }
     {
         let mut w = world(lua)?;
         w.fire(r, "Destroying", vec![]);
@@ -7445,7 +7475,19 @@ fn call_method_routed(
             // Studio's Instance::clearAllChildren destroys the
             // last child until none is left: ChildRemoved comes newest first,
             // and each child leaves from the end of the list (no shift).
+            // DataModel services and non-destroyable singletons (Terrain) are
+            // skipped so `game:ClearAllChildren()` preserves services and
+            // `workspace:ClearAllChildren()` preserves Terrain.
             for c in children_of(lua, this)?.into_iter().rev() {
+                let skip = {
+                    let w = world(lua)?;
+                    w.d().dom.get_by_ref(c).is_some_and(|i| {
+                        doc::is_service(&i.class) || doc::is_singleton(&i.class)
+                    })
+                };
+                if skip {
+                    continue;
+                }
                 destroy_inst(lua, c)?;
             }
             none()
@@ -14681,6 +14723,72 @@ mod legacy_tests {
         assert!(out.iter().any(|(_, t)| t.starts_with("detached true true true true 0 0 0")), "{out:?}");
         assert!(out.iter().any(|(_, t)| t.starts_with("locked false")), "{out:?}");
         assert!(out.iter().any(|(_, t)| t.starts_with("again true")), "{out:?}");
+    }
+
+    /// Regressions for #93 and #98: DataModel services and Workspace.Terrain
+    /// cannot be reparented (including via InsertService:Insert) or destroyed,
+    /// `Destroying` does not fire on rejected service destroys, and
+    /// ClearAllChildren on `game` / `workspace` skips them.
+    #[test]
+    fn services_and_terrain_are_parent_locked_and_survive_clear_all_children() {
+        let out = run(r#"
+            local extra = Instance.new("Folder")
+            extra.Name = "Stray"
+            extra.Parent = game
+            local p = Instance.new("Part")
+            p.Name = "TempPart"
+            p.Parent = workspace
+
+            local lighting = game:GetService("Lighting")
+            local terrain = workspace.Terrain
+
+            local destroying_fired = 0
+            lighting.Destroying:Connect(function() destroying_fired += 1 end)
+            workspace.Destroying:Connect(function() destroying_fired += 1 end)
+
+            -- Direct Destroy() on Terrain and Services fails with Roblox errors.
+            local ok_td, err_td = pcall(function() terrain:Destroy() end)
+            local ok_ld, err_ld = pcall(function() lighting:Destroy() end)
+            local ok_wd, err_wd = pcall(function() workspace:Destroy() end)
+            -- Reparenting / Remove / InsertService:Insert on Services and Terrain fail.
+            local ok_lp, err_lp = pcall(function() lighting.Parent = workspace end)
+            local ok_tp, err_tp = pcall(function() terrain.Parent = nil end)
+            local ok_ins, err_ins = pcall(function() game:GetService("InsertService"):Insert(lighting) end)
+            local ok_rem = pcall(function() lighting:Remove() end)
+
+            -- game:ClearAllChildren() removes non-service children and keeps services.
+            game:ClearAllChildren()
+            -- workspace:ClearAllChildren() removes parts and keeps Terrain.
+            workspace:ClearAllChildren()
+            task.wait()
+
+            print("td", ok_td, err_td)
+            print("ld", ok_ld, err_ld)
+            print("wd", ok_wd, err_wd)
+            print("lp", ok_lp, err_lp)
+            print("tp", ok_tp, err_tp)
+            print("ins", ok_ins, err_ins)
+            print("rem", ok_rem)
+            print("destroying", destroying_fired)
+            print("alive",
+                game:FindFirstChild("Stray") == nil,
+                game:FindFirstChild("Lighting") == lighting,
+                lighting.Parent == game,
+                game:FindFirstChild("Workspace") == workspace,
+                workspace:FindFirstChild("TempPart") == nil,
+                workspace:FindFirstChild("Terrain") == terrain,
+                terrain.Parent == workspace
+            )
+        "#);
+        assert!(out.iter().any(|(_, t)| t.contains("td false Cannot Destroy() Terrain")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.contains("ld false Cannot change Parent of type Lighting")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.contains("wd false The Parent property of Workspace is locked")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.contains("lp false Cannot change Parent of type Lighting")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.contains("tp false Cannot change Parent of type Terrain")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.contains("ins false Cannot change Parent of type Lighting")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.starts_with("rem false")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.starts_with("destroying 0")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.starts_with("alive true true true true true true true")), "{out:?}");
     }
 
     /// class_signals: DescendantAdded / Removing on game for the watched
