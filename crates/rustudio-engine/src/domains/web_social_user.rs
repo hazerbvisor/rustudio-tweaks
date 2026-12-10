@@ -434,4 +434,51 @@ local ok,e=pcall(resolve,{},3);assert(not ok and e:find('can only be called from
         assert_eq!((u.id, u.domain, u.user_id), (-1, 7, 0));
         Ok(())
     }
+    /// User values print and parse as Roblox's `U1.` base64 strings and are
+    /// read-only (measured with User.fromId/fromString in Studio).
+    #[test]
+    fn native_user_values_serialize_compare_and_reject_writes() -> mlua::Result<()> {
+        let lua = Lua::new();
+        install(&lua)?;
+        lua.load(r#"
+assert(tostring(User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs='))=='U1.AQAAAAAAAAAAAAAAAAAAAHs')
+assert(User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs')==User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs='))
+local u=User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs');assert(u.Id==123 and u.DomainId==0 and tostring(u.DomainType)=='Enum.DomainType.EXPERIENCE'and u:ToString()==tostring(u))
+for _,field in {'Id','DomainId','DomainType'}do local ok,e=pcall(function()u[field]=1 end);assert(not ok and tostring(e):find(field..' member of User is read-only and cannot be assigned to',1,true))end
+local ok,e=pcall(function()return u.Unknown end);assert(not ok and tostring(e):find('Unknown is not a valid member of User',1,true))
+for _,entry in {{'bad','User string is missing required prefix'},{'U2.AQAAAAAAAAAAAAAAAAAAAHs','User string is missing required prefix'},{'U1.AQ','User string has invalid payload length'},{'U1.!!!!','User string has invalid payload length'},{'U1.AgAAAAAAAAAAAAAAAAAAAHs','User string has invalid domain type'}}do
+ local ok,e=pcall(User.fromString,entry[1]);assert(not ok and tostring(e):find(entry[2],1,true))
+end
+"#).exec()?;
+        for (id, text) in [
+            (0, "U1.AQAAAAAAAAAAAAAAAAAAAAA"),
+            (1, "U1.AQAAAAAAAAAAAAAAAAAAAAE"),
+            (-1, "U1.AQAAAAAAAAAA__________8"),
+        ] {
+            let u = DomainUser {
+                id,
+                kind: EXPERIENCE,
+                domain: 0,
+                user_id: 0,
+            };
+            assert_eq!(u.encode(), text);
+        }
+        let u = DomainUser {
+            id: 123,
+            kind: EXPERIENCE,
+            domain: 7,
+            user_id: 0,
+        };
+        assert_eq!(u.encode(), "U1.AQAAAAAAAAAHAAAAAAAAAHs");
+        assert_eq!(DomainUser::decode_bytes(u.encode().as_bytes())?, u);
+        let u = DomainUser {
+            id: 123,
+            kind: OAUTH,
+            domain: 8,
+            user_id: 0,
+        };
+        assert_eq!(u.encode(), "U1.AwAAAAAAAAAIAAAAAAAAAHs");
+        assert_eq!(DomainUser::decode_bytes(u.encode().as_bytes())?, u);
+        Ok(())
+    }
 }
