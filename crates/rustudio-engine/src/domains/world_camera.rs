@@ -127,6 +127,20 @@ fn fov_radians(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
     })
 }
 
+/// Half the orthographic view's width and height (studs), as the renderer
+/// sizes it, or None for a perspective camera.
+fn ortho_half(d: &rustudio_core::doc::Document, cam: Ref, (vw, vh): (f32, f32)) -> Option<(f32, f32)> {
+    if rustudio_render::scene::enum_u32(d.prop(cam, "ProjectionType")) != Some(1) {
+        return None;
+    }
+    Some(rustudio_render::camera::ortho_half_extents(
+        f32p(d, cam, "OrthographicSize", 35.0),
+        rustudio_render::scene::enum_u32(d.prop(cam, "OrthographicMode")).unwrap_or(0),
+        vw / vh.max(1.0),
+        f32p(d, cam, "ViewStretch", 1.0),
+    ))
+}
+
 fn diagonal_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
     let a = width / height;
     let t = (radians * 0.5).tan();
@@ -579,22 +593,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 } else {
                     (vw, vh, 0.0, 0.0)
                 };
-                let is_ortho = rustudio_render::scene::enum_u32(d.prop(this, "ProjectionType")) == Some(1);
-                let ortho = if is_ortho {
-                    let a = vw / vh.max(1.0);
-                    let s = f32p(d, this, "OrthographicSize", 35.0) * 0.5;
-                    let mode = rustudio_render::scene::enum_u32(d.prop(this, "OrthographicMode")).unwrap_or(0);
-                    let h = match mode {
-                        1 => s / a,
-                        2 if a >= 1.0 => s / a,
-                        3 => s / (1.0 + a * a).sqrt(),
-                        _ => s,
-                    };
-                    let stretch = f32p(d, this, "ViewStretch", 1.0);
-                    Some((h * a * stretch, h))
-                } else {
-                    None
-                };
+                let ortho = ortho_half(d, this, (vw, vh));
                 let edit = w.mode == RunMode::Edit;
                 let top_inset = if edit || (vw <= 1.0 && vh <= 1.0) { 0.0 } else { 58.0 };
                 (cf, (vw, vh), (fw.round().max(1.0), fh.round().max(1.0)), (ox, oy), ortho, top_inset)
@@ -657,22 +656,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 } else {
                     (vw, vh, 0.0, 0.0)
                 };
-                let is_ortho = rustudio_render::scene::enum_u32(d.prop(this, "ProjectionType")) == Some(1);
-                let ortho = if is_ortho {
-                    let a = vw / vh.max(1.0);
-                    let s = f32p(d, this, "OrthographicSize", 35.0) * 0.5;
-                    let mode = rustudio_render::scene::enum_u32(d.prop(this, "OrthographicMode")).unwrap_or(0);
-                    let h = match mode {
-                        1 => s / a,
-                        2 if a >= 1.0 => s / a,
-                        3 => s / (1.0 + a * a).sqrt(),
-                        _ => s,
-                    };
-                    let stretch = f32p(d, this, "ViewStretch", 1.0);
-                    Some((h * a * stretch, h))
-                } else {
-                    None
-                };
+                let ortho = ortho_half(d, this, (vw, vh));
                 let edit = w.mode == RunMode::Edit;
                 let top_inset = if edit || (vw <= 1.0 && vh <= 1.0) { 0.0 } else { 58.0 };
                 (cf, (vw, vh), (fw.round().max(1.0), fh.round().max(1.0)), (ox, oy), ortho, top_inset)
@@ -1156,6 +1140,48 @@ mod tests {
         assert!(rt.collect(&|_| false, 1000).contains(&cam), "camera not freed");
         assert_eq!(held(&rt), [false; 3], "radians, roll, interpolation kept");
         rt.step(1.0 / 60.0);
+        rt.leave();
+    }
+
+    /// OrthographicMode Diagonal (2) fits OrthographicSize to the view's
+    /// diagonal and MaxAxis (3) to its larger side (api-dump enum values,
+    /// rustudio-render `ortho_half_extents`), in WorldToViewportPoint and
+    /// ViewportPointToRay alike. An offline Studio 0.750 ignores
+    /// orthographic writes, so the renderer is the reference here.
+    #[test]
+    fn orthographic_modes_match_the_renderer() {
+        let rt = Runtime::new().expect("runtime");
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().expect("globals");
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"
+            local cam = workspace.CurrentCamera
+            cam.CameraType = Enum.CameraType.Scriptable
+            cam.CFrame = CFrame.new(0, 50, 0)
+            cam.ProjectionType = Enum.ProjectionType.Orthographic
+            cam.OrthographicSize = 35
+            local vs = cam.ViewportSize
+            local a = vs.X / vs.Y
+            assert(a > 1, "landscape viewport " .. tostring(vs))
+            local s = 35 / 2
+            local modes = {
+                { Enum.OrthographicMode.Vertical, s },
+                { Enum.OrthographicMode.Horizontal, s / a },
+                { Enum.OrthographicMode.Diagonal, s / math.sqrt(1 + a * a) },
+                { Enum.OrthographicMode.MaxAxis, s / a },
+            }
+            for _, m in modes do
+                local mode, h = m[1], m[2]
+                cam.OrthographicMode = mode
+                local p = cam:WorldToViewportPoint(cam.CFrame * Vector3.new(0, 5, -20))
+                local y = (1 - 5 / h) * 0.5 * vs.Y
+                assert(math.abs(p.Y - y) < 0.05, mode.Name .. ": WorldToViewportPoint Y " .. p.Y .. ", want " .. y)
+                local top = cam.CFrame:PointToObjectSpace(cam:ViewportPointToRay(vs.X / 2, 0).Origin).Y
+                assert(math.abs(top - h) < 0.01, mode.Name .. ": ray half-height " .. top .. ", want " .. h)
+            end
+        "#).exec().expect("orthographic modes");
         rt.leave();
     }
 }
