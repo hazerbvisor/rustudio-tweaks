@@ -5044,7 +5044,8 @@ impl Editor {
             };
 
             let enabled = !matches!(doc.prop(r, "Enabled"), Some(Variant::Bool(false)));
-            let range = f32_of(doc.prop(r, "Range")).unwrap_or(8.0).clamp(0.0, mech::LIGHT_MAX_RANGE);
+            let default_range = if cls == "PointLight" { 8.0 } else { 16.0 };
+            let range = f32_of(doc.prop(r, "Range")).unwrap_or(default_range).clamp(0.0, mech::LIGHT_MAX_RANGE);
             if range <= 1e-3 {
                 continue;
             }
@@ -5072,13 +5073,15 @@ impl Editor {
                 }
                 "SpotLight" => {
                     let fid = enum_u32(doc.prop(r, "Face")).unwrap_or(5);
-                    let (ln, lu, lv, n_ax, _, _) = face_basis(fid);
+                    let (ln, lu, lv, _, _, _) = face_basis(fid);
                     let dir = (rot * ln).normalize_or_zero();
                     let u = (rot * lu).normalize_or_zero();
                     let v = (rot * lv).normalize_or_zero();
-                    let apex = pos + dir * (size[n_ax] * 0.5);
-                    let angle_deg = f32_of(doc.prop(r, "Angle")).unwrap_or(90.0).clamp(1.0, mech::LIGHT_MAX_ANGLE);
-                    let half_rad = (angle_deg.to_radians() * 0.5).min(std::f32::consts::FRAC_PI_2 - 0.02);
+                    // SpotLight emits from the host part's center (or attachment
+                    // world position), matching lighting.rs and Studio's LightGuides.
+                    let apex = pos;
+                    let angle_deg = f32_of(doc.prop(r, "Angle")).unwrap_or(90.0).clamp(0.0, mech::LIGHT_MAX_ANGLE);
+                    let half_rad = angle_deg.to_radians() * 0.5;
                     let far_dist = range * half_rad.cos();
                     let far_r = range * half_rad.sin();
                     let far_center = apex + dir * far_dist;
@@ -5097,32 +5100,72 @@ impl Editor {
                     let u = (rot * lu).normalize_or_zero();
                     let v = (rot * lv).normalize_or_zero();
                     let face_center = pos + dir * (size[n_ax] * 0.5);
-                    let hu = (size[u_ax] * 0.5).max(0.25);
-                    let hv = (size[v_ax] * 0.5).max(0.25);
+                    let hu = size[u_ax] * 0.5;
+                    let hv = size[v_ax] * 0.5;
                     let angle_deg = f32_of(doc.prop(r, "Angle")).unwrap_or(90.0).clamp(0.0, mech::LIGHT_MAX_ANGLE);
-                    let half_rad = (angle_deg.to_radians() * 0.5).min(std::f32::consts::FRAC_PI_2 - 0.05);
-                    let spread = range * half_rad.tan();
-                    let far_center = face_center + dir * range;
-                    let fu = hu + spread;
-                    let fv = hv + spread;
+                    let half_rad = angle_deg.to_radians() * 0.5;
+                    // Radial range from the emitting face at half-angle θ/2 gives
+                    // axial height R·cos(θ/2) and lateral spread R·sin(θ/2).
+                    let far_dist = range * half_rad.cos();
+                    let spread = range * half_rad.sin();
+                    let far_center = face_center + dir * far_dist;
                     let near = [
-                        face_center - u * hu - v * hv,
-                        face_center + u * hu - v * hv,
                         face_center + u * hu + v * hv,
                         face_center - u * hu + v * hv,
+                        face_center - u * hu - v * hv,
+                        face_center + u * hu - v * hv,
                     ];
-                    let far = [
-                        far_center - u * fu - v * fv,
-                        far_center + u * fu - v * fv,
-                        far_center + u * fu + v * fv,
-                        far_center - u * fu + v * fv,
-                    ];
-                    for i in 0..4 {
-                        let j = (i + 1) % 4;
-                        push_seg(lines, near[i], near[j], col);
-                        push_seg(lines, far[i], far[j], col);
-                        push_seg(lines, near[i], far[i], dim_col);
+                    if hu > 1e-4 || hv > 1e-4 {
+                        for i in 0..4 {
+                            let j = (i + 1) % 4;
+                            push_seg(lines, near[i], near[j], col);
+                        }
                     }
+                    // Far perimeter: straight edges parallel to the emitting face
+                    // joined by quarter-circle arcs of radius `spread` at the four
+                    // corners, so every point on the rim lies at exact distance
+                    // `range` and angle `θ/2` from its closest point on the face.
+                    if hu > 1e-4 {
+                        let fu = u * hu;
+                        let fv = v * (hv + spread);
+                        push_seg(lines, far_center - fu + fv, far_center + fu + fv, col);
+                        push_seg(lines, far_center - fu - fv, far_center + fu - fv, col);
+                    }
+                    if hv > 1e-4 {
+                        let fu = u * (hu + spread);
+                        let fv = v * hv;
+                        push_seg(lines, far_center + fu - fv, far_center + fu + fv, col);
+                        push_seg(lines, far_center - fu - fv, far_center - fu + fv, col);
+                    }
+                    let corner_signs = [(1.0_f32, 1.0_f32), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+                    if spread > 1e-4 {
+                        const ARC_SEGS: usize = 8;
+                        for (idx, &(su, sv)) in corner_signs.iter().enumerate() {
+                            let corner_far = far_center + u * (su * hu) + v * (sv * hv);
+                            let a0 = (idx as f32) * std::f32::consts::FRAC_PI_2;
+                            let mut prev = corner_far + (u * a0.cos() + v * a0.sin()) * spread;
+                            for s in 1..=ARC_SEGS {
+                                let a = a0 + (s as f32 / ARC_SEGS as f32) * std::f32::consts::FRAC_PI_2;
+                                let next = corner_far + (u * a.cos() + v * a.sin()) * spread;
+                                push_seg(lines, prev, next, col);
+                                prev = next;
+                            }
+                            // Diagonal corner ray from emitting corner to arc midpoint (length = range).
+                            let mid_a = a0 + std::f32::consts::FRAC_PI_4;
+                            let mid_pt = corner_far + (u * mid_a.cos() + v * mid_a.sin()) * spread;
+                            push_seg(lines, near[idx], mid_pt, dim_col);
+                        }
+                    } else {
+                        for idx in 0..4 {
+                            push_seg(lines, near[idx], near[idx] + dir * far_dist, dim_col);
+                        }
+                    }
+                    // Edge-midpoint rays (each length = range) + center axial range line.
+                    push_seg(lines, face_center + u * hu, far_center + u * (hu + spread), dim_col);
+                    push_seg(lines, face_center - u * hu, far_center - u * (hu + spread), dim_col);
+                    push_seg(lines, face_center + v * hv, far_center + v * (hv + spread), dim_col);
+                    push_seg(lines, face_center - v * hv, far_center - v * (hv + spread), dim_col);
+                    push_seg(lines, face_center, face_center + dir * range, dim_col);
                 }
                 _ => {}
             }
@@ -7778,8 +7821,11 @@ pub(crate) mod gizmo_tests {
         assert!((360.0 / minor_2) <= 72.5);
     }
 
+    static LIGHT_GUIDE_SETTING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn light_guides_emit_lines_for_point_spot_and_surface_lights() {
+        let _guard = LIGHT_GUIDE_SETTING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, part, _rect) = scale_test_editor(Vec3::new(4.0, 2.0, 4.0), Vec3::new(0.0, 2.0, 0.0));
         let ed = &mut app.ed;
         let pl = ed.game.doc.insert(
@@ -7822,6 +7868,111 @@ pub(crate) mod gizmo_tests {
         ed.append_light_guide_lines(&mut lines);
         assert!(lines.is_empty(), "Show Light Guides = false should emit no lines");
         crate::studio_settings::set("Studio", "Show Light Guides", crate::studio_settings::Val::Bool(true));
+    }
+
+    #[test]
+    fn angular_light_guides_match_radial_range_and_angle() {
+        let _guard = LIGHT_GUIDE_SETTING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let part_pos = Vec3::new(0.0, 2.0, 0.0);
+        let part_size = Vec3::new(4.0, 2.0, 6.0);
+        let (mut app, part, _rect) = scale_test_editor(part_size, part_pos);
+        let ed = &mut app.ed;
+        crate::studio_settings::set("Studio", "Show Light Guides", crate::studio_settings::Val::Bool(true));
+
+        // SurfaceLight (default Face = Front = -Z): emitting face center is (0, 2, -3),
+        // half-extents hu = 2 (X), hv = 1 (Y).
+        let face_center = part_pos + Vec3::new(0.0, 0.0, -part_size.z * 0.5);
+        let hu = part_size.x * 0.5;
+        let hv = part_size.y * 0.5;
+        let range = 10.0_f32;
+        for angle_deg in [0.0_f32, 60.0, 90.0, 150.0, 180.0] {
+            let sfl = ed.game.doc.insert(
+                part,
+                rbx_dom_weak::InstanceBuilder::new("SurfaceLight")
+                    .with_name("SFL")
+                    .with_property("Range", Variant::Float32(range))
+                    .with_property("Angle", Variant::Float32(angle_deg)),
+            );
+            ed.game.doc.selection = vec![sfl];
+            let mut lines = Vec::new();
+            ed.append_light_guide_lines(&mut lines);
+            assert!(!lines.is_empty(), "SurfaceLight angle={angle_deg} should emit lines");
+
+            let half = angle_deg.to_radians() * 0.5;
+            let expected_far_dist = range * half.cos();
+            let expected_spread = range * half.sin();
+
+            let mut max_dist_from_face = 0.0_f32;
+            let mut max_lateral_x = 0.0_f32;
+            let mut max_lateral_y = 0.0_f32;
+            let mut saw_far_plane = false;
+            for v in &lines {
+                let p = Vec3::from_array(v.pos);
+                let rel = p - face_center;
+                let closest = face_center + Vec3::new(rel.x.clamp(-hu, hu), rel.y.clamp(-hv, hv), 0.0);
+                let d = p.distance(closest);
+                max_dist_from_face = max_dist_from_face.max(d);
+                assert!(
+                    d <= range + 1e-3,
+                    "SurfaceLight angle={angle_deg}: vertex {p:?} is {d} studs from emitting face (range={range})"
+                );
+                let axial = -rel.z;
+                if (axial - expected_far_dist).abs() < 1e-3 {
+                    saw_far_plane = true;
+                    max_lateral_x = max_lateral_x.max(rel.x.abs());
+                    max_lateral_y = max_lateral_y.max(rel.y.abs());
+                }
+            }
+            assert!(
+                (max_dist_from_face - range).abs() < 1e-3,
+                "SurfaceLight angle={angle_deg}: max distance {max_dist_from_face} != range {range}"
+            );
+            assert!(saw_far_plane, "SurfaceLight angle={angle_deg} missing far plane at {expected_far_dist}");
+            assert!(
+                (max_lateral_x - (hu + expected_spread)).abs() < 1e-2,
+                "SurfaceLight angle={angle_deg}: max X {max_lateral_x} != {}",
+                hu + expected_spread
+            );
+            assert!(
+                (max_lateral_y - (hv + expected_spread)).abs() < 1e-2,
+                "SurfaceLight angle={angle_deg}: max Y {max_lateral_y} != {}",
+                hv + expected_spread
+            );
+        }
+
+        // SpotLight emits from the part center (not the face) with far_dist = R*cos(θ/2), far_r = R*sin(θ/2).
+        for angle_deg in [60.0_f32, 180.0] {
+            let sl = ed.game.doc.insert(
+                part,
+                rbx_dom_weak::InstanceBuilder::new("SpotLight")
+                    .with_name("SL")
+                    .with_property("Range", Variant::Float32(range))
+                    .with_property("Angle", Variant::Float32(angle_deg)),
+            );
+            ed.game.doc.selection = vec![sl];
+            let mut lines = Vec::new();
+            ed.append_light_guide_lines(&mut lines);
+            let half = angle_deg.to_radians() * 0.5;
+            let expected_far_dist = range * half.cos();
+            let expected_r = range * half.sin();
+            let mut max_r_on_far = 0.0_f32;
+            for v in &lines {
+                let p = Vec3::from_array(v.pos);
+                let d = p.distance(part_pos);
+                assert!(
+                    d <= range + 1e-3,
+                    "SpotLight angle={angle_deg}: vertex {p:?} is {d} studs from part center (range={range})"
+                );
+                let rel = p - part_pos;
+                if (-rel.z - expected_far_dist).abs() < 1e-3 {
+                    max_r_on_far = max_r_on_far.max(Vec2::new(rel.x, rel.y).length());
+                }
+            }
+            assert!(
+                (max_r_on_far - expected_r).abs() < 1e-2,
+                "SpotLight angle={angle_deg}: rim radius {max_r_on_far} != {expected_r}"
+            );
+        }
     }
 
     #[test]
