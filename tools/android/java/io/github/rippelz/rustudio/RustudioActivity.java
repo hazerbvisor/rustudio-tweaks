@@ -96,6 +96,7 @@ public class RustudioActivity extends NativeActivity {
     private boolean pointerCaptureListenerInstalled = false;
     private volatile boolean hardwareMouseActive = false;
     private volatile boolean pointerCaptured = false;
+    private volatile boolean pointerCaptureDesired = false;
     private float lastUncapturedMouseX = Float.NaN;
     private float lastUncapturedMouseY = Float.NaN;
     private float lastTouchpadX = Float.NaN;
@@ -246,17 +247,29 @@ public class RustudioActivity extends NativeActivity {
             int action = event.getActionMasked();
             int source = event.getSource();
             boolean isRelative = (source & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
-            boolean isTouchpad = !isRelative && ((source & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD);
+            boolean isMouse = isRelative || (source & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE;
+            boolean isTouchpad = !isMouse && ((source & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD);
             float dx = 0.0f;
             float dy = 0.0f;
-            if (isRelative) {
-                if (action == MotionEvent.ACTION_MOVE) {
-                    dx = event.getX();
-                    dy = event.getY();
-                    int history = event.getHistorySize();
-                    for (int i = 0; i < history; i++) {
-                        dx += event.getHistoricalX(i);
-                        dy += event.getHistoricalY(i);
+            if (isMouse) {
+                if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE) {
+                    if (isRelative) {
+                        dx = event.getX();
+                        dy = event.getY();
+                        int history = event.getHistorySize();
+                        for (int i = 0; i < history; i++) {
+                            dx += event.getHistoricalX(i);
+                            dy += event.getHistoricalY(i);
+                        }
+                    }
+                    if (dx == 0.0f && dy == 0.0f) {
+                        dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X);
+                        dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y);
+                        int history = event.getHistorySize();
+                        for (int i = 0; i < history; i++) {
+                            dx += event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, i);
+                            dy += event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, i);
+                        }
                     }
                 }
             } else if (isTouchpad) {
@@ -378,16 +391,20 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
-    private void activateHardwareMouseCapture() {
+    private void noteHardwareMouseActive() {
         if (!hardwareMouseActive) {
             hardwareMouseActive = true;
             safeNativeHardwareMouseDetected(true);
         }
+        registerInputDeviceListener();
+    }
+
+    private void activateHardwareMouseCapture() {
+        noteHardwareMouseActive();
         if (Build.VERSION.SDK_INT < 26 || captureView == null || imeDesired) {
             return;
         }
         installCapturedPointerListenerIfNeeded(captureView);
-        registerInputDeviceListener();
         if (hasWindowFocus() && !captureView.hasPointerCapture()) {
             try {
                 if (!captureView.hasFocus()) {
@@ -410,9 +427,12 @@ public class RustudioActivity extends NativeActivity {
             } catch (Throwable ignored) {
             }
         }
-        if (deactivateMouse && hardwareMouseActive) {
-            hardwareMouseActive = false;
-            safeNativeHardwareMouseDetected(false);
+        if (deactivateMouse) {
+            pointerCaptureDesired = false;
+            if (hardwareMouseActive) {
+                hardwareMouseActive = false;
+                safeNativeHardwareMouseDetected(false);
+            }
         }
     }
 
@@ -421,10 +441,11 @@ public class RustudioActivity extends NativeActivity {
         if (Build.VERSION.SDK_INT < 26) {
             return;
         }
+        pointerCaptureDesired = capture;
         runOnUiThread(() -> {
             if (capture) {
                 activateHardwareMouseCapture();
-            } else if (!hardwareMouseActive) {
+            } else {
                 releaseHardwareMouseCapture(false);
             }
         });
@@ -444,14 +465,13 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent ev) {
         if (isHardwareMouseEvent(ev)) {
-            activateHardwareMouseCapture();
+            noteHardwareMouseActive();
             boolean captured = Build.VERSION.SDK_INT >= 26
                     && captureView != null
                     && captureView.hasPointerCapture();
-            if (!captured) {
-                forwardUncapturedMouseEvent(ev);
+            if (captured) {
+                return true;
             }
-            return true;
         }
         return super.dispatchGenericMotionEvent(ev);
     }
@@ -459,14 +479,13 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
         if (isHardwareMouseEvent(ev)) {
-            activateHardwareMouseCapture();
+            noteHardwareMouseActive();
             boolean captured = Build.VERSION.SDK_INT >= 26
                     && captureView != null
                     && captureView.hasPointerCapture();
-            if (!captured) {
-                forwardUncapturedMouseEvent(ev);
+            if (captured) {
+                return true;
             }
-            return true;
         } else if ((hardwareMouseActive || pointerCaptured) && isRealFingerTouchEvent(ev)) {
             releaseHardwareMouseCapture(true);
         }
@@ -568,7 +587,7 @@ public class RustudioActivity extends NativeActivity {
             if (!imeDesired && lastImeHeightDp <= 10.0f) {
                 applyImmersiveMode();
             }
-            if (!imeDesired && hardwareMouseActive) {
+            if (!imeDesired && pointerCaptureDesired) {
                 activateHardwareMouseCapture();
             }
         } else {
@@ -957,7 +976,7 @@ public class RustudioActivity extends NativeActivity {
                 captureView.setFocusable(true);
                 captureView.setFocusableInTouchMode(true);
             }
-            if (hardwareMouseActive) {
+            if (pointerCaptureDesired) {
                 activateHardwareMouseCapture();
             }
             if (target != null) {
