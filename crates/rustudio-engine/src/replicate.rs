@@ -79,6 +79,9 @@ const REPLICATED_SERVICES: &[&str] = &[
     "ProximityPromptService",
     "PolicyService",
     "RobloxReplicatedStorage",
+    // (legacy unions' `CSGK…` meshes) [verified: Studio 0.750, a Folder put
+    // in the server's CSGDictionaryService reached the client's]
+    "CSGDictionaryService",
 ];
 
 fn is_not_replicated_prop(class: &str, prop: &str) -> bool {
@@ -3387,5 +3390,55 @@ mod tests {
         map.begin_frame(1.0 / 60.0);
         map.begin_frame(1.0 / 60.0);
         assert_eq!(map.gate_client_remotes(vec![]).len(), 1);
+    }
+
+    /// A legacy union whose MeshData is a `CSGK…` key finds its mesh on the
+    /// client: CSGDictionaryService's entries replicate [verified: Studio
+    /// 0.750, a Folder put in the server's CSGDictionaryService reached the
+    /// client's].
+    #[test]
+    fn a_legacy_union_resolves_its_csg_dictionary_mesh_on_the_client() {
+        const KEY: &str = "CSGK62b5db54ca4f52fce1ca958f91edfb5c";
+        // A 1-triangle SolidMesh (version 0), as in rustudio-core's
+        // union_mesh_ignores_orphan_csgk_key_and_resolves_csg_dictionary.
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"SolidMesh");
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&3u64.to_le_bytes());
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for x in p {
+                blob.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for n in [0u64, 0, 0, 3] {
+            blob.extend_from_slice(&n.to_le_bytes());
+        }
+        blob.extend_from_slice(&[0u8, 1, 1]);
+        for _ in 0..3 {
+            blob.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let mut sd = Document::new_place();
+        let root = sd.dom.root_ref();
+        let dict = sd
+            .find_child(root, "CSGDictionaryService")
+            .unwrap_or_else(|| sd.dom.insert(root, InstanceBuilder::new("CSGDictionaryService").with_name("CSGDictionaryService")));
+        sd.dom.insert(
+            dict,
+            InstanceBuilder::new("BinaryStringValue")
+                .with_name(KEY)
+                .with_property("Value", rbx_dom_weak::types::BinaryString::from(blob)),
+        );
+        let ws = sd.workspace().unwrap();
+        let u = sd.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("LegacyUnion")
+                .with_property("MeshData", rbx_dom_weak::types::BinaryString::from(KEY.as_bytes().to_vec())),
+        );
+        sd.mark_tree(dict);
+        sd.mark_tree(u);
+        assert!(rustudio_core::mesh::union_mesh(&sd, u).is_some(), "server");
+        let (cd, map) = initial_client(&sd, "c".into());
+        assert!(rustudio_core::mesh::union_mesh(&cd, map.s2c[&u]).is_some(), "client");
     }
 }
