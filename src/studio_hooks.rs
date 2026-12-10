@@ -105,8 +105,21 @@ impl Editor {
         self.flush_output_changes();
     }
 
+    /// Advances a non-blocking background Play startup (if any). Returns `true`
+    /// while Play is still starting up.
+    pub fn poll_play_start(&mut self) -> bool {
+        if !self.game.is_play_starting() {
+            return false;
+        }
+        let mut still_starting = false;
+        self.with_game_host(|game, host| {
+            still_starting = game.poll_play_start(host);
+        });
+        still_starting
+    }
+
     pub fn start_play(&mut self, mode: RunMode) {
-        if self.game.is_playing() {
+        if self.game.is_playing() || self.game.is_play_starting() {
             return;
         }
         if self.defer_play_until_loaded(mode) {
@@ -125,6 +138,7 @@ impl Editor {
         self.game.keep_game_settings = self.harness.keeps_game_settings();
         // Deterministic editor self-tests inspect intermediate VM state.
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
+        let async_start = threaded && self.harness.plain() && self.game.fixed_dt.is_none();
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             self.game.textures.evict_all_loose();
@@ -144,7 +158,9 @@ impl Editor {
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_game_host(|game, host| {
-            if threaded {
+            if async_start {
+                game.start_play_threaded_async(mode, host, clear_output, live_ids);
+            } else if threaded {
                 game.start_play_threaded(mode, host, clear_output, live_ids);
             } else {
                 game.start_play(mode, host, clear_output, live_ids);
@@ -153,7 +169,7 @@ impl Editor {
     }
 
     pub fn start_play_multi(&mut self, client_count: usize) {
-        if self.game.is_playing() {
+        if self.game.is_playing() || self.game.is_play_starting() {
             return;
         }
         if self.defer_play_until_loaded(RunMode::Play) {
@@ -165,6 +181,7 @@ impl Editor {
         self.game.keep_game_settings = self.harness.keeps_game_settings();
         self.game.allow_multi_window = !self.harness.run.no_ui;
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
+        let async_start = threaded && self.harness.plain() && self.game.fixed_dt.is_none();
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             self.game.textures.evict_all_loose();
@@ -182,7 +199,10 @@ impl Editor {
         let count = client_count.min(8);
         let default_hq = self.ui.play_clients_default_hq;
         self.with_game_host(|game, host| {
-            if threaded {
+            if async_start {
+                game.start_play_multi_threaded_async(count, host, clear_output, live_ids, default_hq);
+                return;
+            } else if threaded {
                 game.start_play_multi_threaded(count, host, clear_output, live_ids);
             } else {
                 game.start_play_multi(count, host, clear_output, live_ids);

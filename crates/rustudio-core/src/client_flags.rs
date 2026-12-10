@@ -137,37 +137,39 @@ fn override_file() -> PathBuf {
     crate::paths::config().join("rustudio/client-flags-override.json")
 }
 
-/// Loads the flags for a Play with Roblox's CoreScripts: the kept copy when
-/// fresh, else a fetch (kept on success), else the kept copy however old;
-/// then the override file. Returns a line for Output.
+/// Loads the flags for a Play with Roblox's CoreScripts without blocking the
+/// calling thread on network I/O: uses the kept copy immediately (even if
+/// stale) and refreshes in the background when missing or older than [`MAX_AGE`];
+/// then merges the override file. Returns a line for Output.
 pub fn load() -> String {
     let file = cache_file();
-    let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+    let age = std::fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok());
+    let fresh = age.is_some_and(|a| a < MAX_AGE);
     let mut note;
-    let mut flags = match age {
-        Some(a) if a < MAX_AGE => {
-            note = format!("kept copy, {} min old", a.as_secs() / 60);
-            std::fs::read(&file).ok().and_then(|b| Flags::parse(&b))
+    let mut flags = match std::fs::read(&file).ok().and_then(|b| Flags::parse(&b)) {
+        Some(f) => {
+            if let Some(a) = age {
+                note = if fresh {
+                    format!("kept copy, {} min old", a.as_secs() / 60)
+                } else {
+                    format!("kept copy, {} h old; refreshing in background", a.as_secs() / 3600)
+                };
+            } else {
+                note = "kept copy".to_string();
+            }
+            f
         }
-        _ => match fetch() {
-            Ok(bytes) => {
-                if let Some(dir) = file.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = std::fs::write(&file, &bytes);
-                note = "fetched".to_string();
-                Flags::parse(&bytes)
-            }
-            Err(e) => {
-                note = format!("fetch failed ({e}), kept copy");
-                std::fs::read(&file).ok().and_then(|b| Flags::parse(&b))
-            }
-        },
+        None => {
+            note = "none yet: CoreScripts defaults; fetching in background".to_string();
+            Flags::default()
+        }
+    };
+    if !fresh {
+        spawn_background_refresh(file);
     }
-    .unwrap_or_else(|| {
-        note = "none: the CoreScripts' defaults".to_string();
-        Flags::default()
-    });
     if let Some(o) = std::fs::read(override_file()).ok().and_then(|b| Flags::parse(&b)) {
         note.push_str(&format!(", {} overridden", o.len()));
         flags.merge(o);
@@ -180,8 +182,40 @@ pub fn load() -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn fetch() -> Result<Vec<u8>, String> {
-    Err("client flags fetch skipped on web".into())
+fn spawn_background_refresh(_file: PathBuf) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_background_refresh(file: PathBuf) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("client-flags-fetch".into())
+        .spawn(move || {
+            if let Ok(bytes) = fetch() {
+                if let Some(dir) = file.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &file);
+                }
+                if let Some(mut parsed) = Flags::parse(&bytes) {
+                    if let Some(o) = std::fs::read(override_file()).ok().and_then(|b| Flags::parse(&b)) {
+                        parsed.merge(o);
+                    }
+                    if let Ok(mut c) = CURRENT.write() {
+                        *c = Some(Arc::new(parsed));
+                    }
+                }
+            }
+            IN_FLIGHT.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

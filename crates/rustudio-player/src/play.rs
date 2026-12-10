@@ -774,7 +774,7 @@ pub struct PlaySession {
     /// (assets::place_content_allowed).
     _scripts_running: Option<rustudio_core::assets::ScriptsRunning>,
     saved_doc: Option<Document>,
-    spilled_saved_blobs: Option<rustudio_core::doc::SpilledBlobs>,
+    pub(super) spilled_saved_blobs: Option<rustudio_core::doc::SpilledBlobs>,
     saved_cam: Camera,
     saved_sel: Vec<Ref>,
     server: Option<SideState>,
@@ -1058,6 +1058,21 @@ impl PlaySession {
             bg_server_accum_s: 0.0,
             avatar_revision: 0,
             player_moved: false,
+        }
+    }
+
+    /// Drops the worker-side `saved_doc`'s heavy `WeakDom` while keeping its
+    /// lightweight place metadata (`cloud`/`path`/`kind`/`title`) for teleports.
+    /// The main thread owns the real `saved_doc` restored on Stop.
+    pub(crate) fn discard_worker_saved_dom(&mut self) {
+        self.spilled_saved_blobs = None;
+        if let Some(d) = self.saved_doc.as_mut() {
+            let mut stub = Document::placeholder();
+            stub.title = d.title.clone();
+            stub.kind = d.kind;
+            stub.path = d.path.clone();
+            stub.cloud = d.cloud.clone();
+            *d = stub;
         }
     }
 
@@ -2116,29 +2131,36 @@ impl Game {
         // app-private persistent storage (`paths::state()`, never `paths::cache()`
         // which Android's OS cache cleaner can sweep mid-Play) before client_doc,
         // Physics, and Luau VMs allocate, while keeping every instance & Ref
-        // intact for Team Create.
+        // intact for Team Create. Skip inside `PlayWorker` where the worker's
+        // `saved_doc` DOM is immediately discarded after startup.
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        let spilled_saved_blobs = {
+        let spilled_saved_blobs = if !self.is_play_worker_game {
             static SPILL_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
             let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let spill_path = rustudio_core::paths::state()
                 .join(format!("play-saved-doc-{}-{seq}.spill", std::process::id()));
             let doc_to_spill = edit_doc.as_mut().unwrap_or(&mut self.doc);
-            match doc_to_spill.spill_heavy_blobs(&spill_path) {
-                Ok(s) => {
-                    rustudio_core::platform::log_memory(&format!(
-                        "play: spilled {} MiB of saved_doc blobs ({} props, kept {})",
-                        s.total_bytes >> 20,
-                        s.spilled_props,
-                        s.kept_props,
-                    ));
-                    Some(s)
+            if doc_to_spill.dom.len() > 2000 {
+                match doc_to_spill.spill_heavy_blobs(&spill_path) {
+                    Ok(s) => {
+                        rustudio_core::platform::log_memory(&format!(
+                            "play: spilled {} MiB of saved_doc blobs ({} props, kept {})",
+                            s.total_bytes >> 20,
+                            s.spilled_props,
+                            s.kept_props,
+                        ));
+                        Some(s)
+                    }
+                    Err(e) => {
+                        rustudio_core::platform::log_memory(&format!("play: failed to spill saved_doc blobs: {e}"));
+                        None
+                    }
                 }
-                Err(e) => {
-                    rustudio_core::platform::log_memory(&format!("play: failed to spill saved_doc blobs: {e}"));
-                    None
-                }
+            } else {
+                None
             }
+        } else {
+            None
         };
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let spilled_saved_blobs: Option<rustudio_core::doc::SpilledBlobs> = None;
@@ -3407,6 +3429,7 @@ impl Game {
         rustudio_engine::runtime::domains::players_chat::clear_kicks();
         #[cfg(target_arch = "wasm32")]
         crate::game_view::web_release_any_pointer_lock();
+        self.cancel_play_start();
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {

@@ -2015,7 +2015,7 @@ impl Editor {
     /// cloud place directly. Returns `false` for unlinked places, built-in or
     /// Start Page template places, or places owned by a different Roblox user
     /// when not in a live Team Create session (routing instead to "Publish As").
-    fn can_direct_publish_cloud(&self) -> bool {
+    pub(crate) fn can_direct_publish_cloud(&self) -> bool {
         can_direct_publish_cloud_origin(
             self.game.doc.cloud.as_ref(),
             self.live_team_create_ids().is_some(),

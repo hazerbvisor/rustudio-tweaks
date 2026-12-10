@@ -4918,6 +4918,46 @@ mod offline_data_model_tests {
         assert!(!crate::gui::share().core_menu_open);
         runtime.leave();
     }
+
+    /// Regression for #135: Roblox's official FPS / Laser Tag `AimAdjuster`
+    /// passes `Vector3.zero` as the initial velocity argument to
+    /// `TweenService:SmoothDamp(curCFrame, targetCFrame, vel, smoothTime, maxSpeed, dt)`.
+    #[test]
+    fn smooth_damp_cframe_accepts_vector3_velocity() {
+        let doc = Document::new_place();
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc, RunMode::Play));
+        runtime.bind_globals().unwrap();
+        runtime
+            .lua
+            .load(
+                r#"
+                local TweenService = game:GetService("TweenService")
+                local cur = CFrame.lookAt(Vector3.new(0, 5, 0), Vector3.new(0, 5, -10))
+                local target = CFrame.lookAt(Vector3.new(0, 5, 0), Vector3.new(10, 5, -10))
+                local vel: any = Vector3.zero
+                for _ = 1, 20 do
+                    cur, vel = TweenService:SmoothDamp(cur, target, vel, 0.2, math.huge, 1 / 60)
+                    assert(typeof(cur) == "CFrame", "expected CFrame result")
+                    assert(typeof(vel) == "CFrame", "expected CFrame velocity result")
+                end
+                assert(cur.LookVector:Dot(target.LookVector) > 0.9, "SmoothDamp should converge toward target look vector")
+
+                -- Passing a non-CFrame target or unsupported velocity type still errors.
+                local ok_target = pcall(function()
+                    TweenService:SmoothDamp(cur, Vector3.zero, Vector3.zero, 0.2, math.huge, 1 / 60)
+                end)
+                assert(not ok_target, "target Vector3 for CFrame SmoothDamp must still error")
+                local ok_vel = pcall(function()
+                    TweenService:SmoothDamp(cur, target, 123, 0.2, math.huge, 1 / 60)
+                end)
+                assert(not ok_vel, "number velocity for CFrame SmoothDamp must still error")
+            "#,
+            )
+            .exec()
+            .unwrap();
+        runtime.leave();
+    }
 }
 
 /// BindToSimulation / BindToAnimation under fixed simulation (Studio 0.749,

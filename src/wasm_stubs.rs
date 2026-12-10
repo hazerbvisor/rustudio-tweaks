@@ -906,7 +906,8 @@ impl Editor {
 
     pub fn open_roblox_destination(&mut self, vt: rustudio_account::VersionType) {
         if let Err(error) = self.check_cloud_submission() {
-            self.warn(error);
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
             return;
         }
         self.cloud.upload_mode = Some((self.game.doc.id, vt));
@@ -975,7 +976,8 @@ impl Editor {
 
     pub fn save_cloud(&mut self, vt: rustudio_account::VersionType, overwrite: bool) {
         if let Err(error) = self.save_linked_cloud(vt, overwrite, false) {
-            self.warn(error);
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
         }
     }
 
@@ -1026,8 +1028,12 @@ impl Editor {
             if from_dialog {
                 self.cloud.upload_result = None;
             }
-            if vt == rustudio_account::VersionType::Published && !from_dialog {
-                self.cloud.toasts.show_publishing(&live_place_name);
+            if !from_dialog {
+                if vt == rustudio_account::VersionType::Published {
+                    self.cloud.toasts.show_publishing(&live_place_name);
+                } else {
+                    self.cloud.toasts.show_saving(&live_place_name);
+                }
             }
             self.system(if vt == rustudio_account::VersionType::Published {
                 "Sent message to server to publish."
@@ -1111,8 +1117,12 @@ impl Editor {
         if from_dialog {
             self.cloud.upload_result = None;
         }
-        if vt == rustudio_account::VersionType::Published && !from_dialog {
-            self.cloud.toasts.show_publishing(&toast_place_name);
+        if !from_dialog {
+            if vt == rustudio_account::VersionType::Published {
+                self.cloud.toasts.show_publishing(&toast_place_name);
+            } else {
+                self.cloud.toasts.show_saving(&toast_place_name);
+            }
         }
         self.system("Saving to Roblox...");
         self.game.sync_camera_to_doc();
@@ -1163,6 +1173,8 @@ impl Editor {
                 ));
                 if job.vt == VersionType::Published {
                     self.cloud.toasts.show_published(&place_name, job.universe);
+                } else {
+                    self.cloud.toasts.show_saved(&place_name);
                 }
                 if current {
                     if job.relink && self.live_team_create_ids().is_none() {
@@ -1185,9 +1197,7 @@ impl Editor {
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
-                if job.vt == VersionType::Published {
-                    self.cloud.toasts.clear_publishing();
-                }
+                self.cloud.toasts.clear_publishing();
                 let error = format!(
                     "Roblox has a newer version of place {} (opened {opened}, server {server})",
                     job.place
@@ -1206,9 +1216,7 @@ impl Editor {
                 }
             }
             Err(error) => {
-                if job.vt == VersionType::Published {
-                    self.cloud.toasts.clear_publishing();
-                }
+                self.cloud.toasts.clear_publishing();
                 self.system(format_cloud_save_failed(job.vt, &place_name));
                 if job.vt == VersionType::Published {
                     self.error(format!("Error while publishing: {error}"));
@@ -1239,9 +1247,7 @@ impl Editor {
                 .to_string();
             self.system(format_cloud_save_failed(save.vt, &place_name));
             self.error(reason.clone());
-            if save.vt == rustudio_account::VersionType::Published {
-                self.cloud.toasts.clear_publishing();
-            }
+            self.cloud.toasts.clear_publishing();
             if save.from_dialog && self.cloud_upload_mode().is_some() {
                 self.cloud.upload_result = Some(Err(reason));
             } else {
@@ -2142,6 +2148,8 @@ impl Editor {
                                                 }
                                             });
                                         }
+                                    } else {
+                                        self.cloud.toasts.show_saved(&place_name);
                                     }
                                     if save.from_dialog && self.cloud_upload_mode().is_some() {
                                         self.cloud.upload_result = Some(Ok(version));
@@ -5341,6 +5349,10 @@ impl Editor {
         };
         play(&mut self.game, &mut host);
         self.flush_output_changes();
+    }
+
+    pub fn poll_play_start(&mut self) -> bool {
+        false
     }
 
     pub fn start_play(&mut self, mode: rustudio_engine::runtime::RunMode) {

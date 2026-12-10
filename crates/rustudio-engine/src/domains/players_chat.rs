@@ -2878,4 +2878,52 @@ mod removed_player_tests {
             );
         }
     }
+
+    /// Regression for #154: when `ensure_ui()` returns nil (e.g. before
+    /// `LocalPlayer` joins or while CoreScripts own ExperienceChat), `client_setup`
+    /// and `__rs_pc_layout` must look up `CoreGui` via `R.core_gui()` rather than
+    /// `game:GetService("CoreGui")` (which returns nil in non-core identity and
+    /// spammed `attempt to index nil with 'FindFirstChild'` every frame).
+    #[test]
+    fn client_chat_step_does_not_index_nil_core_gui_without_fallback_ui() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let tcs = d.dom.insert(
+            root,
+            InstanceBuilder::new("TextChatService")
+                .with_name("TextChatService")
+                .with_property("CreateDefaultTextChannels", Variant::Bool(true)),
+        );
+        d.dom.insert(tcs, InstanceBuilder::new("ChatWindowConfiguration").with_name("ChatWindowConfiguration"));
+        d.dom.insert(tcs, InstanceBuilder::new("ChatInputBarConfiguration").with_name("ChatInputBarConfiguration"));
+        let tc = d.dom.insert(tcs, InstanceBuilder::new("Folder").with_name("TextChannels"));
+        d.dom.insert(tc, InstanceBuilder::new("TextChannel").with_name("RBXGeneral"));
+
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1024.0, 768.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+
+        for _ in 0..5 {
+            rt.step(1.0 / 30.0);
+        }
+        let (sx, sy): (f64, f64) = rt
+            .lua
+            .load(r#"return __rs_pc_layout("ChatWindowConfiguration", "AbsoluteSize")"#)
+            .eval()
+            .unwrap();
+        assert_eq!((sx, sy), (0.0, 0.0));
+        let errs: Vec<String> = rt
+            .world_mut()
+            .unwrap()
+            .output
+            .iter()
+            .filter(|(lvl, _)| matches!(lvl, crate::runtime::Level::Error))
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert!(errs.is_empty(), "unexpected client errors: {errs:#?}");
+    }
 }

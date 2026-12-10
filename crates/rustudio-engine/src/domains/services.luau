@@ -590,7 +590,14 @@ local function v2(v) return { v.X, v.Y, 0 } end
 function M.SmoothDamp(self, cur, target, vel, smooth, max_speed, dt)
 	local ty = typeof(cur)
 	if not SMOOTH_TYPES[ty] then smooth_unsupported(cur) end
-	cast(target, ty); cast(vel, ty)
+	cast(target, ty)
+	-- Roblox's CFrame SmoothDamp also accepts a Vector3 velocity (used by
+	-- Roblox's official FPS / Laser Tag AimAdjuster template, which initializes
+	-- `subjectVelocity = Vector3.zero`), treating it as linear velocity with
+	-- zero initial angular velocity.
+	if not (ty == "CFrame" and typeof(vel) == "Vector3") then
+		cast(vel, ty)
+	end
 	if type(smooth) ~= "number" then fail("Argument 4 missing or nil") end
 	max_speed = if max_speed == nil then math.huge else (tonumber(max_speed) or fail("Unable to cast to float"))
 	dt = if dt == nil then rs.frame_dt() else (tonumber(dt) or fail("Unable to cast to float"))
@@ -613,9 +620,14 @@ function M.SmoothDamp(self, cur, target, vel, smooth, max_speed, dt)
 	-- rotation vector of cur·conj(target) toward zero, the result being
 	-- exp(v)·target; its angular velocity is kept in the velocity CFrame's
 	-- first matrix row (R00, R01, R02), the rest of that matrix passed
-	-- through untouched (so an identity velocity starts at (1, 0, 0), as in
-	-- Studio).
-	local vc = { vel:GetComponents() }
+	-- through untouched (so an identity CFrame velocity starts at (1, 0, 0),
+	-- while a Vector3 velocity supplies linear velocity with (0, 0, 0) angular).
+	local vc
+	if typeof(vel) == "Vector3" then
+		vc = { vel.X, vel.Y, vel.Z, 0, 0, 0, 0, 1, 0, 0, 0, 1 }
+	else
+		vc = { vel:GetComponents() }
+	end
 	local tq = quat_of(target)
 	local rel = qmul(quat_of(cur), { -tq[1], -tq[2], -tq[3], tq[4] })
 	local rv, av = damp_vec(qlog(rel), { 0, 0, 0 }, { vc[4], vc[5], vc[6] }, smooth, max_speed, dt)

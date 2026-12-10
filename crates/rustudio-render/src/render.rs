@@ -4250,6 +4250,7 @@ pub struct Renderer {
     light_cells_prev: Vec<u32>,
     light_cells_key: Option<([i32; 3], [i32; 3], usize, u64)>,
     /// The depth map the sun's cascades are drawn into, one at a time.
+    shadow_tex: wgpu::Texture,
     shadow_view: wgpu::TextureView,
     /// The sun's shadow cascades: the atlas the shaders read (sun_shadow.rs).
     sun: crate::sun_shadow::SunShadows,
@@ -5342,6 +5343,7 @@ impl Renderer {
             light_cells: Vec::new(),
             light_cells_prev: Vec::new(),
             light_cells_key: None,
+            shadow_tex,
             shadow_view,
             sun,
             clouds: [None, None, None],
@@ -8988,16 +8990,19 @@ impl Renderer {
                     _ => dst.push((b.key, b.start, b.start + n)),
                 }
             }
-            let max_shadow = SHADOW_SIZE.min(self.caps.limits.max_texture_dimension_2d.max(1));
+            let max_shadow = self.shadow_tex.width().min(self.caps.limits.max_texture_dimension_2d.max(1));
             let side = self.sun.tile_side(cascade.tile).min(max_shadow);
-            let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str| {
+            let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str, clear: bool| {
                 let mut pass = encoder
                     .begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some(label),
                         color_attachments: &[],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view,
-                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                            depth_ops: Some(wgpu::Operations {
+                                load: if clear { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load },
+                                store: wgpu::StoreOp::Store,
+                            }),
                             stencil_ops: None,
                         }),
                         timestamp_writes: None,
@@ -9154,6 +9159,7 @@ impl Renderer {
             // Cascade 0 follows the camera (redrawn every frame anyway, and
             // small); 1..3 snap and hold still.
             let mut used_cache = false;
+            let mut blur_with_work = false;
             if ci > 0 && self.sun_cache.enabled() {
                 let key = {
                     use std::hash::{Hash, Hasher};
@@ -9166,33 +9172,68 @@ impl Renderer {
                     cascade.centre.to_array().map(f32::to_bits).hash(&mut h);
                     h.finish()
                 };
-                if let Some(slot) = self.sun_cache.slot(device, ci, side) {
+                if let Some(slot) = self.sun_cache.slot(device, &self.sun, ci, side) {
                     if slot.key != Some(key) {
                         slot.key = Some(key);
                         slot.planes = [sp[0], sp[1], sp[2], sp[3]];
                         rustudio_core::bench::add("sun_cache_redraw", 0.0, 1);
-                        let mut pass = depth_pass(&mut encoder, &slot.view, "sun cascade static casters");
+                        let mut pass = depth_pass(&mut encoder, &slot.view, "sun cascade static casters", true);
                         draw_static(&mut pass, false);
                         drop(pass);
                         crate::gpu_timing::mark(&mut encoder, "gpu: sun cache redraw");
                     }
-                    if let (Some(pipe), Some(slot)) = (self.sun_cache.pipe.as_ref(), self.sun_cache.slots[ci].as_ref()) {
-                        let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
-                        pass.set_pipeline(pipe);
-                        pass.set_bind_group(0, &slot.bg, &[]);
-                        pass.draw(0..3, 0..1);
-                        draw_moving(&mut pass, true);
+                    let has_moving_work = !moving_ranges.is_empty()
+                        || !moving_cutout_ranges.is_empty()
+                        || shadow_ranges.iter().any(|r| skinned(r.0))
+                        || shadow_cutout_ranges.iter().any(|r| skinned(r.0))
+                        || (grass_shadows && ci <= 1 && !self.terrain_grass.is_empty());
+                    if let Some(slot) = self.sun_cache.slots[ci].as_ref() {
+                        if has_moving_work {
+                            // Full-texture hardware depth-to-depth copy between exact-sized
+                            // `side x side` Depth32Float textures (WebGPU forbids partial
+                            // depth copies, and avoiding `@builtin(frag_depth)` preserves
+                            // early-Z / depth compression on desktop and mobile GPUs).
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &slot.tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &slot.work_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: slot.side,
+                                    height: slot.side,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                            let mut pass = depth_pass(&mut encoder, &slot.work_view, "sun shadow cascade", false);
+                            draw_moving(&mut pass, true);
+                            blur_with_work = true;
+                        }
                         used_cache = true;
                     }
                 }
             }
             if !used_cache {
-                let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
+                let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade", true);
                 draw_static(&mut pass, true);
                 draw_moving(&mut pass, false);
             }
             crate::gpu_timing::mark(&mut encoder, if ci == 0 { "gpu: sun cascade 0 draw" } else { "gpu: sun cascade 1-3 draw" });
-            self.sun.blur(&mut encoder, cascade, ci);
+            let blur_bg = if used_cache {
+                self.sun_cache.slots[ci]
+                    .as_ref()
+                    .map(|slot| if blur_with_work { &slot.work_h_bg } else { &slot.static_h_bg })
+            } else {
+                None
+            };
+            self.sun.blur_from(&mut encoder, cascade, ci, blur_bg);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur");
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: sun shadows");
@@ -10470,8 +10511,7 @@ impl Renderer {
 /// Place B redrew 1.3M static caster triangles a frame, Studio's Play drew
 /// 60-68k (stats().ShadowsTriangleCount). RUSTUDIO_SHADOW_CACHE=0: off.
 struct SunCache {
-    bgl: Option<wgpu::BindGroupLayout>,
-    pipe: Option<wgpu::RenderPipeline>,
+    enabled: bool,
     slots: [Option<SunCacheSlot>; crate::sun_shadow::CASCADES],
 }
 
@@ -10479,89 +10519,52 @@ struct SunCacheSlot {
     /// The side planes of the caster box the cached depth was drawn for.
     planes: [glam::Vec4; 4],
     side: u32,
+    tex: wgpu::Texture,
     view: wgpu::TextureView,
-    bg: wgpu::BindGroup,
+    static_h_bg: wgpu::BindGroup,
+    work_tex: wgpu::Texture,
+    work_view: wgpu::TextureView,
+    work_h_bg: wgpu::BindGroup,
     key: Option<u64>,
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+impl Drop for SunCacheSlot {
+    fn drop(&mut self) {
+        self.tex.destroy();
+        self.work_tex.destroy();
+    }
 }
 
 impl SunCache {
     fn on() -> bool {
-        if cfg!(any(target_os = "ios", target_os = "android")) {
-            return false;
-        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("RUSTUDIO_SHADOW_CACHE").ok().as_deref() != Some("0"))
     }
 
     fn enabled(&self) -> bool {
-        self.pipe.is_some()
+        self.enabled
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
     }
 
     fn new(device: &wgpu::Device) -> Self {
-        // Mobile GPUs and OpenGL/GLES backends skip the cached-depth restore
-        // pass (`@builtin(frag_depth)` breaks early-Z / TBDR depth compression
-        // and triggers validation/driver bugs on PowerVR & GLES).
-        if !Self::on() || device.adapter_info().backend == wgpu::Backend::Gl {
-            return SunCache {
-                bgl: None,
-                pipe: None,
-                slots: std::array::from_fn(|_| None),
-            };
+        let info = device.adapter_info();
+        // OpenGL/GLES and legacy PowerVR Rogue drivers do not reliably support
+        // Depth32Float texture-to-texture copies; modern Vulkan/Metal/DX12
+        // (including Android Mali/Adreno and iOS Apple GPUs) handle hardware
+        // depth copies cleanly with zero `@builtin(frag_depth)` penalty.
+        let enabled = Self::on()
+            && info.backend != wgpu::Backend::Gl
+            && !crate::gpu_caps::is_powervr_rogue_gpu(&info.name);
+        SunCache {
+            enabled,
+            slots: std::array::from_fn(|_| None),
         }
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sun cache"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: crate::gpu_caps::depth_sample_type(device),
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sun cache"),
-            source: wgpu::ShaderSource::Wgsl(
-                crate::gpu_caps::shader_for(device, r#"
-@group(0) @binding(0) var cached: texture_depth_2d;
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
-}
-@fragment
-fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
-    return textureLoad(cached, vec2<i32>(p.xy), 0);
-}
-"#)
-                .into(),
-            ),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sun cache"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sun cache restore"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[] }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
-        SunCache { bgl: Some(bgl), pipe: Some(pipe), slots: std::array::from_fn(|_| None) }
     }
 
     /// Drops the cached cascades that one of these changed casters reaches.
@@ -10575,10 +10578,19 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
         }
     }
 
-    /// Cascade `ci`'s slot, at least `side` texels square.
-    fn slot(&mut self, device: &wgpu::Device, ci: usize, side: u32) -> Option<&mut SunCacheSlot> {
-        let bgl = self.bgl.as_ref()?;
-        if self.slots[ci].as_ref().is_none_or(|s| s.side < side) {
+    /// Cascade `ci`'s slot, sized to exactly `side` texels square so
+    /// full-texture `Depth32Float` copies always match source and destination.
+    fn slot(
+        &mut self,
+        device: &wgpu::Device,
+        sun: &crate::sun_shadow::SunShadows,
+        ci: usize,
+        side: u32,
+    ) -> Option<&mut SunCacheSlot> {
+        if !self.enabled {
+            return None;
+        }
+        if self.slots[ci].as_ref().is_none_or(|s| s.side != side) {
             let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -10588,15 +10600,27 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let view = tex.create_view(&Default::default());
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sun cache"),
-                layout: bgl,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+            let work_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sun cascade cache work"),
+                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
             });
+            let work_view = work_tex.create_view(&Default::default());
+            let static_h_bg = sun.bind_depth(device, &view);
+            let work_h_bg = sun.bind_depth(device, &work_view);
             let val_err = crate::gpu_caps::pop_error_scope(val_scope);
             let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
             if let Some(err) = oom_err {
@@ -10607,7 +10631,17 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
                 log::warn!(target: "rustudio::gpu", "sun cascade cache allocation failed ({side}x{side}): {err}");
                 return None;
             }
-            self.slots[ci] = Some(SunCacheSlot { planes: [glam::Vec4::ZERO; 4], side, view, bg, key: None });
+            self.slots[ci] = Some(SunCacheSlot {
+                planes: [glam::Vec4::ZERO; 4],
+                side,
+                tex,
+                view,
+                static_h_bg,
+                work_tex,
+                work_view,
+                work_h_bg,
+                key: None,
+            });
         }
         self.slots[ci].as_mut()
     }
@@ -11418,6 +11452,7 @@ impl Renderer {
 
         self.grid_uploads.clear();
         self.dynamic_caster_dirty.clear();
+        self.sun_cache.clear();
         for wg in self.world_gui.iter_mut().flatten() {
             wg.purge_mips();
         }

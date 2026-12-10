@@ -909,15 +909,8 @@ pub fn camera_invert_y() -> bool {
     )
 }
 
-/// Opt-in verbose debug logging (`RUSTUDIO_DEBUG_LOGGING`, then saved, then `false`;
-/// defaults to `true` on Android early releases for detailed diagnostics).
+/// Opt-in verbose debug logging (`RUSTUDIO_DEBUG_LOGGING`, then saved, then `false`).
 pub fn debug_logging() -> bool {
-    if cfg!(target_os = "android") {
-        return resolve_bool_on_default(
-            env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
-            saved("debug_logging").as_ref(),
-        );
-    }
     resolve_bool_off_default(
         env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
         saved("debug_logging").as_ref(),
@@ -1331,7 +1324,7 @@ fn choice_default(key: &str) -> Option<&'static str> {
             "ssao" => Some("off"),
             "shadows" => Some("reduced"),
             "grass" => Some("reduced"),
-            "present" => Some("fifo"),
+            "present" => Some("mailbox"),
             _ => None,
         };
     }

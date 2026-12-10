@@ -1681,7 +1681,8 @@ local function client_setup(dt)
 	-- When ExpChat mounts after TargetTextChannel was already initialized on frame 1,
 	-- re-emit TargetTextChannel once so ExpChat's ChannelTabs store selects the active tab.
 	if not ui and bar and general then
-		local ec = svc.CoreGui:FindFirstChild("ExperienceChat")
+		local cg = R.core_gui and R.core_gui()
+		local ec = cg and cg:FindFirstChild("ExperienceChat")
 		local ctc = svc.TextChatService:FindFirstChildOfClass("ChannelTabsConfiguration")
 		local tabs_on = ctc and ctc.Enabled == true or false
 		local tabs_just_on = tabs_on and not last_tabs_enabled
@@ -1790,7 +1791,8 @@ function __rs_pc_layout(class, key)
 		if class == "ChatWindowConfiguration" then
 			local cwc = svc.TextChatService:FindFirstChildOfClass("ChatWindowConfiguration")
 			if cwc and cwc.Enabled then
-				local ec = svc.CoreGui:FindFirstChild("ExperienceChat")
+				local cg = R.core_gui and R.core_gui()
+				local ec = cg and cg:FindFirstChild("ExperienceChat")
 				local cw = ec and ec:FindFirstChild("chatWindow", true)
 				if cw and cw:IsA("GuiObject") and cw.Visible then
 					local vec = key == "AbsolutePosition" and cw.AbsolutePosition or cw.AbsoluteSize
