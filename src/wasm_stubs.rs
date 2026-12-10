@@ -1068,6 +1068,9 @@ impl Editor {
         from_dialog: bool,
         origin: Option<rustudio_account::CloudOrigin>,
     ) {
+        if self.refuse_during_play("save to Roblox") {
+            return;
+        }
         let is_save_as = origin.is_none();
         let relink = is_save_as && self.live_team_create_ids().is_none();
         let source_place_name = self
@@ -5484,13 +5487,35 @@ impl Editor {
     pub fn play_tick(&mut self, ctx: &egui::Context, dt: f32) {
         let (no_ui, shift) = (self.harness.run.no_ui, self.harness.run.input.shift);
         self.with_web_game_host(|game, host| game.play_tick(ctx, dt, host, no_ui, shift));
+        self.finish_close();
         self.finish_stopped_plugin_playtest();
     }
 
     pub fn play_tick_hidden(&mut self, dt: f32) {
         let no_ui = self.harness.run.no_ui;
         self.with_web_game_host(|game, host| game.play_tick_hidden(dt, host, no_ui));
+        self.finish_close();
         self.finish_stopped_plugin_playtest();
+    }
+
+    /// Stop as the Stop button / Shift+F5 / MCP `stop`: begins BindToClose
+    /// shutdown; a second Stop while closing ends the session immediately.
+    pub fn request_stop(&mut self) {
+        if !self.game.is_playing() {
+            return;
+        }
+        self.with_web_game_host(|game, host| game.request_stop(host));
+        if !self.game.is_playing() {
+            self.stop_play();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        if self.game.close_finished() {
+            self.stop_play();
+        }
     }
 
     pub fn show_play_side(&mut self, side: rustudio_engine::runtime::Side) {

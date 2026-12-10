@@ -980,8 +980,10 @@ impl Editor {
         if self.game.play.is_none() {
             return Ok(Step::Done(ToolResult::text("Not playing")));
         }
-        self.stop_play();
-        Ok(Step::Wait(Op::Play { want: false }, Duration::from_secs(60)))
+        // As the Stop button: BindToClose callbacks get up to the shutdown
+        // deadline (30 s) before the session ends.
+        self.request_stop();
+        Ok(Step::Wait(Op::Play { want: false }, Duration::from_secs(90)))
     }
 
     fn mcp_play_state(&self) -> J {

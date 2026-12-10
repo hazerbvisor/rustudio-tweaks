@@ -1148,7 +1148,7 @@ impl Editor {
                     }
                 }
             }
-            "stop" | "end_session" => self.stop_play(),
+            "stop" | "end_session" => self.request_stop(),
             "panel_properties" => self.ui.panel_requests.push((Tab::Properties, None)),
             "panel_explorer" => self.ui.panel_requests.push((Tab::Explorer, None)),
             "panel_output" => self.ui.panel_requests.push((Tab::Output, None)),

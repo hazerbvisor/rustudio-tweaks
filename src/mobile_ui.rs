@@ -11553,8 +11553,11 @@ impl Editor {
         let t_classic = self.mobile_ui.anims.toggle_classic_thumbstick;
 
         let menu_tile = |ui: &mut egui::Ui, w: f32, h: f32, icon: &str, label: &str| -> bool {
+            let enabled = ui.is_enabled();
             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-            let fill = if resp.is_pointer_button_down_on() {
+            let fill = if !enabled {
+                glass_ink(8)
+            } else if resp.is_pointer_button_down_on() {
                 glass_ink(26)
             } else if resp.hovered() {
                 glass_ink(18)
@@ -11589,7 +11592,7 @@ impl Editor {
                 font,
                 theme::text(),
             );
-            resp.clicked()
+            enabled && resp.clicked()
         };
 
         let menu_toggle = |ui: &mut egui::Ui, w: f32, label: &str, val: &mut bool, anim_t: f32| -> bool {
@@ -11749,62 +11752,72 @@ impl Editor {
                                 match self.mobile_ui.menu_tab {
                                     MobileMenuTab::Place => {
                                         let th = 32.0;
+                                        let edit = !self.game.is_playing();
+                                        let can_cloud = edit
+                                            && self.game.doc.kind
+                                                == rustudio_core::doc::DocKind::Place;
                                         section_hdr(ui, "FILE");
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap;
-                                            if menu_tile(ui, col_w, th, "home", "Start Page") {
-                                                action = Some("close_place");
-                                                close = true;
-                                            }
-                                            if menu_tile(ui, col_w, th, "file-plus", "New Place") {
-                                                action = Some("new");
-                                                close = true;
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap;
-                                            if menu_tile(ui, col_w, th, "folder-open", "Open File…") {
-                                                action = Some("open");
-                                                close = true;
-                                            }
-                                            #[cfg(target_arch = "wasm32")]
-                                            if menu_tile(ui, col_w, th, "building-castle", "Castle Template") {
-                                                if let Some(castle) = rustudio_core::assets::read_studio_file("templates/castle.rbxl") {
-                                                    self.open_bytes("Castle", &castle);
-                                                    self.game.doc.clear_history();
+                                        ui.add_enabled_ui(edit, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                if menu_tile(ui, col_w, th, "home", "Start Page") {
+                                                    action = Some("close_place");
+                                                    close = true;
                                                 }
-                                                close = true;
-                                            }
-                                            #[cfg(not(target_arch = "wasm32"))]
-                                            if menu_tile(ui, col_w, th, "cloud-download", "Open Roblox…") {
-                                                action = Some("open_roblox");
-                                                close = true;
-                                            }
+                                                if menu_tile(ui, col_w, th, "file-plus", "New Place") {
+                                                    action = Some("new");
+                                                    close = true;
+                                                }
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                if menu_tile(ui, col_w, th, "folder-open", "Open File…") {
+                                                    action = Some("open");
+                                                    close = true;
+                                                }
+                                                #[cfg(target_arch = "wasm32")]
+                                                if menu_tile(ui, col_w, th, "building-castle", "Castle Template") {
+                                                    if let Some(castle) = rustudio_core::assets::read_studio_file("templates/castle.rbxl") {
+                                                        self.open_bytes("Castle", &castle);
+                                                        self.game.doc.clear_history();
+                                                    }
+                                                    close = true;
+                                                }
+                                                #[cfg(not(target_arch = "wasm32"))]
+                                                if menu_tile(ui, col_w, th, "cloud-download", "Open Roblox…") {
+                                                    action = Some("open_roblox");
+                                                    close = true;
+                                                }
+                                            });
                                         });
 
                                         ui.add_space(3.0);
                                         section_hdr(ui, "SAVE & PUBLISH");
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap;
-                                            if menu_tile(ui, col_w, th, "device-floppy", "Save") {
-                                                action = Some("save");
-                                                close = true;
-                                            }
-                                            if menu_tile(ui, col_w, th, "file-export", "Save As…") {
-                                                action = Some("save_as");
-                                                close = true;
-                                            }
+                                        ui.add_enabled_ui(edit, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                if menu_tile(ui, col_w, th, "device-floppy", "Save") {
+                                                    action = Some("save");
+                                                    close = true;
+                                                }
+                                                if menu_tile(ui, col_w, th, "file-export", "Save As…") {
+                                                    action = Some("save_as");
+                                                    close = true;
+                                                }
+                                            });
                                         });
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = gap;
-                                            if menu_tile(ui, col_w, th, "cloud-upload", "Save Roblox") {
-                                                action = Some("save_roblox");
-                                                close = true;
-                                            }
-                                            if menu_tile(ui, col_w, th, "upload", "Publish") {
-                                                action = Some("publish");
-                                                close = true;
-                                            }
+                                        ui.add_enabled_ui(can_cloud, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                if menu_tile(ui, col_w, th, "cloud-upload", "Save Roblox") {
+                                                    action = Some("save_roblox");
+                                                    close = true;
+                                                }
+                                                if menu_tile(ui, col_w, th, "upload", "Publish") {
+                                                    action = Some("publish");
+                                                    close = true;
+                                                }
+                                            });
                                         });
                                         let has_sel = !self.game.doc.selection.is_empty();
                                         ui.add_enabled_ui(has_sel, |ui| {

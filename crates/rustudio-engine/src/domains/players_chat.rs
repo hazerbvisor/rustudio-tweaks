@@ -1649,6 +1649,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "kick",
         lua.create_function(|lua, (p, msg): (Value, String)| {
             let pref = opt_inst(&p);
+            // A player who already left (not in Players) can't be kicked:
+            // nothing happens, as in Roblox.
+            if let Some(r) = pref {
+                let gone = world(lua)?.d().dom.get_by_ref(r).is_none_or(|i| i.parent().is_none());
+                if gone {
+                    return Ok(());
+                }
+            }
             if let Ok(mut k) = KICKS.lock() {
                 k.push((pref, msg.clone()));
             }
