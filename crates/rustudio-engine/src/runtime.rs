@@ -3861,10 +3861,20 @@ fn is_class_parent_locked(class_str: &str, old_is_root: bool, is_internal: bool)
         || (old_is_root && is_svc && !INSTANCE_LOCKED_SERVICES.contains(&class_str))
 }
 pub fn set_parent(lua: &Lua, r: Ref, new_parent: Ref) -> mlua::Result<()> {
-    set_parent_opts(lua, r, new_parent, true, true, domains::world::part::EnterPose::Full)
+    set_parent_opts(lua, r, new_parent, true, true, domains::world::part::EnterPose::Full, false)
 }
 
-fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scripts: bool, pose: domains::world::part::EnterPose) -> mlua::Result<()> {
+/// `destroy_detach`: Destroy taking a descendant out of its destroyed
+/// subtree (`destroy_inst`), which the class parent lock does not stop.
+fn set_parent_opts(
+    lua: &Lua,
+    r: Ref,
+    new_parent: Ref,
+    replicate: bool,
+    stop_scripts: bool,
+    pose: domains::world::part::EnterPose,
+    destroy_detach: bool,
+) -> mlua::Result<()> {
     let (old, descendants, lost, snaps, enters_ws, stopped, gripped, ungripped, moved_sounds) = {
         let mut w = world(lua)?;
         let old = w
@@ -3886,7 +3896,11 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
             .map(|i| (i.class.as_str(), i.name.clone()))
             .unwrap_or(("", String::new()));
         let is_service = doc::is_service(class_str);
-        if is_class_parent_locked(class_str, old == root, security::internal(lua)) {
+        // Destroy taking a subtree apart under its destroyed root
+        // (destroy_inst, Immediate signals) is the engine's own detach, not
+        // a script's Parent write: the class lock does not stop it. A
+        // handler's write during that Destroy is still a script's.
+        if !destroy_detach && is_class_parent_locked(class_str, old == root, security::internal(lua)) {
             return Err(rt_err(format!("Cannot change Parent of type {class_str}")));
         }
         // Assigning the existing parent is a no-op, including nil after
@@ -4136,7 +4150,7 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
     for weld in ungripped {
         let still_exists = world(lua).is_ok_and(|w| w.d().exists(weld));
         if still_exists {
-            set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full)?;
+            set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full, false)?;
         }
     }
     for g in gripped {
@@ -4175,7 +4189,7 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
                 w.orphans.insert(wref);
                 wref
             };
-            set_parent_opts(lua, weld, g.hand, replicate, false, domains::world::part::EnterPose::Full)?;
+            set_parent_opts(lua, weld, g.hand, replicate, false, domains::world::part::EnterPose::Full, false)?;
         }
     }
     if !stopped.is_empty() {
@@ -6839,7 +6853,7 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             w.structure_changed = true;
         }
     } else {
-        set_parent_opts(lua, r, Ref::none(), true, false, domains::world::part::EnterPose::Full)?;
+        set_parent_opts(lua, r, Ref::none(), true, false, domains::world::part::EnterPose::Full, false)?;
     }
     let immediate = {
         let mut w = world(lua)?;
@@ -6879,7 +6893,7 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             }
             w.fire(d, "Destroying", vec![]);
             drop(w);
-            set_parent_opts(lua, d, Ref::none(), false, false, domains::world::part::EnterPose::Full)?;
+            set_parent_opts(lua, d, Ref::none(), false, false, domains::world::part::EnterPose::Full, true)?;
             world(lua)?.destroyed.insert(d);
             signal_timing::flush_immediate(lua);
             order.push((d, p));
@@ -12548,7 +12562,7 @@ impl Runtime {
     }
 
     pub(crate) fn apply_parent_replicated(&self, r: Ref, parent: Ref) {
-        if let Err(e) = set_parent_opts(&self.lua, r, parent, true, true, domains::world::part::EnterPose::Replicated) {
+        if let Err(e) = set_parent_opts(&self.lua, r, parent, true, true, domains::world::part::EnterPose::Replicated, false) {
             report(&self.lua, &e);
         }
     }
@@ -15099,6 +15113,43 @@ mod legacy_tests {
         assert!(out.iter().any(|(_, t)| t.starts_with("detached true true true true 0 0 0")), "{out:?}");
         assert!(out.iter().any(|(_, t)| t.starts_with("locked false")), "{out:?}");
         assert!(out.iter().any(|(_, t)| t.starts_with("again true")), "{out:?}");
+    }
+
+    /// Destroy takes a subtree apart from the inside, so the parent lock on
+    /// classes such as PlayerGui (which refuses a script's Parent write)
+    /// does not stop it: with Immediate SignalBehavior and a listener under
+    /// the PlayerGui, a server script's Player:Destroy() used to fail with
+    /// "Cannot change Parent of type PlayerGui" and leave the PlayerGui
+    /// attached (#147). The lock guards script Parent writes; Destroy is the
+    /// engine's (rustudio before #147 completed this Destroy; not checked
+    /// in Studio).
+    #[test]
+    fn destroy_takes_apart_a_class_locked_descendant() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = match d.find_child(root, "Players") {
+            Some(p) => p,
+            None => d.dom.insert(root, InstanceBuilder::new("Players").with_name("Players")),
+        };
+        let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Player"));
+        d.dom.insert(player, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let out = run_in(d, r#"
+            local p = game:GetService("Players"):FindFirstChildOfClass("Player")
+            local pg = p:FindFirstChild("PlayerGui")
+            local g = Instance.new("ScreenGui")
+            g.Parent = pg
+            local moveErr
+            g.AncestryChanged:Connect(function()
+                if moveErr == nil then
+                    moveErr = select(2, pcall(function() pg.Parent = workspace end))
+                end
+            end)
+            local ok, err = pcall(function() p:Destroy() end)
+            print("DESTROY", ok, err, p.Parent, pg.Parent, g.Parent == pg)
+            print("MOVE", moveErr)
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("DESTROY true nil nil nil false")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.contains("MOVE") && s.contains("Cannot change Parent of type PlayerGui")), "{out:?}");
     }
 
     /// Regressions for #93 and #98: DataModel services and Workspace.Terrain
