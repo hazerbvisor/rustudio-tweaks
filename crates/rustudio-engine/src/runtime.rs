@@ -1722,21 +1722,117 @@ pub fn inst_value(lua: &Lua, r: Ref) -> mlua::Result<Value> {
     Ok(Value::UserData(u))
 }
 
+/// Returns the denied target name when `r` requires `Plugin` capability to
+/// access from an identity-2 game script (`CoreGui`, `CorePackages`, any
+/// descendant of either, or an instance with `RobloxLocked = true`).
+fn instance_access_denial(d: &Document, r: Ref) -> Option<&'static str> {
+    thread_local! {
+        static ROBLOX_LOCKED: rbx_dom_weak::Ustr = ustr("RobloxLocked");
+    }
+    let inst = d.dom.get_by_ref(r)?;
+    if security::is_hidden_service_class(&inst.class) {
+        return Some(if inst.class == "CoreGui" { "CoreGui" } else { "CorePackages" });
+    }
+    let locked_key = ROBLOX_LOCKED.with(|k| *k);
+    if matches!(inst.properties.get(&locked_key), Some(Variant::Bool(true))) {
+        return Some("Instance");
+    }
+    let root = d.dom.root_ref();
+    let mut cur = inst.parent();
+    let mut steps = 0usize;
+    while cur.is_some() && cur != root && steps < 512 {
+        let Some(p) = d.dom.get_by_ref(cur) else { break };
+        if security::is_hidden_service_class(&p.class) {
+            return Some("Instance");
+        }
+        cur = p.parent();
+        steps += 1;
+    }
+    None
+}
+
+/// Checks whether the current Lua thread may access instance `r`.
+/// Identity-2 game scripts cannot touch `CoreGui`, `CorePackages`, their
+/// descendants, or `RobloxLocked` instances even when they obtain a reference
+/// (for example through an `ObjectValue`).
+pub(crate) fn check_instance_access(lua: &Lua, r: Ref) -> mlua::Result<()> {
+    if !security::hides_core_services(lua) {
+        return Ok(());
+    }
+    let w = world(lua)?;
+    if let Some(target) = instance_access_denial(w.d(), r) {
+        return Err(rt_err(format!(
+            "The current thread cannot access '{target}' (lacking capability Plugin)"
+        )));
+    }
+    Ok(())
+}
+
+/// Clears the cached inline class on already-interned userdata for `refs` so
+/// fast paths fall through to `check_instance_access` without breaking Lua
+/// userdata identity (`==` / table keys).
+fn mark_ud_protected(lua: &Lua, refs: &[Ref]) {
+    let slots_and_weak = {
+        let Ok(c) = cache(lua) else { return };
+        let Some(weak) = c.weak.as_ref() else { return };
+        let mut slots = Vec::new();
+        for &r in refs {
+            if let Some(&slot) = c.slots.get(&r) {
+                slots.push((r, slot));
+            }
+        }
+        if slots.is_empty() {
+            return;
+        }
+        (weak.clone(), slots)
+    };
+    let (weak, slots) = slots_and_weak;
+    let _ = unsafe {
+        lua.exec_raw::<()>(weak, |l| {
+            use mlua::ffi;
+            for (r, slot) in slots {
+                if ffi::lua_checkstack(l, 1) == 0 {
+                    break;
+                }
+                ffi::lua_rawgeti(l, -1, slot as _);
+                let p = ffi::lua_touserdatatagged(l, -1, crate::ltypes::INST_TAG) as *mut LInst;
+                if !p.is_null() {
+                    std::ptr::write_unaligned(p, LInst(r, rbx_dom_weak::Ustr::default()));
+                } else {
+                    let p = ffi::lua_touserdatatagged(l, -1, crate::ltypes::OBJ_TAG) as *mut LObj;
+                    if !p.is_null() {
+                        std::ptr::write_unaligned(p, LObj(r, rbx_dom_weak::Ustr::default()));
+                    }
+                }
+                ffi::lua_pop(l, 1);
+            }
+        })
+    };
+}
+
 /// An Instance's userdata, or an `LObj` for engine objects that aren't
 /// Instances (Logger, EditableImage, EditableMesh…: Studio's typeof says
-/// "Object" for them).
+/// "Object" for them). Protected instances store an empty inline class so
+/// hot paths stay branch-free for normal instances while routing protected
+/// ones through `check_instance_access`.
 fn new_inst_ud(lua: &Lua, r: Ref) -> mlua::Result<AnyUserData> {
-    let class = class_for_ud(lua, r);
+    let (class, protected) = class_for_ud(lua, r);
+    let inline = if protected { rbx_dom_weak::Ustr::default() } else { class };
     if !class.is_empty() && !is_instance_class(class) {
-        lua.create_userdata(LObj(r, class))
+        lua.create_userdata(LObj(r, inline))
     } else {
-        lua.create_userdata(LInst(r, class))
+        lua.create_userdata(LInst(r, inline))
     }
 }
 
-fn class_for_ud(lua: &Lua, r: Ref) -> rbx_dom_weak::Ustr {
+fn class_for_ud(lua: &Lua, r: Ref) -> (rbx_dom_weak::Ustr, bool) {
     lua.app_data_ref::<World>()
-        .and_then(|w| w.doc.as_ref().and_then(|d| d.class_any(r)))
+        .and_then(|w| {
+            let d = w.doc.as_ref()?;
+            let class = d.class_any(r).unwrap_or_default();
+            let protected = instance_access_denial(d, r).is_some();
+            Some((class, protected))
+        })
         .unwrap_or_default()
 }
 
@@ -1790,8 +1886,8 @@ const _: () = assert!(std::mem::offset_of!(LInst, 1) == std::mem::offset_of!(LOb
 
 impl FromLua for LInst {
     fn from_lua(v: Value, _: &Lua) -> mlua::Result<Self> {
-        opt_inst(&v)
-            .map(|r| LInst(r, rbx_dom_weak::Ustr::default()))
+        opt_inst_class(&v)
+            .map(|(r, c)| LInst(r, c))
             .ok_or_else(|| rt_err(format!("Instance expected, got {}", v.type_name())))
     }
 
@@ -1811,14 +1907,19 @@ impl FromLua for LInst {
         }
     }
 }
-pub fn opt_inst(v: &Value) -> Option<Ref> {
+
+fn opt_inst_class(v: &Value) -> Option<(Ref, rbx_dom_weak::Ustr)> {
     match v {
         Value::UserData(u) => match u.borrow::<LInst>() {
-            Ok(r) => Some(r.0),
-            Err(_) => u.borrow::<LObj>().ok().map(|r| r.0),
+            Ok(r) => Some((r.0, r.1)),
+            Err(_) => u.borrow::<LObj>().ok().map(|r| (r.0, r.1)),
         },
         _ => None,
     }
+}
+
+pub fn opt_inst(v: &Value) -> Option<Ref> {
+    opt_inst_class(v).map(|(r, _)| r)
 }
 
 pub fn opt_ud<T: Clone + 'static>(v: &Value) -> Option<T> {
@@ -1859,6 +1960,9 @@ impl UserData for $ty {
     // comparison of two different instances a call into Rust.
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_function(MetaMethod::ToString, |lua, this: LInst| {
+            if this.1.is_empty() {
+                check_instance_access(lua, this.0)?;
+            }
             Ok(world(lua)?
                 .d()
                 .dom
@@ -2791,7 +2895,12 @@ fn not_member(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Error {
 /// Only methods are callable: properties, events, children and unknown
 /// names are `not a valid member`.
 fn namecall(lua: &Lua, name: &str, atom: i32, args: MultiValue) -> mlua::Result<MultiValue> {
-    let this = opt_inst(&arg(&args, 0)).ok_or_else(|| rt_err("Instance expected"))?;
+    let (this, inline_class) = opt_inst_class(&arg(&args, 0)).ok_or_else(|| rt_err("Instance expected"))?;
+    if inline_class.is_empty() {
+        if let Err(e) = check_instance_access(lua, this) {
+            return checked(lua, Err(e));
+        }
+    }
     let class_u = inst_class(lua, this)?.0;
     rustudio_core::telemetry::touch(class_u.as_str(), name);
     let rt = routes::route(class_u, name, atom);
@@ -4530,7 +4639,7 @@ pub fn set_parent(lua: &Lua, r: Ref, new_parent: Ref) -> mlua::Result<()> {
 }
 
 fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scripts: bool, pose: domains::world::part::EnterPose) -> mlua::Result<()> {
-    let (old, descendants, lost, snaps, enters_ws, stopped, gripped, ungripped, moved_sounds) = {
+    let (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds) = {
         let mut w = world(lua)?;
         let old = w
             .d()
@@ -4651,6 +4760,19 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
                 )));
             }
         }
+        let parent_denial = if new_parent.is_some() {
+            instance_access_denial(w.d(), new_parent)
+        } else {
+            None
+        };
+        if let Some(target) = parent_denial {
+            if !matches!(pose, domains::world::part::EnterPose::Replicated) && security::hides_core_services(lua) {
+                return Err(rt_err(format!(
+                    "The current thread cannot access '{target}' (lacking capability Plugin)"
+                )));
+            }
+        }
+        let enters_protected = parent_denial.is_some();
         let was_in = w.mode == RunMode::Edit && w.d().records_change(r);
         let in_ws = |d: &Document, p: Ref| p.is_some() && d.workspace().is_some_and(|ws| p == ws || d.is_ancestor(ws, p));
         let enters_ws = !in_ws(w.d(), old) && in_ws(w.d(), new_parent);
@@ -4780,8 +4902,11 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
         };
         let gripped = if w.mode != RunMode::Edit { crate::tool_grip::gripped_tools(w.d(), r, enters_ws) } else { Vec::new() };
         let ungripped = if w.mode != RunMode::Edit { crate::tool_grip::ungripped_welds(w.d(), r, old) } else { Vec::new() };
-        (old, descendants, lost, snaps, enters_ws, stopped, gripped, ungripped, moved_sounds)
+        (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds)
     };
+    if enters_protected {
+        mark_ud_protected(lua, descendants.as_slice());
+    }
     for (model, pivot) in lost {
         store_prop(lua, model, "PrimaryPart", Variant::Ref(Ref::none()))?;
         store_prop(lua, model, "WorldPivotData", Variant::OptionalCFrame(Some(pivot.to_cframe())))?;
@@ -5563,6 +5688,7 @@ fn store_prop_in_world(
         let part_anchored_changed = name == "Anchored" && is_part;
         // between teams once Changed for it is queued (as in Roblox).
         let team_link = matches!(name, "TeamColor" | "Neutral") && class.is_some_and(|c| c == "Player" || c == "Team");
+        let mark_locked = name == "RobloxLocked" && matches!(v, Variant::Bool(true));
         // Nobody listening to this instance or to game.ItemChanged
         // (services' on_fire), telemetry off: both fires below would do nothing.
         if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
@@ -5570,6 +5696,9 @@ fn store_prop_in_world(
                 store_prop_in_world(lua, w, rg, ustr("C1"), v, pose_joints)?;
             } else {
                 drop(w);
+            }
+            if mark_locked {
+                mark_ud_protected(lua, &[r]);
             }
             if let (true, Some(c)) = (team_link, class) {
                 domains::players_chat::team_link_after_store(lua, r, c.as_str(), name)?;
@@ -5579,6 +5708,9 @@ fn store_prop_in_world(
         // Changed's argument: the property name, or a ValueBase's new value.
         let value_changed = name == "Value" && class.is_some_and(|c| doc::is_a(&c, "ValueBase"));
         drop(w);
+        if mark_locked {
+            mark_ud_protected(lua, &[r]);
+        }
         if let Some(rg) = right_grip {
             store_prop_in_world(lua, world(lua)?, rg, ustr("C1"), v.clone(), pose_joints)?;
         }
@@ -11317,7 +11449,12 @@ impl Runtime {
             let key: &str = &key;
             crate::lua_bridge::site(lua, "index", key);
             rustudio_core::bench::api_timed("index", key, || {
-                checked1(lua, index_entry(lua, this.0, key, atom.unwrap_or(-1)))
+                let res = if this.1.is_empty() {
+                    check_instance_access(lua, this.0).and_then(|()| index_entry(lua, this.0, key, atom.unwrap_or(-1)))
+                } else {
+                    index_entry(lua, this.0, key, atom.unwrap_or(-1))
+                };
+                checked1(lua, res)
             })
             .inspect(|_| signal_timing::flush_immediate(lua))
         })?;
@@ -11327,7 +11464,13 @@ impl Runtime {
                 let key: &str = &key;
                 crate::lua_bridge::site(lua, "newindex", key);
                 rustudio_core::bench::api_timed("newindex", key, || {
-                    checked1(lua, newindex_entry(lua, this.0, key, value, atom.unwrap_or(-1)).map(|_| Value::Nil))
+                    let res = if this.1.is_empty() {
+                        check_instance_access(lua, this.0)
+                            .and_then(|()| newindex_entry(lua, this.0, key, value, atom.unwrap_or(-1)))
+                    } else {
+                        newindex_entry(lua, this.0, key, value, atom.unwrap_or(-1))
+                    };
+                    checked1(lua, res.map(|_| Value::Nil))
                 })
                 .inspect(|_| signal_timing::flush_immediate(lua))
             })?;

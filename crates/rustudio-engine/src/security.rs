@@ -1730,4 +1730,166 @@ mod tests {
         assert!(rt.world_mut().unwrap().shutdown_requested);
     }
 
+    #[test]
+    fn core_gui_and_locked_instances_refused_through_object_value() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let ws = doc.workspace().unwrap();
+        let core_gui = doc.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let core_child = doc.dom.insert(core_gui, InstanceBuilder::new("ScreenGui").with_name("RobloxGui"));
+        let core_packages = doc.dom.insert(root, InstanceBuilder::new("CorePackages").with_name("CorePackages"));
+        let locked = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Folder")
+                .with_name("LockedFolder")
+                .with_property("RobloxLocked", Variant::Bool(true)),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue")
+                .with_name("RefCoreGui")
+                .with_property("Value", Variant::Ref(core_gui)),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue")
+                .with_name("RefCoreChild")
+                .with_property("Value", Variant::Ref(core_child)),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue")
+                .with_name("RefCorePackages")
+                .with_property("Value", Variant::Ref(core_packages)),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue")
+                .with_name("RefLocked")
+                .with_property("Value", Variant::Ref(locked)),
+        );
+
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Run);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+
+        // Game scripts (identity 2) receive the userdata from ObjectValue.Value
+        // (matching Studio), but every access raises lacking capability Plugin.
+        with_main_identity(&rt.lua, GAME, || {
+            rt.lua
+                .load(
+                    r#"
+                    local function expect_denied(target, fn)
+                        local ok, err = pcall(fn)
+                        assert(not ok, "expected denial for " .. target)
+                        local want = "The current thread cannot access '" .. target .. "' (lacking capability Plugin)"
+                        assert(
+                            tostring(err):find(want, 1, true),
+                            "expected '" .. want .. "', got: " .. tostring(err)
+                        )
+                    end
+
+                    local cg = workspace.RefCoreGui.Value
+                    assert(typeof(cg) == "Instance")
+                    assert(cg == workspace.RefCoreGui.Value)
+                    expect_denied("CoreGui", function() return tostring(cg) end)
+                    expect_denied("CoreGui", function() return cg.Name end)
+                    expect_denied("CoreGui", function() return cg.ClassName end)
+                    expect_denied("CoreGui", function() return cg.Parent end)
+                    expect_denied("CoreGui", function() return cg.RobloxGui end)
+                    expect_denied("CoreGui", function() cg.Name = "X" end)
+                    expect_denied("CoreGui", function() return cg:GetChildren() end)
+                    expect_denied("CoreGui", function() return cg:GetDescendants() end)
+                    expect_denied("CoreGui", function() return cg:FindFirstChild("RobloxGui") end)
+                    expect_denied("CoreGui", function() return cg:IsA("CoreGui") end)
+                    expect_denied("CoreGui", function()
+                        local p = Instance.new("Folder")
+                        p.Parent = cg
+                    end)
+
+                    local cc = workspace.RefCoreChild.Value
+                    expect_denied("Instance", function() return tostring(cc) end)
+                    expect_denied("Instance", function() return cc.Name end)
+                    expect_denied("Instance", function() return cc.ClassName end)
+                    expect_denied("Instance", function() return cc:GetChildren() end)
+                    expect_denied("Instance", function() return cc:IsA("ScreenGui") end)
+                    expect_denied("Instance", function() cc.Name = "Y" end)
+
+                    local cp = workspace.RefCorePackages.Value
+                    expect_denied("CorePackages", function() return tostring(cp) end)
+                    expect_denied("CorePackages", function() return cp.Name end)
+                    expect_denied("CorePackages", function() return cp:IsA("CorePackages") end)
+
+                    local lf = workspace.RefLocked.Value
+                    expect_denied("Instance", function() return tostring(lf) end)
+                    expect_denied("Instance", function() return lf.Name end)
+                    expect_denied("Instance", function() return lf.ClassName end)
+                    expect_denied("Instance", function() return lf:GetChildren() end)
+                    expect_denied("Instance", function() lf.Name = "Z" end)
+                    "#,
+                )
+                .exec()
+        })
+        .unwrap();
+
+        // Plugins and CoreScripts retain Plugin capability and can access all of them,
+        // including newly reparented / newly RobloxLocked instances.
+        with_main_identity(&rt.lua, PLUGIN_IDENT, || {
+            rt.lua
+                .load(
+                    r#"
+                    local cg = workspace.RefCoreGui.Value
+                    assert(tostring(cg) == "CoreGui")
+                    assert(cg.ClassName == "CoreGui")
+                    assert(cg:IsA("CoreGui"))
+                    assert(#cg:GetChildren() == 1)
+
+                    -- Normal instance becomes protected when reparented into CoreGui or locked.
+                    local moved = Instance.new("Folder")
+                    moved.Name = "MovedLater"
+                    local _ = moved.ClassName
+                    moved.Parent = cg
+                    local ov1 = Instance.new("ObjectValue")
+                    ov1.Name = "RefMoved"
+                    ov1.Value = moved
+                    ov1.Parent = workspace
+
+                    local lockedLater = Instance.new("Folder")
+                    lockedLater.Name = "LockedLater"
+                    local _ = lockedLater.ClassName
+                    lockedLater.Parent = workspace
+                    lockedLater.RobloxLocked = true
+                    local ov2 = Instance.new("ObjectValue")
+                    ov2.Name = "RefLockedLater"
+                    ov2.Value = lockedLater
+                    ov2.Parent = workspace
+                    "#,
+                )
+                .exec()
+        })
+        .unwrap();
+
+        // Game scripts cannot access instances that became protected after their userdata was cached.
+        with_main_identity(&rt.lua, GAME, || {
+            rt.lua
+                .load(
+                    r#"
+                    for _, ovName in { "RefMoved", "RefLockedLater" } do
+                        local inst = workspace[ovName].Value
+                        local ok1, err1 = pcall(function() return inst.ClassName end)
+                        assert(not ok1 and tostring(err1):find("lacking capability Plugin", 1, true), tostring(err1))
+                        local ok2, err2 = pcall(function() return inst:IsA("Folder") end)
+                        assert(not ok2 and tostring(err2):find("lacking capability Plugin", 1, true), tostring(err2))
+                        local ok3, err3 = pcall(function() return tostring(inst) end)
+                        assert(not ok3 and tostring(err3):find("lacking capability Plugin", 1, true), tostring(err3))
+                    end
+                    "#,
+                )
+                .exec()
+        })
+        .unwrap();
+    }
+
 }

@@ -1112,6 +1112,11 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
         // (mlua's current thread: the caller, as in its own callbacks)
         lua.with_current_state(l, || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if class.is_empty() {
+                    if let Err(e) = check_instance_access(lua, r) {
+                        return Err(e);
+                    }
+                }
                 let (v, quiet) = rustudio_core::bench::api_timed("index", key, || index_entry_fast(lua, r, key, atom));
                 if !quiet {
                     signal_timing::flush_immediate(lua);
@@ -1211,7 +1216,27 @@ unsafe fn self_ref_class(l: *mut mlua::ffi::lua_State, _mt: std::ffi::c_int) -> 
     }
 }
 
-/// Self at 1 is an Instance / Object of this VM: its Ref.
+/// The Instance / Object at `i` when it is unprotected (non-empty inline class).
+/// Protected targets (`CoreGui`, `CorePackages`, descendants, `RobloxLocked`)
+/// return `None` so callers fall through to `set_parent_opts` security checks.
+#[inline]
+unsafe fn arg_ref_unprotected(l: *mut mlua::ffi::lua_State, i: std::ffi::c_int) -> Option<Ref> {
+    use mlua::ffi;
+    unsafe {
+        let p = ffi::lua_touserdatatagged(l, i, crate::ltypes::INST_TAG) as *const LInst;
+        if !p.is_null() {
+            let x = p.read_unaligned();
+            return (!x.1.is_empty()).then_some(x.0);
+        }
+        let p = ffi::lua_touserdatatagged(l, i, crate::ltypes::OBJ_TAG) as *const LObj;
+        if !p.is_null() {
+            let x = p.read_unaligned();
+            return (!x.1.is_empty()).then_some(x.0);
+        }
+        None
+    }
+}
+
 /// The Instance `__newindex` as `fast_index`: the routed
 /// `newindex_entry` straight from the C function.
 /// Reads a typed value off Luau stack index `idx` without boxing an `mlua::Value`.
@@ -1344,7 +1369,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                 let target = if ty == ffi::LUA_TNIL {
                     Some(Ref::none())
                 } else if ty == ffi::LUA_TUSERDATA {
-                    arg_ref(l, 3, 7)
+                    arg_ref_unprotected(l, 3)
                 } else {
                     None
                 };
@@ -1452,6 +1477,13 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
         let slot = slot_key(l, 9);
         // (mlua's current thread: the caller, as in its own callbacks)
         lua.with_current_state(l, || {
+            if class.is_empty() {
+                if let Err(e) = check_instance_access(lua, r) {
+                    let m = raw_error_message(&e);
+                    ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                    return -2;
+                }
+            }
             if matches!(key, "Parent" | "Brightness") && !check_routes {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let ty = ffi::lua_type(l, 3);
@@ -2248,7 +2280,7 @@ unsafe fn fast_namecall(
             Many(Vec<Ref>),
         }
         let mut children: Option<FastChildren> = None;
-        if !check_routes {
+        if !check_routes && !inline_class.is_empty() {
             if name == "IsA" && n == 2 {
                 let mut base_atom = -1;
                 ffi::lua_tostringatom(l, 2, &mut base_atom);
@@ -2346,6 +2378,14 @@ unsafe fn fast_namecall(
         let lua = Lua::get_or_init_from_ptr(l);
         let slot = slot_key(l, 6);
         lua.with_current_state(l, || {
+            if inline_class.is_empty() {
+                if let Err(e) = check_instance_access(lua, r) {
+                    let m = raw_error_message(&e);
+                    ffi::lua_pushboolean(l, 0);
+                    ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                    return 0;
+                }
+            }
             if let Some(fast_kids) = children {
                 let slice: &[Ref] = match &fast_kids {
                     FastChildren::Empty => &[],
