@@ -1761,6 +1761,7 @@ fn apply_op(
                 return;
             };
             let v = wire_prop_variant(&class_str, &name, v);
+            crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));
             // An Animator's track slot: stored without Changed (hidden,
             // NotScriptable), then the client's own tracks follow it.
             if crate::anim_replicate::is_slot_origin_prop(&name).is_some()
@@ -3440,5 +3441,21 @@ mod tests {
         assert!(rustudio_core::mesh::union_mesh(&sd, u).is_some(), "server");
         let (cd, map) = initial_client(&sd, "c".into());
         assert!(rustudio_core::mesh::union_mesh(&cd, map.s2c[&u]).is_some(), "client");
+    }
+
+    /// A replicated property change counts toward Stats.DataSendKbps (as
+    /// before #147): a 1 MB string sends its instance and property ids (6
+    /// bytes) and the string (1 000 000 + 2).
+    #[test]
+    fn a_replicated_property_change_counts_toward_data_send_kbps() {
+        use crate::runtime::domains::services::perf;
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"local v = Instance.new("StringValue") v.Name = "Big" v.Parent = workspace"#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        s.lua.load("workspace.Big.Value = string.rep('x', 1000000)").exec().unwrap();
+        let before = perf::thread_bytes(true, false);
+        sync(&s, &c, &mut map, false);
+        assert_eq!(c.lua.load("return #workspace.Big.Value").eval::<i64>().unwrap(), 1_000_000);
+        assert_eq!(perf::thread_bytes(true, false) - before, 1_000_008);
     }
 }

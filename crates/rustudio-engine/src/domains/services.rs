@@ -2916,11 +2916,30 @@ pub mod perf {
         Mutex::new([VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new()]);
     static NET_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(test)]
+    thread_local! {
+        /// This thread's bytes in `NET`'s order (tests: other tests' traffic
+        /// and the clock don't reach it).
+        static THREAD_NET: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    }
+
+    /// Bytes `net` has counted on this thread so far.
+    #[cfg(test)]
+    pub fn thread_bytes(to_client: bool, physics: bool) -> u64 {
+        THREAD_NET.with(|t| t.get()[(!to_client as usize) * 2 + physics as usize])
+    }
+
     pub fn net(to_client: bool, physics: bool, bytes: u64) {
         if bytes == 0 {
             return;
         }
         NET_TOTAL.fetch_add(bytes, Relaxed);
+        #[cfg(test)]
+        THREAD_NET.with(|t| {
+            let mut n = t.get();
+            n[(!to_client as usize) * 2 + physics as usize] += bytes;
+            t.set(n);
+        });
         if rustudio_core::profiler::active() {
             use rustudio_core::profiler::{rate, Cat, Unit};
             let name = match (to_client, physics) {
