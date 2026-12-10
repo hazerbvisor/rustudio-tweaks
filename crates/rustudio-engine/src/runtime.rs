@@ -582,6 +582,14 @@ struct Sched {
     /// WaitForChild calls still waiting (`ChildWait::id`).
     child_waits: HashSet<u64>,
     next_child_wait: u64,
+    /// Entries in `timers`, `ready` and `deferred` per thread
+    /// (`Thread::to_pointer`), so the task library's "already scheduled"
+    /// check (`thread_state`) scans the queues only for a thread that is in
+    /// one, not on every task.wait / task.defer / task.delay / task.spawn.
+    queued: rustc_hash::FxHashMap<usize, u32>,
+    /// Queue scans `thread_state` made (tests).
+    #[cfg(test)]
+    scans: std::cell::Cell<usize>,
 }
 
 // Public Windows Studio uses 0.1 / 60 seconds by default.
@@ -591,6 +599,7 @@ const LEGACY_TIMER_BUDGET: Duration = Duration::from_nanos(1_666_667);
 impl Sched {
     fn schedule(&mut self, now: f64, delay: f64, thread: Thread, args: Option<Vec<Value>>, legacy: bool) {
         let minimum = if legacy { mech::WAIT_MIN_S } else { 0.0 };
+        self.note_queued(&thread);
         self.timers.push(Timer {
             at: now + delay.max(minimum),
             started: now,
@@ -603,7 +612,55 @@ impl Sched {
         });
     }
 
+    fn note_queued(&mut self, th: &Thread) {
+        *self.queued.entry(th.to_pointer() as usize).or_default() += 1;
+    }
+
+    fn note_unqueued(&mut self, th: &Thread) {
+        let key = th.to_pointer() as usize;
+        if let Some(n) = self.queued.get_mut(&key) {
+            *n -= 1;
+            if *n == 0 {
+                self.queued.remove(&key);
+            }
+        }
+    }
+
+    /// What `queued` holds, counted from the queues.
+    fn count_queued(&self) -> rustc_hash::FxHashMap<usize, u32> {
+        let mut out = rustc_hash::FxHashMap::default();
+        let threads = self.timers.iter().chain(self.ready.iter()).map(|t| &t.thread);
+        for th in threads.chain(self.deferred.iter().map(|(t, _)| t)) {
+            *out.entry(th.to_pointer() as usize).or_default() += 1;
+        }
+        out
+    }
+
+    fn defer(&mut self, th: Thread, args: Vec<Value>) {
+        self.note_queued(&th);
+        self.deferred.push_back((th, args));
+    }
+
+    fn pop_ready(&mut self) -> Option<Timer> {
+        let t = self.ready.pop_front()?;
+        self.note_unqueued(&t.thread);
+        Some(t)
+    }
+
+    fn take_deferred(&mut self) -> Vec<(Thread, Vec<Value>)> {
+        let out: Vec<(Thread, Vec<Value>)> = self.deferred.drain(..).collect();
+        for (th, _) in &out {
+            self.note_unqueued(th);
+        }
+        out
+    }
+
     fn thread_state(&self, th: &Thread) -> Option<&'static str> {
+        if !self.queued.contains_key(&(th.to_pointer() as usize)) {
+            return None;
+        }
+        #[cfg(test)]
+        self.scans.set(self.scans.get() + 1);
         if self.deferred.iter().any(|(t, _)| t == th) {
             return Some("deferred");
         }
@@ -5784,6 +5841,7 @@ fn retain_scheduled(lua: &Lua, mut keep: impl FnMut(&Thread) -> bool) {
         s.timers = timers;
         s.ready = ready;
         s.deferred = deferred;
+        s.queued = s.count_queued();
     }
 }
 
@@ -9018,7 +9076,7 @@ impl Runtime {
                     "Cannot call task.defer on a thread that is already '{st}' in the task library"
                 )));
             }
-            sched(lua)?.deferred.push_back((th.clone(), it.collect()));
+            sched(lua)?.defer(th.clone(), it.collect());
             Ok(th)
         })?;
         task.set("defer", crate::cmeta::wrap_named(lua, "defer", task_defer)?)?;
@@ -9051,9 +9109,13 @@ impl Runtime {
         let task_cancel_inner = lua.create_function(move |lua, th: Thread| {
             {
                 let mut s = sched(lua)?;
+                let before = s.timers.len() + s.ready.len() + s.deferred.len();
                 s.timers.retain(|t| t.thread != th || t.child_wait.is_some());
                 s.ready.retain(|t| t.thread != th || t.child_wait.is_some());
                 s.deferred.retain(|(t, _)| *t != th);
+                for _ in s.timers.len() + s.ready.len() + s.deferred.len()..before {
+                    s.note_unqueued(&th);
+                }
             }
             let mut changed = Vec::new();
             if let Ok(mut sigs) = signals(lua) {
@@ -10843,8 +10905,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             let Ok(mut s) = sched(lua) else { return };
             let step = s.step;
             let wall_now = realtime.then(rustudio_core::sim_clock::now);
+            while s.pop_ready().is_some() {}
             let Sched { timers, ready, .. } = &mut *s;
-            ready.clear();
             ready.extend(timers.extract_if(.., |t| {
                 t.scheduled_step < step
                     && (t.at <= now + 1e-9
@@ -10856,11 +10918,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
         let started = Instant::now();
         let budgeted = !fixed_step && !rustudio_core::sim_clock::on();
-        while let Some(t) = sched(lua).ok().and_then(|mut s| s.ready.pop_front()) {
+        while let Some(t) = sched(lua).ok().and_then(|mut s| s.pop_ready()) {
             if t.legacy && budgeted && started.elapsed() >= LEGACY_TIMER_BUDGET {
                 // Keep the rest for the next frame. Modern tasks are
                 // in the same ready list, so cancellation can still see them.
                 if let Ok(mut s) = sched(lua) {
+                    s.note_queued(&t.thread);
                     s.timers.push(t);
                     while s.ready.front().is_some_and(|t| t.legacy) {
                         let next = s.ready.pop_front().unwrap();
@@ -11209,7 +11272,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 }
             }
             let deferred: Vec<(Thread, Vec<Value>)> = sched(lua)
-                .map(|mut s| s.deferred.drain(..).collect())
+                .map(|mut s| s.take_deferred())
                 .unwrap_or_default();
             // Fires made outside any script call (engine steps, input) that
             // the place runs immediately: run them first, at this point.
@@ -13934,6 +13997,57 @@ mod tests {
             out.iter().any(|(_, s)| s.contains("Script timeout")),
             "{out:?}"
         );
+    }
+
+    /// The task library's "already scheduled" check (task.wait, task.defer,
+    /// task.delay, task.spawn) looks through the scheduler's queues only for
+    /// a thread that is in one, so a frame of N threads looping task.wait()
+    /// costs O(N), not O(N^2) (#147's check scanned every queued entry on
+    /// each call).
+    /// The per-thread index it reads stays exact as threads wait, defer,
+    /// delay, get cancelled and resume, and the error Roblox raises for a
+    /// thread already in the task library is still raised.
+    #[test]
+    fn task_state_check_skips_the_queues_for_unscheduled_threads() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            resumed = 0
+            for i = 1, 300 do
+                task.spawn(function() while true do resumed += 1 task.wait() end end)
+                task.defer(function() resumed += 1 end)
+                task.delay(0, function() resumed += 1 end)
+                task.spawn(function() wait() end)
+                task.cancel(task.delay(10, function() end))
+            end
+            local co = task.defer(function() end)
+            deferErr = select(2, pcall(task.defer, co))
+            local waiter = task.delay(1, function() end)
+            spawnErr = select(2, pcall(task.spawn, waiter))
+        "#).exec().unwrap();
+        let check = || {
+            let s = rt.lua.app_data_ref::<Sched>().unwrap();
+            assert_eq!(s.queued, s.count_queued(), "the per-thread index matches the queues");
+            s.scans.get()
+        };
+        let scans = check();
+        for _ in 0..10 {
+            rt.step(1.0 / 60.0);
+            check();
+        }
+        let errs: (String, String) = rt.lua.load("return deferErr, spawnErr").eval().unwrap();
+        assert_eq!(
+            errs,
+            (
+                "Cannot call task.defer on a thread that is already 'deferred' in the task library".into(),
+                "Cannot call task.spawn on a thread that is already 'delayed' in the task library".into(),
+            )
+        );
+        // 300 threads x 11 resumes from task.wait, 300 deferred and 300 delayed.
+        let resumed: i64 = rt.lua.load("return resumed").eval().unwrap();
+        assert_eq!(resumed, 300 * 11 + 600);
+        assert_eq!(check(), scans, "3300 task.wait calls by threads in no queue scanned none");
     }
 }
 
