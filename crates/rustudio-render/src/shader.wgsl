@@ -2162,13 +2162,16 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         } else if (u32(mp1.z + 0.5) == 0u) {
             // Detail-only material (Plastic): keep base colour and flat plastic
             // roughness, perturbing only the surface normal by normalDetailScale.
+            // Studio fades the detail normal to 0 as Transparency or Reflectance
+            // reaches 0.5: clamp(alpha - 0.5, 0, 1) * clamp(1 - 2 * refl, 0, 1).
             let lq = material_lq;
             let depth = 1.0 / in.clip.w;
             let relief_fade = clamp(1.0 - depth * ENV_SPEC_FADE, 0.0, 1.0);
-            if (!lq && mp0.z != 0.0 && relief_fade > 0.0) {
+            let plastic_fade = clamp(2.0 * alpha - 1.0, 0.0, 1.0) * clamp(1.0 - 2.0 * pd.extra.z, 0.0, 1.0);
+            if (!lq && mp0.z != 0.0 && relief_fade > 0.0 && plastic_fade > 0.0) {
                 let dk = mp0.w * mp0.y;
                 let dn = textureSampleGrad(mat_surface, studs_sampler, muv * dk, layer, mdx * dk, mdy * dk);
-                let xy = (dn.rg * 2.0 - vec2<f32>(1.0)) * mp0.z * relief_fade;
+                let xy = (dn.rg * 2.0 - vec2<f32>(1.0)) * (mp0.z * relief_fade * plastic_fade);
                 let det = mdx.x * mdy.y - mdx.y * mdy.x;
                 if (abs(det) > 1e-20) {
                     let t = (wdx * mdy.y - wdy * mdx.y) / det;
@@ -3436,11 +3439,18 @@ struct TerrainShadowOut {
     @builtin(position) clip: vec4<f32>,
 };
 
+// True when the shadow depth pipeline uses hardware per-fragment depth clamping
+// (`unclipped_depth: true`). Per-vertex near clamping warps giant triangles like
+// the Baseplate so their interpolated z exceeds 1.0 and gets far-clipped.
+override SHADOW_DEPTH_CLAMP: bool = false;
+
 @vertex
 fn vs_terrain_shadow(v: TerrainIn) -> TerrainShadowOut {
     var o: TerrainShadowOut;
     o.clip = sunp.vp * vec4<f32>(grass_position_from(v, false, sunp.centre.xyz) - sunp.centre.xyz, 1.0);
-    o.clip.z = max(o.clip.z, 0.0);
+    if (!SHADOW_DEPTH_CLAMP) {
+        o.clip.z = max(o.clip.z, 0.0);
+    }
     return o;
 }
 
@@ -3464,7 +3474,9 @@ struct ShadowCutoutOut {
 fn vs_shadow(v: PartIn) -> ShadowOut {
     var o: ShadowOut;
     o.clip = sunp.vp * vec4<f32>(part_rel(v, sunp.centre.xyz), 1.0);
-    o.clip.z = max(o.clip.z, 0.0);
+    if (!SHADOW_DEPTH_CLAMP) {
+        o.clip.z = max(o.clip.z, 0.0);
+    }
     // CastShadow false (render.rs NO_SHADOW_BIT): outside the clip box,
     // so the part casts nothing.
     if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
@@ -3477,7 +3489,9 @@ fn vs_shadow(v: PartIn) -> ShadowOut {
 fn vs_shadow_cutout(v: PartIn) -> ShadowCutoutOut {
     var o: ShadowCutoutOut;
     o.clip = sunp.vp * vec4<f32>(part_rel(v, sunp.centre.xyz), 1.0);
-    o.clip.z = max(o.clip.z, 0.0);
+    if (!SHADOW_DEPTH_CLAMP) {
+        o.clip.z = max(o.clip.z, 0.0);
+    }
     o.uv = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
     o.alpha = select(1.0, -v.vcol.a - 1.0, v.vcol.a < -0.5);
     if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {

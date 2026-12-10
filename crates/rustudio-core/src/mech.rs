@@ -220,7 +220,7 @@ pub const LIGHT_CELL_MAX_ENTRIES: usize = 65536; // light listings the cell buff
 pub const SCENE_PREPASS_DEPTH_BIAS: i32 = -4; // render.rs depth prepass: its depth this many float depth units farther than the surface, so the opaque draws' Greater test passes for the nearest surface (estimate; vs_part's position is @invariant)
 pub const SHADOW_MAP_TEXELS: u32 = 2048; // the depth map the sun's cascades are drawn into one at a time: the largest tile (SUN_CASCADE_TILES)
 pub const SHADOW_LOD_SCALE: f32 = 2.0; // casters can be this much smaller on screen than drawn parts before they're skipped
-pub const ENV_SPEC_ROUGHNESS: f32 = 0.5; // the roughness of every material for the sky reflection and the sun highlight (Studio: 0.089 + 0.911 × a per-material vertex value, VARYING4.w; the table isn't read yet; estimated from Place B Newer's N1 road)
+pub const ENV_SPEC_ROUGHNESS: f32 = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * 0.6; // Plastic perceptual roughness (0.6356): 0.089 + 0.911 × Plastic's 0.6 roughness parameter (matches DefaultUnifiedPlasticFS and flat decal gloss byte 16)
 pub const ENV_SPEC_LOD_SPAN: f32 = 5.0; // the sky reflection reads the skybox at mip (coarsest − this × (1 − roughness)); Studio's part FS reads its prefiltered cube at roughness × 5 (ShadowMap part FS)
 pub const ENV_DIFFUSE_GAIN: f32 = 1.0; // EnvironmentDiffuseScale × skybox irradiance × this (calibrated against Studio)
 pub const TEXTURE_ANISOTROPY: u16 = 8; // part textures: mipmapped, trilinear, 8× anisotropic, no mip bias. Studio binds material maps with filter 2 and anisotropy 0 = the device default, which a running offline Studio holds at 8; Vulkan's sampler has mipLodBias 0

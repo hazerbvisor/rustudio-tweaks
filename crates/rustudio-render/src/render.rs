@@ -526,7 +526,9 @@ pub mod gpu_check {
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
-            required_features: adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
         let (device, queue) = crate::gpu_caps::block_on(adapter.request_device(&desc))
@@ -780,7 +782,9 @@ mod gpu_tests {
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
-            required_features: adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
@@ -820,7 +824,9 @@ mod gpu_tests {
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
-            required_features: adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
@@ -5049,6 +5055,19 @@ impl Renderer {
         });
         // A cascade of the sun's shadow: depth only, both sides (thin
         // parts). No depth bias: the EVSM test's minimum variance is the bias.
+        // Use hardware per-fragment depth clamping when available so giant
+        // triangles spanning the cascade (e.g. Baseplate) aren't warped by
+        // per-vertex near clamping and far-clipped out of the depth map.
+        let shadow_depth_clamp = device.features().contains(wgpu::Features::DEPTH_CLIP_CONTROL);
+        let shadow_vs_constants: &[(&str, f64)] = if shadow_depth_clamp {
+            &[("SHADOW_DEPTH_CLAMP", 1.0)]
+        } else {
+            &[]
+        };
+        let shadow_vs_opts = wgpu::PipelineCompilationOptions {
+            constants: shadow_vs_constants,
+            ..Default::default()
+        };
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow"),
             bind_group_layouts: &[Some(&shadow_bgl), Some(&sun.pass_layout)],
@@ -5060,12 +5079,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_shadow"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts.clone(),
                 buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: None,
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5091,12 +5111,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_shadow_cutout"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts.clone(),
                 buffers: &[Some(vertex_layout), Some(instance_layout)],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: None,
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5157,12 +5178,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain_shadow"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts.clone(),
                 buffers: &[Some(terrain_vertex_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: None,
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -5183,12 +5205,13 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain_shadow"),
-                compilation_options: Default::default(),
+                compilation_options: shadow_vs_opts,
                 buffers: &[Some(terrain_vertex_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
