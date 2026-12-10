@@ -11831,6 +11831,19 @@ impl Editor {
                                                     close = true;
                                                 }
                                             });
+                                            if self.can_direct_publish_cloud() {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = gap;
+                                                    if menu_tile(ui, col_w, th, "cloud-upload", "Save Roblox As…") {
+                                                        action = Some("save_roblox_as");
+                                                        close = true;
+                                                    }
+                                                    if menu_tile(ui, col_w, th, "upload", "Publish As…") {
+                                                        action = Some("publish_as");
+                                                        close = true;
+                                                    }
+                                                });
+                                            }
                                         });
                                         let has_sel = !self.game.doc.selection.is_empty();
                                         ui.add_enabled_ui(has_sel, |ui| {
