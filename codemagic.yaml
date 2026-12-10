@@ -5,7 +5,8 @@ workflows:
     max_build_duration: 60
     # Manual builds only: no push triggers, signing secrets, or publishing.
     environment:
-      xcode: latest
+      # Temporary iPadOS 27 launch workaround until Rustudio adopts UIScene.
+      xcode: "26.6"
       vars:
         CARGO_INCREMENTAL: "0"
         HOMEBREW_NO_AUTO_UPDATE: "1"
