@@ -11,27 +11,42 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          nativeBuildInputs = with pkgs; [
-            gcc
-            mold
-            lld
-            pkg-config
-          ];
-
-          buildInputs = with pkgs; [
-            alsa-lib
-            systemd
+      devShells = forAllSystems (pkgs:
+        let
+          runtimeLibs = with pkgs; [
             zlib
+            wayland
+            libxkbcommon
+            vulkan-loader
+            libglvnd
+            libx11
+            libxcursor
+            libxi
+            libxrandr
           ];
+        in
+        {
+          default = pkgs.mkShell {
+            nativeBuildInputs = with pkgs; [
+              cargo
+              rustc
+              gcc
+              mold
+              lld
+              pkg-config
+            ];
 
-          shellHook = ''
-            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.zlib ]}:''${LD_LIBRARY_PATH:-}"
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C linker-features=-lld -C link-arg=-fuse-ld=mold"
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C linker-features=-lld -C link-arg=-fuse-ld=mold"
-          '';
-        };
-      });
+            buildInputs = (with pkgs; [
+              alsa-lib
+              systemd
+            ]) ++ runtimeLibs;
+
+            shellHook = ''
+              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}:''${LD_LIBRARY_PATH:-}"
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C linker-features=-lld -C link-arg=-fuse-ld=mold"
+              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C linker-features=-lld -C link-arg=-fuse-ld=mold"
+            '';
+          };
+        });
     };
 }
