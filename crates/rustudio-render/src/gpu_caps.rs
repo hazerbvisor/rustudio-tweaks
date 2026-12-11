@@ -51,14 +51,13 @@ pub fn is_powervr_rogue_gpu(name: &str) -> bool {
 }
 
 /// True when requesting `wgpu::Features::PIPELINE_CACHE` risks crashing the
-/// driver on launch (PowerVR Vulkan drivers and budget Android Vulkan drivers
-/// capped at <= 16 sampled textures per stage).
-pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, limits: &wgpu::Limits) -> bool {
+/// driver on launch (PowerVR Vulkan drivers, or any adapter whose previous
+/// launch crashed during pipeline-cache initialization).
+pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, _limits: &wgpu::Limits) -> bool {
     if info.backend != wgpu::Backend::Vulkan {
         return false;
     }
-    is_powervr_gpu(&info.name)
-        || (cfg!(target_os = "android") && limits.max_sampled_textures_per_shader_stage <= 16)
+    is_powervr_gpu(&info.name) || crate::pipeline_cache::is_disabled_for(info)
 }
 
 const ANDROID_LOW_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -496,6 +495,9 @@ impl GpuCaps {
             if old_intel(self.vendor, &self.name) {
                 return Some("pre-Skylake Intel graphics".into());
             }
+            if old_amd_apu(self.vendor, &self.name) {
+                return Some(format!("AMD APU ({})", self.name));
+            }
             if self.device_type == wgpu::DeviceType::IntegratedGpu
                 && !is_apple_silicon(self.vendor, self.backend, &self.name)
             {
@@ -644,7 +646,7 @@ pub fn world_gui_mips_budget() -> usize {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         let b = gui_vram_budget();
-        if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
+        if b == usize::MAX { usize::MAX } else { (b / 4).clamp(64 * 1024 * 1024, 256 * 1024 * 1024) }
     }
 }
 
@@ -680,6 +682,49 @@ pub fn old_intel(vendor: u32, name: &str) -> bool {
         None => lower.contains("hd graphics"),
         Some(n) => (2000..=6300).contains(&n),
     }
+}
+
+/// AMD APUs (A-series / E-series Kaveri / Carrizo / Bristol Ridge "Radeon R2..R9
+/// Graphics" and Ryzen "Radeon Vega 3..11 / RX Vega 10..11 Graphics"). Some
+/// Windows/Vulkan/DX12 drivers report these integrated GPUs with carved-out UMA
+/// framebuffers as `DiscreteGpu` or `Other`, bypassing the `IntegratedGpu`
+/// check. Discrete Radeon RX/Pro cards and numbered discrete R5/R7/R9 GPUs
+/// (e.g. `R7 260X`, `R9 290`, `RX Vega 56/64`, `RX 9070`) are excluded.
+pub fn old_amd_apu(vendor: u32, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if vendor != 0x1002 && !lower.contains("amd") && !lower.contains("radeon") {
+        return false;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Exclude workstation/discrete product families.
+    if tokens.iter().any(|&t| matches!(t, "pro" | "fury" | "nano" | "vii" | "instinct" | "firepro" | "frontier")) {
+        return false;
+    }
+    // Vega APUs: "Vega 3", "Vega 6", "Vega 8", "RX Vega 10", "RX Vega 11"
+    // (discrete RX Vega cards are 56/64 or unnumbered "RX Vega").
+    for w in tokens.windows(2) {
+        if w[0] == "vega" {
+            if let Ok(n) = w[1].parse::<u32>() {
+                if (1..=11).contains(&n) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Pre-Ryzen A-series / E-series APUs: "Radeon (TM) R2..R9 Graphics".
+    // Exclude discrete RX cards and discrete numbered R-series ("R7 260X", "R9 290", "R7 200 Series").
+    if tokens.contains(&"rx") {
+        return false;
+    }
+    for w in tokens.windows(2) {
+        if matches!(w[0], "r2" | "r3" | "r4" | "r5" | "r6" | "r7" | "r8" | "r9") && w[1] == "graphics" {
+            return true;
+        }
+    }
+    false
 }
 
 /// The limits rustudio asks of `adapter`: wgpu's defaults with 24 sampled
@@ -1050,6 +1095,57 @@ mod tests {
         assert!(!old_intel(0x8086, "Intel(R) Iris(R) Xe Graphics"));
         assert!(!old_intel(0x8086, "Intel(R) Arc(TM) A770 Graphics"));
         assert!(!old_intel(0x1002, "AMD Radeon RX 9070"));
+    }
+
+    #[test]
+    fn old_amd_apu_names() {
+        // Pre-Ryzen A-series / Bristol Ridge / Kaveri APUs
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) R7 Graphics"));
+        assert!(old_amd_apu(0x1002, "Radeon (TM) R7 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) R5 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) R3 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon R8 Graphics (CARRIZO)"));
+        // Ryzen Vega APUs (including RX Vega 10/11 iGPUs)
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) Vega 3 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) Vega 8 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) RX Vega 10 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) RX Vega 11 Graphics"));
+        // Discrete AMD GPUs must not be flagged
+        assert!(!old_amd_apu(0x1002, "AMD Radeon RX 9070"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon RX 7900 XTX"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon RX 580 Series"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon RX Vega 56"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon RX Vega 64"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon Pro Vega 20"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon R7 260X"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon R9 290"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon R7 200 Series"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon Graphics (RADV RENOIR)"));
+        // Non-AMD GPUs must not be flagged
+        assert!(!old_amd_apu(0x8086, "Intel(R) HD Graphics 4600"));
+        assert!(!old_amd_apu(0x10de, "NVIDIA GeForce RTX 4090"));
+
+        // Even if a Windows DX12/Vulkan driver misreports an AMD APU as DiscreteGpu
+        // with unknown VRAM, weak_reason() must still engage weak-GPU mode.
+        let kaveri_misreported = GpuCaps {
+            name: "Radeon (TM) R7 Graphics".into(),
+            vendor: 0x1002,
+            backend: wgpu::Backend::Dx12,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            limits: wgpu::Limits {
+                max_sampled_textures_per_shader_stage: FULL_SAMPLED_TEXTURES,
+                max_texture_dimension_2d: 8192,
+                ..wgpu::Limits::default()
+            },
+            features: wgpu::Features::empty(),
+            downlevel: wgpu::DownlevelFlags::compliant(),
+            r8_storage: true,
+            vram_bytes: None,
+        };
+        let reason = kaveri_misreported
+            .weak_reason()
+            .expect("AMD APU should trigger weak-GPU mode even when misreported as DiscreteGpu");
+        assert!(reason.contains("AMD APU"), "{reason}");
     }
 
     #[test]

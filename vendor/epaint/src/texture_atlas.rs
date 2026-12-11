@@ -209,6 +209,12 @@ impl TextureAtlas {
         self.image.height().max(self.image.width())
     }
 
+    /// Maximum pixel height this atlas can hold without overflowing.
+    #[inline]
+    pub(crate) fn max_height_px(&self) -> usize {
+        self.max_height()
+    }
+
     /// rustudio: drops the rows below what is allocated (down to a
     /// power-of-two height of at least 32).
     pub(crate) fn shrink_to_used(&mut self) {
@@ -303,9 +309,22 @@ impl TextureAtlas {
 
             log::warn!("epaint texture atlas overflowed!");
 
-            self.cursor = (0, self.image.height() / 3); // Restart a bit down - the top of the atlas has too many important things in it
+            self.row_height = h;
+            let restart_y = self.image.height() / 3;
+            let y = if restart_y + h <= self.max_height() {
+                restart_y
+            } else {
+                0
+            };
+            self.cursor = (0, y);
             self.overflowed = true; // this will signal the user that we need to recreate the texture atlas next frame.
             self.generation = ATLAS_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let need = (y + h).min(self.max_height());
+            resize_to_min_height(&mut self.image, need);
+            // Overflow reuses old atlas rows and bumps generation: upload the
+            // full atlas image instead of a partial delta or grown-only copy.
+            self.dirty = Rectu::EVERYTHING;
+            self.grown_from = None;
         } else {
             let old_height = self.image.height();
             if resize_to_min_height(&mut self.image, required_height) {
@@ -329,7 +348,7 @@ impl TextureAtlas {
 }
 
 fn resize_to_min_height(image: &mut ColorImage, required_height: usize) -> bool {
-    while required_height >= image.height() {
+    while required_height > image.height() {
         image.size[1] *= 2; // double the height
     }
 

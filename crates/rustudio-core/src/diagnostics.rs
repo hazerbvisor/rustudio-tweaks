@@ -1,19 +1,32 @@
 //! Per-process diagnostic logs for desktop support.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, Write};
+use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const LOG_QUEUE_CAP: usize = 1024;
 
 static SESSION: OnceLock<Session> = OnceLock::new();
 
+enum LogCmd {
+    Record {
+        level: ::log::Level,
+        target: String,
+        text: String,
+        flush: bool,
+    },
+    Flush,
+}
+
 struct Session {
     path: PathBuf,
-    file: Mutex<File>,
+    writer: Arc<Mutex<BufWriter<File>>>,
+    tx: Option<SyncSender<LogCmd>>,
 }
 
 fn dir() -> PathBuf {
@@ -66,9 +79,63 @@ fn create_session() -> io::Result<Session> {
         options.mode(0o600);
     }
     let file = options.open(&path)?;
+    let writer = Arc::new(Mutex::new(BufWriter::with_capacity(16 * 1024, file)));
+    let (tx, rx) = mpsc::sync_channel::<LogCmd>(LOG_QUEUE_CAP);
+    let bg_writer = Arc::clone(&writer);
+    let spawned = std::thread::Builder::new()
+        .name("rustudio-log".into())
+        .spawn(move || {
+            let mut dirty = false;
+            loop {
+                let msg = if dirty {
+                    match rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(m) => Some(m),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Ok(mut w) = bg_writer.lock() {
+                                let _ = w.flush();
+                            }
+                            dirty = false;
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(m) => Some(m),
+                        Err(_) => break,
+                    }
+                };
+                if let Some(cmd) = msg {
+                    match cmd {
+                        LogCmd::Record { level, target, text, flush } => {
+                            if let Ok(mut w) = bg_writer.lock() {
+                                write_record(&mut w, level, &target, &text);
+                                if flush {
+                                    let _ = w.flush();
+                                    dirty = false;
+                                } else {
+                                    dirty = true;
+                                }
+                            }
+                        }
+                        LogCmd::Flush => {
+                            if let Ok(mut w) = bg_writer.lock() {
+                                let _ = w.flush();
+                            }
+                            dirty = false;
+                        }
+                    }
+                }
+            }
+            if let Ok(mut w) = bg_writer.lock() {
+                let _ = w.flush();
+            }
+        })
+        .is_ok();
     Ok(Session {
         path,
-        file: Mutex::new(file),
+        writer,
+        tx: spawned.then_some(tx),
     })
 }
 
@@ -110,13 +177,32 @@ impl ::log::Log for DiagnosticLogger {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         crate::android_telemetry::record_log(record.level(), record.target(), &text);
         if let Some(session) = SESSION.get() {
-            if let Ok(mut file) = session.file.lock() {
-                write_record(&mut file, record.level(), record.target(), &text);
+            let urgent = record.level() <= ::log::Level::Warn;
+            if let Some(tx) = session.tx.as_ref() {
+                let _ = tx.try_send(LogCmd::Record {
+                    level: record.level(),
+                    target: record.target().to_owned(),
+                    text,
+                    flush: urgent,
+                });
+            } else if let Ok(mut writer) = session.writer.lock() {
+                write_record(&mut writer, record.level(), record.target(), &text);
+                if urgent {
+                    let _ = writer.flush();
+                }
             }
         }
     }
 
-    fn flush(&self) {}
+    fn flush(&self) {
+        if let Some(session) = SESSION.get() {
+            if let Some(tx) = session.tx.as_ref() {
+                let _ = tx.try_send(LogCmd::Flush);
+            } else if let Ok(mut writer) = session.writer.lock() {
+                let _ = writer.flush();
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -194,32 +280,34 @@ fn sanitize_log_text(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn write_record(file: &mut File, level: ::log::Level, target: &str, text: &str) {
+fn write_record(writer: &mut BufWriter<File>, level: ::log::Level, target: &str, text: &str) {
     let text = sanitize_log_text(text);
 
-    if file
+    if writer
         .stream_position()
         .is_ok_and(|position| position >= MAX_BYTES)
     {
-        if file.set_len(0).and_then(|()| file.rewind()).is_err() {
+        let _ = writer.flush();
+        if writer.get_mut().set_len(0).and_then(|()| writer.rewind()).is_err() {
             return;
         }
-        let _ = writeln!(file, "Diagnostic log restarted after reaching 4 MiB");
+        let _ = writeln!(writer, "Diagnostic log restarted after reaching 4 MiB");
     }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let _ = writeln!(file, "{now} {level:5} {target} {:?}", text.as_ref());
+    let _ = writeln!(writer, "{now} {level:5} {target} {:?}", text.as_ref());
 }
 
 /// The panic hook can run while the logging lock is already held.
 pub(crate) fn panic_at(location: &str) {
     if let Some(session) = SESSION.get() {
-        if let Ok(mut file) = session.file.try_lock() {
+        if let Ok(mut writer) = session.writer.try_lock() {
             write_record(
-                &mut file,
+                &mut writer,
                 ::log::Level::Error,
                 "rustudio::crash",
                 &format!("Panic at {location}; see crash report"),
             );
+            let _ = writer.flush();
         }
     }
 }
@@ -228,8 +316,9 @@ pub(crate) fn panic_at(location: &str) {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn fatal_note(note: &str) {
     if let Some(session) = SESSION.get() {
-        if let Ok(mut file) = session.file.try_lock() {
-            write_record(&mut file, ::log::Level::Error, "rustudio::crash", note);
+        if let Ok(mut writer) = session.writer.try_lock() {
+            write_record(&mut writer, ::log::Level::Error, "rustudio::crash", note);
+            let _ = writer.flush();
         }
     }
 }

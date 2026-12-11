@@ -724,6 +724,7 @@ impl Editor {
     /// Switches a Select/Move/Scale/Rotate tool using either Roblox's dragger
     /// plugin or rustudio's native `Tool`.
     pub fn trigger_dragger_or_native(&mut self, tool: Tool, stem: &str) {
+        self.weld_place = None;
         if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
             self.tool = Tool::None;
             self.trigger_promoted_plugin_button(stem);

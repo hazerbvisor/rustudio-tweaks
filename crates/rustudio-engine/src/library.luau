@@ -33,7 +33,8 @@ function version() return "0.2.0 (rustudio)" end
 local rs_plugin_asset = __rs_plugin_asset
 function printidentity(prefix)
     local id = rs_identity()
-    print((prefix or "Current identity is") .. " " .. id)
+    local label = if type(prefix) == "string" or type(prefix) == "number" then tostring(prefix) else "Current identity is"
+    print(label .. " " .. id)
     if id == 5 then print("Current asset id is " .. rs_plugin_asset()) end
 end
 function LoadLibrary(name)
@@ -240,7 +241,7 @@ local function make_user_settings()
         user_settings = create("UserSettings")
         user_settings.Name = "GlobalBasicSettings"
         user_game_settings = create("UserGameSettings")
-        user_game_settings.Name = "UserGameSettings"
+        user_game_settings.Name = "GameSettings"
         user_game_settings.Parent = user_settings
     end
     return user_settings
@@ -363,12 +364,10 @@ end
 -- Pause / Cancel, PlaybackState / Instance / TweenInfo, the frame step.
 -- `ease` above stays for pose easing (its Elastic period is 0.3).
 M.GetValue = function(self, alpha, style, direction) return __rs_tween_ease(alpha, style, direction) end
-function M.Create(self, inst, info, goals)
-    if typeof(inst) ~= "Instance" then error("TweenService:Create: Unable to cast value to Object", 2) end
-    if type(goals) ~= "table" then error("TweenService:Create: property table expected", 2) end
+function M.Create(self, ...)
     -- Frame events (and with them the tween step) go to RunService.
     game:GetService("RunService")
-    return __rs_tween_create(inst, info, goals)
+    return __rs_tween_create(...)
 end
 
 -- GuiObject:TweenPosition / TweenSize / TweenSizeAndPosition (Roblox docs):
@@ -376,19 +375,70 @@ end
 -- false, callback(Enum.TweenStatus)). A running GUI tween of the object is
 -- only replaced when `override` is true; returns whether it started.
 local gui_tweens = setmetatable({}, { __mode = "k" })
-local function gui_tween(obj, goals, dir, style, t, override, cb)
+local function gui_cast_name(v)
+    local t = typeof(v)
+    if t == "number" then return "double"
+    elseif t == "boolean" then return "bool"
+    elseif t == "table" then return if #v > 0 or next(v) == nil then "Array" else "Dictionary"
+    elseif t == "function" then return "Function"
+    elseif t == "CFrame" then return "CoordinateFrame"
+    elseif t == "Enum" or t == "Enums" or t == "thread" or t == "userdata" then return "null"
+    else return t end
+end
+local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
+    if cb ~= nil and type(cb) ~= "function" then
+        local cn = gui_cast_name(cb)
+        if cn ~= "null" then
+            error("Unable to cast " .. cn .. " to Function", 0)
+        end
+        cb = nil
+    end
+    if override ~= nil then
+        if type(override) == "boolean" then
+            -- ok
+        elseif type(override) == "string" and (override:lower() == "true" or override:lower() == "false") then
+            override = override:lower() == "true"
+        else
+            error("Unable to cast " .. gui_cast_name(override) .. " to bool", 0)
+        end
+    end
+    local dur = 1
+    if t ~= nil then
+        if type(t) == "number" then
+            dur = t
+        else
+            error("Unable to cast " .. gui_cast_name(t) .. " to float", 0)
+        end
+    end
+    local function enum_of(e, v, default)
+        if v == nil then return default end
+        if typeof(v) == "EnumItem" then
+            if tostring(v.EnumType) ~= e then
+                error("Unable to cast " .. tostring(v.EnumType) .. " to " .. e, 0)
+            end
+            return v
+        end
+        if type(v) == "string" then
+            local ok, item = pcall(function() return Enum[e][v] end)
+            if ok and item then return item end
+            error("Unable to cast string to " .. e, 0)
+        end
+        error("Unable to cast " .. gui_cast_name(v) .. " to " .. e, 0)
+    end
+    local style_item = enum_of("EasingStyle", style, Enum.EasingStyle.Quad)
+    local dir_item = enum_of("EasingDirection", dir, Enum.EasingDirection.Out)
+    if style_item == Enum.EasingStyle.Spring or style_item == Enum.EasingStyle.Bezier then
+        error("GuiObject:" .. method_name .. " does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier", 0)
+    end
+    if not obj:IsDescendantOf(game) then
+        error("Can only tween objects in the workspace", 0)
+    end
     local running = gui_tweens[obj]
     if running and not running.done then
         if not override then return false end
         running.tween:Cancel()
     end
-    local function enum_of(e, v, default)
-        if typeof(v) == "EnumItem" then return v end
-        if type(v) == "string" then return Enum[e][v] end
-        return default
-    end
-    local info = TweenInfo.new(tonumber(t) or 1, enum_of("EasingStyle", style, Enum.EasingStyle.Quad),
-        enum_of("EasingDirection", dir, Enum.EasingDirection.Out))
+    local info = TweenInfo.new(dur, style_item, dir_item)
     local tw = game:GetService("TweenService"):Create(obj, info, goals)
     local rec = { tween = tw, done = false }
     gui_tweens[obj] = rec
@@ -402,15 +452,15 @@ local function gui_tween(obj, goals, dir, style, t, override, cb)
     return true
 end
 function M.TweenPosition(self, pos, dir, style, t, override, cb)
-    return gui_tween(self, { Position = pos }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenPosition", { Position = pos }, dir, style, t, override, cb)
 end
 M.TweenPositionInternal = M.TweenPosition
 function M.TweenSize(self, size, dir, style, t, override, cb)
-    return gui_tween(self, { Size = size }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenSize", { Size = size }, dir, style, t, override, cb)
 end
 M.TweenSizeInternal = M.TweenSize
 function M.TweenSizeAndPosition(self, size, pos, dir, style, t, override, cb)
-    return gui_tween(self, { Size = size, Position = pos }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenSizeAndPosition", { Size = size, Position = pos }, dir, style, t, override, cb)
 end
 M.TweenSizeAndPositionInternal = M.TweenSizeAndPosition
 
@@ -448,9 +498,64 @@ end
 -- runs like a serial one (task.desynchronize / synchronize are no-ops);
 -- either kind runs at the next resumption point after SendMessage.
 local actor_topics = setmetatable({}, { __mode = "k" })
+local function actor_copy(v, seen)
+    local tv = type(v)
+    if tv == "function" or tv == "thread" then return nil end
+    if tv == "userdata" then
+        local tof = typeof(v)
+        if tof == "userdata" then return nil end
+        return v
+    end
+    if tv ~= "table" then return v end
+    if seen[v] then error("tables cannot be cyclic", 0) end
+    seen[v] = true
+    local out = {}
+    local arr_n = #v
+    local has_dict = false
+    for k in v do
+        local tk = type(k)
+        if tk == "boolean" or tk == "function" or tk == "thread" then
+            error("Invalid table key type used", 0)
+        end
+        if tk ~= "number" or k < 1 or k > arr_n or k ~= math.floor(k) then
+            has_dict = true
+        end
+    end
+    if arr_n > 0 and not has_dict then
+        for i = 1, arr_n do
+            out[i] = actor_copy(v[i], seen)
+        end
+    elseif arr_n > 0 then
+        -- mixed table: Roblox SendMessage keeps array indices only
+        for i = 1, arr_n do
+            out[i] = actor_copy(v[i], seen)
+        end
+    else
+        for k, val in v do
+            local nk = k
+            if type(k) == "number" then
+                if k == math.floor(k) and k >= 1 then
+                    nk = k
+                else
+                    nk = tostring(math.floor(k))
+                end
+            elseif typeof(k) == "Instance" then
+                nk = "<Instance> (" .. tostring(k) .. ")"
+            elseif type(k) ~= "string" then
+                nk = tostring(k)
+            end
+            local cv = actor_copy(val, seen)
+            if cv ~= nil then out[nk] = cv end
+        end
+    end
+    seen[v] = nil
+    return out
+end
 local function bind_message(actor, topic, fn)
-    if type(topic) ~= "string" then error("Unable to cast value to std::string", 3) end
-    if type(fn) ~= "function" then error("Attempt to bind a non-function to message '" .. topic .. "'", 3) end
+    if fn == nil then error("Argument 2 missing or nil", 0) end
+    if type(fn) ~= "function" then error("Unable to cast " .. typeof(fn) .. " to Function", 0) end
+    if topic == nil then error("Argument 1 missing or nil", 0) end
+    topic = tostring(topic)
     local topics = actor_topics[actor]
     if not topics then topics = {}; actor_topics[actor] = topics end
     local list = topics[topic]
@@ -464,29 +569,35 @@ end
 function M.BindToMessage(self, topic, fn) return bind_message(self, topic, fn) end
 function M.BindToMessageParallel(self, topic, fn) return bind_message(self, topic, fn) end
 function M.SendMessage(self, topic, ...)
-    if type(topic) ~= "string" then error("Unable to cast value to std::string", 2) end
-    local actor, args = self, table.pack(...)
+    if topic == nil then error("Argument 1 missing or nil", 0) end
+    if not self:IsDescendantOf(game) then
+        error("Actor:SendMessage may only be called on Actors attached to the DataModel.", 0)
+    end
+    topic = tostring(topic)
+    local raw = table.pack(...)
+    -- Validate all arguments upfront (e.g. cyclic tables, invalid key types)
+    local validated = table.create(raw.n)
+    for i = 1, raw.n do
+        validated[i] = actor_copy(raw[i], {})
+    end
+    local actor = self
     task.defer(function()
         local list = actor_topics[actor] and actor_topics[actor][topic]
         if not list then return end
         for _, c in table.clone(list) do
-            if c.Connected then task.spawn(c.fn, table.unpack(args, 1, args.n)) end
+            if c.Connected then
+                local delivery = table.create(raw.n)
+                for i = 1, raw.n do
+                    delivery[i] = actor_copy(validated[i], {})
+                end
+                task.spawn(c.fn, table.unpack(delivery, 1, raw.n))
+            end
         end
     end)
 end
--- The phase transition itself remains serial in the single VM, but calling
--- either operation requires an Actor ancestor, matching Studio.
-local function check_actor(caller, operation)
-    if typeof(caller) ~= "Instance" or not M.GetActor(caller) then
-        error("task." .. operation .. "() may only be called from a script that is a descendant of an Actor", 0)
-    end
-end
-function task.synchronize()
-    check_actor(__rs_caller_script(), "synchronize")
-end
-function task.desynchronize()
-    check_actor(__rs_caller_script(), "desynchronize")
-end
+-- (Named: Studio's read "synchronize"/"desynchronize" in debug.info.)
+if not task.synchronize then function task.synchronize() end end
+if not task.desynchronize then function task.desynchronize() end end
 
 ------------------------------------------------------------ AnimationTrack
 -- Tracks play KeyframeSequences (registered with KeyframeSequenceProvider,
@@ -502,6 +613,9 @@ local registered, reg_seq = {}, 0 -- "rbxtemp://kfs/n" → KeyframeSequence
 local sequences = {} -- AnimationId → parsed sequence, or false
 
 function M.RegisterKeyframeSequence(self, kfs)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterKeyframeSequence can only be called in Studio.", 2)
+    end
     if typeof(kfs) ~= "Instance" or not kfs:IsA("KeyframeSequence") then
         error("RegisterKeyframeSequence: KeyframeSequence expected", 2)
     end
@@ -511,6 +625,9 @@ function M.RegisterKeyframeSequence(self, kfs)
     return id
 end
 function M.RegisterAnimationClip(self, clip)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterAnimationClip can only be called in Studio.", 2)
+    end
     if typeof(clip) ~= "Instance" or not clip:IsA("AnimationClip") then
         error("RegisterAnimationClip: AnimationClip expected", 2)
     end
@@ -519,7 +636,12 @@ function M.RegisterAnimationClip(self, clip)
     registered[id] = clip
     return id
 end
-M.RegisterActiveKeyframeSequence = M.RegisterKeyframeSequence
+function M.RegisterActiveKeyframeSequence(self, kfs)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterActiveKeyframeSequence can only be used in Solo mode.", 2)
+    end
+    return M.RegisterKeyframeSequence(self, kfs)
+end
 -- The anim domain (src/domains/anim_lib.luau) registers and looks up ids too.
 function __rs_anim_register(id, clip) registered[id] = clip; sequences[id] = nil; __rs_anim_forget(id) end
 function __rs_anim_registered(id) return registered[id] end
@@ -661,7 +783,36 @@ local function parse_sequence(kfs)
         for _, list in children do table.sort(list, function(x, y) return x.t < y.t end) end
     end
     table.sort(frames, function(x, y) return x.t < y.t end)
-    return { joints = joints, frames = frames, length = length, loop = kfs.Loop, priority = kfs.Priority }
+    -- Also extract NumberPose FACS channels under Keyframes (matching Studio).
+    local facs = {}
+    local numbers_linear = true
+    local function walk_number_poses(parent, t)
+        for _, child in parent:GetChildren() do
+            if child:IsA("NumberPose") then
+                local style = child.EasingStyle
+                if style ~= Enum.PoseEasingStyle.Linear then
+                    numbers_linear = false
+                end
+                if child.Weight > 0 then
+                    local mode = if style == Enum.PoseEasingStyle.Constant then 0 elseif style == Enum.PoseEasingStyle.Cubic or style == Enum.PoseEasingStyle.CubicV2 then 2 else 1
+                    local list = facs[child.Name]
+                    if not list then list = {}; facs[child.Name] = list end
+                    table.insert(list, { t = t, mode = mode, v = child.Value, left = 0, right = 0, style = style.Name, dir = child.EasingDirection.Name })
+                end
+            elseif child:IsA("PoseBase") or child:IsA("Folder") then
+                walk_number_poses(child, t)
+            end
+        end
+    end
+    for _, kf in kfs:GetChildren() do
+        if kf:IsA("Keyframe") then
+            walk_number_poses(kf, kf.Time)
+        end
+    end
+    for _, list in facs do
+        table.sort(list, function(a, b) return a.t < b.t end)
+    end
+    return { joints = joints, frames = frames, facs = facs, length = length, loop = kfs.Loop, priority = kfs.Priority, numbers_linear = numbers_linear }
 end
 
 -- The sequence for an AnimationId: parsed, nil + true while its asset is
@@ -779,16 +930,75 @@ local function animator_of(owner)
     return a
 end
 
+-- Adapted from `roblox-engine-emulator` (`src/content_id.rs`): validate an animation ContentId.
+local function validate_anim_id(uri, for_load)
+    if uri == "" then
+        if for_load then
+            error("LoadAnimation requires the asset id to not be empty", 0)
+        end
+        error("Invalid animation id '<error: null id>': ", 0)
+    end
+    if string.sub(uri, 1, 13) == "rbxassetid://" then
+        local rest = string.sub(uri, 14)
+        if rest == "" then return nil end
+        local digits = string.match(rest, "^(%d+)")
+        if not digits then
+            error("Invalid animation id '<error:  assetid does not start with a number>': ", 0)
+        end
+        return tonumber(string.sub(digits, 1, 19))
+    end
+    local low = string.lower(uri)
+    if string.sub(low, 1, 7) == "http://" or string.sub(low, 1, 8) == "https://" or string.sub(uri, 1, 10) == "rbxhttp://" then
+        local at = string.find(low, "id=", 1, true)
+        if not at then
+            error("Invalid animation id '<error: id not found in first 128 char for http AssetId>': ", 0)
+        end
+        local named = string.match(string.sub(uri, at + 3), "^(%d+)")
+        if not named then
+            error("Invalid animation id '<error:  assetid does not start with a number>': ", 0)
+        end
+        local last_eq = string.match(uri, ".*()=")
+        local final_d = last_eq and string.match(string.sub(uri, last_eq + 1), "^(%d+)")
+        if not final_d then
+            error("Invalid animation id 'rbxassetid://" .. string.sub(named, 1, 19) .. "': ", 0)
+        end
+        return tonumber(string.sub(final_d, 1, 19))
+    end
+    if string.sub(uri, 1, 11) == "rbxasset://" then
+        error("Invalid animation id '<error: rbxasset:// file not found>': ", 0)
+    elseif string.sub(uri, 1, 10) == "rbxtemp://" then
+        if (__rs_anim_registered and __rs_anim_registered(uri))
+            or string.sub(uri, 1, 14) == "rbxtemp://kfs/"
+            or string.sub(uri, 1, 15) == "rbxtemp://clip/"
+        then
+            return nil
+        end
+        error("Invalid animation id '<error: rbxtemp:// not allowed>': ", 0)
+    elseif string.sub(uri, 1, 7) == "file://" then
+        error("Invalid animation id '<error: file:// not allowed>': ", 0)
+    end
+    error("Invalid animation id '<error: unknown AssetId protocol>': ", 0)
+end
+__rs_validate_anim_id = validate_anim_id
+
 function M.LoadAnimation(self, anim)
     if typeof(anim) ~= "Instance" or not anim:IsA("Animation") then
         error("LoadAnimation requires an Animation object", 2)
+    end
+    local aid = anim.AnimationId
+    if type(aid) ~= "string" then aid = tostring(aid or "") end
+    if aid == "" then
+        error("LoadAnimation requires the asset id to not be empty", 0)
+    end
+    if game:GetService("RunService"):IsClient() then
+        validate_anim_id(aid, true)
     end
     local animator = animator_of(self)
     -- Frame events (and with them the Animator step) go to RunService.
     game:GetService("RunService")
     local track = create("AnimationTrack")
     track.Name = anim.Name
-    __rs_track_new(track, anim, animator, rig_of(animator), anim.AnimationId)
+    __rs_track_new(track, anim, animator, rig_of(animator), aid)
     return track
 end
 
@@ -943,13 +1153,19 @@ function M.CollisionGroupContainsPart(self, name, part)
 end
 
 ------------------------------------------------------ ContextActionService
--- Bound actions see input before the rest of the game: highest priority
--- first (Enum.ContextActionPriority; the newest binding first among equal
--- ones); a handler returning nil or Sink stops it there, Pass hands it on.
--- End / Change go to the actions that took the Begin. (Roblox docs.)
-local actions, action_seq = {}, 0
--- Enum.PlayerActions → keys (Roblox's default bindings; the Left / Right
--- arrows turn the camera instead, through CameraInput's own binding).
+-- Adapted from roblox-engine-emulator (services/context_actions.rs):
+-- Bindings stay in one priority-ordered list (lowest priority first, bind
+-- order among ties; stackOrder is the 1-based position in that list, and
+-- input/cover walks from the top down).
+local actions = {} -- name -> binding (quick lookup)
+local action_list = {} -- ordered list: lowest priority first, newest last among ties
+local core_actions = {}
+local action_seq = 0
+local action_buttons = {}
+local cas_activators = {} -- UserInputType -> { KeyCode, ... }
+local CAS_NOT_BOUND = "ContextActionService could not find the function passed in, doing nothing."
+local CAS_INVALID_HOTKEY = "ContextActionService:BindAction called with an invalid hotkey (should be either Enum.KeyCode, Enum.UserInputType or string)"
+-- Enum.PlayerActions -> keys (Roblox's default bindings).
 local player_action_keys = {
     CharacterForward = { "W", "Up" },
     CharacterBackward = { "S", "Down" },
@@ -957,78 +1173,413 @@ local player_action_keys = {
     CharacterRight = { "D" },
     CharacterJump = { "Space" },
 }
+local cas_gamepad_keys = {}
+for _, k in {
+    "ButtonX", "ButtonY", "ButtonA", "ButtonB", "ButtonR1", "ButtonL1", "ButtonR2", "ButtonL2",
+    "ButtonR3", "ButtonL3", "ButtonStart", "ButtonSelect", "DPadLeft", "DPadRight", "DPadUp",
+    "DPadDown", "Thumbstick1", "Thumbstick2", "ButtonCenter", "ButtonBack", "ButtonUp",
+    "ButtonDown", "ButtonLeft", "ButtonRight",
+} do
+    cas_gamepad_keys[k] = true
+end
+local function cas_is_server()
+    if __rs_get_identity and __rs_get_identity() >= 3 then return false end
+    local ok, rs = pcall(game.GetService, game, "RunService")
+    return ok and rs ~= nil and rs:IsServer()
+end
+local function cas_cast_name(v)
+    local t = type(v)
+    if t == "number" then return "double" end
+    if t == "boolean" then return "bool" end
+    if t == "string" then return "string" end
+    if t == "function" then return "Function" end
+    if t == "table" then
+        if #v > 0 or next(v) == nil then return "Array" end
+        return "Dictionary"
+    end
+    local tf = typeof(v)
+    if tf == "Instance" then return "Instance" end
+    if tf == "CFrame" then return "CoordinateFrame" end
+    if tf == "EnumItem" then
+        return string.match(tostring(v), "^Enum%.([^%.]+)%.") or "EnumItem"
+    end
+    if tf == "RBXScriptSignal" then return "EventInstance" end
+    if tf == "userdata" or tf == "Enum" or tf == "Enums" or tf == "thread" then return "null" end
+    return tf
+end
+local function cas_cast_text(v)
+    local t = type(v)
+    if t == "string" then return v end
+    if t == "number" or t == "boolean" then return tostring(v) end
+    if t == "table" then return "{}" end
+    if t == "function" then return "function" end
+    if t == "thread" then return "nil" end
+    if t == "buffer" then return "buffer { Size = " .. buffer.len(v) .. " }" end
+    local tf = typeof(v)
+    if tf == "Instance" then return "Instance" end
+    if tf == "Enum" or tf == "Enums" or tf == "userdata" then return "nil" end
+    if tf == "RBXScriptSignal" then return "EventInstance" end
+    if tf == "EnumItem" then return v.Name end
+    return tostring(v)
+end
+local function cas_string_arg(v, idx, quiet)
+    if v == nil then error("Argument " .. idx .. " missing or nil", 0) end
+    local t = type(v)
+    if t == "string" then return v end
+    if t == "number" then return tostring(v) end
+    if not quiet then
+        warn("argument #" .. idx .. " expects a string, but " .. typeof(v) .. " was passed")
+    end
+    return cas_cast_text(v)
+end
+local function cas_bool_arg(v, idx)
+    if v == nil then error("Argument " .. idx .. " missing or nil", 0) end
+    local t = type(v)
+    if t == "boolean" then return v end
+    if t == "number" then return v ~= 0 end
+    if t == "string" then
+        local lo = string.lower(v)
+        if lo == "true" then return true end
+        if lo == "false" then return false end
+    end
+    error("Unable to cast " .. cas_cast_name(v) .. " to bool", 0)
+end
+local function cas_int_arg(v, idx)
+    if v == nil then error("Argument " .. idx .. " missing or nil", 0) end
+    local n
+    local t = type(v)
+    if t == "boolean" then
+        n = v and 1 or 0
+    elseif t == "number" then
+        n = v
+    elseif t == "string" then
+        n = tonumber(v)
+        if n == nil then error("Unable to cast string to int", 0) end
+    else
+        error("Unable to cast " .. cas_cast_name(v) .. " to int", 0)
+    end
+    if n ~= n then return -2147483648 end
+    local whole = if n >= 0 then math.floor(n + 0.5) else math.ceil(n - 0.5)
+    if whole >= -2147483648 and whole <= 2147483647 then
+        return whole
+    end
+    return -2147483648
+end
+local function cas_fn_arg(v, idx)
+    if v == nil then error("Argument " .. idx .. " missing or nil", 0) end
+    if type(v) == "function" then return v end
+    if cas_cast_name(v) == "null" then return false end
+    error("Unable to cast " .. cas_cast_name(v) .. " to Function", 0)
+end
+local function cas_enum_arg(v, idx, enum_name)
+    if v == nil then error("Argument " .. idx .. " missing or nil", 0) end
+    local enum_obj = Enum[enum_name]
+    if typeof(v) == "EnumItem" then
+        if v.EnumType == enum_obj then return v end
+        error("Unable to cast " .. cas_cast_name(v) .. " to " .. enum_name, 0)
+    end
+    if type(v) == "string" then
+        local ok, item = pcall(function() return enum_obj[v] end)
+        if ok and item ~= nil then return item end
+        error("Unable to cast string to " .. enum_name, 0)
+    end
+    if type(v) == "number" then
+        if v == v and v >= -2147483648 and v <= 2147483647 then
+            local iv = if v >= 0 then math.floor(v) else math.ceil(v)
+            for _, item in enum_obj:GetEnumItems() do
+                if item.Value == iv then return item end
+            end
+        end
+        error("Unable to cast double to " .. enum_name, 0)
+    end
+    error("Unable to cast " .. cas_cast_name(v) .. " to " .. enum_name, 0)
+end
+local function cas_parse_udim2_str(s)
+    local function split_parts(str)
+        local out = {}
+        local start = 1
+        while true do
+            local i = string.find(str, "[,;]", start)
+            if not i then
+                table.insert(out, string.sub(str, start))
+                break
+            end
+            table.insert(out, string.sub(str, start, i - 1))
+            start = i + 1
+        end
+        return out
+    end
+    local axes = {}
+    if string.find(s, "{", 1, true) then
+        local rest = s
+        for _ = 1, 2 do
+            local open = string.find(rest, "{", 1, true)
+            if not open then return nil end
+            local close = string.find(rest, "}", open + 1, true)
+            if not close then return nil end
+            local grp = split_parts(string.sub(rest, open + 1, close - 1))
+            if #grp < 2 then return nil end
+            table.insert(axes, grp[1])
+            table.insert(axes, grp[2])
+            rest = string.sub(rest, close + 1)
+        end
+    else
+        axes = split_parts(s)
+        if #axes < 4 then return nil end
+    end
+    local function lead_num(part)
+        local m = string.match(part, "^%s*([+-]?%d*%.?%d+[eE]?[+-]?%d*)")
+        return (m and tonumber(m)) or 0
+    end
+    local function lead_int(part)
+        local m = string.match(part, "^%s*([+-]?%d+)")
+        return (m and tonumber(m)) or 0
+    end
+    return UDim2.new(lead_num(axes[1]), lead_int(axes[2]), lead_num(axes[3]), lead_int(axes[4]))
+end
+local function cas_udim2_arg(v, idx)
+    if v == nil then error("Argument " .. idx .. " missing or nil", 0) end
+    if typeof(v) == "UDim2" then return v end
+    if type(v) == "string" then
+        local parsed = cas_parse_udim2_str(v)
+        if parsed then return parsed end
+    end
+    error("Unable to cast " .. cas_cast_name(v) .. " to UDim2", 0)
+end
+local function cas_hotkey(v)
+    if type(v) == "string" then return v end
+    if typeof(v) == "EnumItem" then
+        local et = v.EnumType
+        if et == Enum.KeyCode or et == Enum.UserInputType or et == Enum.PlayerActions then
+            return v
+        end
+    end
+    return nil
+end
+local function cas_type_has_key(uit, kc)
+    local is_gp = cas_gamepad_keys[kc.Name] == true
+    if uit == Enum.UserInputType.Keyboard then
+        return not is_gp
+    end
+    return is_gp and string.sub(uit.Name, 1, 7) == "Gamepad"
+end
+local function cas_action_has_key(pa, kc)
+    local keys = player_action_keys[pa.Name]
+    if not keys then return false end
+    for _, kname in keys do
+        if kc.Name == kname then return true end
+    end
+    return false
+end
+local function cas_covers(new_in, bound_in)
+    if new_in == bound_in then return true end
+    if typeof(new_in) ~= "EnumItem" or typeof(bound_in) ~= "EnumItem" then return false end
+    local nt, bt = new_in.EnumType, bound_in.EnumType
+    if nt == Enum.UserInputType and bt == Enum.KeyCode then
+        return cas_type_has_key(new_in, bound_in)
+    elseif nt == Enum.KeyCode and bt == Enum.UserInputType then
+        return cas_type_has_key(bound_in, new_in)
+    elseif nt == Enum.PlayerActions and bt == Enum.KeyCode then
+        return cas_action_has_key(new_in, bound_in)
+    elseif nt == Enum.KeyCode and bt == Enum.PlayerActions then
+        return cas_action_has_key(bound_in, new_in)
+    end
+    return false
+end
 local function action_matches(k, input)
     if typeof(k) ~= "EnumItem" then
-        return type(k) == "string" and input.KeyCode.Name:lower() == k:lower()
+        return type(k) == "string" and #k == 1 and string.byte(k, 1) == input.KeyCode.Value
+            and (input.UserInputType == Enum.UserInputType.Keyboard or string.sub(input.UserInputType.Name, 1, 7) == "Gamepad")
+            and input.KeyCode.Value ~= 0
     end
     if k == input.KeyCode or k == input.UserInputType then return true end
     local keys = player_action_keys[k.Name]
-    if keys and Enum.PlayerActions[k.Name] == k then
+    if keys and k.EnumType == Enum.PlayerActions then
         for _, name in keys do
             if input.KeyCode.Name == name then return true end
         end
     end
     return false
 end
-local core_actions = {}
-local action_buttons = {}
-local function action_info_table(a)
+local function action_rank(a)
+    for i = 1, #action_list do
+        if action_list[i] == a then return i end
+    end
+    return a.seq
+end
+local function action_info_table(a, rank)
     if not a then return {} end
-    return {
-        inputTypes = a.inputs,
+    local t = {
         priorityLevel = a.priority,
-        stackOrder = a.seq,
-        createTouchButton = a.touch == true,
-        title = a.title,
-        description = a.description,
-        image = a.image,
-        position = a.position,
+        stackOrder = rank or action_rank(a),
     }
+    if #a.inputs > 0 then
+        t.inputTypes = table.clone(a.inputs)
+    end
+    if a.touch then
+        t.createTouchButton = true
+    end
+    if a.title and a.title ~= "" then t.title = a.title end
+    if a.description and a.description ~= "" then t.description = a.description end
+    if a.image and a.image ~= "" then t.image = a.image end
+    return t
 end
 local function fire_cas(self, ev, ...)
     if self then
         pcall(rs_fire, self, ev, ...)
     end
 end
-local function bind_in(tbl, name, fn, touch, priority, ...)
-    action_seq += 1
-    local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
-    tbl[name] = { fn = fn, inputs = { ... }, priority = priority, seq = action_seq, touch = touch, ident = rs_identity(), owner = owner }
-    return tbl[name]
+local function cas_run_callback(a, name, state, io)
+    if type(a.fn) ~= "function" then return false end
+    local ok, r = rs_call_action(a.ident, a.owner or 0, a.fn, name, state, io)
+    if not ok then
+        local msg = type(r) == "string" and r or ""
+        local raw_err = if string.match(msg, "^table: 0x%x+$") then "Error occurred, no output from Luau." else msg
+        local suffix = if raw_err == "Error occurred, no output from Luau." then "" else raw_err
+        task.spawn(function() error(raw_err, 0) end)
+        if M.__rs_log_error then
+            M.__rs_log_error("ContextActionService: Unexpected error while invoking callback: " .. suffix)
+        end
+        return false
+    end
+    return r == Enum.ContextActionResult.Pass
 end
-local function bind(self, name, fn, touch, priority, ...)
-    local a = bind_in(actions, name, fn, touch, priority, ...)
-    action_buttons[name] = nil
-    fire_cas(self, "BoundActionAdded", name, touch == true, action_info_table(a))
+local function cas_cancel(a)
+    if type(a.fn) ~= "function" then return end
+    local io = create("InputObject")
+    local kc_none = Enum.KeyCode.Unknown
+    io.KeyCode = kc_none
+    io.UserInputType = Enum.UserInputType.None
+    io.UserInputState = Enum.UserInputState.Cancel
+    io.Position = Vector3.zero
+    io.Delta = Vector3.zero
+    cas_run_callback(a, a.name, Enum.UserInputState.Cancel, io)
 end
-function M.BindAction(self, name, fn, touch, ...)
-    bind(self, name, fn, touch, Enum.ContextActionPriority.Medium.Value, ...)
-end
-function M.BindActionAtPriority(self, name, fn, touch, priority, ...)
-    bind(self, name, fn, touch, tonumber(priority) or Enum.ContextActionPriority.Medium.Value, ...)
-end
-function M.UnbindAction(self, name)
-    local old = actions[name]
-    actions[name] = nil
-    action_buttons[name] = nil
-    if old then
-        fire_cas(self, "BoundActionRemoved", name, action_info_table(old))
+local function cas_cover(input)
+    for i = #action_list, 1, -1 do
+        local b = action_list[i]
+        for j = 1, #b.inputs do
+            if cas_covers(input, b.inputs[j]) then
+                cas_cancel(b)
+                return
+            end
+        end
     end
 end
+local function cas_unbind(self, name)
+    local old = actions[name]
+    if not old then return false end
+    actions[name] = nil
+    action_buttons[name] = nil
+    local old_rank = 0
+    for i = 1, #action_list do
+        if action_list[i] == old then
+            old_rank = i
+            table.remove(action_list, i)
+            break
+        end
+    end
+    cas_cancel(old)
+    fire_cas(self, "BoundActionRemoved", name, action_info_table(old, old_rank))
+    return true
+end
+local function cas_bind(self, at_priority, name_arg, fn_arg, touch_arg, ...)
+    local priority, inputs_start
+    if at_priority then
+        priority = cas_int_arg((select(1, ...)), 4)
+        inputs_start = 2
+    else
+        priority = Enum.ContextActionPriority.Medium.Value
+        inputs_start = 1
+    end
+    local touch = cas_bool_arg(touch_arg, 3)
+    local fn = cas_fn_arg(fn_arg, 2)
+    local name = cas_string_arg(name_arg, 1, false)
+    if cas_is_server() then
+        error("ContextActionService:BindAction can only be called from a local script", 0)
+    end
+    if name == "" then
+        error("ContextActionService:BindAction called with an empty actionName", 0)
+    end
+    local n_var = select("#", ...)
+    local inputs = {}
+    for i = inputs_start, n_var do
+        local v = select(i, ...)
+        local hk = cas_hotkey(v)
+        if hk == nil then
+            error(CAS_INVALID_HOTKEY, 0)
+        end
+        cas_cover(hk)
+        table.insert(inputs, hk)
+    end
+    cas_unbind(self, name)
+    -- A Cancel callback that bound this name again: this bind replaces
+    -- that entry too (one action per name), so none is left behind.
+    local rebound = actions[name]
+    if rebound then
+        for i = 1, #action_list do
+            if action_list[i] == rebound then
+                table.remove(action_list, i)
+                break
+            end
+        end
+    end
+    action_seq += 1
+    local owner = if rs_get_script_owner and type(fn) == "function" then rs_get_script_owner(fn) else 0
+    local entry = {
+        name = name,
+        fn = fn,
+        inputs = inputs,
+        priority = priority,
+        seq = action_seq,
+        touch = touch,
+        ident = rs_identity(),
+        owner = owner,
+    }
+    local insert_at = #action_list + 1
+    for i = 1, #action_list do
+        if action_list[i].priority > priority then
+            insert_at = i
+            break
+        end
+    end
+    table.insert(action_list, insert_at, entry)
+    actions[name] = entry
+    action_buttons[name] = nil
+    fire_cas(self, "BoundActionAdded", name, touch, action_info_table(entry, insert_at))
+end
+local function bind_core_in(name, fn, touch, priority, ...)
+    action_seq += 1
+    local owner = if rs_get_script_owner and type(fn) == "function" then rs_get_script_owner(fn) else 0
+    core_actions[name] = { name = name, fn = fn, inputs = { ... }, priority = priority, seq = action_seq, touch = touch, ident = rs_identity(), owner = owner }
+    return core_actions[name]
+end
+function M.BindAction(self, name, fn, touch, ...)
+    cas_bind(self, false, name, fn, touch, ...)
+end
+function M.BindActionAtPriority(self, name, fn, touch, ...)
+    cas_bind(self, true, name, fn, touch, ...)
+end
+function M.UnbindAction(self, name)
+    local key = cas_string_arg(name, 1, false)
+    cas_unbind(self, key)
+end
 function M.UnbindAllActions(self)
-    local prev = {}
-    for name, a in actions do prev[name] = a end
-    table.clear(actions)
+    local prev = action_list
+    action_list = {}
+    actions = {}
     table.clear(action_buttons)
-    for name, old in prev do
-        fire_cas(self, "BoundActionRemoved", name, action_info_table(old))
+    table.clear(cas_activators)
+    for i = 1, #prev do
+        local old = prev[i]
+        fire_cas(self, "BoundActionRemoved", old.name, action_info_table(old, i))
     end
 end
 function M.BindCoreAction(self, name, fn, touch, ...)
-    bind_in(core_actions, name, fn, touch, Enum.ContextActionPriority.Medium.Value, ...)
+    bind_core_in(name, fn, touch, Enum.ContextActionPriority.Medium.Value, ...)
 end
 function M.BindCoreActionAtPriority(self, name, fn, touch, priority, ...)
-    bind_in(core_actions, name, fn, touch, tonumber(priority) or Enum.ContextActionPriority.Medium.Value, ...)
+    bind_core_in(name, fn, touch, tonumber(priority) or Enum.ContextActionPriority.Medium.Value, ...)
 end
 function M.UnbindCoreAction(self, name) core_actions[name] = nil end
 function M.GetBoundCoreActionInfo(self, name)
@@ -1040,11 +1591,17 @@ function M.GetAllBoundCoreActionInfo(self)
     return out
 end
 function M.GetBoundActionInfo(self, name)
-    return action_info_table(actions[name])
+    local key = cas_string_arg(name, 1, false)
+    local a = actions[key]
+    if not a then return {} end
+    return action_info_table(a)
 end
 function M.GetAllBoundActionInfo(self)
     local out = {}
-    for name in actions do out[name] = M.GetBoundActionInfo(self, name) end
+    for i = 1, #action_list do
+        local a = action_list[i]
+        out[a.name] = action_info_table(a, i)
+    end
     return out
 end
 function M.FireActionButtonFoundSignal(self, name, button)
@@ -1053,66 +1610,128 @@ function M.FireActionButtonFoundSignal(self, name, button)
     end
 end
 function M.GetButton(self, name)
-    if name == nil then return nil end
-    if action_buttons[name] == nil and actions[name] and actions[name].touch then
-        fire_cas(self, "GetActionButtonEvent", name)
+    local key = cas_string_arg(name, 1, true)
+    local a = actions[key]
+    if not a then
+        warn(CAS_NOT_BOUND)
+        return nil
     end
-    return action_buttons[name]
+    if action_buttons[key] == nil and a.touch then
+        fire_cas(self, "GetActionButtonEvent", key)
+    end
+    return action_buttons[key]
 end
-local function set_action_prop(self, name, key, val)
+local function set_action_text(self, name_arg, val_arg, key)
+    local val = cas_string_arg(val_arg, 2, false)
+    local name = cas_string_arg(name_arg, 1, false)
     local a = actions[name]
-    if not a then return end
-    a[key] = val
+    if not a then
+        warn(CAS_NOT_BOUND)
+        return
+    end
+    a[key] = (val ~= "") and val or nil
     fire_cas(self, "BoundActionChanged", name, key, action_info_table(a))
 end
-function M.SetTitle(self, name, title) set_action_prop(self, name, "title", title) end
-function M.SetDescription(self, name, desc) set_action_prop(self, name, "description", desc) end
-function M.SetImage(self, name, img) set_action_prop(self, name, "image", img) end
-function M.SetPosition(self, name, pos) set_action_prop(self, name, "position", pos) end
-for _, n in { "BindActivate", "UnbindActivate" } do
-    M[n] = function() end
+function M.SetTitle(self, name, title) set_action_text(self, name, title, "title") end
+function M.SetDescription(self, name, desc) set_action_text(self, name, desc, "description") end
+function M.SetImage(self, name, img) set_action_text(self, name, img, "image") end
+function M.SetPosition(self, name, pos)
+    local udim2 = cas_udim2_arg(pos, 2)
+    local key = cas_string_arg(name, 1, false)
+    local a = actions[key]
+    if not a then
+        warn(CAS_NOT_BOUND)
+        return
+    end
+    a.position = udim2
+    fire_cas(self, "BoundActionChanged", key, "position", action_info_table(a))
+end
+function M.BindActivate(self, uit_arg, ...)
+    local uit = cas_enum_arg(uit_arg, 1, "UserInputType")
+    if cas_is_server() then
+        error("ContextActionService:BindActivate can only be called from a local script", 0)
+    end
+    if uit == Enum.UserInputType.None then
+        error("ContextActionService:BindActivate called with Enum.UserInputType.None, must be some other input type.", 0)
+    end
+    local n = select("#", ...)
+    local keys = {}
+    for i = 1, n do
+        local v = select(i, ...)
+        if typeof(v) ~= "EnumItem" or v.EnumType ~= Enum.KeyCode then
+            error("ContextActionService:BindActivate called with an invalid keyCode (should be Enum.KeyCode)", 0)
+        end
+        table.insert(keys, v)
+    end
+    local list = cas_activators[uit]
+    if not list then
+        list = {}
+        cas_activators[uit] = list
+    elseif #list > 0 then
+        table.remove(list)
+    end
+    for _, k in keys do table.insert(list, k) end
+end
+function M.UnbindActivate(self, uit_arg, kc_arg)
+    if kc_arg ~= nil then
+        cas_enum_arg(kc_arg, 2, "KeyCode")
+    end
+    local uit = cas_enum_arg(uit_arg, 1, "UserInputType")
+    if cas_is_server() then
+        error("ContextActionService:UnbindActivate can only be called from a local script", 0)
+    end
+    if uit == Enum.UserInputType.None then
+        error("ContextActionService:UnbindActivate called with Enum.UserInputType.None, must be some other input type.", 0)
+    end
+    local list = cas_activators[uit]
+    if list and #list > 0 then
+        table.remove(list)
+    end
 end
 
 -- Runs the bound actions for one input; true when one sank it.
-local took = {} -- InputObject → the actions that took its Begin
+local took = {} -- InputObject -> the actions that took its Begin
 local function is_continuous_input(input)
     local uit = input.UserInputType
     return uit == Enum.UserInputType.MouseMovement or uit == Enum.UserInputType.MouseWheel
 end
 local function run_actions(input, state)
     local continuous = is_continuous_input(input)
-    local list
+    local list = {}
     if continuous or state == Enum.UserInputState.Begin or not took[input] then
-        list = {}
-        local function collect(tbl, core_rank)
-            for name, a in tbl do
-                for _, k in a.inputs do
-                    if action_matches(k, input) then
-                        table.insert(list, { name = name, a = a, tbl = tbl, core = core_rank })
-                        break
-                    end
+        local core_list = {}
+        for name, a in core_actions do
+            for _, k in a.inputs do
+                if action_matches(k, input) then
+                    table.insert(core_list, { name = name, a = a, core = true })
+                    break
                 end
             end
         end
-        collect(core_actions, 1)
-        collect(actions, 0)
-        table.sort(list, function(x, y)
-            if x.core ~= y.core then return x.core > y.core end
+        table.sort(core_list, function(x, y)
             if x.a.priority ~= y.a.priority then return x.a.priority > y.a.priority end
             return x.a.seq > y.a.seq
         end)
+        for _, e in core_list do table.insert(list, e) end
+        for i = #action_list, 1, -1 do
+            local a = action_list[i]
+            for _, k in a.inputs do
+                if action_matches(k, input) then
+                    table.insert(list, { name = a.name, a = a, core = false })
+                    break
+                end
+            end
+        end
     else
         list = took[input]
     end
     local got, sunk = {}, false
     for _, e in list do
-        if e.tbl[e.name] == e.a then
-            local ok, r = rs_call_action(e.a.ident, e.a.owner or 0, e.a.fn, e.name, state, input)
-            if not ok then
-                task.spawn(error, r, 0)
-            end
+        local alive = if e.core then core_actions[e.name] == e.a else actions[e.name] == e.a
+        if alive then
+            local passed = cas_run_callback(e.a, e.name, state, input)
             table.insert(got, e)
-            if r == nil or r == Enum.ContextActionResult.Sink then
+            if not passed then
                 sunk = true
                 break
             end
@@ -1302,15 +1921,40 @@ local KEYPAD_STRINGS = {
     [261] = "5", [262] = "6", [263] = "7", [264] = "8", [265] = "9",
     [266] = ".", [267] = "/", [268] = "*", [269] = "-", [270] = "+", [272] = "=",
 }
-function M.GetStringForKeyCode(self, k)
+local KEY_ABBREV = {
+    Backspace = "Bksp", Tab = "Tab", Return = "Enter", Pause = "Pause",
+    Escape = "Esc", Space = "Space", Delete = "Del", Insert = "Ins",
+    Home = "Home", End = "End", PageUp = "PgUp", PageDown = "PgDn",
+    Up = "Up", Down = "Down", Left = "Left", Right = "Right",
+    CapsLock = "Caps", NumLock = "NumLock", ScrollLock = "ScrLk",
+    LeftShift = "LShift", RightShift = "RShift",
+    LeftControl = "LCtrl", RightControl = "RCtrl",
+    LeftAlt = "LAlt", RightAlt = "RAlt",
+    LeftMeta = "LMeta", RightMeta = "RMeta",
+    LeftSuper = "LSuper", RightSuper = "RSuper",
+    Print = "PrtSc",
+    F1 = "F1", F2 = "F2", F3 = "F3", F4 = "F4", F5 = "F5", F6 = "F6",
+    F7 = "F7", F8 = "F8", F9 = "F9", F10 = "F10", F11 = "F11", F12 = "F12",
+    F13 = "F13", F14 = "F14", F15 = "F15",
+    KeypadEnter = "NumEnter",
+}
+function M.GetStringForKeyCode(self, k, fmt)
     if typeof(k) ~= "EnumItem" or k.EnumType ~= Enum.KeyCode then return "" end
+    local abbrev = fmt ~= nil and typeof(fmt) == "EnumItem"
+        and fmt.EnumType == Enum.KeyCodeStringFormat
+        and fmt == Enum.KeyCodeStringFormat.Abbreviated
+    local name = k.Name
+    if abbrev and KEY_ABBREV[name] then
+        return KEY_ABBREV[name]
+    end
     local v = k.Value
     if v >= 32 and v <= 126 then
         local ch = string.char(v)
         if v >= 97 and v <= 122 then return string.upper(ch) end
         return ch
     end
-    return KEYPAD_STRINGS[v] or ""
+    if KEYPAD_STRINGS[v] then return KEYPAD_STRINGS[v] end
+    return ""
 end
 function M.GetImageForKeyCode() return "" end
 function M.GetDeviceRotation() return Vector3.zero, CFrame.new() end
@@ -1410,22 +2054,65 @@ local function ortho_half(cam, vs)
     end
     return h * a * cam.ViewStretch, h
 end
+local function cam_inset(vs)
+    if edit_dm() then return 0 end
+    if vs.X <= 1 and vs.Y <= 1 then return 0 end
+    local ok, gs = pcall(game.GetService, game, "GuiService")
+    if ok and gs then
+        local ok2, tl = pcall(function() return gs:GetGuiInset() end)
+        if ok2 and tl then return tl.Y end
+    end
+    return INSET
+end
+local function cam_float_arg(v, idx)
+    if v == nil then error("Argument " .. idx .. " missing or nil", 0) end
+    local t = type(v)
+    if t == "number" then return v end
+    if t == "boolean" then return v and 1 or 0 end
+    if t == "string" then
+        local n = tonumber(v)
+        if n ~= nil then return n end
+        error("Unable to cast string to float", 0)
+    end
+    error("Unable to cast " .. cas_cast_name(v) .. " to float", 0)
+end
+local function cam_vec3_arg(v, idx)
+    if v == nil then error("Argument " .. idx .. " missing or nil", 0) end
+    if typeof(v) == "Vector3" then return v end
+    error("Unable to cast " .. cas_cast_name(v) .. " to Vector3", 0)
+end
 function M.ViewportPointToRay(self, x, y, depth)
+    local d = if depth ~= nil then cam_float_arg(depth, 3) else 0
+    local ny_in = cam_float_arg(y, 2)
+    local nx_in = cam_float_arg(x, 1)
     local cf, vs, th, asp, full, off = cam_basis(self)
     local ow, oh = ortho_half(self, vs)
     if ow then
-        local o = cf.Position + cf.RightVector * ((2 * x / vs.X - 1) * ow) + cf.UpVector * ((1 - 2 * y / vs.Y) * oh)
-        return Ray.new(o + cf.LookVector * (tonumber(depth) or 0), cf.LookVector)
+        local o = cf.Position + cf.RightVector * ((2 * nx_in / vs.X - 1) * ow) + cf.UpVector * ((1 - 2 * ny_in / vs.Y) * oh)
+        return Ray.new(o + cf.LookVector * d, cf.LookVector)
     end
-    local nx = (2 * (x + off.X) / full.X - 1) * th * asp
-    local ny = (1 - 2 * (y + off.Y) / full.Y) * th
-    local dir = (cf.RightVector * nx + cf.UpVector * ny + cf.LookVector).Unit
-    return Ray.new(cf.Position + dir * (tonumber(depth) or 0), dir)
+    local fx = math.max(1, math.floor(full.X + 0.5))
+    local fy = math.max(1, math.floor(full.Y + 0.5))
+    local focal = (fy * 0.5) / th
+    local lx = ((nx_in + off.X) - fx * 0.5) / focal
+    local ly = (fy * 0.5 - (ny_in + off.Y)) / focal
+    local local_dir = Vector3.new(lx, ly, -1).Unit
+    local dir = cf:VectorToWorldSpace(local_dir)
+    local near = -self.NearPlaneZ
+    local origin = cf.Position + dir * (near / -local_dir.Z + d)
+    return Ray.new(origin, dir)
 end
-function M.ScreenPointToRay(self, x, y, depth) return M.ViewportPointToRay(self, x, y + (edit_dm() and 0 or INSET), depth) end
+function M.ScreenPointToRay(self, x, y, depth)
+    local d = if depth ~= nil then cam_float_arg(depth, 3) else 0
+    local ny_in = cam_float_arg(y, 2)
+    local nx_in = cam_float_arg(x, 1)
+    local ins = cam_inset(self.ViewportSize)
+    return M.ViewportPointToRay(self, nx_in, ny_in + ins, d)
+end
 function M.WorldToViewportPoint(self, p)
+    local pt = cam_vec3_arg(p, 1)
     local cf, vs, th, asp, full, off = cam_basis(self)
-    local lp = cf:PointToObjectSpace(p)
+    local lp = cf:PointToObjectSpace(pt)
     local z = -lp.Z
     local ow, oh = ortho_half(self, vs)
     if ow then
@@ -1433,24 +2120,52 @@ function M.WorldToViewportPoint(self, p)
         local y = (1 - lp.Y / oh) / 2 * vs.Y
         return Vector3.new(x, y, z), z > 0 and x >= 0 and x <= vs.X and y >= 0 and y <= vs.Y
     end
-    local sz = math.abs(z) > 1e-6 and z or 1e-6
-    local x = (lp.X / (sz * th * asp) + 1) / 2 * full.X - off.X
-    local y = (1 - lp.Y / (sz * th)) / 2 * full.Y - off.Y
+    local fx = math.max(1, math.floor(full.X + 0.5))
+    local fy = math.max(1, math.floor(full.Y + 0.5))
+    local x = (lp.X / (z * th * (fx / fy)) + 1) / 2 * fx - off.X
+    local y = (1 - lp.Y / (z * th)) / 2 * fy - off.Y
     return Vector3.new(x, y, z), z > 0 and x >= 0 and x <= vs.X and y >= 0 and y <= vs.Y
 end
 function M.WorldToScreenPoint(self, p)
-    local v, on = M.WorldToViewportPoint(self, p)
-    return Vector3.new(v.X, v.Y - (edit_dm() and 0 or INSET), v.Z), on
+    local pt = cam_vec3_arg(p, 1)
+    local v, on = M.WorldToViewportPoint(self, pt)
+    local ins = cam_inset(self.ViewportSize)
+    return Vector3.new(v.X, v.Y - ins, v.Z), on
 end
 function M.GetRenderCFrame(self) return self.CFrame end
-function M.GetPartsObscuringTarget(self, points, ignore)
+function M.GetPartsObscuringTarget(self, ...)
+    local n_args = select("#", ...)
+    if n_args < 2 then
+        error("Argument 2 missing or nil", 0)
+    end
+    local points, ignore = select(1, ...), select(2, ...)
+    if type(ignore) ~= "table" then
+        error("Expected table argument, got " .. type(ignore), 0)
+    end
+    local clean_ignore = {}
+    for i = 1, #ignore do
+        local item = ignore[i]
+        if item ~= nil then
+            if typeof(item) ~= "Instance" then
+                error("Unable to cast value to Object", 0)
+            end
+            table.insert(clean_ignore, item)
+        end
+    end
+    if points == nil then
+        error("Argument 1 missing or nil", 0)
+    end
+    if type(points) ~= "table" or (#points == 0 and next(points) ~= nil) then
+        error("Unable to cast " .. cas_cast_name(points) .. " to Array", 0)
+    end
     -- Parts hit between the camera and each point (Invisicam).
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = ignore or {}
+    params.FilterDescendantsInstances = clean_ignore
     local out, seen = {}, {}
     local from = self.CFrame.Position
     for _, p in points do
+        if typeof(p) ~= "Vector3" then continue end
         local origin = from
         for _ = 1, 16 do
             local r = workspace:Raycast(origin, p - origin, params)
@@ -1461,63 +2176,204 @@ function M.GetPartsObscuringTarget(self, points, ignore)
     end
     return out
 end
-function M.GetLargestCutoffDistance() return 0 end
-function M.GetRoll() return 0 end
-function M.SetRoll() end
-function M.ZoomToExtents() end
-function M.Interpolate(self, cf, focus) self.CFrame = cf; self.Focus = focus end
 
 ------------------------------------------------- Player:Move / Humanoid:Move
 -- Humanoid:Move sets MoveDirection (at most length 1); relative to the
 -- camera it turns with the camera's heading. Player:Move moves its character.
 local move_warned = {} -- by UserId
-function M.Move(self, dir, relative)
-    if typeof(dir) ~= "Vector3" then error("Move: Vector3 expected", 2) end
+local function parse_vec3_str(s)
+    local parts = {}
+    local start = 1
+    while true do
+        local i = string.find(s, "[,;]", start)
+        if not i then
+            table.insert(parts, string.sub(s, start))
+            break
+        end
+        table.insert(parts, string.sub(s, start, i - 1))
+        start = i + 1
+    end
+    if #parts < 3 then return nil end
+    local function lead(p)
+        local m = string.match(p, "^%s*([+-]?%d*%.?%d+[eE]?[+-]?%d*)")
+        return (m and tonumber(m)) or 0
+    end
+    return Vector3.new(lead(parts[1]), lead(parts[2]), lead(parts[3]))
+end
+local player_move_warned = setmetatable({}, { __mode = "k" })
+function M.Move(self, dir_arg, rel_arg)
+    -- Adapted from roblox-engine-emulator (world/humanoid.rs move_in).
+    local relative = false
+    if rel_arg ~= nil then
+        local rt = type(rel_arg)
+        if rt == "boolean" then
+            relative = rel_arg
+        elseif rt == "number" then
+            relative = rel_arg ~= 0
+        elseif rt == "string" then
+            local lo = string.lower(rel_arg)
+            if lo == "true" then relative = true
+            elseif lo == "false" then relative = false
+            else error("Unable to cast string to bool", 0) end
+        else
+            error("Unable to cast " .. cas_cast_name(rel_arg) .. " to bool", 0)
+        end
+    end
+    local dir
+    if dir_arg == nil then
+        error("Argument 1 missing or nil", 0)
+    elseif typeof(dir_arg) == "Vector3" then
+        dir = dir_arg
+    elseif type(dir_arg) == "string" then
+        dir = parse_vec3_str(dir_arg)
+        if dir == nil then
+            error("Unable to cast string to Vector3", 0)
+        end
+    else
+        error("Unable to cast " .. cas_cast_name(dir_arg) .. " to Vector3", 0)
+    end
     local h = self
     if self:IsA("Player") then
         local ch = self.Character
         h = ch and ch:FindFirstChildOfClass("Humanoid")
         if not h then
-            -- Studio's warning (Place A's menu moves before the first spawn), once
-            -- per player here: Studio printed it once in Place A's capture.
-            if not ch and not move_warned[self.UserId] then
-                move_warned[self.UserId] = true
-                warn("Player:Move called, but player currently has no character.")
+            if not ch then
+                if not player_move_warned[self] then
+                    player_move_warned[self] = true
+                    warn("Player:Move called, but player currently has no character.")
+                end
+            else
+                warn("Player:Move called, but player currently has no humanoid.")
             end
             return
         end
     end
-    -- Swimming, the move turns with the whole camera (look down to dive),
-    -- as in Roblox; the engine keeps mostly-level moves level.
-    local swimming = relative and h:GetState() == Enum.HumanoidStateType.Swimming
-    if swimming and workspace.CurrentCamera then
-        dir = workspace.CurrentCamera.CFrame:VectorToWorldSpace(dir)
-    elseif relative then
+    if not h:IsDescendantOf(game) then return end
+    if relative then
         local cam = workspace.CurrentCamera
         if cam then
-            local look = cam.CFrame.LookVector
-            local flat = Vector3.new(look.X, 0, look.Z)
-            if flat.Magnitude < 1e-4 then flat = Vector3.new(cam.CFrame.UpVector.X, 0, cam.CFrame.UpVector.Z) * (look.Y > 0 and -1 or 1) end
-            if flat.Magnitude > 1e-4 then
-                local f = flat.Unit
-                local r = Vector3.new(-f.Z, 0, f.X)
-                dir = r * dir.X + Vector3.yAxis * dir.Y - f * dir.Z
+            if h:GetState() == Enum.HumanoidStateType.Swimming then
+                dir = cam.CFrame:VectorToWorldSpace(dir)
+            else
+                local look = cam.CFrame.LookVector
+                local sq = look.X * look.X + look.Z * look.Z
+                if sq <= 0 then
+                    dir = Vector3.zero
+                else
+                    local inv = 1 / math.sqrt(sq)
+                    local fx, fz = look.X * inv, look.Z * inv
+                    local rx = -fz * dir.X + fx * -dir.Z
+                    local rz = fx * dir.X + fz * -dir.Z
+                    dir = Vector3.new(if rx == 0 then 0 else rx, 0, if rz == 0 then 0 else rz)
+                end
             end
         end
     end
-    if dir.Magnitude > 1 then dir = dir.Unit end
-    __rs_set_raw(h, "MoveDirection", dir)
+    local dx, dy, dz = dir.X, dir.Y, dir.Z
+    if dx ~= dx or dy ~= dy or dz ~= dz or math.abs(dx) == math.huge or math.abs(dy) == math.huge or math.abs(dz) == math.huge then
+        dir = Vector3.zero
+    else
+        dx = math.clamp(dx, -1e6, 1e6)
+        dy = math.clamp(dy, -1e6, 1e6)
+        dz = math.clamp(dz, -1e6, 1e6)
+        local sq = dx * dx + dy * dy + dz * dz
+        if sq <= 1e-5 then
+            dir = Vector3.zero
+        else
+            local v = Vector3.new(dx, dy, dz).Unit
+            dir = Vector3.new(if v.X == 0 then 0 else v.X, if v.Y == 0 then 0 else v.Y, if v.Z == 0 then 0 else v.Z)
+        end
+    end
+    local old = h.MoveDirection
+    if old ~= dir then
+        __rs_set_raw(h, "MoveDirection", dir)
+    end
 end
 
 -- WorldRoot:BulkMoveTo: each part to its CFrame (the mode only changes which
 -- events Roblox fires; Changed fires here either way).
-function M.BulkMoveTo(self, parts, cframes, _mode)
-    if type(parts) ~= "table" or type(cframes) ~= "table" then
-        error("BulkMoveTo: tables of parts and CFrames expected", 2)
+local function bulk_cast_name(v)
+    local t = typeof(v)
+    if t == "number" then return "double"
+    elseif t == "boolean" then return "bool"
+    elseif t == "function" then return "Function"
+    elseif t == "EnumItem" then return tostring(v.EnumType)
+    elseif t == "table" then
+        local n = #v
+        local count = 0
+        for _ in pairs(v) do count += 1 end
+        if count > n then return "Dictionary" end
+        return "Array"
     end
-    for i, p in parts do
+    return t
+end
+
+local function is_dict_table(t)
+    local n = #t
+    local count = 0
+    for k in pairs(t) do
+        count += 1
+        if type(k) ~= "number" or k < 1 or k > n or k ~= math.floor(k) then
+            return true
+        end
+    end
+    return count > n
+end
+
+function M.BulkMoveTo(self, parts, cframes, mode)
+    if mode ~= nil then
+        local mt = typeof(mode)
+        if mt == "EnumItem" then
+            if mode.EnumType ~= Enum.BulkMoveMode then
+                error("Unable to cast " .. tostring(mode.EnumType) .. " to BulkMoveMode", 0)
+            end
+        elseif mt == "string" then
+            if mode ~= "FireAllEvents" and mode ~= "FireCFrameChanged" then
+                error("Unable to cast string to BulkMoveMode", 0)
+            end
+        elseif mt == "number" then
+            local iv = math.floor(mode)
+            if iv ~= 0 and iv ~= 1 then
+                error("Unable to cast double to BulkMoveMode", 0)
+            end
+        else
+            error("Unable to cast " .. bulk_cast_name(mode) .. " to BulkMoveMode", 0)
+        end
+    end
+    if cframes == nil then
+        error("Argument 2 missing or nil", 0)
+    end
+    if type(cframes) ~= "table" then
+        error("Unable to cast " .. bulk_cast_name(cframes) .. " to Array", 0)
+    end
+    if is_dict_table(cframes) then
+        error("Unable to cast Dictionary to Array", 0)
+    end
+    if type(parts) ~= "table" then
+        error("Expected table argument, got " .. type(parts), 0)
+    end
+    local np = #parts
+    local nc = #cframes
+    for i = 1, np do
+        local p = parts[i]
+        if p ~= nil and typeof(p) ~= "Instance" then
+            error("Unable to cast value to Object", 0)
+        end
+    end
+    if np ~= nc then
+        error(string.format("Length of part list (%d) and length of CFrame list (%d) do not match.", np, nc), 0)
+    end
+    for i = 1, nc do
         local cf = cframes[i]
-        if cf ~= nil then p.CFrame = cf end
+        if typeof(cf) ~= "CFrame" then
+            error(string.format("CFrame list must only contain CFrames, cframeList[%d] is a %s.", i, bulk_cast_name(cf)), 0)
+        end
+    end
+    for i = 1, np do
+        local p = parts[i]
+        if p ~= nil and p:IsA("BasePart") then
+            p.CFrame = cframes[i]
+        end
     end
 end
 
@@ -1544,11 +2400,32 @@ function M.SetSharedTable(self, name, t) shared_tables[name] = t end
 ---------------------------------------------------------------- RunService
 -- Bound functions run every frame in priority order (lowest first), before
 -- RenderStepped's own connections; one that yields doesn't hold up the rest.
-local render_steps, render_order, render_conn = {}, {}, nil
+local render_steps, render_order, render_conn, render_ran = {}, {}, nil, false
 local function render_sort()
-    render_order = {}
-    for name, e in render_steps do table.insert(render_order, { name = name, p = e.p, n = e.n, fn = e.fn, ident = e.ident, owner = e.owner }) end
-    table.sort(render_order, function(a, b) if a.p ~= b.p then return a.p < b.p end return a.name < b.name end)
+    render_order = table.clone(render_steps)
+    table.sort(render_order, function(a, b)
+        if a.p ~= b.p then return a.p < b.p end
+        if a.name ~= b.name then return a.name < b.name end
+        return a.n < b.n
+    end)
+end
+local function run_render_steps(dt)
+    local snap = render_order
+    for _, e in snap do
+        if e.active then
+            if rs_spawn_with_identity then
+                rs_spawn_with_identity(e.name, e.ident, 0, e.fn, dt)
+            else
+                task.spawn(e.fn, dt)
+            end
+        end
+    end
+end
+__rs_run_render_steps = function(dt)
+    if #render_order > 0 then
+        render_ran = true
+        run_render_steps(dt)
+    end
 end
 local render_seq = 0
 function M.BindToRenderStep(self, name, priority, fn)
@@ -1556,28 +2433,34 @@ function M.BindToRenderStep(self, name, priority, fn)
     local p = if typeof(priority) == "EnumItem" then priority.Value else tonumber(priority)
     local ident = if __rs_get_identity then __rs_get_identity() else 2
     local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
-    render_steps[name] = { p = p or 0, n = render_seq, fn = fn, ident = ident, owner = owner }
+    local entry = { name = name, p = p or 0, n = render_seq, fn = fn, ident = ident, owner = owner, active = true }
+    table.insert(render_steps, entry)
     render_sort()
     if not render_conn then
         render_conn = self.RenderStepped:Connect(function(dt)
-            for _, e in render_order do
-                if render_steps[e.name] and render_steps[e.name].fn == e.fn then
-                    if rs_spawn_with_identity then
-                        -- Measured in Studio 0.749: destroying the binding LocalScript stops
-                        -- its BindToRenderStep callback itself, while signals/delays created
-                        -- earlier inside that callback survive (owner = 0).
-                        rs_spawn_with_identity(e.name, e.ident, 0, e.fn, dt)
-                    else
-                        task.spawn(e.fn, dt)
-                    end
-                end
+            if render_ran then
+                render_ran = false
+                return
             end
+            run_render_steps(dt)
         end)
     end
 end
 function M.UnbindFromRenderStep(self, name)
-    render_steps[name] = nil
-    render_sort()
+    local removed = 0
+    for i = #render_steps, 1, -1 do
+        if render_steps[i].name == name then
+            render_steps[i].active = false
+            table.remove(render_steps, i)
+            removed += 1
+        end
+    end
+    if removed >= 2 then
+        warn("RunService:UnbindFromRenderStep removed different functions with same reference name " .. tostring(name) .. " " .. removed .. " times.")
+    end
+    if removed > 0 then
+        render_sort()
+    end
 end
 
 ------------------------------------------------------------ seats
@@ -1623,8 +2506,8 @@ function __rs_seat(humanoid, seat, root)
     w.Part1 = root
     w.C0 = c0
     w.C1 = c1
-    w.Parent = seat
     __rs_seated(humanoid, seat)
+    w.Parent = seat
 end
 -- A SeatWeld already under the seat holds the humanoid (one a script or
 -- the server made): what a Seat does for any Weld named SeatWeld
@@ -1652,6 +2535,376 @@ function __rs_unseat(humanoid, seat)
     humanoid.Sit = false
 end
 
+-------------------------------------- RaycastParams / OverlapParams / CatalogSearchParams
+-- Adapted from roblox-engine-emulator (lua/prelude.luau).
+function M.__rs_install_params()
+    local params_data = {
+        RaycastParams = setmetatable({}, { __mode = "k" }),
+        OverlapParams = setmetatable({}, { __mode = "k" }),
+        CatalogSearchParams = setmetatable({}, { __mode = "k" }),
+    }
+    local orig_typeof = typeof
+    typeof = function(v)
+        local t = orig_typeof(v)
+        if t == "userdata" then
+            if params_data.RaycastParams[v] ~= nil then return "RaycastParams" end
+            if params_data.OverlapParams[v] ~= nil then return "OverlapParams" end
+            if params_data.CatalogSearchParams[v] ~= nil then return "CatalogSearchParams" end
+        end
+        return t
+    end
+    local filter_lists = {
+        FilterDescendantsInstances = true,
+        ExcludeInstances = true,
+        IncludeInstances = true,
+    }
+    local function list_copy(v)
+        if type(v) ~= "table" then return v end
+        local n = #v
+        local out = table.create(n)
+        for i = 1, n do out[i] = v[i] end
+        return out
+    end
+    local function params_list_read(list, value, limit)
+        local path = {}
+        local function read(tbl, depth)
+            if depth > limit then
+                return "Tables are too deeply nested"
+            elseif path[tbl] then
+                return "Tables cannot be cyclic"
+            end
+            path[tbl] = true
+            for i = 1, rawlen(tbl) do
+                local item = rawget(tbl, i)
+                local kind = typeof(item)
+                if kind == "Instance" then
+                    list[#list + 1] = item
+                elseif kind == "table" then
+                    local why = read(item, depth + 1)
+                    if why then return why end
+                elseif item ~= nil then
+                    return "Invalid value type; table must only contain Instances and other tables"
+                end
+            end
+            path[tbl] = nil
+            return nil
+        end
+        return read(value, 1)
+    end
+    local function float32(n)
+        return (string.unpack("f", string.pack("f", n)))
+    end
+    local function fixed_f(n)
+        if n ~= n then
+            return if string.byte(string.pack(">d", n), 1) >= 128 then "-nan(ind)" else "nan"
+        end
+        return string.format("%f", n)
+    end
+    local function number_of(v)
+        if type(v) == "number" then return v end
+        if type(v) == "string" then return tonumber(v) end
+        return nil
+    end
+    local function integer_trunc(n, bits)
+        local whole = if n >= 0 then math.floor(n) else math.ceil(n)
+        local least = -2 ^ (bits - 1)
+        if whole >= least and whole < 2 ^ (bits - 1) then
+            return whole
+        end
+        return least
+    end
+    local function number_expected(v)
+        return "invalid argument #3 (number expected, got " .. typeof(v) .. ")"
+    end
+    local function bounded_float(name, least)
+        return function(v)
+            local n = number_of(v)
+            if n == nil then error(number_expected(v), 3) end
+            n = float32(n)
+            if not (n >= least and n < math.huge) then
+                error(name .. " must be finite and greater than or equal to " .. least .. ", got " .. fixed_f(n), 0)
+            end
+            return n
+        end
+    end
+    local function truth(v) return not not v end
+    local params_casts = {
+        CollisionGroup = function(v)
+            if type(v) == "number" then return tostring(v) end
+            if type(v) ~= "string" then
+                error("invalid argument #3 (string expected, got " .. typeof(v) .. ")", 3)
+            end
+            return v
+        end,
+        FilterType = function(v)
+            if typeof(v) == "EnumItem" then
+                if v.EnumType == Enum.RaycastFilterType then return v end
+                local en = string.match(tostring(v), "^Enum%.([^%.]+)%.") or "EnumItem"
+                error("Invalid type '" .. en .. "' for enum 'RaycastFilterType'", 0)
+            end
+            error("Invalid value for enum 'RaycastFilterType'", 0)
+        end,
+        IgnoreWater = truth,
+        RespectCanCollide = truth,
+        BruteForceAllSlow = truth,
+        Margin = bounded_float("Margin", 0),
+        SizeGradient = bounded_float("SizeGradient", -1),
+        Tolerance = function(v)
+            local n = number_of(v)
+            if n == nil then error(number_expected(v), 3) end
+            n = float32(n)
+            if not (n >= 0 and n <= 0.0501) then
+                error("Tolerance outside bounds: Expected 0 - 0.050000, got " .. fixed_f(n), 0)
+            end
+            return n
+        end,
+        MaxParts = function(v)
+            local n = number_of(v)
+            return if n then integer_trunc(n, 32) else 0
+        end,
+    }
+    local function params_equal(type_name)
+        return function(left, right)
+            local stored = params_data[type_name]
+            local a, b = stored[left], stored[right]
+            if a == nil or b == nil then return false end
+            for _, pair in { { a, b }, { b, a } } do
+                for k, v in pair[1] do
+                    local o = pair[2][k]
+                    if type(v) == "table" and type(o) == "table" then
+                        if #v ~= #o then return false end
+                        for i = 1, #v do
+                            if v[i] ~= o[i] then return false end
+                        end
+                    elseif v ~= o then
+                        return false
+                    end
+                end
+            end
+            return true
+        end
+    end
+    local function params_text(type_name, fields)
+        return function(data)
+            return function()
+                local parts = {}
+                for _, field in fields do
+                    local name, val = field[1], data[field[1]]
+                    if val == nil then val = field[2] end
+                    local text
+                    if field[3] then
+                        text = if val ~= field[2] then string.format("%d", val) else nil
+                    elseif type(val) == "table" and name == "FilterDescendantsInstances" then
+                        text = if #val == 0 then "{}" elseif #val == 1 then "{" .. tostring(val[1]) .. "}" else "{" .. #val .. " instances...}"
+                    elseif type(val) == "table" then
+                        local names = {}
+                        for _, item in val do
+                            table.insert(names, if typeof(item) == "EnumItem" then tostring(item.Value) else tostring(item))
+                        end
+                        text = table.concat(names, ",")
+                    elseif type(val) == "number" then
+                        text = string.format("%.9g", val)
+                    elseif typeof(val) == "EnumItem" then
+                        text = val.Name
+                    else
+                        text = tostring(val)
+                    end
+                    if text then
+                        table.insert(parts, name .. "=" .. text)
+                    end
+                end
+                return type_name .. "{" .. table.concat(parts, ", ") .. "}"
+            end
+        end
+    end
+    local function make_filter_params_type(type_name, fields, text_fn)
+        local known = { FilterType = true, ExcludeInstances = true, IncludeInstances = true }
+        for k in fields do known[k] = true end
+        local stored = params_data[type_name]
+        local eq_fn = params_equal(type_name)
+        local add_to_filter = function(self, added)
+            local data = stored[self]
+            if data == nil then
+                error("invalid argument #1 to 'AddToFilter' (" .. type_name .. " expected, got " .. typeof(self) .. ")", 2)
+            end
+            local list = data.FilterDescendantsInstances
+            local kind = typeof(added)
+            if kind == "Instance" then
+                list[#list + 1] = added
+            elseif kind == "table" then
+                local why = params_list_read(list, added, 298)
+                if why then error(why, 0) end
+            else
+                error("Expected a table or Instance", 0)
+            end
+        end
+        return {
+            new = function()
+                local data = table.clone(fields)
+                data.FilterType = Enum.RaycastFilterType.Exclude
+                data.FilterDescendantsInstances = {}
+                local idx_fn = function(_, key)
+                    if type(key) ~= "string" then
+                        error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
+                    end
+                    if key == "AddToFilter" then return add_to_filter end
+                    if not known[key] then
+                        error(key .. " is not a valid member of " .. type_name, 0)
+                    end
+                    local v = data[key]
+                    return if filter_lists[key] then list_copy(v) else v
+                end
+                local newidx_fn = function(_, key, val)
+                    if type(key) ~= "string" then
+                        error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
+                    end
+                    if not known[key] then
+                        error(key .. " is not a valid member of " .. type_name, 0)
+                    end
+                    if filter_lists[key] then
+                        if val == nil and key ~= "FilterDescendantsInstances" then
+                            data[key] = nil
+                            return
+                        end
+                        local list = {}
+                        data[key] = list
+                        if type(val) ~= "table" then
+                            error("Invalid value type; expected a table", 0)
+                        end
+                        local why = params_list_read(list, val, 297)
+                        if why then error(why, 0) end
+                        return
+                    end
+                    local cast = params_casts[key]
+                    data[key] = if cast then cast(val) else val
+                end
+                local obj = newproxy(true)
+                local mt = getmetatable(obj)
+                mt.__type = type_name
+                mt.__metatable = "The metatable is locked"
+                mt.__index = idx_fn
+                mt.__newindex = newidx_fn
+                mt.__tostring = text_fn(data)
+                mt.__eq = eq_fn
+                stored[obj] = data
+                return obj
+            end,
+        }
+    end
+    RaycastParams = table.freeze(make_filter_params_type(
+        "RaycastParams",
+        {
+            FilterDescendantsInstances = {},
+            IgnoreWater = false,
+            RespectCanCollide = false,
+            CollisionGroup = "Default",
+            BruteForceAllSlow = false,
+            Margin = 0,
+            SizeGradient = 0,
+        },
+        params_text("RaycastParams", {
+            { "IgnoreWater", false },
+            { "Margin", 0 },
+            { "SizeGradient", 0 },
+            { "BruteForceAllSlow", false },
+            { "RespectCanCollide", false },
+            { "CollisionGroup", "Default" },
+            { "FilterDescendantsInstances", {} },
+        })
+    ))
+    OverlapParams = table.freeze(make_filter_params_type(
+        "OverlapParams",
+        {
+            FilterDescendantsInstances = {},
+            MaxParts = 0,
+            Tolerance = 0,
+            RespectCanCollide = false,
+            CollisionGroup = "Default",
+            BruteForceAllSlow = false,
+        },
+        params_text("OverlapParams", {
+            { "MaxParts", 0 },
+            { "Tolerance", 0 },
+            { "BruteForceAllSlow", false },
+            { "RespectCanCollide", false },
+            { "CollisionGroup", "Default" },
+            { "FilterDescendantsInstances", {} },
+        })
+    ))
+    local function whole_cast(bits)
+        return function(v)
+            local n = number_of(v)
+            if n == nil then error(number_expected(v), 3) end
+            return integer_trunc(n, bits)
+        end
+    end
+    local catalog_casts = {
+        MinPrice = whole_cast(32),
+        MaxPrice = whole_cast(32),
+        CreatorId = whole_cast(64),
+    }
+    local catalog_fields_def
+    local catalog_text_fn
+    CatalogSearchParams = table.freeze({
+        new = function()
+            if not catalog_fields_def then
+                catalog_fields_def = {
+                    { "SearchKeyword", "" },
+                    { "MinPrice", 0, true },
+                    { "MaxPrice", 2147483647, true },
+                    { "CategoryFilter", Enum.CatalogCategoryFilter.None },
+                    { "SortType", Enum.CatalogSortType.Relevance },
+                    { "SortAggregation", Enum.CatalogSortAggregation.AllTime },
+                    { "SalesTypeFilter", Enum.SalesTypeFilter.All },
+                    { "CreatorName", "" },
+                    { "Limit", 30 },
+                    { "CreatorId", 0, true },
+                    { "CreatorType", Enum.CreatorTypeFilter.All },
+                    { "BundleTypes", {} },
+                    { "AssetTypes", {} },
+                    { "IncludeOffSale", false },
+                }
+                catalog_text_fn = params_text("CatalogSearchParams", catalog_fields_def)
+            end
+            local data, known = {}, {}
+            for _, f in catalog_fields_def do
+                known[f[1]] = true
+                data[f[1]] = if type(f[2]) == "table" then {} else f[2]
+            end
+            local idx_fn = function(_, key)
+                if type(key) ~= "string" then
+                    error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
+                end
+                if not known[key] then
+                    error(key .. " is not a valid member of CatalogSearchParams", 0)
+                end
+                return data[key]
+            end
+            local newidx_fn = function(_, key, val)
+                if type(key) ~= "string" then
+                    error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
+                end
+                if not known[key] then
+                    error(key .. " is not a valid member of CatalogSearchParams", 0)
+                end
+                local cast = catalog_casts[key]
+                data[key] = if cast then cast(val) else val
+            end
+            local obj = newproxy(true)
+            local mt = getmetatable(obj)
+            mt.__type = "CatalogSearchParams"
+            mt.__metatable = "The metatable is locked"
+            mt.__index = idx_fn
+            mt.__newindex = newidx_fn
+            mt.__tostring = catalog_text_fn(data)
+            mt.__eq = params_equal("CatalogSearchParams")
+            params_data.CatalogSearchParams[obj] = data
+            return obj
+        end,
+    })
+    return params_data
+end
+
 -- Teardown hook called from runtime::stop_script_callbacks when scripts stop:
 -- disconnects LuaSignal handlers/waiters and unbinds RunService:BindToRenderStep
 -- entries owned by any stopped script slot.
@@ -1676,9 +2929,11 @@ return function(slots)
         end
     end
     local removed_step = false
-    for name, e in render_steps do
+    for i = #render_steps, 1, -1 do
+        local e = render_steps[i]
         if e.owner and stopped[e.owner] then
-            render_steps[name] = nil
+            e.active = false
+            table.remove(render_steps, i)
             removed_step = true
         end
     end

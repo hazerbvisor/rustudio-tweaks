@@ -33,7 +33,7 @@ pub(super) fn connection(lua: &Lua, disconnect: mlua::Function) -> mlua::Result<
 }
 const MARKER: &[u8] = b"\x01rustudio.web_social";
 pub fn is_engine_msg(args: &[Xfer]) -> bool {
-    matches!(args.first(),Some(Xfer::Str(s)) if s==MARKER)
+    matches!(args.first(), Some(Xfer::Str(s)) if s.as_ref() == MARKER)
 }
 pub fn engine_message(
     rt: &Runtime,
@@ -44,10 +44,10 @@ pub fn engine_message(
 ) {
     let lua = &rt.lua;
     let run = || -> mlua::Result<()> {
-        let teleport = matches!(args.get(1),Some(Xfer::Str(s)) if s==b"__teleport");
-        let social = matches!(args.get(1),Some(Xfer::Str(s)) if s==b"__social");
-        let cancel = matches!(args.get(1),Some(Xfer::Str(s)) if s==b"__cancel");
-        let shop = matches!(args.get(1),Some(Xfer::Str(s)) if s==b"__shop");
+        let teleport = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__teleport");
+        let social = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__social");
+        let cancel = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__cancel");
+        let shop = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__shop");
         let module: Table = lua.named_registry_value(if shop {
             "web_social.shop"
         } else if cancel {
@@ -147,8 +147,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 .front()
                 .and_then(opt_inst)
                 .ok_or_else(|| rt_err("Instance expected"))?;
-            let mut xs = vec![Xfer::Str(MARKER.to_vec())];
-            xs.extend(args.iter().skip(1).map(|v| export(v, 0)));
+            let mut xs = vec![Xfer::Str(MARKER.into())];
+            for v in args.iter().skip(1) {
+                xs.push(export(v)?);
+            }
             let inst = world(lua)?.d().dom.root_ref();
             world(lua)?.outbox.push(RemoteMsg {
                 inst,

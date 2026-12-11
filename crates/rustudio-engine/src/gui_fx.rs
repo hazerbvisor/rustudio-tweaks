@@ -828,6 +828,7 @@ impl Walk<'_, '_> {
                 self.items.push(Item {
                     shape: s,
                     clip: clip.intersect(rect),
+                    rot_clips: self.gui.rot_clips_arc.clone(),
                     aff: *aff,
                     z: (*z).max(me.z),
                     seq: self.seq,
@@ -1281,7 +1282,7 @@ impl Walk<'_, '_> {
 
     fn push_item(&mut self, shape: Shape, dn: &Down) {
         self.seq += 1;
-        self.items.push(Item { shape, clip: dn.clip, aff: dn.aff, z: dn.z, seq: self.seq, by: self.cur, tess: Default::default() });
+        self.items.push(Item { shape, clip: dn.clip, rot_clips: self.gui.rot_clips_arc.clone(), aff: dn.aff, z: dn.z, seq: self.seq, by: self.cur, tess: Default::default() });
     }
 }
 

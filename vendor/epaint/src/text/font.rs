@@ -305,8 +305,13 @@ impl FontCell {
             path = kurbo::stroke(path, &style, &kurbo::StrokeOpts::default(), 0.05);
         }
         let bounds = path.control_box().expand();
-        let width = bounds.width() as u16;
-        let height = bounds.height() as u16;
+        let max_w = atlas.size()[0];
+        let max_h = atlas.max_height_px();
+        let bw = bounds.width();
+        let bh = bounds.height();
+        let oversized = !bw.is_finite() || !bh.is_finite() || bw > max_w as f64 || bh > max_h as f64;
+        let width = if oversized { 0 } else { bw as u16 };
+        let height = if oversized { 0 } else { bh as u16 };
 
         let uv_rect = if width == 0 || height == 0 {
             UvRect::default()
@@ -452,8 +457,13 @@ impl FontCell {
             }
         }
         let bounds = bounds?.expand();
-        let width = bounds.width() as u16;
-        let height = bounds.height() as u16;
+        let max_w = atlas.size()[0];
+        let max_h = atlas.max_height_px();
+        let bw = bounds.width();
+        let bh = bounds.height();
+        let oversized = !bw.is_finite() || !bh.is_finite() || bw > max_w as f64 || bh > max_h as f64;
+        let width = if oversized { 0 } else { bw as u16 };
+        let height = if oversized { 0 } else { bh as u16 };
 
         let uv_rect = if width == 0 || height == 0 {
             UvRect::default()
@@ -576,8 +586,9 @@ pub struct FontFace {
     /// Variable fonts can vary advance widths per axis (HVAR table), so this
     /// must be re-keyed per resolved [`skrifa::instance::Location`].
     advance_width_cache: ahash::HashMap<(char, LocationHash), OrderedFloat<f32>>,
-
     glyph_alloc_cache: ahash::HashMap<GlyphCacheKey, GlyphAllocation>,
+    /// Atlas generation that `glyph_alloc_cache` entries belong to; cleared on overflow.
+    glyph_alloc_atlas_gen: u64,
 }
 
 impl FontFace {
@@ -673,6 +684,7 @@ impl FontFace {
             glyph_id_cache: Default::default(),
             advance_width_cache: Default::default(),
             glyph_alloc_cache: Default::default(),
+            glyph_alloc_atlas_gen: 0,
         })
     }
 
@@ -960,7 +972,11 @@ impl FontFace {
             let alloc = self.glyph_alloc_cache.get(&cache_key).copied().unwrap_or_default();
             return (alloc, h_pos_round);
         }
-
+        let cur_gen = atlas.generation();
+        if self.glyph_alloc_atlas_gen != cur_gen {
+            self.glyph_alloc_cache.clear();
+            self.glyph_alloc_atlas_gen = cur_gen;
+        }
         let hinting_target = self.tweak.hinting_target.into();
         let alloc = *self.glyph_alloc_cache.entry(cache_key).or_insert_with(|| {
             self.font
