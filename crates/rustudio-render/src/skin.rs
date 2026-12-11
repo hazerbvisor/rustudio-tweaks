@@ -225,34 +225,87 @@ fn uniques(corner_vertex: &[u32], corners: usize) -> (Vec<u32>, Vec<u32>) {
     (firsts, map)
 }
 
+/// Topmost non-container `Model` ancestor of `part` (below `Workspace` /
+/// `WorldModel` / `DataModel`), passing through `Accessory`, `Folder`, and
+/// nested `Model`s so skinned meshes anywhere in a character or rig assembly
+/// find their assembly's Bones and rigid joints.
+fn rig_scope(doc: &Document, part: Ref) -> Option<Ref> {
+    let mut best = None;
+    let mut cur = doc.dom.get_by_ref(part)?.parent();
+    while let Some(i) = doc.dom.get_by_ref(cur) {
+        let cls = i.class.as_str();
+        if matches!(cls, "Workspace" | "DataModel" | "WorldModel" | "ViewportFrame") {
+            break;
+        }
+        if rustudio_core::doc::is_a(cls, "Model") {
+            best = Some(cur);
+        }
+        let p = i.parent();
+        if p.is_none() {
+            break;
+        }
+        cur = p;
+    }
+    best
+}
+
+/// Collects enabled rigid joints parented directly under `part` (used when a
+/// part has no `Model` ancestor, e.g. directly under `Workspace`).
+fn local_joint_edges(doc: &Document, part: Ref, out: &mut Vec<(Ref, Ref, Ref)>) {
+    let Some(inst) = doc.dom.get_by_ref(part) else { return };
+    for &c in inst.children() {
+        let Some(ci) = doc.dom.get_by_ref(c) else { continue };
+        if rustudio_core::body::is_rigid_joint(&ci.class) && rustudio_core::body::joint_enabled(doc, c) {
+            if let Some((a, b)) = rustudio_core::body::joint_parts(doc, c) {
+                if a != b {
+                    out.push((a, b, c));
+                }
+            }
+        }
+    }
+}
+
 /// The parts whose Bones skin `part`: itself, then the parts jointed to it
 /// (its assembly: Studio finds an importer rig's Bones under the root part).
 pub fn bone_hosts(doc: &Document, part: Ref) -> Vec<Ref> {
     let mut hosts = vec![part];
-    let Some(model) = doc.dom.get_by_ref(part).map(|i| i.parent()).filter(|m| {
-        doc.class_of(*m).is_some_and(|c| rustudio_core::doc::is_a(&c, "Model"))
-    }) else {
-        return hosts;
-    };
     let mut edges = Vec::new();
-    for i in doc.dom.descendants_of(model) {
-        if rustudio_core::body::is_rigid_joint(&i.class) && rustudio_core::body::joint_enabled(doc, i.referent()) {
-            if let Some(e) = rustudio_core::body::joint_parts(doc, i.referent()) {
-                edges.push(e);
-            }
-        }
-    }
-    let mut at = 0;
-    while at < hosts.len() {
-        let h = hosts[at];
-        for (a, b) in &edges {
-            for (x, y) in [(*a, *b), (*b, *a)] {
-                if x == h && !hosts.contains(&y) {
-                    hosts.push(y);
+    if let Some(model) = rig_scope(doc, part) {
+        for i in doc.dom.descendants_of(model) {
+            if rustudio_core::body::is_rigid_joint(&i.class) && rustudio_core::body::joint_enabled(doc, i.referent()) {
+                if let Some((a, b)) = rustudio_core::body::joint_parts(doc, i.referent()) {
+                    edges.push((a, b));
                 }
             }
         }
-        at += 1;
+        let mut at = 0;
+        while at < hosts.len() {
+            let h = hosts[at];
+            for (a, b) in &edges {
+                for (x, y) in [(*a, *b), (*b, *a)] {
+                    if x == h && !hosts.contains(&y) {
+                        hosts.push(y);
+                    }
+                }
+            }
+            at += 1;
+        }
+    } else {
+        let mut at = 0;
+        let mut local = Vec::new();
+        while at < hosts.len() {
+            let h = hosts[at];
+            local.clear();
+            local_joint_edges(doc, h, &mut local);
+            for &(a, b, _) in &local {
+                for (x, y) in [(a, b), (b, a)] {
+                    if x == h && !hosts.contains(&y) {
+                        hosts.push(y);
+                    }
+                }
+            }
+            at += 1;
+        }
     }
     hosts
 }
@@ -282,15 +335,13 @@ pub fn has_bones(doc: &Document, part: Ref) -> bool {
         return true;
     }
     // A Bone under another part of its assembly (`bone_hosts`): the joints
-    // under its model, grouped once per model.
-    let Some(model) = doc.dom.get_by_ref(part).map(|i| i.parent()).filter(|m| {
-        doc.class_of(*m).is_some_and(|c| rustudio_core::doc::is_a(&c, "Model"))
-    }) else {
-        return false;
+    // under its topmost Model, grouped once per model.
+    let Some(model) = rig_scope(doc, part) else {
+        // Part outside any Model (e.g. directly under Workspace): inspect only
+        // its local rigid-joint neighborhood without scanning Workspace.
+        let hosts = bone_hosts(doc, part);
+        return hosts.into_iter().skip(1).any(|h| rigged_below(doc, h, false));
     };
-    // (a model with no Bone below it has nothing to group: most places. A
-    // Bone under a part outside the model, jointed to it from inside, is
-    // not seen; avatar and importer rigs keep theirs inside: estimated)
     let rig = index.models.entry(model).or_insert_with(|| {
         let _s = rustudio_core::bench::scope("skin_model_rig");
         rigged_below(doc, model, false).then(|| ModelRig::build(doc, model))
@@ -298,13 +349,13 @@ pub fn has_bones(doc: &Document, part: Ref) -> bool {
     rig.as_ref().is_some_and(|rig| rig.group.get(&part).is_some_and(|g| rig.with_bones[*g as usize]))
 }
 
-/// Whether `part` is jointed to at least one other part inside a Model
+/// Whether `part` is jointed to at least one other part inside its assembly
 /// (candidate for S15 / BasePart-driven skinning when its mesh has skin data).
 pub fn part_in_jointed_model(doc: &Document, part: Ref) -> bool {
-    let Some(model) = doc.dom.get_by_ref(part).map(|i| i.parent()).filter(|m| {
-        doc.class_of(*m).is_some_and(|c| rustudio_core::doc::is_a(&c, "Model"))
-    }) else {
-        return false;
+    let Some(model) = rig_scope(doc, part) else {
+        let mut local = Vec::new();
+        local_joint_edges(doc, part, &mut local);
+        return local.iter().any(|&(a, b, _)| a == part || b == part);
     };
     let gen = RIG_GEN.load(std::sync::atomic::Ordering::Relaxed);
     let mut all = RIG_INDEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -337,11 +388,6 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> (HashMap<Ref, Xform>, Vec<R
     let mut rest = HashMap::new();
     rest.insert(part, ident);
     let mut used_joints = Vec::new();
-    let Some(model) = doc.dom.get_by_ref(part).map(|i| i.parent()).filter(|m| {
-        doc.class_of(*m).is_some_and(|c| rustudio_core::doc::is_a(&c, "Model"))
-    }) else {
-        return (rest, used_joints);
-    };
     let att_local = |a: Ref, p: Ref| -> Xform {
         let mut chain = Vec::new();
         let mut cur = a;
@@ -358,20 +404,13 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> (HashMap<Ref, Xform>, Vec<R
         }
         out
     };
-    let mut adj: HashMap<Ref, Vec<(Ref, Xform, Ref)>> = HashMap::new();
-    for i in doc.dom.descendants_of(model) {
-        let j = i.referent();
-        if !rustudio_core::body::is_rigid_joint(&i.class)
-            || !rustudio_core::body::joint_enabled(doc, j)
-        {
-            continue;
-        }
-        let edge = if i.class == "WeldConstraint" {
+    let joint_edge = |j: Ref, class: &str| -> Option<(Ref, Ref, Xform)> {
+        if class == "WeldConstraint" {
             rustudio_core::body::joint_parts(doc, j).map(|(p0, p1)| {
                 let rel = mul(&inv(&cf(doc, p0, "CFrame")), &cf(doc, p1, "CFrame"));
                 (p0, p1, rel)
             })
-        } else if i.class == "RigidConstraint" || i.class == "AnimationConstraint" {
+        } else if class == "RigidConstraint" || class == "AnimationConstraint" {
             // (an AnimationConstraint's attachments may sit under Bones;
             // the rest pose takes their frames without Bone.Transform)
             let pr = |k: &str| match doc.prop(j, k) {
@@ -387,11 +426,40 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> (HashMap<Ref, Xform>, Vec<R
         } else {
             rustudio_core::body::joint_frames(doc, j)
                 .map(|(p0, p1, c0, c1)| (p0, p1, mul(&c0, &inv(&c1))))
-        };
-        if let Some((p0, p1, rel)) = edge {
-            if p0 != p1 {
-                adj.entry(p0).or_default().push((p1, rel, j));
-                adj.entry(p1).or_default().push((p0, inv(&rel), j));
+        }
+    };
+    let mut adj: HashMap<Ref, Vec<(Ref, Xform, Ref)>> = HashMap::new();
+    if let Some(model) = rig_scope(doc, part) {
+        for i in doc.dom.descendants_of(model) {
+            let j = i.referent();
+            if !rustudio_core::body::is_rigid_joint(&i.class)
+                || !rustudio_core::body::joint_enabled(doc, j)
+            {
+                continue;
+            }
+            if let Some((p0, p1, rel)) = joint_edge(j, &i.class) {
+                if p0 != p1 {
+                    adj.entry(p0).or_default().push((p1, rel, j));
+                    adj.entry(p1).or_default().push((p0, inv(&rel), j));
+                }
+            }
+        }
+    } else {
+        for h in bone_hosts(doc, part) {
+            let Some(inst) = doc.dom.get_by_ref(h) else { continue };
+            for &c in inst.children() {
+                let Some(ci) = doc.dom.get_by_ref(c) else { continue };
+                if !rustudio_core::body::is_rigid_joint(&ci.class)
+                    || !rustudio_core::body::joint_enabled(doc, c)
+                {
+                    continue;
+                }
+                if let Some((p0, p1, rel)) = joint_edge(c, &ci.class) {
+                    if p0 != p1 {
+                        adj.entry(p0).or_default().push((p1, rel, c));
+                        adj.entry(p1).or_default().push((p0, inv(&rel), c));
+                    }
+                }
             }
         }
     }
@@ -967,7 +1035,9 @@ pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Ve
     let from_part = Vec3::ONE / to_part.max(Vec3::splat(1e-6));
     let one = |i: usize| -> (Vec3, Vec3) {
         let pp = base.positions[i] * to_part;
-        let n = base.normals[i] / base.extent;
+        // Rest-space normal in part space (inverse-transpose of rest scale):
+        // `base.normals` stores `n_mesh * extent`, so `* from_part` gives `n_mesh / scale`.
+        let n = (base.normals[i] * from_part).normalize_or_zero();
         let ids = base.skin.corner_bones[i];
         let ws = base.skin.corner_weights[i];
         let mut q = Vec3::ZERO;
@@ -989,7 +1059,9 @@ pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Ve
         if short.abs() > 1e-4 {
             q += origin * short;
         }
-        (q * from_part, m.normalize_or_zero() * base.extent)
+        // Multiply by `to_part` so the vertex shader's `normal / s` (where `s == to_part`)
+        // recovers the exact deformed part-space normal even under non-uniform scale.
+        (q * from_part, m.normalize_or_zero() * to_part)
     };
     let verts: Vec<(Vec3, Vec3)> = base.firsts.iter().map(|&c| one(c as usize)).collect();
     let mut pos = Vec::with_capacity(base.positions.len());
@@ -1784,6 +1856,106 @@ mod tests {
         doc.revision += 1;
         let mats2 = matrices(&doc, head, &base, Vec3::ONE).expect("baked FACS must produce matrices");
         assert!((mats2[0].pos.y - (-0.25)).abs() < 1e-4, "must not double-apply baked FACS, got {:?}", mats2[0].pos);
+    }
+
+    #[test]
+    fn assembly_scope_finds_bones_across_accessory_folder_nested_model_and_workspace() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let ws = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+
+        // 1. Character Model with RootPart holding a Bone, and skinned MeshParts
+        //    under an Accessory, a Folder, and a nested sub-Model.
+        let character = dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        let root_part = dom.insert(character, InstanceBuilder::new("MeshPart").with_name("RootPart"));
+        let _root_bone = dom.insert(root_part, InstanceBuilder::new("Bone").with_name("Spine"));
+
+        let acc = dom.insert(character, InstanceBuilder::new("Accessory").with_name("Coat"));
+        let acc_handle = dom.insert(acc, InstanceBuilder::new("MeshPart").with_name("Handle"));
+        dom.insert(
+            acc_handle,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(root_part))
+                .with_property("Part1", Variant::Ref(acc_handle)),
+        );
+
+        let folder = dom.insert(character, InstanceBuilder::new("Folder").with_name("Armor"));
+        let folder_part = dom.insert(folder, InstanceBuilder::new("MeshPart").with_name("Chest"));
+        dom.insert(
+            folder_part,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(root_part))
+                .with_property("Part1", Variant::Ref(folder_part)),
+        );
+
+        let sub_model = dom.insert(character, InstanceBuilder::new("Model").with_name("SubRig"));
+        let sub_part = dom.insert(sub_model, InstanceBuilder::new("MeshPart").with_name("Limb"));
+        dom.insert(
+            sub_part,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(root_part))
+                .with_property("Part1", Variant::Ref(sub_part)),
+        );
+
+        // 2. Two parts directly under Workspace welded together (no Model ancestor).
+        let ws_root = dom.insert(ws, InstanceBuilder::new("MeshPart").with_name("WsRoot"));
+        let _ws_bone = dom.insert(ws_root, InstanceBuilder::new("Bone").with_name("WsBone"));
+        let ws_child = dom.insert(ws, InstanceBuilder::new("MeshPart").with_name("WsChild"));
+        dom.insert(
+            ws_child,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(ws_root))
+                .with_property("Part1", Variant::Ref(ws_child)),
+        );
+
+        let doc = Document::from_play_dom(dom, "scope_test".into());
+        for (label, part, expected_host) in [
+            ("Accessory", acc_handle, root_part),
+            ("Folder", folder_part, root_part),
+            ("NestedModel", sub_part, root_part),
+            ("Workspace", ws_child, ws_root),
+        ] {
+            let hosts = bone_hosts(&doc, part);
+            assert!(hosts.contains(&expected_host), "{label}: bone_hosts missing root host");
+            assert!(has_bones(&doc, part), "{label}: has_bones should be true");
+            assert!(part_in_jointed_model(&doc, part), "{label}: part_in_jointed_model should be true");
+        }
+    }
+
+    #[test]
+    fn deform_non_uniform_scale_preserves_rotated_normal() {
+        use rustudio_core::mesh::{Skin, SkinBone};
+
+        // Rest normal points along +X; mesh extent is (1, 1, 1), part scale is (2, 1, 1),
+        // and the bone rotates +90° around Z so +X rotates to +Y.
+        let base = Base {
+            positions: vec![Vec3::new(0.5, 0.0, 0.0); 3],
+            normals: vec![Vec3::X; 3],
+            uvs: vec![Vec2::ZERO; 3],
+            colors: vec![Vec4::ONE; 3],
+            extent: Vec3::ONE,
+            center: Vec3::ZERO,
+            skin: Skin {
+                bones: vec![SkinBone { name: "Root".into(), parent: None, pos: Vec3::ZERO, rot: Mat3::IDENTITY }],
+                corner_bones: vec![[0, 0, 0, 0]; 3],
+                corner_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+                corner_vertex: vec![0, 1, 2],
+                vertex_bones: vec![],
+                vertex_weights: vec![],
+            },
+            firsts: vec![0, 1, 2],
+            corner_unique: vec![0, 1, 2],
+            facs: None,
+            whole: true,
+        };
+        let scale = Vec3::new(2.0, 1.0, 1.0);
+        let to_part = base.extent * scale;
+        let mats = vec![Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2) }];
+        let (_pos, nrm) = deform(&base, &mats, scale, Vec3::ZERO);
+        // Vertex shader divides `v.normal` by `s = to_part` and normalizes.
+        let shaded = (nrm[0] / to_part).normalize();
+        assert!((shaded - Vec3::Y).length() < 1e-5, "expected +Y normal, got {shaded:?}");
     }
 }
 

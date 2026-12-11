@@ -1022,6 +1022,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 store_prop(lua, this, k, v)?;
             }
             crate::runtime::editable::link_like(src, this);
+            rustudio_render::skin::forget_lookup(this);
             Ok(MultiValue::new())
         }
         _ => Ok(MultiValue::new()),

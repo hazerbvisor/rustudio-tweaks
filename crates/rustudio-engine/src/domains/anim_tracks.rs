@@ -36,7 +36,15 @@ use rustc_hash::FxHashSet;
 use rustudio_core::doc::{Mark, Marks, Reader};
 
 static EMPTY_USTR: OnceLock<Ustr> = OnceLock::new();
+static ROOT_PART_USTR: OnceLock<Ustr> = OnceLock::new();
 static TRANSFORM_KEY: OnceLock<Ustr> = OnceLock::new();
+
+fn root_motion_key() -> JointName {
+    (
+        *EMPTY_USTR.get_or_init(|| ustr("")),
+        *ROOT_PART_USTR.get_or_init(|| ustr("HumanoidRootPart")),
+    )
+}
 #[cfg(target_arch = "wasm32")]
 static CFRAME_KEY: OnceLock<Ustr> = OnceLock::new();
 
@@ -147,6 +155,17 @@ pub struct Seq {
     curve: bool,
     /// The clip's authoring rig (its AnimationRigData), for retargeting.
     rig: Option<Rc<super::anim_retarget::Rig>>,
+    /// True when the clip has a root-level `HumanoidRootPart` track (Weight > 0),
+    /// enabling `Animator.RootMotion` / `Animator.RootMotionWeight`.
+    has_root_motion: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RootMotionCache {
+    start: Xform,
+    end: Xform,
+    last_time: f64,
+    last_cf: Xform,
 }
 
 struct Track {
@@ -169,6 +188,8 @@ struct Track {
     fade_start: f64,
     fade_elapsed: f64,
     time: f64,
+    prev_time: f64,
+    rm_cache: Option<RootMotionCache>,
     looped: bool,
     looped_set: bool,
     priority: Value,
@@ -202,6 +223,8 @@ pub struct Tracks {
     retargeters: rustc_hash::FxHashMap<(usize, Ref), Rc<super::anim_retarget::Retargeter>>,
     /// Last written Transform and previous Transform per joint, plus dt, for ApplyJointVelocities.
     prev_transforms: rustc_hash::FxHashMap<Ref, (Xform, Xform, f64)>,
+    /// Last evaluated `(RootMotion, RootMotionWeight)` per `Animator` instance.
+    root_motion: rustc_hash::FxHashMap<Ref, (Xform, f32)>,
     #[cfg(target_arch = "wasm32")]
     posed_once: FxHashSet<Ref>,
     steps: u64,
@@ -542,6 +565,7 @@ fn seq_from_parsed(lua: &Lua, p: ParsedKfs) -> mlua::Result<Seq> {
         Some(item) => Value::UserData(lua.create_userdata(item)?),
         None => Value::Nil,
     };
+    let has_root_motion = p.keys.contains_key(&root_motion_key());
     Ok(Seq {
         keys: p.keys,
         curves: Default::default(),
@@ -552,6 +576,7 @@ fn seq_from_parsed(lua: &Lua, p: ParsedKfs) -> mlua::Result<Seq> {
         priority,
         curve: false,
         rig: p.rig.map(Rc::new),
+        has_root_motion,
     })
 }
 
@@ -651,6 +676,8 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
         }
         None => None,
     };
+    let rk = root_motion_key();
+    let has_root_motion = keyframes.contains_key(&rk) || curves.contains_key(&rk);
     Ok(Seq {
         rig,
         keys: keyframes,
@@ -661,6 +688,7 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
         looped: t.get::<Option<bool>>("loop")?.unwrap_or(false),
         priority: t.get("priority")?,
         curve,
+        has_root_motion,
     })
 }
 
@@ -849,6 +877,7 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
         })
         .and_then(|r| super::anim_retarget::clip_rig(&tmp, r).map(Rc::new));
 
+    let has_root_motion = keys.contains_key(&root_motion_key());
     let s = Rc::new(Seq {
         keys,
         curves: rustc_hash::FxHashMap::default(),
@@ -859,6 +888,7 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
         priority,
         curve: false,
         rig,
+        has_root_motion,
     });
     tracks(lua).seqs.insert(id.to_string(), s.clone());
     Ok(Some((Some(s), false)))
@@ -1225,6 +1255,7 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
         if let Some(st) = tracks(lua).all.get_mut(&r) {
             if let Some(seq) = &seq {
                 st.seq = Some(seq.clone());
+                st.rm_cache = None;
                 if !st.looped_set {
                     st.looped = seq.looped;
                 }
@@ -1353,6 +1384,7 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
                 // Studio accumulates TimePosition in f32 (even while fading out after
                 // Stop(fade > 0) so looped clips keep moving smoothly during fade-out),
                 // and fires markers/keyframes/DidLoop only while IsPlaying is true.
+                st.prev_time = st.time;
                 let before = st.time as f32;
                 let step_dt = (dt as f32) * (st.speed as f32);
                 let after = (before + step_dt) as f64;
@@ -1820,6 +1852,15 @@ pub fn last_joint_delta(lua: &Lua, joint: Ref) -> Option<(Xform, Xform, f64)> {
     tracks(lua).prev_transforms.get(&joint).copied()
 }
 
+/// Last evaluated `(RootMotion, RootMotionWeight)` for an `Animator`.
+pub fn root_motion(lua: &Lua, animator: Ref) -> (Xform, f32) {
+    tracks(lua)
+        .root_motion
+        .get(&animator)
+        .copied()
+        .unwrap_or((super::anim_ik::ident(), 0.0))
+}
+
 /// Blend scalar values (FACS FaceControls) in priority order with Roblox's weighted blend rules.
 fn blend_scalar(samples: &mut [(i64, f64, f64)]) -> Option<f64> {
     if samples.is_empty() {
@@ -1930,6 +1971,10 @@ fn retarget(name: &str, cf: Xform, retargeter: Option<&Retargeter>) -> Xform {
 /// `(1 - used)` blends directly with the Identity quaternion (0, 0, 0, 1) in
 /// the NLERP sum rather than post-slerping from Identity.
 fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
+    blend_with_weight(poses).map(|(xf, _)| xf)
+}
+
+fn blend_with_weight(poses: &mut [(i64, Xform, f64)]) -> Option<(Xform, f64)> {
     if poses.is_empty() {
         return None;
     }
@@ -1966,7 +2011,7 @@ fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
         }
     }
     if used <= 0.0 {
-        return Some(super::anim_ik::ident());
+        return Some((super::anim_ik::ident(), 0.0));
     }
     let norm = (vector.dot(vector) + scalar * scalar).sqrt();
     let mut rot = if norm > 1e-8 {
@@ -1980,7 +2025,6 @@ fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
         Quat::IDENTITY
     };
     // Remaining weight (1 - used) NLERPs the normalized blended quaternion with Identity.
-    // Verified exact against Studio 0.748 for single-track, same-priority, and cross-priority <1.0 sums.
     if used < 1.0 {
         let u = used as f32;
         if rot.w < 0.0 {
@@ -1995,7 +2039,89 @@ fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
             Quat::IDENTITY
         };
     }
-    Some(Xform { pos: position, rot: Mat3::from_quat(rot) })
+    Some((Xform { pos: position, rot: Mat3::from_quat(rot) }, used))
+}
+
+fn sample_root_channel(lua: &Lua, seq: &Seq, t: f64) -> mlua::Result<Option<Xform>> {
+    let rk = root_motion_key();
+    if let Some(curves) = seq.curves.get(&rk) {
+        let f: Function = lua.globals().get("__rs_anim_sample")?;
+        return Ok(xform_of(&f.call::<Value>((curves.clone(), t))?));
+    }
+    Ok(seq.keys.get(&rk).and_then(|keys| sample_keys(keys, t)))
+}
+
+/// Evaluates and blends `Animator.RootMotion` and `Animator.RootMotionWeight`
+/// for one rig's active tracks when at least one track carries a root-level
+/// `HumanoidRootPart` channel.
+fn update_rig_root_motion(lua: &Lua, list: &[Ref], scale: f32) -> mlua::Result<()> {
+    let mut by_owner: Vec<(Ref, Vec<(i64, Xform, f64)>)> = Vec::new();
+    for &r in list {
+        let (owner, seq, rank_v, weight, prev_time, curr_time, cached) = {
+            let t = tracks(lua);
+            let Some(st) = t.all.get(&r) else { continue };
+            let Some(seq) = st.seq.as_ref().filter(|s| s.has_root_motion) else { continue };
+            if st.weight < MIN_BLEND_WEIGHT {
+                continue;
+            }
+            (st.owner, seq.clone(), rank(&st.priority), st.weight, st.prev_time, st.time, st.rm_cache)
+        };
+        let mut cache = match cached {
+            Some(c) => c,
+            None => {
+                let start = sample_root_channel(lua, &seq, 0.0)?.unwrap_or_else(super::anim_ik::ident);
+                let end = sample_root_channel(lua, &seq, seq.length)?.unwrap_or(start);
+                RootMotionCache { start, end, last_time: 0.0, last_cf: start }
+            }
+        };
+        let prev_cf = if (prev_time - cache.last_time).abs() <= 1e-5 {
+            cache.last_cf
+        } else {
+            sample_root_channel(lua, &seq, prev_time)?.unwrap_or_else(super::anim_ik::ident)
+        };
+        let mut p_prev = prev_cf.pos;
+        let mut q_prev = Quat::from_mat3(&prev_cf.rot).normalize();
+        if seq.length > 0.0 && (curr_time - prev_time).abs() > seq.length * 0.5 {
+            let q_start = Quat::from_mat3(&cache.start.rot).normalize();
+            let q_end = Quat::from_mat3(&cache.end.rot).normalize();
+            if prev_time > curr_time {
+                p_prev += cache.start.pos - cache.end.pos;
+                q_prev = (q_start * q_end.conjugate() * q_prev).normalize();
+            } else {
+                p_prev += cache.end.pos - cache.start.pos;
+                q_prev = (q_end * q_start.conjugate() * q_prev).normalize();
+            }
+        }
+        let curr_cf = sample_root_channel(lua, &seq, curr_time)?.unwrap_or_else(super::anim_ik::ident);
+        cache.last_time = curr_time;
+        cache.last_cf = curr_cf;
+        if let Some(st) = tracks(lua).all.get_mut(&r) {
+            st.rm_cache = Some(cache);
+        }
+        let q_curr = Quat::from_mat3(&curr_cf.rot).normalize();
+        let q_inv = q_prev.conjugate();
+        let delta_pos = q_inv * (curr_cf.pos - p_prev);
+        let delta_rot = (q_inv * q_curr).normalize();
+        let delta = Xform { pos: delta_pos, rot: Mat3::from_quat(delta_rot) };
+        if let Some((_, samples)) = by_owner.iter_mut().find(|(o, _)| *o == owner) {
+            samples.push((rank_v, delta, weight));
+        } else {
+            by_owner.push((owner, vec![(rank_v, delta, weight)]));
+        }
+    }
+    if by_owner.is_empty() {
+        return Ok(());
+    }
+    let mut t = tracks(lua);
+    for (owner, mut samples) in by_owner {
+        if let Some((mut delta, used)) = blend_with_weight(&mut samples) {
+            if used > 0.0 {
+                delta.pos *= scale;
+                t.root_motion.insert(owner, (delta, used as f32));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn evaluate_native_with(
@@ -2044,6 +2170,14 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 };
                 t.all.retain(|r, _| alive.contains(r));
                 t.order = alive;
+            }
+        }
+        if dt > 0.0 {
+            match only_owner {
+                Some(owner) => {
+                    t.root_motion.remove(&owner);
+                }
+                None => t.root_motion.clear(),
             }
         }
         if t.order.is_empty() && t.animated.is_empty() {
@@ -2204,6 +2338,9 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 _ => 1.0,
             }
         };
+        if dt > 0.0 && pose_tracks[tracks_range.clone()].iter().any(|p| p.seq.has_root_motion) {
+            update_rig_root_motion(lua, list, scale)?;
+        }
         rigs.push((joints, face_controls, tracks_range, scale));
     }
     let keyframes_only = |tracks: &[PoseTrack]| tracks.iter().all(|t| t.seq.curves.is_empty());
@@ -2499,6 +2636,8 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         fade_start: 0.0,
         fade_elapsed: 0.0,
         time: 0.0,
+        prev_time: 0.0,
+        rm_cache: None,
         looped_set: false,
         priority_set: false,
         cut: false,
@@ -2819,6 +2958,8 @@ mod tests {
                     fade_start: 1.0,
                     fade_elapsed: 0.0,
                     time: 0.0,
+                    prev_time: 0.0,
+                    rm_cache: None,
                     looped: false,
                     looped_set: false,
                     priority,

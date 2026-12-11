@@ -315,6 +315,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         let c = opt_ud::<crate::runtime::LVector3>(&centre).map(|v| v.0).unwrap_or(glam::Vec3::ZERO);
         crate::runtime::editable::show_mesh(lua, part, opt_inst(&em), c)
     })?;
+    let wrap_bind = lua.create_function(|lua, (deformer, cage): (Value, Value)| {
+        if let Some(d) = opt_inst(&deformer) {
+            if let Ok(w) = world(lua) {
+                crate::runtime::editable::bind_wrap_deformer(w.d().id, d, opt_inst(&cage));
+            }
+        }
+        Ok(())
+    })?;
     // A client's ApplyDescription on a Humanoid the server made: the error
     // Studio's Humanoid::setupApplyDescription raises (a network client,
     // server-created Humanoid), else nil.
@@ -342,25 +350,47 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let spawn_effects_enabled = lua.create_function(|lua, ()| {
         Ok(world(lua)?.d().spawn_effects_enabled())
     })?;
-    lua.load(include_str!("avatar_apply.luau"))
+    let refresh: mlua::Function = lua
+        .load(include_str!("avatar_apply.luau"))
         .set_name("=rustudio.avatar.apply")
-        .call::<()>((
+        .call((
             server_made,
             fire,
             load_start,
             load_poll,
             wrap_rbf,
             wrap_show,
+            wrap_bind,
             spawn_effect_played,
             spawn_effects_enabled,
             rustudio_core::mech::SPAWN_EFFECT_LIFETIME_S,
             rustudio_core::mech::SPAWN_EFFECT_DESTROY_DELAY_S,
         ))?;
+    lua.set_named_registry_value("rs_wrap_deformer_refresh", refresh)?;
     Ok(())
 }
 
-pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     face::step(lua)?;
+    let doc_id = match world(lua) {
+        Ok(w) => w.d().id,
+        Err(_) => return Ok(()),
+    };
+    let dirty = crate::runtime::editable::take_dirty_wrap_deformers(doc_id);
+    if !dirty.is_empty() {
+        if let Ok(refresh) = lua.named_registry_value::<mlua::Function>("rs_wrap_deformer_refresh") {
+            for r in dirty {
+                let alive = world(lua).is_ok_and(|w| w.d().exists(r));
+                if alive {
+                    if let Ok(inst) = inst_value(lua, r) {
+                        let _ = refresh.call::<()>(inst);
+                    }
+                } else {
+                    crate::runtime::editable::bind_wrap_deformer(doc_id, r, None);
+                }
+            }
+        }
+    }
     Ok(())
 }
 

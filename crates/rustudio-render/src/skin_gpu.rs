@@ -46,7 +46,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let pp = src[i * 4u].xyz * params.to_part.xyz;
-    let n = src[i * 4u + 1u].xyz / params.extent.xyz;
+    let n_raw = src[i * 4u + 1u].xyz * params.from_part.xyz;
+    let n = select(vec3<f32>(0.0), normalize(n_raw), dot(n_raw, n_raw) > 0.0);
     let w = src[i * 4u + 2u];
     let ids = bitcast<vec4<u32>>(src[i * 4u + 3u]);
     var q = vec3<f32>(0.0);
@@ -73,7 +74,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = q * params.from_part.xyz;
     var nn = vec3<f32>(0.0);
     if (dot(m, m) > 0.0) {
-        nn = normalize(m) * params.extent.xyz;
+        nn = normalize(m) * params.to_part.xyz;
     }
     let o = i * 16u;
     dst[o] = p.x;

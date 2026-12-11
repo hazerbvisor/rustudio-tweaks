@@ -14,7 +14,7 @@
 -- on: R15 swaps the rig's MeshParts, R6 its CharacterMeshes and head mesh.
 -- See checks/parity/avatar.md.
 
-local server_made, fire, load_start, load_poll, wrap_rbf, wrap_show, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S = ...
+local server_made, fire, load_start, load_poll, wrap_rbf, wrap_show, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S = ...
 local M = __rs_lua_methods
 
 local applied = setmetatable({}, { __mode = "k" }) -- AccessoryDescription / MakeupDescription → instance
@@ -1052,6 +1052,14 @@ end
 
 local show_deformed
 
+local function is_editable_mesh(obj)
+	if obj == nil then
+		return false
+	end
+	local t = typeof(obj)
+	return (t == "Object" or t == "Instance") and obj:IsA("EditableMesh")
+end
+
 M.SetCageMeshContent = function(self, content, origin)
 	if content == nil then
 		error("Argument 1 missing or nil", 0)
@@ -1059,6 +1067,16 @@ M.SetCageMeshContent = function(self, content, origin)
 	self.CageMeshContent = content
 	if origin ~= nil then
 		self.CageOrigin = origin
+	end
+	if wrap_bind then
+		local ok, obj = pcall(function()
+			return content.Object
+		end)
+		if ok and is_editable_mesh(obj) then
+			wrap_bind(self, obj)
+		else
+			wrap_bind(self, nil)
+		end
 	end
 	show_deformed(self)
 end
@@ -1069,7 +1087,7 @@ local function cage_object(content)
 	local ok, obj = pcall(function()
 		return content.Object
 	end)
-	if ok and obj ~= nil and typeof(obj) == "Instance" and obj:IsA("EditableMesh") then
+	if ok and is_editable_mesh(obj) then
 		return obj
 	end
 	return editable(content)
@@ -1273,4 +1291,6 @@ M.PrepareProjectionMeshDataAsync = function(self)
 		error("PrepareProjectionMeshDataAsync: " .. tostring(err), 0)
 	end
 end
+
+return show_deformed
 

@@ -611,6 +611,116 @@ impl Mesh {
         (out, lo, hi)
     }
 
+    /// Builds a `rustudio_core::mesh::Facs` rig from this mesh's stored FACS
+    /// poses and correctives (None when empty).
+    pub fn to_facs(&self) -> Option<rustudio_core::mesh::Facs> {
+        if self.facs.is_empty() && self.correctives.is_empty() {
+            return None;
+        }
+        // Collect referenced bones in mesh bone order.
+        let mut ref_bones: HashSet<u64> = HashSet::new();
+        for pose in self.facs.values() {
+            for (b, _) in pose {
+                ref_bones.insert(*b);
+            }
+        }
+        for (_, pose) in &self.correctives {
+            for (b, _) in pose {
+                ref_bones.insert(*b);
+            }
+        }
+        let mut bone_ids: Vec<u64> = Vec::new();
+        let mut bone_names: Vec<String> = Vec::new();
+        for (id, b) in self.bones.iter() {
+            if ref_bones.contains(&id) {
+                bone_ids.push(id);
+                bone_names.push(b.name.clone());
+            }
+        }
+        if bone_ids.is_empty() {
+            return None;
+        }
+        let bone_row: HashMap<u64, usize> = bone_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+
+        // Collect all referenced FacsActionUnit enum values in ascending order.
+        let mut action_set: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for (&a, pose) in &self.facs {
+            if !pose.is_empty() {
+                action_set.insert(a);
+            }
+        }
+        for (acts, pose) in &self.correctives {
+            if !pose.is_empty() {
+                for &a in acts {
+                    action_set.insert(a);
+                }
+            }
+        }
+        let mut actions: Vec<u32> = Vec::new();
+        let mut controls: Vec<String> = Vec::new();
+        for a in action_set {
+            if let Some(item) = LEnumItem::from_value("FacsActionUnit", a) {
+                actions.push(a);
+                controls.push(item.name);
+            }
+        }
+        if controls.is_empty() {
+            return None;
+        }
+        let ctrl_col: HashMap<u32, usize> = actions.iter().enumerate().map(|(i, &a)| (a, i)).collect();
+
+        let mut two: Vec<[u16; 2]> = Vec::new();
+        let mut two_poses: Vec<&[(u64, Xform)]> = Vec::new();
+        let mut three: Vec<[u16; 3]> = Vec::new();
+        let mut three_poses: Vec<&[(u64, Xform)]> = Vec::new();
+        for (acts, pose) in &self.correctives {
+            if pose.is_empty() {
+                continue;
+            }
+            if acts.len() == 2 {
+                if let (Some(&c0), Some(&c1)) = (ctrl_col.get(&acts[0]), ctrl_col.get(&acts[1])) {
+                    two.push([c0 as u16, c1 as u16]);
+                    two_poses.push(pose.as_slice());
+                }
+            } else if acts.len() == 3 {
+                if let (Some(&c0), Some(&c1), Some(&c2)) =
+                    (ctrl_col.get(&acts[0]), ctrl_col.get(&acts[1]), ctrl_col.get(&acts[2]))
+                {
+                    three.push([c0 as u16, c1 as u16, c2 as u16]);
+                    three_poses.push(pose.as_slice());
+                }
+            }
+        }
+        let rows = bone_ids.len();
+        let cols = controls.len() + two.len() + three.len();
+        let mut mats: [Vec<f32>; 6] = std::array::from_fn(|_| vec![0.0f32; rows * cols]);
+        let write_col = |mats: &mut [Vec<f32>; 6], col: usize, pose: &[(u64, Xform)]| {
+            for &(b, xf) in pose {
+                let Some(&row) = bone_row.get(&b) else { continue };
+                let idx = row * cols + col;
+                let (rx, ry, rz) = xf.rot.to_euler(glam::EulerRot::XYZ);
+                let vals = [xf.pos.x, xf.pos.y, xf.pos.z, rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+                for k in 0..6 {
+                    mats[k][idx] = vals[k];
+                }
+            }
+        };
+        for (&a, pose) in &self.facs {
+            if let Some(&col) = ctrl_col.get(&a) {
+                write_col(&mut mats, col, pose);
+            }
+        }
+        let two_base = controls.len();
+        for (i, pose) in two_poses.iter().enumerate() {
+            write_col(&mut mats, two_base + i, pose);
+        }
+        let three_base = two_base + two.len();
+        for (i, pose) in three_poses.iter().enumerate() {
+            write_col(&mut mats, three_base + i, pose);
+        }
+        Some(rustudio_core::mesh::Facs { bones: bone_names, controls, mats, cols, two, three })
+    }
+
     fn to_skinned_bytes(&self, centre: Option<Vec3>) -> (Vec<u8>, Vec3, Vec3) {
         let mut corners = self.corners();
         let mut cv = self.corner_vertices();
@@ -703,8 +813,14 @@ impl Mesh {
         }
         let nv = corners.len() as u32;
         let nf = nv / 3;
-        let mut out = b"version 4.00\n".to_vec();
-        out.extend_from_slice(&24u16.to_le_bytes());
+        let facs_bytes = self.to_facs().map(|f| rustudio_core::mesh::encode_facs_block(&f));
+        let mut out = if facs_bytes.is_some() {
+            b"version 5.00\n".to_vec()
+        } else {
+            b"version 4.00\n".to_vec()
+        };
+        let header_size: u16 = if facs_bytes.is_some() { 32 } else { 24 };
+        out.extend_from_slice(&header_size.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&nv.to_le_bytes());
         out.extend_from_slice(&nf.to_le_bytes());
@@ -713,6 +829,10 @@ impl Mesh {
         out.extend_from_slice(&(names.len() as u32).to_le_bytes());
         out.extend_from_slice(&(subsets.len() as u16).to_le_bytes());
         out.extend_from_slice(&[0, 0]);
+        if let Some(fb) = &facs_bytes {
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(fb.len() as u32).to_le_bytes());
+        }
         out.extend_from_slice(&verts);
         out.extend_from_slice(&env);
         for i in 0..nv {
@@ -729,6 +849,9 @@ impl Mesh {
             for k in 0..26 {
                 out.extend_from_slice(&s.2.get(k).map(|b| *b as u16).unwrap_or(0xFFFF).to_le_bytes());
             }
+        }
+        if let Some(fb) = &facs_bytes {
+            out.extend_from_slice(fb);
         }
         if nf == 0 {
             (lo, hi) = (Vec3::ZERO, Vec3::ZERO);
@@ -755,7 +878,11 @@ impl Mesh {
     /// virtual; a root's parent reads 0) and every vertex's four envelope
     /// slots as stored, zero weights included. A MeshPart made from it is
     /// skinned and deforms with Bones named like the mesh's.
-    pub fn from_stored(d: &rustudio_core::mesh::Stored, skin: Option<&rustudio_core::mesh::Skin>) -> Mesh {
+    pub fn from_stored(
+        d: &rustudio_core::mesh::Stored,
+        skin: Option<&rustudio_core::mesh::Skin>,
+        facs: Option<&rustudio_core::mesh::Facs>,
+    ) -> Mesh {
         let mut m = Mesh::default();
         let bone_ids: Vec<u64> = match skin {
             Some(sk) if d.major >= 4 && sk.vertex_bones.len() == d.pos.len() => {
@@ -773,6 +900,93 @@ impl Mesh {
             }
             _ => Vec::new(),
         };
+        if let Some(f) = facs {
+            if !bone_ids.is_empty() && f.cols > 0 {
+                let name_to_id: HashMap<String, u64> = m
+                    .bones
+                    .iter()
+                    .map(|(id, b)| (b.name.clone(), id))
+                    .collect();
+                let mut facs_bone_ids: Vec<Option<u64>> = Vec::with_capacity(f.bones.len());
+                for bname in &f.bones {
+                    let bid = name_to_id.get(bname).copied();
+                    if let Some(id) = bid {
+                        if let Some(b) = m.bones.get_mut(id) {
+                            b.virt = true;
+                        }
+                    }
+                    facs_bone_ids.push(bid);
+                }
+                let enum_items = rustudio_core::doc::db().enums.get("FacsActionUnit");
+                let ctrl_actions: Vec<Option<u32>> = f
+                    .controls
+                    .iter()
+                    .map(|c| {
+                        let prop = rustudio_core::mesh::control_property(c);
+                        enum_items.and_then(|e| e.items.get(prop).or_else(|| e.items.get(c.as_str())).copied())
+                    })
+                    .collect();
+                let read_col = |col: usize| -> Vec<(u64, Xform)> {
+                    let mut pose = Vec::new();
+                    for (row, bid) in facs_bone_ids.iter().enumerate() {
+                        let Some(id) = *bid else { continue };
+                        let idx = row * f.cols + col;
+                        let px = f.mats[0].get(idx).copied().unwrap_or(0.0);
+                        let py = f.mats[1].get(idx).copied().unwrap_or(0.0);
+                        let pz = f.mats[2].get(idx).copied().unwrap_or(0.0);
+                        let rx = f.mats[3].get(idx).copied().unwrap_or(0.0);
+                        let ry = f.mats[4].get(idx).copied().unwrap_or(0.0);
+                        let rz = f.mats[5].get(idx).copied().unwrap_or(0.0);
+                        if px.abs() < 1e-7 && py.abs() < 1e-7 && pz.abs() < 1e-7 && rx.abs() < 1e-5 && ry.abs() < 1e-5 && rz.abs() < 1e-5 {
+                            continue;
+                        }
+                        let rot = glam::Mat3::from_euler(glam::EulerRot::XYZ, rx.to_radians(), ry.to_radians(), rz.to_radians());
+                        pose.push((id, Xform { pos: Vec3::new(px, py, pz), rot }));
+                    }
+                    pose.sort_by_key(|(id, _)| *id);
+                    pose
+                };
+                for (col, act) in ctrl_actions.iter().enumerate() {
+                    let Some(a) = *act else { continue };
+                    let pose = read_col(col);
+                    if !pose.is_empty() {
+                        m.facs.insert(a, pose);
+                    }
+                }
+                let two_base = f.controls.len();
+                for (i, pair) in f.two.iter().enumerate() {
+                    if let (Some(Some(a0)), Some(Some(a1))) = (ctrl_actions.get(pair[0] as usize), ctrl_actions.get(pair[1] as usize)) {
+                        let pose = read_col(two_base + i);
+                        if !pose.is_empty() {
+                            let mut key = vec![*a0, *a1];
+                            key.sort_unstable();
+                            key.dedup();
+                            if key.len() == 2 {
+                                m.correctives.push((key, pose));
+                            }
+                        }
+                    }
+                }
+                let three_base = two_base + f.two.len();
+                for (i, triple) in f.three.iter().enumerate() {
+                    if let (Some(Some(a0)), Some(Some(a1)), Some(Some(a2))) = (
+                        ctrl_actions.get(triple[0] as usize),
+                        ctrl_actions.get(triple[1] as usize),
+                        ctrl_actions.get(triple[2] as usize),
+                    ) {
+                        let pose = read_col(three_base + i);
+                        if !pose.is_empty() {
+                            let mut key = vec![*a0, *a1, *a2];
+                            key.sort_unstable();
+                            key.dedup();
+                            if key.len() == 3 {
+                                m.correctives.push((key, pose));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut own = |m: &mut Mesh, i: usize| -> (u64, u64, u64, u64) {
             let v = m.add_vertex(d.pos[i]);
             let n = m.normals.add(Normal { v: d.nrm[i], auto: false });
@@ -1426,7 +1640,7 @@ pub fn note_edit(m: &mut Mesh, name: &str, args: &MultiValue) {
                 }
             }
         }
-        "AddVertex" | "AddNormal" | "AddUV" | "AddColor" | "SetFacsPose" | "SetFacsBonePose" | "SetFacsCorrectivePose" => {}
+        "AddVertex" | "AddNormal" | "AddUV" | "AddColor" => {}
         _ => j.layout = true,
     }
     // A huge backlog costs more to replay than a fresh copy.
@@ -2780,7 +2994,7 @@ mod skinned_file_tests {
         ] {
             let st = rustudio_core::mesh::stored(bytes).unwrap();
             let skin = rustudio_core::mesh::parse(bytes).unwrap().skin;
-            let m = Mesh::from_stored(&st, skin.as_ref());
+            let m = Mesh::from_stored(&st, skin.as_ref(), None);
             let bones = m.bones.ids();
             assert_eq!(bones.len(), 23);
             assert_eq!(bones[0], (K_BONE << 32) | 1);
@@ -2800,5 +3014,66 @@ mod skinned_file_tests {
             assert_eq!(slots(1000), (vec![22, 23, 21, 1], vec![112, 65, 65, 13]));
             assert!(m.skinned());
         }
+    }
+
+    #[test]
+    fn editable_mesh_facs_serializes_and_round_trips() {
+        let mut m = Mesh::default();
+        let v0 = m.add_vertex(Vec3::new(0.0, 0.0, 0.0));
+        let v1 = m.add_vertex(Vec3::new(1.0, 0.0, 0.0));
+        let v2 = m.add_vertex(Vec3::new(0.0, 1.0, 0.0));
+        m.add_face(&[v0, v1, v2]).unwrap();
+        let b_jaw = m.bones.add(Bone {
+            name: "Jaw".into(),
+            cf: Xform { pos: Vec3::new(0.0, -0.5, 0.0), rot: glam::Mat3::IDENTITY },
+            parent: 0,
+            virt: true,
+        });
+        for v in [v0, v1, v2] {
+            let x = m.verts.get_mut(v).unwrap();
+            x.bones = vec![b_jaw];
+            x.weights = vec![255];
+        }
+        let jaw_drop = rustudio_core::doc::db().enums["FacsActionUnit"].items["JawDrop"];
+        let pucker = rustudio_core::doc::db().enums["FacsActionUnit"].items["Pucker"];
+        let mut corr = vec![jaw_drop, pucker];
+        corr.sort_unstable();
+        m.facs.insert(
+            jaw_drop,
+            vec![(
+                b_jaw,
+                Xform {
+                    pos: Vec3::new(0.0, -0.4, 0.0),
+                    rot: glam::Mat3::from_euler(glam::EulerRot::XYZ, 20.0f32.to_radians(), 0.0, 0.0),
+                },
+            )],
+        );
+        m.correctives.push((
+            corr.clone(),
+            vec![(b_jaw, Xform { pos: Vec3::new(0.0, 0.1, 0.0), rot: glam::Mat3::IDENTITY })],
+        ));
+
+        let (bytes, _, _) = m.to_mesh_bytes();
+        assert!(bytes.starts_with(b"version 5.00\n"));
+        let facs = rustudio_core::mesh::parse_mesh_facs(&bytes).expect("v5.00 FACS block parsed");
+        let posed = rustudio_core::mesh::pose(&facs, &|c| match c {
+            "JawDrop" => 1.0,
+            "Pucker" => 0.5,
+            _ => 0.0,
+        });
+        assert_eq!(posed.len(), 1);
+        assert_eq!(posed[0].0, "Jaw");
+        assert!((posed[0].1[1] - (-0.35)).abs() < 1e-4, "expected y=-0.35, got {:?}", posed[0].1);
+        assert!((posed[0].2[0] - 20.0).abs() < 1e-3, "expected rx=20 deg, got {:?}", posed[0].2);
+
+        // Round-trip back through Mesh::from_stored keeps FACS poses, correctives, and virtual flag.
+        let st = rustudio_core::mesh::stored(&bytes).unwrap();
+        let skin = rustudio_core::mesh::parse(&bytes).unwrap().skin;
+        let round = Mesh::from_stored(&st, skin.as_ref(), Some(&facs));
+        let bid = round.bones.ids()[0];
+        assert!(round.bones.get(bid).unwrap().virt);
+        assert!(round.facs.contains_key(&jaw_drop));
+        assert_eq!(round.correctives.len(), 1);
+        assert_eq!(round.correctives[0].0, corr);
     }
 }

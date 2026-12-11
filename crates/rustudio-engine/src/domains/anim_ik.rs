@@ -77,7 +77,10 @@ fn ortho(m: Mat3) -> Mat3 {
     Mat3::from_quat(Quat::from_mat3(&m).normalize())
 }
 
-/// One joint of a chain.
+/// One joint of a chain: a Motor6D / AnimationConstraint, or a skinned Bone.
+/// For a Bone: `motor == part1 == bone`, `part0` is its parent Bone or host
+/// BasePart, `c0` is any intermediate Attachment CFrames composed with
+/// `Bone.CFrame`, `c1` is Identity, and `t` is `Bone.Transform`.
 #[derive(Clone, Copy)]
 pub struct Link {
     pub motor: Ref,
@@ -89,7 +92,39 @@ pub struct Link {
     pub t: Xform,
 }
 
-/// The Motor6D whose Part1 is `part`, within `scope`'s descendants.
+/// Walks up from `node` past non-Bone Attachments/Models/Folders to the
+/// nearest Bone or BasePart ancestor, composing any intermediate non-Bone
+/// Attachment CFrames along the way.
+fn ancestor_bone_or_part(d: &Document, start: Ref) -> Option<(Ref, Xform)> {
+    let mut chain = Vec::new();
+    let mut cur = start;
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        if i.class == "Bone" {
+            let mut off = ident();
+            for step in chain.into_iter().rev() {
+                off = mul(&off, &step);
+            }
+            return Some((cur, off));
+        }
+        if doc::is_a(&i.class, "BasePart") {
+            if i.class == "Terrain" {
+                return None;
+            }
+            let mut off = ident();
+            for step in chain.into_iter().rev() {
+                off = mul(&off, &step);
+            }
+            return Some((cur, off));
+        }
+        if doc::is_a(&i.class, "Attachment") {
+            chain.push(cf_or(d, cur, "CFrame"));
+        }
+        cur = i.parent();
+    }
+    None
+}
+
+/// The Motor6D / AnimationConstraint whose Part1 is `part`, within `scope`'s descendants.
 fn joint_above(d: &Document, scope: Ref, part: Ref) -> Option<Link> {
     if scope.is_none() || !d.exists(scope) {
         return None;
@@ -110,11 +145,44 @@ fn joint_above(d: &Document, scope: Ref, part: Ref) -> Option<Link> {
     })
 }
 
-/// The model a rig part belongs to (its topmost Model ancestor below
+/// The driving link above `node`: for a `Bone`, the Bone itself relative to
+/// its parent Bone or host BasePart; for a `BasePart`, the Motor6D /
+/// AnimationConstraint whose Part1 is `node`.
+fn link_above(d: &Document, scope: Ref, node: Ref) -> Option<Link> {
+    if d.class_of(node).as_deref() == Some("Bone") {
+        let parent = d.dom.get_by_ref(node)?.parent();
+        let (p0, att_off) = ancestor_bone_or_part(d, parent)?;
+        let c0 = mul(&att_off, &cf_or(d, node, "CFrame"));
+        return Some(Link {
+            motor: node,
+            part0: p0,
+            part1: node,
+            c0,
+            c1: ident(),
+            t: cf_or(d, node, "Transform"),
+        });
+    }
+    joint_above(d, scope, node)
+}
+
+/// The model a rig part or Bone belongs to (its topmost Model ancestor below
 /// Workspace / the root), for finding joints.
-fn rig_scope(d: &Document, part: Ref) -> Option<Ref> {
-    if part.is_none() || !d.exists(part) {
+fn rig_scope(d: &Document, node: Ref) -> Option<Ref> {
+    if node.is_none() || !d.exists(node) {
         return None;
+    }
+    // For a Bone or Attachment, start from its host BasePart so nested Bone
+    // chains resolve the owning Model scope cleanly.
+    let mut part = node;
+    if !is_a(d, part, "BasePart") {
+        let mut cur = d.dom.get_by_ref(part).map(|i| i.parent()).unwrap_or(Ref::none());
+        while let Some(i) = d.dom.get_by_ref(cur) {
+            if doc::is_a(&i.class, "BasePart") {
+                part = cur;
+                break;
+            }
+            cur = i.parent();
+        }
     }
     let mut best = d.dom.get_by_ref(part).map(|i| i.parent()).unwrap_or(part);
     if best.is_none() || !d.exists(best) {
@@ -261,53 +329,90 @@ fn clamp_link(l: &mut Link, lim: Option<JointLimit>) {
     l.t.rot = ortho(l.c0.rot.transpose() * a0.rot * clamped_mat * a1.rot.transpose() * l.c1.rot);
 }
 
-/// World frame of a part from its joints' Transforms (forward kinematics
-/// up to a part no Motor6D holds), so a server-side rig whose parts sit in
-/// the rest pose still solves from the animated one.
-fn world_of(d: &Document, scope: Ref, part: Ref, depth: usize) -> Xform {
+/// World frame of a part or Bone from its joints'/Bones' Transforms (forward
+/// kinematics up to a part no Motor6D holds), so a server-side rig whose parts
+/// sit in the rest pose still solves from the animated one.
+fn world_of(d: &Document, scope: Ref, node: Ref, depth: usize) -> Xform {
     if depth < 32 {
-        if let Some(j) = joint_above(d, scope, part) {
+        if let Some(j) = link_above(d, scope, node) {
             let p0 = world_of(d, scope, j.part0, depth + 1);
             return mul(&mul(&mul(&p0, &j.c0), &j.t), &j.c1.inverse());
         }
     }
-    cf_or(d, part, "CFrame")
+    if is_a(d, node, "Attachment") {
+        return rustudio_core::attachment::world(d, node, true).unwrap_or_else(ident);
+    }
+    cf_or(d, node, "CFrame")
 }
 
-/// The effector: its part and its frame in that part.
-fn effector(d: &Document, ik: Ref) -> Option<(Ref, Xform)> {
-    let e = refp(d, ik, "EndEffector")?;
-    let extra = cf_or(d, ik, "EndEffectorOffset");
-    if is_a(d, e, "BasePart") {
-        return Some((e, extra));
+/// Resolves a `ChainRoot` instance (BasePart, Bone, Attachment, Motor6D,
+/// AnimationConstraint, or Model) to its chain-stop node (BasePart or Bone).
+fn resolve_root(d: &Document, r: Ref) -> Option<Ref> {
+    let class = d.class_of(r)?;
+    if doc::is_a(&class, "BasePart") || class == "Bone" {
+        return Some(r);
     }
-    if is_a(d, e, "Attachment") {
-        let p = d.dom.get_by_ref(e)?.parent();
-        if is_a(d, p, "BasePart") {
-            return Some((p, mul(&cf_or(d, e, "CFrame"), &extra)));
-        }
+    if doc::is_a(&class, "Attachment") {
+        let p = d.dom.get_by_ref(r)?.parent();
+        return ancestor_bone_or_part(d, p).map(|(host, _)| host);
+    }
+    if crate::rig::is_animated_joint(&class) {
+        return rustudio_core::body::joint_frames(d, r).map(|(_, p1, _, _)| p1);
+    }
+    if doc::is_a(&class, "Model") {
+        return refp(d, r, "PrimaryPart");
     }
     None
 }
 
-/// The chain from the ChainRoot's joint down to the effector part's, root first.
+/// The effector: its driving node (BasePart or Bone) and the effector's frame
+/// in that node's space.
+fn effector(d: &Document, ik: Ref) -> Option<(Ref, Xform)> {
+    let e = refp(d, ik, "EndEffector")?;
+    let extra = cf_or(d, ik, "EndEffectorOffset");
+    let class = d.class_of(e)?;
+    if doc::is_a(&class, "BasePart") || class == "Bone" {
+        return Some((e, extra));
+    }
+    if doc::is_a(&class, "Attachment") {
+        let p = d.dom.get_by_ref(e)?.parent();
+        let (host, att_off) = ancestor_bone_or_part(d, p)?;
+        return Some((host, mul(&mul(&att_off, &cf_or(d, e, "CFrame")), &extra)));
+    }
+    if crate::rig::is_animated_joint(&class) {
+        let (_, p1, _, _) = rustudio_core::body::joint_frames(d, e)?;
+        return Some((p1, extra));
+    }
+    if doc::is_a(&class, "Model") {
+        let pp = refp(d, e, "PrimaryPart")?;
+        return Some((pp, extra));
+    }
+    None
+}
+
+/// The chain from the ChainRoot's joint/Bone down to the effector's, root first.
+/// Supports Motor6D, AnimationConstraint, skinned Bone hierarchies, and mixed
+/// Motor6D/AnimationConstraint + Bone chains.
 pub fn chain(d: &Document, ik: Ref) -> Option<(Ref, Vec<Link>, Ref, Xform)> {
-    let root = refp(d, ik, "ChainRoot")?;
+    let root = resolve_root(d, refp(d, ik, "ChainRoot")?)?;
     let (eff, eoff) = effector(d, ik)?;
     let scope = rig_scope(d, eff)?;
     let mut links = Vec::new();
-    let mut part = eff;
-    // A ChainRoot that is the effector itself (or a Bone / Attachment
-    // root) still needs one joint: the effector's own.
+    let mut node = eff;
+    // A ChainRoot that is the effector itself still needs one link: the
+    // effector's own joint or Bone.
     loop {
-        let j = joint_above(d, scope, part)?;
+        let j = link_above(d, scope, node)?;
         links.push(j);
-        if part == root || links.len() > 64 {
+        if node == root {
             break;
         }
-        part = j.part0;
-        if part == root {
-            if let Some(j) = joint_above(d, scope, part) {
+        if links.len() > 64 {
+            return None;
+        }
+        node = j.part0;
+        if node == root {
+            if let Some(j) = link_above(d, scope, node) {
                 links.push(j);
             }
             break;

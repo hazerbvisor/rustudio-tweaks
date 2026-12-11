@@ -2324,6 +2324,60 @@ pub fn parse_facs_block(b: &[u8]) -> Option<Facs> {
     Some(Facs { bones, controls, mats, cols, two, three })
 }
 
+/// Encodes a `Facs` rig into the binary FACS block format shared by v5.00
+/// trailing FACS blocks and v6/v7 `FACS` chunks (uncompressed f32 matrices,
+/// version 1).
+pub fn encode_facs_block(f: &Facs) -> Vec<u8> {
+    let mut bone_names = Vec::new();
+    for b in &f.bones {
+        bone_names.extend_from_slice(b.as_bytes());
+        bone_names.push(0);
+    }
+    let mut control_names = Vec::new();
+    for c in &f.controls {
+        control_names.extend_from_slice(c.as_bytes());
+        control_names.push(0);
+    }
+    let rows = f.bones.len();
+    let cols = f.cols;
+    let n = rows * cols;
+    let mut quant = Vec::with_capacity(6 * (10 + n * 4));
+    for m in &f.mats {
+        quant.extend_from_slice(&1u16.to_le_bytes());
+        quant.extend_from_slice(&(rows as u32).to_le_bytes());
+        quant.extend_from_slice(&(cols as u32).to_le_bytes());
+        for i in 0..n {
+            let v = m.get(i).copied().unwrap_or(0.0);
+            quant.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let mut two_bytes = Vec::with_capacity(f.two.len() * 4);
+    for pair in &f.two {
+        two_bytes.extend_from_slice(&pair[0].to_le_bytes());
+        two_bytes.extend_from_slice(&pair[1].to_le_bytes());
+    }
+    let mut three_bytes = Vec::with_capacity(f.three.len() * 6);
+    for triple in &f.three {
+        three_bytes.extend_from_slice(&triple[0].to_le_bytes());
+        three_bytes.extend_from_slice(&triple[1].to_le_bytes());
+        three_bytes.extend_from_slice(&triple[2].to_le_bytes());
+    }
+    let mut out = Vec::with_capacity(
+        24 + bone_names.len() + control_names.len() + quant.len() + two_bytes.len() + three_bytes.len(),
+    );
+    out.extend_from_slice(&(bone_names.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(control_names.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(quant.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(two_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(three_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&bone_names);
+    out.extend_from_slice(&control_names);
+    out.extend_from_slice(&quant);
+    out.extend_from_slice(&two_bytes);
+    out.extend_from_slice(&three_bytes);
+    out
+}
+
 /// The FACS rig of a mesh file, if it has one.
 pub fn parse_mesh_facs(bytes: &[u8]) -> Option<Facs> {
     let owned;
@@ -2467,6 +2521,14 @@ mod facs_tests {
         m.extend((blk.len() as u32).to_le_bytes());
         m.extend(&blk);
         assert_eq!(parse_mesh_facs(&m).unwrap().controls.len(), 2);
+    }
+
+    #[test]
+    fn encode_facs_block_round_trips() {
+        let orig = parse_facs_block(&block()).unwrap();
+        let encoded = encode_facs_block(&orig);
+        let decoded = parse_facs_block(&encoded).unwrap();
+        assert_eq!(decoded, orig);
     }
 
     #[test]

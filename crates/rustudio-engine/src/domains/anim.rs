@@ -1354,7 +1354,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     match (class, key) {
         ("Animator", "EvaluationThrottled") => return Ok(Some(Value::Boolean(false))),
-        ("Animator", "RootMotionWeight") => return Ok(Some(Value::Number(0.0))),
+        ("Animator", "RootMotionWeight") => {
+            return Ok(Some(Value::Number(anim_tracks::root_motion(lua, r).1 as f64)));
+        }
         // Set when ApplyAvatarRulesAsync makes the single avatar collider,
         // cleared when rules without it remove it.
         ("Humanoid", "UsesAvatarCollider") => {
@@ -1363,9 +1365,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }
         ("Animator", "RootMotion") => {
             return Ok(Some(mlua::IntoLua::into_lua(
-                crate::ltypes::LCFrame(anim_ik::ident()),
+                crate::ltypes::LCFrame(anim_tracks::root_motion(lua, r).0),
                 lua,
-            )?))
+            )?));
         }
         // Studio derives an AnimationConstraint's parts and frames from its
         // attachments.
@@ -2695,5 +2697,290 @@ h.RigType = Enum.HumanoidRigType.R6
 assert(h:GetCanCollideOnDeath(head, false) == false and h:GetCanCollideOnDeath(root, true) == true)
 print("anim-pass")
 "#, 5);
+    }
+
+    #[test]
+    fn ik_control_skinned_bone_chains_and_mixed_motor_bone_chain() {
+        run(
+            r#"
+-- 1. Pure skinned Bone chain + Attachment under Bone effector
+local model = Instance.new("Model", workspace)
+local mesh = Instance.new("MeshPart", model)
+mesh.Anchored = true
+mesh.CFrame = CFrame.new(0, 5, 0)
+
+local upper = Instance.new("Bone", mesh)
+upper.Name = "UpperArm"
+upper.CFrame = CFrame.new(0, 0, 0)
+
+local lower = Instance.new("Bone", upper)
+lower.Name = "LowerArm"
+lower.CFrame = CFrame.new(0, -1, 0)
+
+local hand = Instance.new("Bone", lower)
+hand.Name = "Hand"
+hand.CFrame = CFrame.new(0, -1, 0)
+
+local tip = Instance.new("Attachment", hand)
+tip.Name = "Tip"
+tip.CFrame = CFrame.new(0, -0.5, 0)
+
+local tgt = Instance.new("Part", workspace)
+tgt.Anchored = true
+tgt.CFrame = CFrame.new(1.5, 5, 0) * CFrame.Angles(0, math.rad(45), 0)
+
+local ik = Instance.new("IKControl", model)
+ik.ChainRoot = upper
+ik.EndEffector = tip
+ik.Target = tgt
+ik.Type = Enum.IKControlType.Transform
+ik.SmoothTime = 0
+
+assert(ik:GetChainCount() == 2, "expected 2 Bone segments, got " .. tostring(ik:GetChainCount()))
+assert(math.abs(ik:GetChainLength() - 2.0) < 1e-3, "expected length 2.0, got " .. tostring(ik:GetChainLength()))
+
+local rs = game:GetService("RunService")
+rs.PreAnimation:Wait()
+rs.PreAnimation:Wait()
+
+local dist = (tip.WorldPosition - tgt.Position).Magnitude
+assert(dist < 0.05, "Bone+Attachment IKControl did not reach target: dist=" .. tostring(dist))
+
+-- 2. Single-Bone LookAt (HeadBone)
+local head = Instance.new("Bone", mesh)
+head.Name = "HeadBone"
+head.CFrame = CFrame.new(0, 2, 0)
+local lookTgt = Instance.new("Part", workspace)
+lookTgt.Anchored = true
+lookTgt.CFrame = CFrame.new(5, 7, 0)
+local lookIk = Instance.new("IKControl", model)
+lookIk.ChainRoot = head
+lookIk.EndEffector = head
+lookIk.Target = lookTgt
+lookIk.Type = Enum.IKControlType.LookAt
+lookIk.SmoothTime = 0
+
+rs.PreAnimation:Wait()
+rs.PreAnimation:Wait()
+local wantDir = (lookTgt.Position - head.TransformedWorldCFrame.Position).Unit
+local gotDir = head.TransformedWorldCFrame.LookVector
+assert(wantDir:Dot(gotDir) > 0.99, "single-Bone LookAt dot=" .. tostring(wantDir:Dot(gotDir)))
+
+-- 3. Mixed Motor6D + Bone chain
+local m2 = Instance.new("Model", workspace)
+local torso = Instance.new("Part", m2); torso.Name = "Torso"; torso.Anchored = true; torso.CFrame = CFrame.new(10, 5, 0)
+local armPart = Instance.new("MeshPart", m2); armPart.Name = "ArmPart"; armPart.CFrame = CFrame.new(10, 4, 0)
+local m6d = Instance.new("Motor6D", torso); m6d.Part0 = torso; m6d.Part1 = armPart; m6d.C0 = CFrame.new(0, -1, 0); m6d.C1 = CFrame.new()
+local b1 = Instance.new("Bone", armPart); b1.Name = "Wrist"; b1.CFrame = CFrame.new(0, -1, 0)
+local b2 = Instance.new("Bone", b1); b2.Name = "Finger"; b2.CFrame = CFrame.new(0, -1, 0)
+local tgt2 = Instance.new("Part", workspace); tgt2.Anchored = true; tgt2.CFrame = CFrame.new(11.5, 4, 0)
+local ik2 = Instance.new("IKControl", m2)
+ik2.ChainRoot = armPart
+ik2.EndEffector = b2
+ik2.Target = tgt2
+ik2.Type = Enum.IKControlType.Position
+ik2.SmoothTime = 0
+assert(ik2:GetChainCount() == 2, "expected mixed chain count 2, got " .. tostring(ik2:GetChainCount()))
+
+rs.PreAnimation:Wait()
+rs.PreAnimation:Wait()
+assert((m6d.Transform.Position == Vector3.zero) and (m6d.Transform ~= CFrame.identity or b1.Transform ~= CFrame.identity), "mixed chain should move transforms")
+
+print("anim-pass")
+"#,
+            12,
+        );
+    }
+
+    #[test]
+    fn animator_root_motion_delta_loop_blend_and_curve() {
+        run(
+            r#"
+local rs = game:GetService("RunService")
+local rig = Instance.new("Model", workspace)
+rig.Name = "RootMotionRig"
+local hrp = Instance.new("Part", rig)
+hrp.Name = "HumanoidRootPart"
+hrp.Anchored = true
+local torso = Instance.new("Part", rig)
+torso.Name = "LowerTorso"
+local rootJoint = Instance.new("Motor6D", torso)
+rootJoint.Part0 = hrp
+rootJoint.Part1 = torso
+local hum = Instance.new("Humanoid", rig)
+local animator = Instance.new("Animator", hum)
+rig:ScaleTo(2)
+
+-- KeyframeSequence moving HumanoidRootPart from (0,0,0) to (0,0,-6) over 1.0s (looping)
+local kfs = Instance.new("KeyframeSequence")
+kfs.Loop = true
+local kf0 = Instance.new("Keyframe", kfs); kf0.Time = 0
+local p0 = Instance.new("Pose", kf0); p0.Name = "HumanoidRootPart"; p0.Weight = 1; p0.CFrame = CFrame.new(0, 0, 0)
+local kf1 = Instance.new("Keyframe", kfs); kf1.Time = 1
+local p1 = Instance.new("Pose", kf1); p1.Name = "HumanoidRootPart"; p1.Weight = 1; p1.CFrame = CFrame.new(0, 0, -6)
+local id = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(kfs)
+
+local anim = Instance.new("Animation")
+anim.AnimationId = id
+local track = animator:LoadAnimation(anim)
+track:Play(0, 1, 1)
+
+-- Step one 1/60s frame: delta = (-6 / 60) * scale(2) = -0.2 on Z, weight = 1.0
+rs.PreAnimation:Wait()
+rs.PreAnimation:Wait()
+assert(math.abs(animator.RootMotionWeight - 1.0) < 1e-4, "expected weight 1.0, got " .. tostring(animator.RootMotionWeight))
+assert(math.abs(animator.RootMotion.Position.Z - (-0.2)) < 1e-3, "expected Z=-0.2, got " .. tostring(animator.RootMotion.Position))
+
+-- Advance near end (0.995s), then wrap across 1.0s -> ~0.0117s (dt = 1/60s -> delta Z still -0.2, NO backward spike!)
+track.TimePosition = 0.995
+rs.PreAnimation:Wait()
+rs.PreAnimation:Wait()
+assert(math.abs(animator.RootMotion.Position.Z - (-0.2)) < 1e-3, "loop wrap Z=" .. tostring(animator.RootMotion.Position.Z))
+
+-- Stop immediately -> resets RootMotion to Identity and RootMotionWeight to 0
+track:Stop(0)
+rs.PreAnimation:Wait()
+rs.PreAnimation:Wait()
+assert(animator.RootMotionWeight == 0, "expected weight 0 after stop, got " .. tostring(animator.RootMotionWeight))
+assert(animator.RootMotion == CFrame.identity, "expected identity after stop")
+
+-- CurveAnimation root motion (with 0.5 weight): X moves 0 -> 6 over 1s
+-- delta X per 1/60s frame = (6 / 60) * 0.5 * scale(2) = 0.1
+local ca = Instance.new("CurveAnimation")
+ca.Loop = false
+local rootFolder = Instance.new("Folder", ca); rootFolder.Name = "HumanoidRootPart"
+local posCurve = Instance.new("Vector3Curve", rootFolder); posCurve.Name = "Position"
+local xc = posCurve:X()
+xc:InsertKey(FloatCurveKey.new(0, 0, Enum.KeyInterpolationMode.Linear))
+xc:InsertKey(FloatCurveKey.new(1, 6, Enum.KeyInterpolationMode.Linear))
+local cid = game:GetService("AnimationClipProvider"):RegisterAnimationClip(ca)
+local canim = Instance.new("Animation"); canim.AnimationId = cid
+local ctrack = animator:LoadAnimation(canim)
+ctrack:Play(0, 0.5, 1)
+rs.PreAnimation:Wait()
+rs.PreAnimation:Wait()
+assert(math.abs(animator.RootMotionWeight - 0.5) < 1e-4, "curve weight=" .. tostring(animator.RootMotionWeight))
+assert(math.abs(animator.RootMotion.Position.X - 0.1) < 1e-3, "curve X=" .. tostring(animator.RootMotion.Position.X))
+
+print("anim-pass")
+"#,
+            16,
+        );
+    }
+
+    #[test]
+    fn editable_mesh_facs_drives_face_controls_and_wrap_deformer_live_cage_edits() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let cage_uri = "rbxtemp://rustudio/test/wrap_cage_unit";
+        let mut ref_em = crate::runtime::editable::Mesh::default();
+        let rv0 = ref_em.add_vertex(glam::Vec3::new(0.0, 0.0, 0.0));
+        let rv1 = ref_em.add_vertex(glam::Vec3::new(1.0, 0.0, 0.0));
+        let rv2 = ref_em.add_vertex(glam::Vec3::new(0.0, 1.0, 0.0));
+        let rv3 = ref_em.add_vertex(glam::Vec3::new(0.0, 0.0, 1.0));
+        ref_em.add_face(&[rv0, rv1, rv2]).unwrap();
+        ref_em.add_face(&[rv0, rv1, rv3]).unwrap();
+        let (cage_bytes, _, _) = ref_em.to_mesh_bytes();
+        rustudio_core::assets::register_generated(cage_uri, cage_bytes);
+
+        let cage_part = d.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("WrapTargetPart")
+                .with_property("MeshId", rbx_dom_weak::types::Variant::String(cage_uri.into()))
+                .with_property(
+                    "MeshContent",
+                    rbx_dom_weak::types::Variant::Content(rbx_dom_weak::types::Content::from(cage_uri.to_string())),
+                ),
+        );
+        d.dom.insert(
+            cage_part,
+            InstanceBuilder::new("WrapTarget")
+                .with_name("WrapTarget")
+                .with_property(
+                    "CageMeshContent",
+                    rbx_dom_weak::types::Variant::Content(rbx_dom_weak::types::Content::from(cage_uri.to_string())),
+                ),
+        );
+
+        let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            parent,
+            InstanceBuilder::new("Script").with_name("AnimDomain").with_property(
+                "Source",
+                r#"
+local assetService = game:GetService("AssetService")
+local rs = game:GetService("RunService")
+
+-- 1. EditableMesh with FACS pose drives FaceControls -> Bone.Transform
+local em = assetService:CreateEditableMesh()
+local v0 = em:AddVertex(Vector3.new(0, 0, 0))
+local v1 = em:AddVertex(Vector3.new(1, 0, 0))
+local v2 = em:AddVertex(Vector3.new(0, 1, 0))
+em:AddTriangle(v0, v1, v2)
+local b = em:AddBone({ Name = "Jaw", CFrame = CFrame.new(0, 0, 0), Virtual = true })
+for _, v in { v0, v1, v2 } do
+    em:SetVertexBones(v, { b })
+    em:SetVertexBoneWeights(v, { 1 })
+end
+em:SetFacsPose(Enum.FacsActionUnit.JawDrop, { b }, { CFrame.new(0, -0.5, 0) })
+
+local mp = assetService:CreateMeshPartAsync(Content.fromObject(em))
+mp.Parent = workspace
+assert(mp.HasSkinnedMesh == true, "EditableMesh MeshPart should be skinned")
+
+local bone = Instance.new("Bone", mp)
+bone.Name = "Jaw"
+local fc = Instance.new("FaceControls", mp)
+fc.JawDrop = 1
+
+rs.PreAnimation:Wait()
+rs.PreAnimation:Wait()
+assert(math.abs(bone.Transform.Position.Y - (-0.5)) < 1e-3, "EditableMesh FACS did not drive Bone.Transform: " .. tostring(bone.Transform.Position))
+
+-- 2. WrapDeformer live cage EditableMesh edit re-deforms shown mesh on next step
+local targetPart = workspace:WaitForChild("WrapTargetPart")
+local wt = targetPart:WaitForChild("WrapTarget")
+local liveCage = assetService:CreateEditableMeshAsync(wt.CageMeshContent)
+local verts = liveCage:GetVertices()
+local wd = Instance.new("WrapDeformer", targetPart)
+wd:SetCageMeshContent(Content.fromObject(liveCage))
+rs.PreAnimation:Wait()
+rs.PreAnimation:Wait()
+liveCage:SetPosition(verts[2], Vector3.new(2, 0, 0))
+rs.PreAnimation:Wait()
+rs.PreAnimation:Wait()
+print("anim-pass")
+"#,
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        let rs = {
+            let w = rt.world_mut().unwrap();
+            w.d().find_child(w.d().dom.root_ref(), "RunService").unwrap()
+        };
+        let mut shown_before = None;
+        for frame in 0..10 {
+            rt.fire(rs, "PreAnimation", vec![mlua::Value::Number(1.0 / 60.0)]);
+            rt.step(1.0 / 60.0);
+            if frame == 2 {
+                shown_before = crate::runtime::editable::shown_mesh(cage_part);
+            }
+        }
+        let shown_after = crate::runtime::editable::shown_mesh(cage_part);
+        let output = rt.leave().output;
+        assert!(
+            output.iter().any(|(_, m)| m.starts_with("anim-pass")),
+            "{output:?}"
+        );
+        assert!(shown_before.is_some(), "WrapDeformer should install shown mesh");
+        assert_ne!(shown_before, shown_after, "live cage edit must re-snapshot shown mesh");
+        let after_bytes = rustudio_core::assets::generated(shown_after.as_deref().unwrap()).expect("shown mesh bytes");
+        let parsed = rustudio_core::mesh::parse(&after_bytes).expect("shown mesh parses");
+        let max_x = parsed.positions.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        assert!((max_x - 2.0).abs() < 0.05, "live cage edit should stretch vertex to x=2.0, got max_x={max_x}");
     }
 }

@@ -1245,7 +1245,8 @@ fn mesh_from_uri(uri: &str) -> mlua::Result<Mesh> {
         .map_err(|e| rt_err(format!("CreateEditableMeshAsync: {e}")))?;
     if let Some(st) = rustudio_core::mesh::stored(&bytes) {
         let skin = if st.major >= 4 { rustudio_core::mesh::parse(&bytes).ok().and_then(|d| d.skin) } else { None };
-        return Ok(Mesh::from_stored(&st, skin.as_ref()));
+        let facs = if st.major >= 4 { rustudio_core::mesh::parse_mesh_facs(&bytes) } else { None };
+        return Ok(Mesh::from_stored(&st, skin.as_ref(), facs.as_ref()));
     }
     let d = rustudio_core::mesh::parse(&bytes).map_err(|e| rt_err(format!("CreateEditableMeshAsync: {e}")))?;
     Ok(Mesh::from_mesh_data(&d))
@@ -1311,9 +1312,17 @@ pub fn link_like(from: Ref, to: Ref) {
 /// Destroyed parts (and their descendants) leave the link table.
 pub fn forget_parts(parts: impl IntoIterator<Item = Ref>) {
     let mut g = LINKS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = g.as_mut().filter(|m| !m.is_empty()) else { return };
-    for p in parts {
-        map.remove(&p);
+    let parts: Vec<Ref> = parts.into_iter().collect();
+    if let Some(map) = g.as_mut().filter(|m| !m.is_empty()) {
+        for &p in &parts {
+            map.remove(&p);
+        }
+    }
+    drop(g);
+    if CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        for p in parts {
+            unbind_deformer_all_docs(p);
+        }
     }
 }
 
@@ -1328,6 +1337,113 @@ pub fn link_count() -> usize {
 /// they read Content.none and the generated id here).
 pub fn linked_mesh(part: Ref) -> Option<Ref> {
     LINKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&part).map(|l| l.0)
+}
+
+/// WrapDeformer → bound cage EditableMesh (for live cage vertex edits),
+/// scoped by `(doc_id, deformer)` so Server/Client and parallel runtimes
+/// never steal each other's dirty notifications.
+#[derive(Default)]
+struct CageDeformers {
+    by_deformer: HashMap<(u64, Ref), Ref>,
+    by_cage: HashMap<Ref, Vec<(u64, Ref)>>,
+    dirty: HashSet<(u64, Ref)>,
+}
+
+static CAGE_DEFORMERS: Mutex<Option<CageDeformers>> = Mutex::new(None);
+static CAGE_HAS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CAGE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Binds (or unbinds when `cage` is None) a `WrapDeformer` to its cage
+/// `EditableMesh` so subsequent edits to the cage redraw the deformed part.
+pub fn bind_wrap_deformer(doc_id: u64, deformer: Ref, cage: Option<Ref>) {
+    let mut g = CAGE_DEFORMERS.lock().unwrap_or_else(|e| e.into_inner());
+    let state = g.get_or_insert_with(CageDeformers::default);
+    let key = (doc_id, deformer);
+    if let Some(old_cage) = state.by_deformer.remove(&key) {
+        if let Some(list) = state.by_cage.get_mut(&old_cage) {
+            list.retain(|&k| k != key);
+            if list.is_empty() {
+                state.by_cage.remove(&old_cage);
+            }
+        }
+    }
+    if let Some(cage_ref) = cage {
+        state.by_deformer.insert(key, cage_ref);
+        let list = state.by_cage.entry(cage_ref).or_default();
+        if !list.contains(&key) {
+            list.push(key);
+        }
+    }
+    state.dirty.remove(&key);
+    CAGE_HAS_ANY.store(!state.by_cage.is_empty(), std::sync::atomic::Ordering::Release);
+    CAGE_DIRTY.store(!state.dirty.is_empty(), std::sync::atomic::Ordering::Release);
+}
+
+fn unbind_deformer_all_docs(deformer: Ref) {
+    if !CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut g = CAGE_DEFORMERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = g.as_mut() else { return };
+    let keys: Vec<(u64, Ref)> = state
+        .by_deformer
+        .keys()
+        .copied()
+        .filter(|&(_, d)| d == deformer)
+        .collect();
+    for key in keys {
+        if let Some(old_cage) = state.by_deformer.remove(&key) {
+            if let Some(list) = state.by_cage.get_mut(&old_cage) {
+                list.retain(|&k| k != key);
+                if list.is_empty() {
+                    state.by_cage.remove(&old_cage);
+                }
+            }
+        }
+        state.dirty.remove(&key);
+    }
+    CAGE_HAS_ANY.store(!state.by_cage.is_empty(), std::sync::atomic::Ordering::Release);
+    CAGE_DIRTY.store(!state.dirty.is_empty(), std::sync::atomic::Ordering::Release);
+}
+
+fn note_cage_edit(cage: Ref) {
+    if !CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut g = CAGE_DEFORMERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = g.as_mut() else { return };
+    if let Some(list) = state.by_cage.get(&cage) {
+        if !list.is_empty() {
+            state.dirty.extend(list.iter().copied());
+            CAGE_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Drains `WrapDeformer`s in `doc_id` whose bound cage `EditableMesh` was
+/// edited since the last frame (O(1) atomic check when none are dirty).
+pub fn take_dirty_wrap_deformers(doc_id: u64) -> Vec<Ref> {
+    if !CAGE_DIRTY.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut g = CAGE_DEFORMERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = g.as_mut() else {
+        CAGE_DIRTY.store(false, std::sync::atomic::Ordering::Release);
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    state.dirty.retain(|&(d, r)| {
+        if d == doc_id {
+            out.push(r);
+            false
+        } else {
+            true
+        }
+    });
+    if state.dirty.is_empty() {
+        CAGE_DIRTY.store(false, std::sync::atomic::Ordering::Release);
+    }
+    out
 }
 
 /// Parts drawn with another mesh than their own (a WrapDeformer's result):
@@ -1919,7 +2035,8 @@ fn mesh_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
     let m = with(|s| s.meshes.get(&this).cloned()).ok_or_else(|| rt_err("the EditableMesh was destroyed"))?;
     let mut g = lock(&m);
     let r = em::call(lua, &mut g, name, args)?.unwrap_or_default();
-    if g.live && mutates(name) {
+    let mutated = mutates(name);
+    if g.live && mutated {
         // (a journal with entries is already in `changed`: every taker of
         // the journal drains `changed` first, `sync_live`)
         let was_empty = g.journal.is_empty();
@@ -1927,7 +2044,13 @@ fn mesh_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
         if was_empty && !g.journal.is_empty() {
             drop(g);
             live(|l| l.changed.insert(this));
+            note_cage_edit(this);
+            return Ok(r);
         }
+    }
+    drop(g);
+    if mutated {
+        note_cage_edit(this);
     }
     Ok(r)
 }

@@ -307,7 +307,8 @@ fn hidden_mesh(mesh_id: &str, body_hsr: u64, cage: &str, garments: &[Garment]) -
         if sk.bones.len() > 255 {
             return Ok(None);
         }
-        encode_trimmed_skinned(&m, sk, &keep)
+        let facs = rustudio_core::mesh::parse_mesh_facs(&bytes);
+        encode_trimmed_skinned(&m, sk, &keep, facs.as_ref())
     } else {
         encode_trimmed_unskinned(&m, &keep)
     };
@@ -350,13 +351,15 @@ fn encode_trimmed_unskinned(m: &rustudio_core::mesh::MeshData, keep: &[usize]) -
     b
 }
 
-/// A version 4.00 skinned copy without the hidden faces, preserving bones,
-/// bone names, vertex colors, and per-corner bone envelopes (direct bone
-/// indices with 0 subsets), plus the zero-area bounds-preserving triangle.
+/// A version 4.00 (or 5.00 when FACS data is present) skinned copy without the
+/// hidden faces, preserving bones, bone names, vertex colors, per-corner bone
+/// envelopes (direct bone indices with 0 subsets), optional FACS rig, and the
+/// zero-area bounds-preserving triangle.
 fn encode_trimmed_skinned(
     m: &rustudio_core::mesh::MeshData,
     sk: &rustudio_core::mesh::Skin,
     keep: &[usize],
+    facs: Option<&rustudio_core::mesh::Facs>,
 ) -> Vec<u8> {
     let n = keep.len() * 3 + 3;
     let nf = n / 3;
@@ -367,18 +370,37 @@ fn encode_trimmed_skinned(
         names.extend_from_slice(bone.name.as_bytes());
         names.push(0);
     }
-    let mut b = Vec::with_capacity(48 + n * 48 + nf * 12 + sk.bones.len() * 60 + names.len());
-    b.extend_from_slice(b"version 4.00\n");
-    b.extend_from_slice(&24u16.to_le_bytes()); // header_size
-    b.extend_from_slice(&0u16.to_le_bytes()); // lod_type
-    b.extend_from_slice(&(n as u32).to_le_bytes()); // num_verts
-    b.extend_from_slice(&(nf as u32).to_le_bytes()); // num_faces
-    b.extend_from_slice(&0u16.to_le_bytes()); // num_lods
-    b.extend_from_slice(&(sk.bones.len() as u16).to_le_bytes()); // num_bones
-    b.extend_from_slice(&(names.len() as u32).to_le_bytes()); // names_len
-    b.extend_from_slice(&0u16.to_le_bytes()); // num_subsets (direct u8 bone indices)
-    b.push(0); // hq_lod_count
-    b.push(0); // padding
+    let facs_bytes = facs.map(rustudio_core::mesh::encode_facs_block);
+    let mut b = Vec::with_capacity(
+        56 + n * 48 + nf * 12 + sk.bones.len() * 60 + names.len() + facs_bytes.as_ref().map_or(0, Vec::len),
+    );
+    if let Some(fb) = &facs_bytes {
+        b.extend_from_slice(b"version 5.00\n");
+        b.extend_from_slice(&32u16.to_le_bytes()); // header_size
+        b.extend_from_slice(&0u16.to_le_bytes()); // lod_type
+        b.extend_from_slice(&(n as u32).to_le_bytes()); // num_verts
+        b.extend_from_slice(&(nf as u32).to_le_bytes()); // num_faces
+        b.extend_from_slice(&0u16.to_le_bytes()); // num_lods
+        b.extend_from_slice(&(sk.bones.len() as u16).to_le_bytes()); // num_bones
+        b.extend_from_slice(&(names.len() as u32).to_le_bytes()); // names_len
+        b.extend_from_slice(&0u16.to_le_bytes()); // num_subsets (direct u8 bone indices)
+        b.push(0); // hq_lod_count
+        b.push(0); // padding
+        b.extend_from_slice(&1u32.to_le_bytes()); // facs_format
+        b.extend_from_slice(&(fb.len() as u32).to_le_bytes()); // facs_size
+    } else {
+        b.extend_from_slice(b"version 4.00\n");
+        b.extend_from_slice(&24u16.to_le_bytes()); // header_size
+        b.extend_from_slice(&0u16.to_le_bytes()); // lod_type
+        b.extend_from_slice(&(n as u32).to_le_bytes()); // num_verts
+        b.extend_from_slice(&(nf as u32).to_le_bytes()); // num_faces
+        b.extend_from_slice(&0u16.to_le_bytes()); // num_lods
+        b.extend_from_slice(&(sk.bones.len() as u16).to_le_bytes()); // num_bones
+        b.extend_from_slice(&(names.len() as u32).to_le_bytes()); // names_len
+        b.extend_from_slice(&0u16.to_le_bytes()); // num_subsets (direct u8 bone indices)
+        b.push(0); // hq_lod_count
+        b.push(0); // padding
+    }
     // 40-byte vertices: pos(12) + nrm(12) + uv(8) + tangent(4) + rgba(4)
     let mut vert = |p: Vec3, nn: Vec3, uv: Vec2, col: [u8; 4]| {
         for f in [p.x, p.y, p.z, nn.x, nn.y, nn.z, uv.x, uv.y] {
@@ -429,7 +451,7 @@ fn encode_trimmed_skinned(
         let parent = bone.parent.map_or(0xFFFFu16, |p| p as u16);
         b.extend_from_slice(&parent.to_le_bytes());
         b.extend_from_slice(&0xFFFFu16.to_le_bytes()); // lod_parent
-        b.extend_from_slice(&0.0f32.to_le_bytes()); // culling
+        b.extend_from_slice(&1.0f32.to_le_bytes()); // culling radius (> 0)
         let cols = bone.rot.to_cols_array_2d();
         // Row-major R00 R01 R02 R10 R11 R12 R20 R21 R22
         for row in 0..3 {
@@ -442,6 +464,9 @@ fn encode_trimmed_skinned(
         }
     }
     b.extend_from_slice(&names);
+    if let Some(fb) = &facs_bytes {
+        b.extend_from_slice(fb);
+    }
     b
 }
 
@@ -545,7 +570,7 @@ mod tests {
                 vertex_weights: vec![],
             }),
         };
-        let bytes = encode_trimmed_skinned(&mesh, mesh.skin.as_ref().unwrap(), &[0]);
+        let bytes = encode_trimmed_skinned(&mesh, mesh.skin.as_ref().unwrap(), &[0], None);
         let parsed = rustudio_core::mesh::parse(&bytes).expect("trimmed skinned v4.00 must parse");
         // 1 kept triangle + 1 degenerate bounds triangle = 6 corners
         assert_eq!(parsed.positions.len(), 6);
@@ -562,6 +587,19 @@ mod tests {
         assert_eq!(sk.corner_bones[0][1], 1);
         assert!((sk.corner_weights[0][0] - 0.75).abs() < 0.01);
         assert!((sk.corner_weights[0][1] - 0.25).abs() < 0.01);
+
+        // 3. encode_trimmed_skinned preserves FACS data when present.
+        let facs = rustudio_core::mesh::Facs {
+            bones: vec!["Arm".into()],
+            controls: vec!["JawDrop".into()],
+            cols: 1,
+            mats: [vec![0.0], vec![-0.4], vec![0.0], vec![15.0], vec![0.0], vec![0.0]],
+            two: vec![],
+            three: vec![],
+        };
+        let bytes_facs = encode_trimmed_skinned(&mesh, mesh.skin.as_ref().unwrap(), &[0], Some(&facs));
+        let parsed_facs = rustudio_core::mesh::parse_mesh_facs(&bytes_facs).expect("trimmed skinned mesh keeps FACS");
+        assert_eq!(parsed_facs, facs);
     }
 }
 

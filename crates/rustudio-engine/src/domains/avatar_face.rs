@@ -107,7 +107,7 @@ pub fn newindex(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<boo
     Ok(true)
 }
 
-fn mesh_id(lua: &Lua, part: Ref) -> mlua::Result<Option<u64>> {
+fn mesh_uri(lua: &Lua, part: Ref) -> mlua::Result<Option<String>> {
     let w = world(lua)?;
     let d = w.d();
     let s = ["MeshContent", "MeshId"].iter().find_map(|k| match d.prop(part, k) {
@@ -116,7 +116,24 @@ fn mesh_id(lua: &Lua, part: Ref) -> mlua::Result<Option<u64>> {
         Some(Variant::String(s)) => Some(s),
         _ => None,
     });
-    Ok(s.and_then(|s| rustudio_core::assets::asset_ref(&s)).map(|a| a.id))
+    Ok(s.filter(|s| !s.is_empty()))
+}
+
+fn rig_for_uri(uri: &str) -> (Option<Arc<Facs>>, bool) {
+    if uri.starts_with("rbxtemp://") {
+        let r = rustudio_core::assets::generated(uri)
+            .and_then(|b| parse_mesh_facs(&b))
+            .map(Arc::new);
+        return (r, false);
+    }
+    let Some(id) = rustudio_core::assets::asset_ref(uri).map(|a| a.id) else {
+        return (None, false);
+    };
+    if let Some(r) = rig_for(id) {
+        return (Some(r), false);
+    }
+    let loading = RIGS.lock().map(|g| matches!(g.get(&id), Some(None))).unwrap_or(false);
+    (None, loading)
 }
 
 fn v3(d: &rustudio_core::doc::Document, r: Ref, k: &str) -> Option<glam::Vec3> {
@@ -143,10 +160,11 @@ pub fn step(lua: &Lua) -> mlua::Result<()> {
             }
             p
         };
-        let Some(id) = mesh_id(lua, part)? else { continue };
-        let Some(rig) = rig_for(id) else {
+        let Some(uri) = mesh_uri(lua, part)? else { continue };
+        let (rig, loading) = rig_for_uri(&uri);
+        let Some(rig) = rig else {
             // Still loading (or no FACS): look again next frame while loading.
-            if RIGS.lock().map(|g| matches!(g.get(&id), Some(None))).unwrap_or(false) {
+            if loading {
                 again.push(fc);
             }
             continue;
