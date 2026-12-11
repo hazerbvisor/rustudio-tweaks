@@ -215,6 +215,8 @@ pub fn show_active_dialog(
 
         ActiveDialog::OverwriteConfirm { name, .. } => {
             egui::Window::new("Overwrite Animation")
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -406,6 +408,8 @@ pub fn show_active_dialog(
 
         ActiveDialog::PromoteToCurves => {
             egui::Window::new("Promote to Curves")
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -444,6 +448,8 @@ pub fn show_active_dialog(
 
         ActiveDialog::ReduceKeyframes(rk) => {
             egui::Window::new("Optimize Keyframes")
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -519,6 +525,8 @@ pub fn show_active_dialog(
 
         ActiveDialog::RigErrors { title, issues } => {
             egui::Window::new(title.as_str())
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -569,6 +577,8 @@ pub fn show_active_dialog(
 
         ActiveDialog::ImportSettings(imp) => {
             egui::Window::new("Import Animation Settings")
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -677,6 +687,8 @@ pub fn show_active_dialog(
 
         ActiveDialog::Migration { items } => {
             egui::Window::new("Migrate Animation Clips")
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -800,6 +812,8 @@ pub fn show_active_dialog(
 
         ActiveDialog::InProgress { text, cancellable } => {
             egui::Window::new("Please Wait")
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
@@ -847,6 +861,8 @@ fn show_publish_to_roblox_window(
 
     let mut open = true;
     egui::Window::new("Asset Configuration — Publish Animation")
+        .order(egui::Order::Foreground)
+        .constrain_to(ctx.content_rect().shrink(8.0))
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
@@ -1219,6 +1235,8 @@ fn show_text_entry_window(
     close_dialog: &mut bool,
 ) {
     egui::Window::new(title)
+        .order(egui::Order::Foreground)
+        .constrain_to(ctx.content_rect().shrink(8.0))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)

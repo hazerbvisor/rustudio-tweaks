@@ -20,6 +20,8 @@ pub fn show_ik_window(ctx: &egui::Context, state: &mut EditorState, theme: &AceT
 
     let mut open = state.ik.show_tree;
     egui::Window::new("Inverse Kinematics")
+        .order(egui::Order::Foreground)
+        .constrain_to(ctx.content_rect().shrink(8.0))
         .id(egui::Id::new("ace_ik_window"))
         .open(&mut open)
         .default_size([260.0, 440.0])

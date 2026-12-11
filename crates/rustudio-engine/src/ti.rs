@@ -111,7 +111,7 @@ fn filled() -> &'static HashMap<&'static str, char> {
 /// shapes in a triangle (pink triangle on top, blue circle bottom left,
 /// amber square bottom right), Roblox's colourful Model idea with
 /// rustudio's own shapes.
-const DRAWN: &[&str] = &["rs-model", "rs-virtual-controller"];
+const DRAWN: &[&str] = &["rs-model", "rs-virtual-controller", "rs-bee-animate"];
 
 /// The Device Simulator's virtual controller: a gamepad outline with a gear
 /// in a gap at its lower right (Tabler has no such icon; drawn on a
@@ -176,6 +176,32 @@ fn paint_model(p: &Painter, r: Rect) {
         egui::CornerRadius::same((h * 0.22).round() as u8),
         rgb(255, 184, 60),
     );
+}
+
+/// BeeAnimate icon: clean Studio-native wireframe hexagon framing a keyframe diamond.
+fn paint_bee_animate(p: &Painter, r: Rect, color: Color32) {
+    use egui::{pos2, Pos2, Shape, Stroke};
+    let n = r.width().min(r.height());
+    let c = r.center();
+    let rad = n * 0.43;
+    let sw = (n * 0.08).clamp(1.2, 2.2);
+
+    let hex: Vec<Pos2> = (0..6)
+        .map(|i| {
+            let a = (i as f32) * std::f32::consts::FRAC_PI_3 - std::f32::consts::FRAC_PI_2;
+            pos2(c.x + rad * a.cos(), c.y + rad * a.sin())
+        })
+        .collect();
+    p.add(Shape::closed_line(hex, Stroke::new(sw, color)));
+
+    let dr = n * 0.20;
+    let diamond = vec![
+        pos2(c.x, c.y - dr),
+        pos2(c.x + dr, c.y),
+        pos2(c.x, c.y + dr),
+        pos2(c.x - dr, c.y),
+    ];
+    p.add(Shape::convex_polygon(diamond, color, Stroke::NONE));
 }
 
 /// Whether the active icon set (overlay + bundled Tabler) has an icon of that name.
@@ -392,6 +418,10 @@ pub fn paint(p: &Painter, r: Rect, name: &str, color: Color32) {
         // its own colours, whatever the caller's tint
         let _ = effective_color;
         paint_model(p, r);
+        return;
+    }
+    if eff_name == "rs-bee-animate" {
+        paint_bee_animate(p, r, effective_color);
         return;
     }
     let resolved = if has(eff_name) { eff_name } else { "square" };

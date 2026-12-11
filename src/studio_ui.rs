@@ -559,7 +559,7 @@ pub const WINDOW: &[M] = &[
         I("Material Generator", "", "material_generator"),
         I("Terrain", "", "terrain_editor"),
     ]),
-    Sub("Avatar", &[I("Clip Editor", "", "clip_editor"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),
+    Sub("Avatar", &[I("Clip Editor", "", "clip_editor"), I("BeeAnimate", "", "bee_animate"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),
     Sub("Audio", &[I("View Sounds", "", "audio_discovery")]),
     Sub("UI & 2D", &[
         I("Style Editor", "", "style_editor"),

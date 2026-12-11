@@ -50,10 +50,10 @@ pub struct ViewportAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct GizmoHandle {
-    tool: ToolMode,
-    axis: usize,
-    sign: f32,
+pub(crate) struct GizmoHandle {
+    pub(crate) tool: ToolMode,
+    pub(crate) axis: usize,
+    pub(crate) sign: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -92,7 +92,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (a + ab * t - p).length()
 }
 
-fn part_world_xform(doc: &Document, scene: &Scene, r: Ref) -> Option<Xform> {
+pub(crate) fn part_world_xform(doc: &Document, scene: &Scene, r: Ref) -> Option<Xform> {
     scene
         .get(r)
         .map(|sp| sp.xf)
@@ -448,7 +448,7 @@ fn commit_joint_transform(state: &mut EditorState, joint_name: &str, transform: 
 
 /// Builds screen-space handle polylines for Move (3 axis arrows) or Rotate
 /// (3 axis rings) centered at `pivot`.
-fn build_gizmo_handles(
+pub(crate) fn build_gizmo_handles(
     rect: Rect,
     cam: &Camera,
     pivot: &Xform,
@@ -497,7 +497,7 @@ fn build_gizmo_handles(
     out
 }
 
-fn hit_test_handles(handles: &[(GizmoHandle, Vec<Pos2>)], p: Pos2) -> Option<GizmoHandle> {
+pub(crate) fn hit_test_handles(handles: &[(GizmoHandle, Vec<Pos2>)], p: Pos2) -> Option<GizmoHandle> {
     let mut best: Option<(f32, GizmoHandle)> = None;
     for (h, pts) in handles {
         let d = match h.tool {
@@ -517,7 +517,7 @@ fn hit_test_handles(handles: &[(GizmoHandle, Vec<Pos2>)], p: Pos2) -> Option<Giz
     best.map(|(_, h)| h)
 }
 
-fn draw_gizmo_handles(
+pub(crate) fn draw_gizmo_handles(
     painter: &egui::Painter,
     handles: &[(GizmoHandle, Vec<Pos2>)],
     hovered: Option<GizmoHandle>,
@@ -565,7 +565,7 @@ fn draw_gizmo_handles(
 }
 
 /// Draws the on-screen drag readout pill (e.g. `45.0°` or `1.25 studs`).
-fn draw_drag_readout_pill(
+pub(crate) fn draw_drag_readout_pill(
     painter: &egui::Painter,
     rect: Rect,
     pivot_px: Option<Pos2>,

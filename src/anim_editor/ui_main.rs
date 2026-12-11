@@ -189,12 +189,15 @@ pub fn show_animation_editor_panel(
     .open_bool(&mut clip_menu_open)
     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
     .show(|ui| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        if let Some(cmd) = crate::anim_editor::ui_menus::show_animation_clip_menu(ui, state) {
-            result.menu_cmd = Some(cmd);
-            close_clip_menu = true;
-            ui.close();
-        }
+        let max_menu_h = (ui.ctx().content_rect().height() - 104.0).max(140.0);
+        egui::ScrollArea::vertical().max_height(max_menu_h).show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            if let Some(cmd) = crate::anim_editor::ui_menus::show_animation_clip_menu(ui, state) {
+                result.menu_cmd = Some(cmd);
+                close_clip_menu = true;
+                ui.close();
+            }
+        });
     });
     state.menus.show_clip_menu = clip_menu_open && !close_clip_menu;
 
@@ -473,7 +476,10 @@ pub fn show_animation_editor_panel(
     egui::Popup::menu(&settings_resp)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            show_settings_menu(ui, state);
+            let max_menu_h = (ui.ctx().content_rect().height() - 104.0).max(140.0);
+            egui::ScrollArea::vertical().max_height(max_menu_h).show(ui, |ui| {
+                show_settings_menu(ui, state);
+            });
         });
 
     if timeline_rect.max.y > settings_btn_rect.max.y {

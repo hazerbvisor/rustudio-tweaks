@@ -1391,6 +1391,122 @@ pub fn step_rig_animation(doc: &mut Document, rig: &RigCache, data: &AnimationDa
     solve_edit_mode_fk(doc, rig, root_world, &evaluated_transforms);
 }
 
+/// Applies pre-evaluated joint/bone transforms, optional root-part delta, and
+/// `FaceControls` FACS weights directly into `doc.dom` and solves Edit-mode FK
+/// + rigid welds. Used by BeeAnimate for layered/eased/IK pose compositing.
+pub fn apply_rig_pose_direct(
+    doc: &mut Document,
+    rig: &RigCache,
+    root_delta: Option<Xform>,
+    transforms: &HashMap<String, Xform>,
+    facs: &HashMap<String, f32>,
+) {
+    let scale = if rig.rig_scale.is_finite() && rig.rig_scale > 0.0 {
+        rig.rig_scale
+    } else {
+        1.0
+    };
+    let base_root = rig.root_cframe.unwrap_or(IDENTITY_XFORM);
+    let root_world = if let Some(mut delta) = root_delta {
+        delta.pos *= scale;
+        cf_mul(&base_root, &delta)
+    } else {
+        base_root
+    };
+
+    let mut scaled_transforms: HashMap<String, Xform> = HashMap::with_capacity(rig.joints_by_part.len());
+    for (part_name, joint) in &rig.joints_by_part {
+        let xf = transforms
+            .get(part_name)
+            .copied()
+            .map(|v| Xform {
+                pos: v.pos * scale,
+                rot: v.rot,
+            })
+            .unwrap_or(IDENTITY_XFORM);
+        write_prop_live(
+            doc,
+            joint.joint_ref,
+            "Transform",
+            Variant::CFrame(xf.to_cframe()),
+        );
+        scaled_transforms.insert(part_name.clone(), xf);
+    }
+
+    if let Some(fc_ref) = rig.face_controls_ref {
+        for &(facs_name, _) in FACS_CONTROLS {
+            let val = facs.get(facs_name).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            write_prop_live(doc, fc_ref, facs_name, Variant::Float32(val));
+        }
+    }
+
+    solve_edit_mode_fk(doc, rig, root_world, &scaled_transforms);
+}
+
+/// Pure read-only forward kinematics solver returning every body part's world
+/// `Xform` keyed by part name (including root part) without mutating `doc`.
+/// Used for 3D motion paths, onion-skin ghost frames, and prop parenting.
+pub fn compute_rig_fk_world(
+    doc: &Document,
+    rig: &RigCache,
+    root_delta: Option<Xform>,
+    transforms: &HashMap<String, Xform>,
+) -> HashMap<String, Xform> {
+    let scale = if rig.rig_scale.is_finite() && rig.rig_scale > 0.0 {
+        rig.rig_scale
+    } else {
+        1.0
+    };
+    let base_root = rig.root_cframe.unwrap_or(IDENTITY_XFORM);
+    let root_world = if let Some(mut delta) = root_delta {
+        delta.pos *= scale;
+        cf_mul(&base_root, &delta)
+    } else {
+        base_root
+    };
+
+    let mut by_ref: HashMap<Ref, Xform> = HashMap::new();
+    let mut by_name: HashMap<String, Xform> = HashMap::new();
+    if let Some(rp) = rig.root_part_ref {
+        by_ref.insert(rp, root_world);
+    }
+    if let Some(rn) = &rig.root_part_name {
+        by_name.insert(rn.clone(), root_world);
+    }
+
+    for part_name in &rig.hierarchy_order {
+        let Some(joint) = rig.joints_by_part.get(part_name) else {
+            continue;
+        };
+        if joint.kind == RigJointKind::Bone {
+            continue;
+        }
+        let (Some(p0_ref), Some(p1_ref)) = (joint.part0_ref, joint.part1_ref) else {
+            continue;
+        };
+        let p0_cf = by_ref
+            .get(&p0_ref)
+            .copied()
+            .or_else(|| rig.initial_part_cframes.get(&p0_ref).copied())
+            .unwrap_or_else(|| cframe_prop(doc, p0_ref, "CFrame"));
+        let transform = transforms
+            .get(part_name)
+            .copied()
+            .map(|v| Xform {
+                pos: v.pos * scale,
+                rot: v.rot,
+            })
+            .unwrap_or(IDENTITY_XFORM);
+        let p1_cf = cf_mul(
+            &cf_mul(&cf_mul(&p0_cf, &joint.c0), &transform),
+            &cf_inv(&joint.c1),
+        );
+        by_ref.insert(p1_ref, p1_cf);
+        by_name.insert(part_name.clone(), p1_cf);
+    }
+    by_name
+}
+
 /// Resets all joint/bone `Transform`s to identity, resets all `FaceControls`
 /// weights to `0.0`, restores `rig.root_cframe`, and recomputes rest part
 /// `CFrame`s.

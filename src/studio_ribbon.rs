@@ -1419,6 +1419,8 @@ impl Editor {
                     divider(ui);
                     let clip_on = self.action_state("clip_editor").1 == Some(true);
                     self.rb(ui, "movie", "Clip Editor", "clip_editor", clip_on, a);
+                    let bee_on = self.action_state("bee_animate").1 == Some(true);
+                    self.rb(ui, "rs-bee-animate", "BeeAnimate", "bee_animate", bee_on, a);
                     self.rb(ui, "chart-line", "Graph Editor", "graph_editor", false, a);
                 }
                 RibbonTab::Ui => {
@@ -1870,7 +1872,7 @@ impl Editor {
                     format!("{label}: disabled in Manage Plugins")
                 }
             }
-            "asset_manager" | "command_bar" => format!("{label}: disabled in Manage Plugins"),
+            "asset_manager" | "command_bar" | "bee_animate" => format!("{label}: disabled in Manage Plugins"),
             "clip_editor" => {
                 if self.builtin_tools.use_roblox(BuiltinTool::AnimationEditor) {
                     format!("{label}: Roblox's built-in plugin is unavailable")
@@ -2934,6 +2936,7 @@ mod tests {
             ("asset_manager", "Assets"),
             ("character", "Character"),
             ("clip_editor", "Clip Editor"),
+            ("bee_animate", "BeeAnimate"),
             ("command_bar", "Command"),
             ("style_editor", "Style Editor"),
             ("nine_slice_editor", "9-Slice"),

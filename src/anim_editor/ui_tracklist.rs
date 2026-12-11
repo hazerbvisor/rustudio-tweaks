@@ -760,7 +760,7 @@ fn draw_track_row(
             menu_changed = true;
         }
     });
-    egui::Popup::from_toggle_button_response(&ctx_resp)
+    egui::Popup::menu(&ctx_resp)
         .id(menu_popup_id)
         .show(|ui| {
             if show_track_context_menu_items(ui, row, state) {

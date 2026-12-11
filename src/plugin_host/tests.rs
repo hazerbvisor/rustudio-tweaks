@@ -111,10 +111,38 @@ fn own_bookkeeping_keeps_the_place_saved() {
     temp_data();
     let mut doc = Document::new_place();
     let mut h = PluginHost::default();
+    let base_place_rev = doc.place_revision;
     h.load(source("Quiet", "local f = Instance.new('Folder') f.Parent = plugin print('ok')")).unwrap();
     frames(&mut h, &mut doc, 3);
     assert!(has(&lines(&mut h), "ok"));
     assert!(!doc.dirty(), "a plugin working on its own instances must not dirty the place");
+    assert_eq!(doc.place_revision, base_place_rev, "plugin bookkeeping must not bump place_revision");
+
+    // Even on an already-dirty document (such as a Team Create session after
+    // earlier synced edits), plugin ticks that only create/update/destroy
+    // orphan or plugin-owned instances must NOT bump `place_revision`.
+    let ws = doc.workspace().unwrap();
+    let _p = doc.insert(ws, InstanceBuilder::new("Part").with_name("SyncedEdit"));
+    assert!(doc.dirty());
+    let post_disconnect_rev = doc.place_revision;
+    h.load(source(
+        "OrphanBookkeeping",
+        r#"
+        local RS = game:GetService("RunService")
+        RS.Heartbeat:Connect(function()
+            local tmp = Instance.new("Folder")
+            tmp.Name = "Scratch"
+            tmp.Parent = nil
+            tmp:Destroy()
+        end)
+        "#,
+    ))
+    .unwrap();
+    frames(&mut h, &mut doc, 4);
+    assert_eq!(
+        doc.place_revision, post_disconnect_rev,
+        "orphan plugin bookkeeping on a dirty document must not bump place_revision"
+    );
 }
 
 #[test]
@@ -1722,6 +1750,7 @@ fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choic
 
     let expected = [
         crate::anim_editor::host::PLUGIN_ID,
+        crate::bee_animate::host::PLUGIN_ID,
         crate::command_bar::PLUGIN_ID,
         builtin_suite::TOOLBOX_ID,
         builtin_suite::TERRAIN_EDITOR_ID,
@@ -1733,7 +1762,7 @@ fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choic
         builtin_suite::UI_EDITOR_ID,
     ];
     let registered: Vec<&str> = host.native().registered().map(|m| m.id).collect();
-    assert_eq!(registered.len(), expected.len(), "expected all 10 native Rust suite plugins");
+    assert_eq!(registered.len(), expected.len(), "expected all 11 native Rust suite plugins");
     for id in expected {
         assert!(host.native().has_factory(id), "missing factory for {id}");
     }

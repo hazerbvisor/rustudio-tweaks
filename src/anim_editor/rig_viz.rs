@@ -570,6 +570,24 @@ pub fn draw_rig_hover_box(
     }
 }
 
+/// Draws a 3D OBB wireframe SelectionBox around a single `BasePart` (reused by BeeAnimate).
+pub(crate) fn draw_part_box(
+    painter: &egui::Painter,
+    rect: Rect,
+    cam: &Camera,
+    scene: &Scene,
+    doc: &Document,
+    part_ref: Ref,
+    stroke: Stroke,
+) {
+    if doc.class_of(part_ref).is_some_and(|c| c == "Bone") {
+        return;
+    }
+    if let Some((xf, size)) = part_xf_and_size(scene, doc, part_ref) {
+        draw_obb_wireframe(painter, rect, cam, &xf, size, stroke);
+    }
+}
+
 /// Draws 3D OBB wireframe SelectionBoxes matching `InstanceSelector` &
 /// `getSelectionBoxComponent`:
 /// - Selected rig parts: `LineThickness = 1`, `alpha = 0.5`

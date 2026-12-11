@@ -52,6 +52,8 @@ pub fn show_face_controls_window(
     let mut focus_requested = false;
 
     egui::Window::new("Face Controls")
+        .order(egui::Order::Foreground)
+        .constrain_to(ctx.content_rect().shrink(8.0))
         .id(egui::Id::new("ace_face_controls_window"))
         .open(&mut open)
         .default_size([310.0, 560.0])
