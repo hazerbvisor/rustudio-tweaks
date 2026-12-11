@@ -148,7 +148,10 @@ impl EditSync {
                             let before = sink.trees.len();
                             let was_in = self.parents.contains_key(&r);
                             self.tree_change(d, r, &mut sink);
-                            let t = (was_in || sink.trees.len() > before) && !rustudio_core::doc::in_unsaved_service(d, r);
+                            let is_camera = d.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
+                            let t = (was_in || sink.trees.len() > before)
+                                && !is_camera
+                                && !rustudio_core::doc::in_unsaved_service(d, r);
                             if t && std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some() {
                                 eprintln!("plugin touched tree {:?} {:?}", d.class_of(r), d.dom.get_by_ref(r).map(|i| i.name.clone()));
                             }
@@ -156,7 +159,13 @@ impl EditSync {
                         }
                     }
                     Mark::Prop(r, name) => {
-                        let t = (r == root || self.parents.contains_key(&r)) && !rustudio_core::doc::in_unsaved_service(d, r);
+                        let is_camera_prop = d.dom.get_by_ref(r).is_some_and(|i| {
+                            i.class.as_str() == "Camera"
+                                || (i.class.as_str() == "Workspace" && name.as_str() == "CurrentCamera")
+                        });
+                        let t = (r == root || self.parents.contains_key(&r))
+                            && !is_camera_prop
+                            && !rustudio_core::doc::in_unsaved_service(d, r);
                         if t && std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some() {
                             eprintln!("plugin touched {:?}.{name}", d.class_of(r));
                         }

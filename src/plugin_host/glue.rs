@@ -416,6 +416,21 @@ impl Editor {
                 }
             }
         }
+        if let Some(hosted) = self
+            .plugins
+            .native_mut()
+            .find_mut(crate::bee_animate::host::PLUGIN_ID)
+        {
+            if let Some(p) = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
+            {
+                if p.inner.state.active || p.inner.state.rig_cache.root_ref.is_some() {
+                    p.release(&mut self.game.doc);
+                }
+            }
+        }
     }
 
     /// Temporarily restores the Animation Editor's active rig to its pre-edit
@@ -423,6 +438,7 @@ impl Editor {
     /// the current animation frame so editing continues uninterrupted.
     pub(crate) fn with_restored_anim_pose<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let mut had_active_rig = false;
+        let mut had_bee_rig = false;
         if let Some(hosted) = self
             .plugins
             .native_mut()
@@ -436,6 +452,29 @@ impl Editor {
                 if p.state.active && p.state.rig_cache.root_ref.is_some() {
                     crate::anim_editor::rig::reset_rig_pose(&mut self.game.doc, &p.state.rig_cache);
                     had_active_rig = true;
+                }
+            }
+        }
+        if let Some(hosted) = self
+            .plugins
+            .native_mut()
+            .find_mut(crate::bee_animate::host::PLUGIN_ID)
+        {
+            if let Some(p) = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
+            {
+                if p.inner.state.active && p.inner.state.rig_cache.root_ref.is_some() {
+                    crate::anim_editor::rig::reset_rig_pose(
+                        &mut self.game.doc,
+                        &p.inner.state.rig_cache,
+                    );
+                    crate::bee_animate::extras::reset_animated_props(
+                        &mut self.game.doc,
+                        &p.extras.props,
+                    );
+                    had_bee_rig = true;
                 }
             }
         }
@@ -453,6 +492,23 @@ impl Editor {
                 {
                     if p.state.active && p.state.rig_cache.root_ref.is_some() {
                         p.step_rig(&mut self.game.doc);
+                    }
+                }
+            }
+        }
+        if had_bee_rig {
+            if let Some(hosted) = self
+                .plugins
+                .native_mut()
+                .find_mut(crate::bee_animate::host::PLUGIN_ID)
+            {
+                if let Some(p) = hosted
+                    .plugin
+                    .as_any_mut()
+                    .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
+                {
+                    if p.inner.state.active && p.inner.state.rig_cache.root_ref.is_some() {
+                        p.step_all(&mut self.game.doc, None);
                     }
                 }
             }

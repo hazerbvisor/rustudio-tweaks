@@ -849,6 +849,78 @@ pub fn binary_to_writer_zstd<W: std::io::Write>(
     binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Zstd)
 }
 
+/// Point-in-time snapshot of a document's saveable subtree for background
+/// serialization (cloud save/publish, auto-recovery).
+///
+/// Capturing a [`SaveSnapshot`] via [`Document::save_snapshot_async`] is O(1)
+/// in the common case because [`WeakDom`] uses `Arc` copy-on-write storage.
+/// Callers should encode and drop the snapshot before performing network or
+/// disk I/O so the shared `WeakDom` refcount returns to 1 promptly.
+pub struct SaveSnapshot {
+    dom: WeakDom,
+    roots: Vec<Ref>,
+    terrain: Vec<(Ref, crate::terrain::Voxels)>,
+}
+
+impl SaveSnapshot {
+    pub fn dom(&self) -> &WeakDom {
+        &self.dom
+    }
+
+    pub fn roots(&self) -> &[Ref] {
+        &self.roots
+    }
+
+    /// Visits every instance in the saveable subtrees rooted at [`Self::roots`],
+    /// excluding unsaved session services such as `CoreGui` and `PluginGuiService`.
+    pub fn for_each_instance(&self, mut f: impl FnMut(&rbx_dom_weak::Instance)) {
+        let mut stack: Vec<Ref> = self.roots.iter().rev().copied().collect();
+        while let Some(r) = stack.pop() {
+            let Some(inst) = self.dom.get_by_ref(r) else { continue };
+            f(inst);
+            stack.extend(inst.children().iter().rev().copied());
+        }
+    }
+
+    /// Counts all instances in the saveable subtrees rooted at [`Self::roots`].
+    pub fn instance_count(&self) -> usize {
+        let mut count = 0;
+        self.for_each_instance(|_| count += 1);
+        count
+    }
+
+    /// Materializes any captured shared-terrain snapshots into the DOM and
+    /// returns the owned `(WeakDom, Vec<Ref>)`.
+    pub fn into_materialized(mut self) -> (WeakDom, Vec<Ref>) {
+        if !self.terrain.is_empty() {
+            crate::terrain_store::materialize_snapshots(&mut self.dom, self.terrain);
+        }
+        (self.dom, self.roots)
+    }
+
+    /// Encodes the snapshot in Roblox binary format (LZ4), materializing any
+    /// captured shared terrain on the caller's thread and dropping the
+    /// snapshot's `WeakDom` handle before returning.
+    pub fn encode_binary<W: std::io::Write>(
+        self,
+        writer: W,
+    ) -> Result<(), rbx_binary::EncodeError> {
+        let (dom, roots) = self.into_materialized();
+        binary_to_writer(writer, &dom, &roots)
+    }
+
+    /// Encodes the snapshot in Roblox binary format with Zstd chunk compression,
+    /// materializing any captured shared terrain on the caller's thread and
+    /// dropping the snapshot's `WeakDom` handle before returning.
+    pub fn encode_binary_zstd<W: std::io::Write>(
+        self,
+        writer: W,
+    ) -> Result<(), rbx_binary::EncodeError> {
+        let (dom, roots) = self.into_materialized();
+        binary_to_writer_zstd(writer, &dom, &roots)
+    }
+}
+
 /// Serializes `refs` from `dom` to `out` in Roblox XML format, mirroring
 /// [`binary_to_writer`]'s defense-in-depth `Color3uint8 → Color3` normalization
 /// guard so XML place/model exports never fail on legacy rigs.
@@ -909,6 +981,53 @@ pub fn in_unsaved_service(d: &Document, r: Ref) -> bool {
         cur = i.parent();
     }
     // (Removed: no longer anywhere; limbo instances count as the place's.)
+    false
+}
+
+/// True when `r` exists in `d.dom` outside the DataModel root (`Parent == nil`
+/// or under an orphan root such as `Plugin` or `GlobalSettings`). Returns
+/// `false` for `root` itself, descendants of `root`, and removed/limbo
+/// instances that are no longer in `d.dom`.
+fn is_orphan_in_dom(d: &Document, r: Ref) -> bool {
+    let root = d.dom.root_ref();
+    if r == root {
+        return false;
+    }
+    let Some(mut inst) = d.dom.get_by_ref(r) else {
+        return false;
+    };
+    loop {
+        let p = inst.parent();
+        if p == root {
+            return false;
+        }
+        if p.is_none() {
+            return true;
+        }
+        match d.dom.get_by_ref(p) {
+            Some(parent_inst) => inst = parent_inst,
+            None => return true,
+        }
+    }
+}
+
+/// True when `r` is a `Plugin` orphan root or a descendant of one.
+fn in_plugin_tree(d: &Document, r: Ref) -> bool {
+    let root = d.dom.root_ref();
+    if r == root {
+        return false;
+    }
+    let mut cur = r;
+    while let Some(inst) = d.dom.get_by_ref(cur) {
+        let p = inst.parent();
+        if p == root {
+            return false;
+        }
+        if p.is_none() {
+            return inst.class.as_str() == "Plugin";
+        }
+        cur = p;
+    }
     false
 }
 
@@ -1002,6 +1121,24 @@ pub fn is_a(class: &str, base: &str) -> bool {
         }
         "BaseScript" => {
             return matches!(class, "Script" | "LocalScript" | "CoreScript");
+        }
+        "JointInstance" => {
+            return matches!(
+                class,
+                "DynamicRotate"
+                    | "RotateP"
+                    | "RotateV"
+                    | "Glue"
+                    | "ManualSurfaceJointInstance"
+                    | "ManualGlue"
+                    | "ManualWeld"
+                    | "Motor"
+                    | "Motor6D"
+                    | "Rotate"
+                    | "Snap"
+                    | "VelocityMotor"
+                    | "Weld"
+            );
         }
         "BasePart" => {
             match class {
@@ -1460,10 +1597,16 @@ impl Document {
     pub fn mark_prop(&mut self, r: Ref, name: Ustr) {
         self.revision += 1;
         let in_unsaved = in_unsaved_service(self, r);
-        if !in_unsaved && self.dom.get_by_ref(r).is_none_or(|i| i.class.as_str() != "Camera") {
+        let s = name.as_str();
+        let is_local_only = in_unsaved
+            || is_orphan_in_dom(self, r)
+            || self.dom.get_by_ref(r).is_some_and(|i| {
+                i.class.as_str() == "Camera"
+                    || (i.class.as_str() == "Workspace" && s == "CurrentCamera")
+            });
+        if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
         }
-        let s = name.as_str();
         if s == "Name" {
             self.tree_revision += 1;
             if !in_unsaved {
@@ -1484,8 +1627,14 @@ impl Document {
         self.revision += 1;
         self.tree_revision += 1;
         self.structure_revision += 1;
-        if !in_unsaved_service(self, r) {
+        let in_unsaved = in_unsaved_service(self, r);
+        let is_local_only = in_unsaved
+            || in_plugin_tree(self, r)
+            || self.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
+        if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
+        }
+        if !in_unsaved {
             self.place_tree_revision += 1;
             self.place_attributes_revision += 1;
         }
@@ -3162,13 +3311,22 @@ impl Document {
         self.encode(&self.save_roots(), xml)
     }
 
+    /// Captures an O(1) copy-on-write snapshot of the saveable tree for
+    /// background serialization (cloud save/publish, auto-recovery).
+    pub fn save_snapshot_async(&self) -> SaveSnapshot {
+        let roots = self.save_roots();
+        let terrain = crate::terrain_store::snapshot_stand_ins(&self.dom, &roots);
+        SaveSnapshot {
+            dom: self.dom.clone(),
+            roots,
+            terrain,
+        }
+    }
+
     /// Copies the saveable tree so background serialization sees the revision
     /// that was submitted, while the editor keeps working on the original.
     pub fn save_snapshot(&self) -> (WeakDom, Vec<Ref>) {
-        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let roots = self.dom.clone_multiple_into_external(&self.save_roots(), &mut dom);
-        crate::terrain_store::materialize(&mut dom);
-        (dom, roots)
+        self.save_snapshot_async().into_materialized()
     }
 
     fn save_roots(&self) -> Vec<Ref> {
@@ -8683,22 +8841,36 @@ mod spill_tests {
         let core_gui = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("CoreGui").with_name("CoreGui"));
         let widget = doc.dom.insert(core_gui, InstanceBuilder::new("Frame").with_name("ViewCube"));
         let cam = doc.dom.insert(ws, InstanceBuilder::new("Camera").with_name("Camera"));
+        let plugin = doc.dom.insert(Ref::none(), InstanceBuilder::new("Plugin").with_name("UserPlugin"));
+        let plugin_child = doc.dom.insert(plugin, InstanceBuilder::new("Folder").with_name("Cache"));
+        let orphan = doc.dom.insert(Ref::none(), InstanceBuilder::new("Frame").with_name("Temp"));
         let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Block"));
 
         let base = doc.place_revision;
-        // Unsaved-service plugin ticks, Camera updates, and render-only mark_all()
-        // bump `revision` for rendering/caches but must NOT bump `place_revision`.
+        // Unsaved-service plugin ticks, orphan/Plugin bookkeeping, Camera updates,
+        // and render-only mark_all() bump `revision` for rendering/caches but must
+        // NOT bump `place_revision`.
         doc.mark_prop(widget, ustr("Position"));
         doc.mark_tree(widget);
         doc.mark_prop(cam, ustr("CFrame"));
+        doc.mark_tree(cam);
+        doc.mark_prop(ws, ustr("CurrentCamera"));
+        doc.mark_tree(plugin);
+        doc.mark_tree(plugin_child);
+        doc.mark_prop(plugin_child, ustr("Name"));
+        doc.mark_prop(orphan, ustr("Visible"));
         doc.mark_all();
         assert_eq!(doc.place_revision, base);
 
-        // Real place edits MUST bump `place_revision`.
+        // Real place edits (including unparenting/deleting a place instance) MUST
+        // bump `place_revision`.
         doc.mark_prop(part, ustr("Anchored"));
         assert_eq!(doc.place_revision, base + 1);
         doc.mark_tree(part);
         assert_eq!(doc.place_revision, base + 2);
+        doc.dom.transfer_within(part, Ref::none());
+        doc.mark_tree(part);
+        assert_eq!(doc.place_revision, base + 3);
     }
 
     #[test]
@@ -8753,5 +8925,82 @@ mod spill_tests {
         assert!(matches!(doc.marks_for(Reader::TeamCreate), Marks::Some(m) if m.is_empty()));
         assert_ne!(rev_after_edit, rev_before);
         assert_ne!(place_rev_after_edit, place_rev_before);
+    }
+
+    #[test]
+    fn save_snapshot_async_is_cow_and_excludes_unsaved_services() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.insert(ws, InstanceBuilder::new("Part").with_name("SavedPart"));
+        let core_gui = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("CoreGui"));
+        doc.dom.insert(core_gui, InstanceBuilder::new("Folder").with_name("SessionOnly"));
+
+        let snap = doc.save_snapshot_async();
+        // O(1) Arc CoW share: no deep clone happened on the UI thread.
+        assert!(snap.dom().ptr_eq(&doc.dom));
+
+        // Unsaved session services must be excluded from traversal & instance_count.
+        let mut names = Vec::new();
+        snap.for_each_instance(|inst| names.push(inst.name.clone()));
+        assert!(names.iter().any(|n| n == "SavedPart"));
+        assert!(!names.iter().any(|n| n == "CoreGui" || n == "SessionOnly"));
+        assert_eq!(snap.instance_count(), names.len());
+
+        // Mutating the live document after taking the snapshot must not affect
+        // the encoded snapshot bytes.
+        doc.set_props(
+            "rename",
+            vec![(part, ustr("Name"), Variant::String("MutatedLater".into()))],
+            None,
+        );
+        assert!(!snap.dom().ptr_eq(&doc.dom));
+
+        let mut bytes = Vec::new();
+        snap.encode_binary_zstd(&mut bytes).expect("zstd encode");
+        let rt = Document::from_place_bytes(&bytes, "cow.rbxl".into()).expect("decode");
+        assert!(rt.dom.descendants().any(|i| i.name == "SavedPart"));
+        assert!(!rt.dom.descendants().any(|i| i.name == "MutatedLater"));
+        assert!(!rt.dom.descendants().any(|i| i.class == "CoreGui" || i.name == "SessionOnly"));
+    }
+
+    #[test]
+    fn save_snapshot_async_captures_shared_terrain_point_in_time() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let terrain = doc
+            .dom
+            .get_by_ref(ws)
+            .unwrap()
+            .children()
+            .iter()
+            .copied()
+            .find(|&c| doc.dom.get_by_ref(c).is_some_and(|i| i.class == "Terrain"))
+            .unwrap_or_else(|| doc.dom.insert(ws, InstanceBuilder::new("Terrain")));
+
+        let rock = crate::terrain::material_index("Rock").unwrap();
+        let water = crate::terrain::material_index("Water").unwrap();
+        let shared = crate::terrain_store::Shared::new();
+        shared.write([([0, 0, 0], (rock, 255, 0))]);
+        doc.dom.get_by_ref_mut(terrain).unwrap().properties.insert(
+            ustr("SmoothGrid"),
+            Variant::BinaryString(shared.stand_in().into()),
+        );
+
+        // Capture snapshot while terrain has Rock at [0,0,0].
+        let snap = doc.save_snapshot_async();
+
+        // Mutate the live Shared grid AND drop it before encoding on a "worker".
+        shared.write([([0, 0, 0], (water, 255, 0))]);
+        drop(shared);
+
+        let mut bytes = Vec::new();
+        snap.encode_binary_zstd(&mut bytes).expect("zstd encode");
+        let rt = Document::from_place_bytes(&bytes, "terrain.rbxl".into()).expect("decode");
+        let raw = crate::terrain::Voxels::smooth_grid_bytes(&rt.dom)
+            .expect("SmoothGrid present")
+            .expect("SmoothGrid binary");
+        assert!(crate::terrain_store::stand_in_of(raw).is_none());
+        let decoded = crate::terrain::Voxels::decode(raw).expect("decode voxels");
+        assert_eq!(decoded.get(0, 0, 0).0, rock);
     }
 }

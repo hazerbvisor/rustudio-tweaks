@@ -931,7 +931,7 @@ impl CloudUi {
         self.save_error = None;
         self.conflict = None;
         self.save_pending = true;
-        let (dom, roots) = doc.save_snapshot();
+        let snapshot = doc.save_snapshot_async();
         let avatar_type = (job.vt == VersionType::Published)
             .then(|| doc.explicit_avatar_type())
             .flatten();
@@ -943,27 +943,28 @@ impl CloudUi {
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
                 // Studio compresses uploaded place chunks with zstd
                 // (DFFlagStudioZstdPlaceUploadCompressionRollout).
-                let local_decal_count = dom
-                    .descendants()
-                    .filter(|inst| {
-                        rustudio_core::doc::is_a(inst.class.as_str(), "Decal")
-                            && inst.properties.iter().any(|(k, v)| {
-                                matches!(k.as_str(), "Texture" | "TextureContent")
-                                    && match v {
-                                        rbx_dom_weak::types::Variant::ContentId(c) => {
-                                            c.as_str().starts_with("rbxtemp://")
-                                        }
-                                        rbx_dom_weak::types::Variant::Content(c) => c
-                                            .as_uri()
-                                            .is_some_and(|u| u.starts_with("rbxtemp://")),
-                                        rbx_dom_weak::types::Variant::String(s) => {
-                                            s.starts_with("rbxtemp://")
-                                        }
-                                        _ => false,
+                let mut local_decal_count = 0usize;
+                snapshot.for_each_instance(|inst| {
+                    if rustudio_core::doc::is_a(inst.class.as_str(), "Decal")
+                        && inst.properties.iter().any(|(k, v)| {
+                            matches!(k.as_str(), "Texture" | "TextureContent")
+                                && match v {
+                                    rbx_dom_weak::types::Variant::ContentId(c) => {
+                                        c.as_str().starts_with("rbxtemp://")
                                     }
-                            })
-                    })
-                    .count();
+                                    rbx_dom_weak::types::Variant::Content(c) => c
+                                        .as_uri()
+                                        .is_some_and(|u| u.starts_with("rbxtemp://")),
+                                    rbx_dom_weak::types::Variant::String(s) => {
+                                        s.starts_with("rbxtemp://")
+                                    }
+                                    _ => false,
+                                }
+                        })
+                    {
+                        local_decal_count += 1;
+                    }
+                });
                 if local_decal_count > 0 {
                     let _ = tx.send(Msg::Log(
                         Level::Warn,
@@ -973,7 +974,10 @@ impl CloudUi {
                     ));
                 }
                 let mut bytes = Vec::new();
-                rustudio_core::doc::binary_to_writer_zstd(&mut bytes, &dom, &roots)
+                // Consumes and drops `snapshot` (releasing the CoW `WeakDom` Arc)
+                // before any Roblox HTTP upload begins.
+                snapshot
+                    .encode_binary_zstd(&mut bytes)
                     .map_err(|err| format!("Could not encode the place: {err}"))?;
                 let (mut origin, outcome) = if let Some(origin) = job.origin.take() {
                     let outcome = api.save_place(&origin, &bytes, false, job.vt, overwrite)

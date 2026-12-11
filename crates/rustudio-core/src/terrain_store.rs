@@ -213,6 +213,49 @@ pub fn has_stand_in(dom: &WeakDom) -> bool {
     crate::terrain::Voxels::smooth_grid_bytes(dom).and_then(Result::ok).is_some_and(|b| stand_in_of(b).is_some())
 }
 
+/// Captures point-in-time copies of any live shared-terrain stand-ins reachable
+/// from `roots` so terrain encoding can run on a background save worker without
+/// blocking the UI thread or racing with subsequent edits / document teardown.
+pub fn snapshot_stand_ins(
+    dom: &WeakDom,
+    roots: &[rbx_dom_weak::types::Ref],
+) -> Vec<(rbx_dom_weak::types::Ref, Voxels)> {
+    if !has_stand_in(dom) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<rbx_dom_weak::types::Ref> = roots.to_vec();
+    while let Some(r) = stack.pop() {
+        let Some(inst) = dom.get_by_ref(r) else { continue };
+        if inst.class == "Terrain" {
+            if let Some(Variant::BinaryString(b)) = inst.properties.get(&ustr("SmoothGrid")) {
+                if stand_in_of(b.as_ref()).is_some() {
+                    let voxels = match resolve(b.as_ref()) {
+                        Some(Ok(shared)) => shared.snapshot().0,
+                        _ => Voxels::empty(),
+                    };
+                    out.push((r, voxels));
+                }
+            }
+        }
+        stack.extend_from_slice(inst.children());
+    }
+    out
+}
+
+/// Encodes captured terrain snapshots and writes their `SmoothGrid` blobs into `dom`.
+pub fn materialize_snapshots(
+    dom: &mut WeakDom,
+    snapshots: Vec<(rbx_dom_weak::types::Ref, Voxels)>,
+) {
+    for (r, voxels) in snapshots {
+        let blob = voxels.encode();
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            i.properties.insert(ustr("SmoothGrid"), Variant::BinaryString(blob.into()));
+        }
+    }
+}
+
 /// Replaces the stand-ins in `dom`'s Terrains with the blobs of the grids
 /// they name (an empty grid where that is gone), for a file.
 pub fn materialize(dom: &mut WeakDom) {

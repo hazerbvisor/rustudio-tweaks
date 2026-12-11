@@ -942,6 +942,9 @@ impl PluginHost {
             return None;
         }
         let mut w = e.world.take()?;
+        let was_clean = !doc.dirty();
+        let rev = doc.revision;
+        let place_rev = doc.place_revision;
         // Edits the editor made since the last frame reach the plugins
         // first (signals, deleted instances lent back): otherwise the
         // after_frame below would drop their marks, and threads this resumes
@@ -963,7 +966,13 @@ impl PluginHost {
         *doc = w.doc.take().expect("edit document returned");
         self.log.extend(std::mem::take(&mut w.output));
         e.world = Some(w);
-        self.sync.after_frame(doc);
+        let touched = self.sync.after_frame(doc);
+        if !touched {
+            doc.place_revision = place_rev;
+            if was_clean && doc.revision != rev {
+                doc.mark_saved_at(doc.revision);
+            }
+        }
         Some(r)
     }
 
@@ -1043,6 +1052,7 @@ impl PluginHost {
         }
         let was_clean = !doc.dirty();
         let rev = doc.revision;
+        let place_rev = doc.place_revision;
         // A different document: running plugins load again into it; deferred
         // stubs stay deferred until used.
         if self.edit.as_ref().is_some_and(|e| e.doc_id != doc.id) {
@@ -1317,9 +1327,12 @@ impl PluginHost {
         let touched = self.sync.after_frame(doc);
         self.sync.note_selection(doc);
         // Plugin bookkeeping (its own instances, out of the DataModel)
-        // doesn't make the place unsaved.
-        if was_clean && doc.revision != rev && !touched {
-            doc.mark_saved_at(doc.revision);
+        // doesn't make the place unsaved or count as a local place edit.
+        if !touched {
+            doc.place_revision = place_rev;
+            if was_clean && doc.revision != rev {
+                doc.mark_saved_at(doc.revision);
+            }
         }
     }
 
