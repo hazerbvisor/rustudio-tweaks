@@ -1189,8 +1189,10 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                         ];
                         let min_x = corners.iter().fold(f64::INFINITY, |a, c| a.min(c.0)).floor().max(0.0) as i64;
                         let min_y = corners.iter().fold(f64::INFINITY, |a, c| a.min(c.1)).floor().max(0.0) as i64;
-                        let max_x = (corners.iter().fold(f64::NEG_INFINITY, |a, c| a.max(c.0)).ceil() as i64 + 1).min(w as i64);
-                        let max_y = (corners.iter().fold(f64::NEG_INFINITY, |a, c| a.max(c.1)).ceil() as i64 + 1).min(h as i64);
+                        // (clamped before the cast: an infinite or huge
+                        // position or scale overflowed `as i64 + 1`)
+                        let max_x = (corners.iter().fold(f64::NEG_INFINITY, |a, c| a.max(c.0)).ceil() + 1.0).min(w as f64) as i64;
+                        let max_y = (corners.iter().fold(f64::NEG_INFINITY, |a, c| a.max(c.1)).ceil() + 1.0).min(h as f64) as i64;
                         for y in min_y..max_y {
                             for x in min_x..max_x {
                                 let dx = x as f64 + 0.5 - pos.x as f64;
