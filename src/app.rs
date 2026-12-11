@@ -4001,11 +4001,13 @@ impl Editor {
                     };
                     ui.label(RichText::new(heading).strong());
                     ui.label(note);
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        for item in lacking {
-                            ui.label(format!("• {item}"));
-                        }
-                    });
+                    if !lacking.is_empty() {
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            for item in lacking {
+                                ui.label(format!("• {item}"));
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Save As…").clicked() {
                             self.save_as();

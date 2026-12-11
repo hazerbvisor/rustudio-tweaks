@@ -2605,6 +2605,7 @@ impl Editor {
 
         if changed {
             Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
+            let place_rev_before = self.game.doc.place_revision;
             if live_rebuild || live_marks.len() > rustudio_core::mech::JOURNAL_READER_LAG / 2 {
                 self.game.doc.mark_all();
             } else {
@@ -2615,6 +2616,7 @@ impl Editor {
                     }
                 }
             }
+            self.game.doc.place_revision = place_rev_before;
             self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
             if !was_dirty {
                 self.game.doc.mark_saved_at(self.game.doc.revision);

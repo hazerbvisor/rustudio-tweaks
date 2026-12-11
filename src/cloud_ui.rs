@@ -4081,6 +4081,7 @@ impl Editor {
         if changed {
             Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
             if live.document_id.is_some() { self.report_live_conflicts(&mut live); }
+            let place_rev_before = self.game.doc.place_revision;
             if live_rebuild || live_marks.len() > rustudio_core::mech::JOURNAL_READER_LAG / 2 {
                 self.game.doc.mark_all();
             } else {
@@ -4091,6 +4092,10 @@ impl Editor {
                     }
                 }
             }
+            // Server-originated deltas are not local edits; keep `place_revision`
+            // intact so deltas flushed in the same frame as a disconnect never
+            // falsely pause auto-reconnect or trip the leave-without-edits prompt.
+            self.game.doc.place_revision = place_rev_before;
             self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate); // Do not echo server changes.
             if !was_dirty { self.game.doc.mark_saved_at(self.game.doc.revision); }
         }

@@ -40,6 +40,10 @@ pub struct EndedLive {
     pub universe: u64,
     pub place: u64,
     pub reason: String,
+    /// `Document::place_revision` when the session ended, so closing/reconnecting
+    /// only prompts for edits made *after* disconnect (earlier edits were already
+    /// pushed to the Team Create server).
+    pub disconnect_revision: u64,
     /// Edits that never reached the server, or were sent just before the end.
     pub lost: Vec<String>,
 }
@@ -106,7 +110,12 @@ fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
 }
 
 /// The decision, from what is known (kept apart for the tests).
-pub fn leave_decision(dirty: bool, live: Option<Vec<String>>, ended: Option<&EndedLive>) -> Leave {
+pub fn leave_decision(
+    dirty: bool,
+    live: Option<Vec<String>>,
+    ended: Option<&EndedLive>,
+    edited_since_disconnect: bool,
+) -> Leave {
     if let Some(lacking) = live {
         return if lacking.is_empty() {
             Leave::Free
@@ -118,13 +127,23 @@ pub fn leave_decision(dirty: bool, live: Option<Vec<String>>, ended: Option<&End
         };
     }
     if let Some(ended) = ended {
-        if dirty || !ended.lost.is_empty() {
+        let local_edits = dirty && edited_since_disconnect;
+        if local_edits || !ended.lost.is_empty() {
+            let detail = match (local_edits, !ended.lost.is_empty()) {
+                (true, true) => {
+                    "Edits made since then are only in this window, and those listed below may not be on the server."
+                }
+                (true, false) => {
+                    "Edits made since then are only in this window and are not on the server."
+                }
+                (false, true) => {
+                    "The edits listed below may not have reached the server."
+                }
+                (false, false) => unreachable!(),
+            };
             return Leave::Ask {
                 lacking: ended.lost.clone(),
-                note: format!(
-                    "Team Create disconnected ({}). Edits made since then are only in this window, and those listed may not be on the server.",
-                    ended.reason
-                ),
+                note: format!("Team Create disconnected ({}). {detail}", ended.reason),
             };
         }
         return Leave::Free;
@@ -150,7 +169,9 @@ impl crate::app::Editor {
         let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
         let live = self.live_of_this_document().map(|l| lacking(doc, l));
         let ended = self.cloud.ended_live.as_ref().filter(|e| e.document_id == doc.id);
-        leave_decision(doc.dirty(), live, ended)
+        let edited_since_disconnect =
+            ended.is_some_and(|e| doc.place_revision != e.disconnect_revision);
+        leave_decision(doc.dirty(), live, ended, edited_since_disconnect)
     }
 
     pub(crate) fn live_indicator(&self) -> Option<Indicator> {
@@ -586,14 +607,20 @@ impl crate::app::Editor {
     /// for leaving the document (what the server may lack).
     pub(super) fn note_live_ended(&mut self, live: &LiveView, reason: &str) {
         let Some(document_id) = live.document_id else { return };
+        let doc = self
+            .game
+            .play_saved_doc()
+            .filter(|d| d.id == document_id)
+            .unwrap_or(&self.game.doc);
         let window = live.unconfirmed_window();
-        let mut lost: Vec<String> = live.unsynced.iter().map(|u| u.message.clone()).collect();
+        let mut lost: Vec<String> = lacking(doc, live);
         lost.extend(live.sent.iter().filter(|(at, _)| at.elapsed() <= window).map(|(_, l)| format!("{l} (sent just before the disconnect)")));
         self.cloud.ended_live = Some(EndedLive {
             document_id,
             universe: live.universe,
             place: live.place,
             reason: reason.to_string(),
+            disconnect_revision: doc.place_revision,
             lost,
         });
     }
@@ -605,12 +632,12 @@ mod tests {
 
     #[test]
     fn a_synced_live_document_closes_without_asking() {
-        assert_eq!(leave_decision(true, Some(Vec::new()), None), Leave::Free);
+        assert_eq!(leave_decision(true, Some(Vec::new()), None, false), Leave::Free);
     }
 
     #[test]
     fn edits_the_server_lacks_are_listed() {
-        let Leave::Ask { lacking, note } = leave_decision(true, Some(vec!["Workspace.Sign.Source: script draft not committed".into()]), None) else {
+        let Leave::Ask { lacking, note } = leave_decision(true, Some(vec!["Workspace.Sign.Source: script draft not committed".into()]), None, false) else {
             panic!("must ask")
         };
         assert_eq!(lacking.len(), 1);
@@ -618,18 +645,70 @@ mod tests {
     }
 
     #[test]
-    fn an_ended_session_asks_and_says_so() {
-        let ended = EndedLive { document_id: 1, universe: 0, place: 0, reason: "stream reset".into(), lost: vec![] };
-        let Leave::Ask { lacking, note } = leave_decision(true, None, Some(&ended)) else { panic!("must ask") };
+    fn an_ended_session_without_post_disconnect_edits_or_loss_closes_freely() {
+        let ended = EndedLive {
+            document_id: 1,
+            universe: 0,
+            place: 0,
+            reason: "stream reset".into(),
+            disconnect_revision: 5,
+            lost: vec![],
+        };
+        // Earlier synced edits leave `doc.dirty() == true` in Team Create,
+        // but nothing was edited after disconnect and nothing was lost.
+        assert_eq!(leave_decision(true, None, Some(&ended), false), Leave::Free);
+        assert_eq!(leave_decision(false, None, Some(&ended), false), Leave::Free);
+    }
+
+    #[test]
+    fn an_ended_session_with_post_disconnect_edits_asks_without_empty_list_wording() {
+        let ended = EndedLive {
+            document_id: 1,
+            universe: 0,
+            place: 0,
+            reason: "stream reset".into(),
+            disconnect_revision: 5,
+            lost: vec![],
+        };
+        let Leave::Ask { lacking, note } = leave_decision(true, None, Some(&ended), true) else {
+            panic!("must ask")
+        };
         assert!(lacking.is_empty());
         assert!(note.contains("disconnected (stream reset)"), "{note}");
-        assert_eq!(leave_decision(false, None, Some(&ended)), Leave::Free);
+        assert!(!note.contains("listed"), "must not reference an empty list: {note}");
+        // Once saved locally (`dirty == false`), leaving is free.
+        assert_eq!(leave_decision(false, None, Some(&ended), true), Leave::Free);
+    }
+
+    #[test]
+    fn an_ended_session_with_lost_edits_lists_them() {
+        let ended = EndedLive {
+            document_id: 1,
+            universe: 0,
+            place: 0,
+            reason: "stream reset".into(),
+            disconnect_revision: 5,
+            lost: vec!["Workspace.Part.Position (sent just before the disconnect)".into()],
+        };
+        let Leave::Ask { lacking, note } = leave_decision(true, None, Some(&ended), false) else {
+            panic!("must ask")
+        };
+        assert_eq!(lacking.len(), 1);
+        assert!(note.contains("listed below"), "{note}");
+        assert!(!note.contains("Edits made since then"), "{note}");
+
+        let Leave::Ask { lacking, note } = leave_decision(true, None, Some(&ended), true) else {
+            panic!("must ask")
+        };
+        assert_eq!(lacking.len(), 1);
+        assert!(note.contains("Edits made since then"), "{note}");
+        assert!(note.contains("listed below"), "{note}");
     }
 
     #[test]
     fn ordinary_documents_keep_the_unsaved_prompt() {
-        assert_eq!(leave_decision(true, None, None), Leave::Ask { lacking: Vec::new(), note: String::new() });
-        assert_eq!(leave_decision(false, None, None), Leave::Free);
+        assert_eq!(leave_decision(true, None, None, false), Leave::Ask { lacking: Vec::new(), note: String::new() });
+        assert_eq!(leave_decision(false, None, None, false), Leave::Free);
     }
 
     #[test]

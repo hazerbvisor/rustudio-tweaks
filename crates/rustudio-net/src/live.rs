@@ -790,6 +790,13 @@ impl FrameReader {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+enum ProtocolReply {
+    PingBack(crate::replicator::PingData),
+    LargeReplicatorAck { channel_id: u8, frame_id: u32 },
+    Marker(u32),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 async fn receive_lane(
     place: u64,
@@ -803,7 +810,7 @@ async fn receive_lane(
     shared_schema: Arc<Mutex<Option<Schema>>>,
     shared_sent: Arc<Mutex<crate::writer::SharedSent>>,
     next_id: Arc<AtomicU64>,
-    ping_back_tx: tokio::sync::mpsc::UnboundedSender<crate::replicator::PingData>,
+    reply_tx: tokio::sync::mpsc::UnboundedSender<ProtocolReply>,
     last_rx_wall_ms: Arc<AtomicU64>,
     transport_closed: Arc<AtomicBool>,
 ) {
@@ -811,6 +818,8 @@ async fn receive_lane(
         return;
     };
     let primary = channel == CH_REPLICATION && tag == lane_tag(1);
+    let large_rep_rx = channel == CH_REPLICATION && tag == lane_tag(12);
+    let rep_ctrl = channel == CH_REPLICATION && tag == TAG_CTRL;
     let mut decoder = Decoder::new();
     decoder.set_sent_shared(shared_sent);
     let mut reader = FrameReader::new();
@@ -879,7 +888,78 @@ async fn receive_lane(
             use std::io::Write;
             let _ = file.write_all(&rtcio::frame(&frame));
         }
-        if !primary || frame.is_empty() {
+        if frame.is_empty() {
+            continue;
+        }
+        if !primary {
+            if large_rep_rx {
+                let frame = if frame[0] == packet_id::COMPRESSED {
+                    match crate::replicator::decompress_packet(&frame[1..]) {
+                        Ok(inner) if !inner.is_empty() => inner,
+                        Ok(_) => continue,
+                        Err(error) => {
+                            log::warn!(
+                                "Team Create lane 12 compressed packet error (place={place}, bytes={}): {error:?}",
+                                frame.len()
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    frame
+                };
+                if let Some((channel_id, frame_id)) =
+                    crate::replicator::decode_large_replicator_frame_end(frame[0], &frame[1..])
+                {
+                    let _ = reply_tx.send(ProtocolReply::LargeReplicatorAck { channel_id, frame_id });
+                }
+                if matches!(frame[0], packet_id::SOLID_MESH | packet_id::LARGE_REPLICATOR_PULL) {
+                    let prev_errors = decoder.errors.len();
+                    let ops = decoder.decode_frame(frame[0], &frame[1..]);
+                    if decoder.errors.len() != prev_errors {
+                        if let Some(error) = decoder.errors.last() {
+                            log::warn!(
+                                "Team Create lane 12 LargeReplicator decode warning (place={place}): {error}"
+                            );
+                        }
+                        decoder.errors.truncate(prev_errors);
+                    }
+                    if !ops.is_empty() {
+                        let remaining = {
+                            let state = initial.lock().unwrap();
+                            if let Some(btx) = state.builder.as_ref() {
+                                let _ = btx.send(BuilderMsg::Ops(ops));
+                                None
+                            } else {
+                                Some(ops)
+                            }
+                        };
+                        if let Some(ops) = remaining {
+                            while !ready_done.load(Ordering::Acquire) {
+                                if cancel.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                            if !emit(&tx, &cancel, LiveEvent::Batch(ops)).await {
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else if rep_ctrl && frame[0] == 0x01 {
+                let hex: String = frame.iter().take(24).map(|b| format!("{b:02x}")).collect();
+                log::warn!(
+                    "Team Create control stream notice (place={place}, len={}, head={hex})",
+                    frame.len()
+                );
+            } else if channel == CH_REPLICATION && !rep_ctrl {
+                log::debug!(
+                    "Team Create non-primary replication lane frame (place={place}, lane={tag:02x?}, packet={:#04x}, bytes={})",
+                    frame[0],
+                    frame.len()
+                );
+            }
             continue;
         }
         if let Some(file) = capture.as_mut() {
@@ -909,6 +989,14 @@ async fn receive_lane(
         } else {
             frame
         };
+        if let Some((channel_id, frame_id)) =
+            crate::replicator::decode_large_replicator_frame_end(frame[0], &frame[1..])
+        {
+            let _ = reply_tx.send(ProtocolReply::LargeReplicatorAck { channel_id, frame_id });
+        }
+        if let Some(marker_id) = crate::replicator::decode_marker_request(frame[0], &frame[1..]) {
+            let _ = reply_tx.send(ProtocolReply::Marker(marker_id));
+        }
         if frame[0] == packet_id::SET_GLOBALS {
             initial.lock().unwrap().streaming = frame.get(1) == Some(&1);
             match crate::replicator::assigned_peer_scope(&frame[1..]) {
@@ -1048,7 +1136,7 @@ async fn receive_lane(
         }
         for op in &ops {
             if let RepOp::Ping(ping) = op {
-                let _ = ping_back_tx.send(*ping);
+                let _ = reply_tx.send(ProtocolReply::PingBack(*ping));
             }
         }
         reserve_seen_ids(&next_id, &ops);
@@ -1236,9 +1324,11 @@ async fn run(
     let mut finish_rx: Option<mpsc::Receiver<()>> = None;
     let mut held_lanes = vec![rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(0)).await?];
     let mut replication = rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(1)).await?;
-    for seq in [2, 4, 7, 8, 9, 10, 12, 13] {
+    for seq in [2, 4, 7, 8, 9, 10] {
         held_lanes.push(rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(seq)).await?);
     }
+    let mut large_rep_lane = rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(12)).await?;
+    held_lanes.push(rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(13)).await?);
     let mut replication_control = rtcio::open_lane(&connection, CH_REPLICATION, TAG_CTRL).await?;
     rtcio::send(&mut replication_control, &[0, 0]).await?;
     for (lane, stream) in [(3u32, 2u32), (5, 4), (6, 6), (11, 8)] {
@@ -1276,11 +1366,13 @@ async fn run(
     let mut dgram_capture = std::env::var("RUSTUDIO_TC_LANES_OUT").ok().and_then(|dir| {
         std::fs::File::create(std::path::Path::new(&dir).join("datagrams.bin")).ok()
     });
-    let (ping_back_tx, mut ping_back_rx) =
-        tokio::sync::mpsc::unbounded_channel::<crate::replicator::PingData>();
+    let (reply_tx, mut reply_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ProtocolReply>();
     let mut dgram_ping_seq: u64 = 1;
     let mut dgram_ping_backs: u64 = 0;
     let mut reliable_ping_backs: u64 = 0;
+    let mut lr_acks: u64 = 0;
+    let mut marker_replies: u64 = 0;
     let mut dgram_closed = false;
     let mut last_rx_dgrams = connection.stats().udp_rx.datagrams;
     last_rx_wall_ms.store(now_wall_ms(), Ordering::Relaxed);
@@ -1317,25 +1409,53 @@ async fn run(
                     }
                 }
             }
-            Some(ping) = ping_back_rx.recv() => {
-                let body = crate::writer::ping_back(&ping);
-                if let Err(error) = rtcio::send(&mut replication, &body).await {
-                    transport_closed.store(true, Ordering::Release);
-                    emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
-                    break 'session;
-                }
-                reliable_ping_backs += 1;
-                if reliable_ping_backs == 1 {
-                    log::info!(
-                        "Team Create: answered server reliable PingItem (place={place}, ts={})",
-                        ping.ts
-                    );
+            Some(reply) = reply_rx.recv() => {
+                match reply {
+                    ProtocolReply::PingBack(ping) => {
+                        let body = crate::writer::ping_back(&ping);
+                        if let Err(error) = rtcio::send(&mut replication, &body).await {
+                            transport_closed.store(true, Ordering::Release);
+                            emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                            break 'session;
+                        }
+                        reliable_ping_backs += 1;
+                        if reliable_ping_backs == 1 {
+                            log::info!(
+                                "Team Create: answered server reliable PingItem (place={place}, ts={})",
+                                ping.ts
+                            );
+                        }
+                    }
+                    ProtocolReply::LargeReplicatorAck { channel_id, frame_id } => {
+                        let body = crate::writer::large_replicator_ack(channel_id, frame_id);
+                        if let Err(error) = rtcio::send(&mut large_rep_lane, &body).await {
+                            transport_closed.store(true, Ordering::Release);
+                            emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                            break 'session;
+                        }
+                        lr_acks += 1;
+                        if lr_acks == 1 {
+                            log::info!(
+                                "Team Create: sent LargeReplicator ACK (place={place}, ch={channel_id}, frame={frame_id})"
+                            );
+                        }
+                    }
+                    ProtocolReply::Marker(id) => {
+                        let body = crate::writer::marker(id);
+                        if let Err(error) = rtcio::send(&mut replication, &body).await {
+                            transport_closed.store(true, Ordering::Release);
+                            emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                            break 'session;
+                        }
+                        marker_replies += 1;
+                        log::info!("Team Create: answered server Marker request (place={place}, id={id})");
+                    }
                 }
             }
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_sent.clone(), next_id.clone(), ping_back_tx.clone(), last_rx_wall_ms.clone(), transport_closed.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_sent.clone(), next_id.clone(), reply_tx.clone(), last_rx_wall_ms.clone(), transport_closed.clone()));
                     }
                     Err(_) => {
                         transport_closed.store(true, Ordering::Release);
@@ -1502,7 +1622,7 @@ async fn run(
     transport_closed.store(true, Ordering::Release);
     if !cancel.load(Ordering::Acquire) {
         log::info!(
-            "Team Create session ended (place={place}, ping_backs: dgram={dgram_ping_backs}, reliable={reliable_ping_backs})"
+            "Team Create session ended (place={place}, ping_backs: dgram={dgram_ping_backs}, reliable={reliable_ping_backs}, lr_acks={lr_acks}, markers={marker_replies})"
         );
         if !recent.is_empty() {
             log::warn!("Team Create session ended (place={place}); the last {} edit(s) written, oldest first:", recent.len());
