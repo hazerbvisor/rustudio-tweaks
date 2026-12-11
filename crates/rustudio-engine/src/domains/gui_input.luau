@@ -698,7 +698,11 @@ methods["UserInputService.GetMouseButtonsPressed"] = function()
     end
     return out
 end
+-- Every pad slot is a navigation gamepad until a script says otherwise
+-- (Studio 0.750: GetNavigationGamepads lists Gamepad1…Gamepad8, connected
+-- or not).
 local nav_pads = {}
+for i = 1, 8 do nav_pads[Enum.UserInputType["Gamepad" .. i]] = true end
 methods["UserInputService.SetNavigationGamepad"] = function(_, pad, on)
     if typeof(pad) ~= "EnumItem" then error("Unable to cast " .. typeof(pad) .. " to token", 0) end
     nav_pads[pad] = on == true or nil
@@ -3715,6 +3719,11 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
         -- a notch: an estimate kept from before the two were told apart.)
         if not gpe and (z or 0) ~= 0 then analog_input("MouseWheel", pointer or z, 0) end
     elseif uit:find("^Gamepad") then
+        -- The device table moves with each event, so a press and release in
+        -- one frame are each seen by the scripts their events run (held
+        -- whether or not the GUI took the press: IsGamepadButtonDown).
+        local slot = tonumber(uit:match("^Gamepad(%d)$"))
+        if slot then G.gamepad_event(slot, key, state, x or 0, y or 0) end
         if not gpe then gamepad_input(state, uit, key, x, y) end
         last_device = "Gamepad"
     end
@@ -3894,6 +3903,71 @@ end
 local function pad_connected(t)
     local i = pad_index(t)
     return i ~= nil and i >= 1 and i <= 8 and bit32.btest(G.gamepads(), bit32.lshift(1, i - 1))
+end
+-- (a block: the chunk is near Luau's 200-local limit)
+do
+    local function pad_device(pad)
+        local i = pad_index(pad)
+        return i and i >= 1 and i <= 8 and G.gamepad(i) or nil
+    end
+    LM.IsGamepadButtonDown = function(_, pad, key)
+        local d = pad_device(pad)
+        return d ~= nil and typeof(key) == "EnumItem" and d.held[key.Name] == true
+    end
+    LM.GamepadSupports = function(_, pad, key)
+        local d = pad_device(pad)
+        if d == nil or typeof(key) ~= "EnumItem" then return false end
+        return table.find(d.keys, key.Name) ~= nil
+    end
+    -- The device's inputs in its own order: Studio 0.750 lists its mapping's
+    -- elements, so each thumbstick comes once per axis (20 on a standard pad);
+    -- a disconnected slot has none.
+    LM.GetSupportedGamepadKeyCodes = function(_, pad)
+        local d = pad_device(pad)
+        local out = {}
+        if d then
+            for _, name in d.keys do table.insert(out, Enum.KeyCode[name]) end
+        end
+        return out
+    end
+    -- GetGamepadState: Studio 0.750 answers the same 24 InputObjects, in this
+    -- order, for any gamepad slot (connected or not), kept across calls; inputs
+    -- the pad doesn't have (or a disconnected slot) read End at the origin.
+    local GAMEPAD_STATE_KEYS = {
+        "ButtonStart", "ButtonA", "ButtonSelect", "ButtonB", "ButtonX", "ButtonY", "ButtonL1", "ButtonR1",
+        "ButtonL2", "ButtonR2", "ButtonL3", "ButtonUp", "ButtonR3", "ButtonLeft", "DPadUp", "DPadDown",
+        "DPadLeft", "DPadRight", "Thumbstick1", "Thumbstick2", "ButtonCenter", "ButtonBack", "ButtonDown", "ButtonRight",
+    }
+    local gamepad_states = {}
+    LM.GetGamepadState = function(_, pad)
+        local i = pad_index(pad)
+        if not i or i < 1 or i > 8 then return {} end
+        local objs = gamepad_states[pad]
+        if not objs then
+            objs = {}
+            for _, name in GAMEPAD_STATE_KEYS do
+                table.insert(objs, input_object({ UserInputType = pad, KeyCode = Enum.KeyCode[name], UserInputState = Enum.UserInputState.End }))
+            end
+            gamepad_states[pad] = objs
+        end
+        local d = G.gamepad(i)
+        local out = table.create(#objs)
+        for k, io in objs do
+            local name = GAMEPAD_STATE_KEYS[k]
+            local state, pos = Enum.UserInputState.End, Vector3.zero
+            local xy = d and d.axes[name]
+            if xy then
+                pos = Vector3.new(xy[1], xy[2], 0)
+                if pos ~= Vector3.zero then state = Enum.UserInputState.Change end
+            elseif d and d.held[name] then
+                state = Enum.UserInputState.Begin
+            end
+            io.UserInputState = state
+            io.Position = pos
+            out[k] = io
+        end
+        return out
+    end
 end
 methods["HapticService.IsVibrationSupported"] = function(_, t)
     if typeof(t) ~= "EnumItem" then error("Unable to cast value to token", 0) end
