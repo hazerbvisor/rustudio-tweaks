@@ -216,6 +216,7 @@ impl Harness {
     /// never for tests, benches, screenshots or scripted input.
     pub fn keeps_game_settings(&self) -> bool {
         self.selftest.is_none()
+            && !crate::selftest::running()
             && self.run.bench.is_none()
             && self.run.screenshot.is_none()
             && self.ui_shots.is_none()

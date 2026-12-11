@@ -204,6 +204,24 @@ pub fn settings(
             .unwrap_or_else(Ref::none);
     }
     groups.reverse();
+    let service = d
+        .find_child(d.dom.root_ref(), "SoundService")
+        .unwrap_or_else(Ref::none);
+    if let Some(reverb) = ambient_reverb_effect(scene::enum_u32(d.prop(service, "AmbientReverb")).unwrap_or(0)) {
+        // Shared master ambient reverb bus (SoundService.AmbientReverb) so all sounds
+        // feed one stereo reverb tail instead of allocating per-voice reverbs.
+        groups.insert(
+            0,
+            (
+                AMBIENT_REVERB_BUS_ID,
+                Settings {
+                    gain: 1.0,
+                    pan: None,
+                    effects: vec![reverb],
+                },
+            ),
+        );
+    }
     let mut s = Settings {
         effects: effects(d, r),
         ..Settings::default()
@@ -218,9 +236,6 @@ pub fn settings(
         if let Some(at) = world(d, parent, 0) {
             let delta = at.pos - cam;
             let distance = delta.length();
-            let service = d
-                .find_child(d.dom.root_ref(), "SoundService")
-                .unwrap_or_else(Ref::none);
             let scale = number(d, service, "RolloffScale", 1.);
             s.gain = rolloff(
                 scene::enum_u32(d.prop(r, "RollOffMode")).unwrap_or(0),
@@ -233,6 +248,124 @@ pub fn settings(
         }
     }
     (groups, s)
+}
+
+const AMBIENT_REVERB_BUS_ID: u64 = 0xA1B1_E27B_0000_0001;
+const AMBIENT_REVERB_FX_ID: u64 = 0xA1B1_E27B_0000_0002;
+const OCCLUSION_EQ_FX_ID: u64 = 0xA1B1_E27B_0000_0003;
+
+/// Maps `Enum.ReverbType` (`SoundService.AmbientReverb`, 0 = NoReverb, 1..=23 presets)
+/// to a `ReverbSoundEffect` parameter set `(DecayTime, Density, Diffusion, WetLevel dB, DryLevel dB)`,
+/// matching the standard FMOD reverb presets used by Roblox.
+pub fn ambient_reverb_effect(reverb_type: u32) -> Option<Effect> {
+    let params: [f32; 5] = match reverb_type {
+        0 => return None, // NoReverb
+        1 => [1.5, 1.0, 1.0, -8.0, 0.0],    // GenericReverb
+        2 => [0.17, 1.0, 1.0, -7.8, 0.0],   // PaddedCell
+        3 => [0.17, 1.0, 1.0, -7.8, 0.0],   // Room
+        4 => [1.5, 0.6, 1.0, 0.5, 0.0],     // Bathroom
+        5 => [0.5, 1.0, 1.0, -19.0, 0.0],   // LivingRoom
+        6 => [2.3, 1.0, 1.0, -8.5, 0.0],    // StoneRoom
+        7 => [4.3, 1.0, 1.0, -11.7, 0.0],   // Auditorium
+        8 => [3.9, 1.0, 1.0, -9.8, 0.0],    // ConcertHall
+        9 => [2.9, 1.0, 1.0, -11.3, 0.0],   // Cave
+        10 => [7.2, 1.0, 1.0, -9.6, 0.0],   // Arena
+        11 => [10.0, 1.0, 1.0, -7.4, 0.0],  // Hangar
+        12 => [0.3, 1.0, 1.0, -24.0, 0.0],  // CarpettedHallway
+        13 => [1.5, 1.0, 1.0, -5.5, 0.0],   // Hallway
+        14 => [0.27, 1.0, 1.0, -6.0, 0.0],  // StoneCorridor
+        15 => [1.5, 1.0, 1.0, -9.8, 0.0],   // Alley
+        16 => [1.5, 1.0, 0.79, -12.3, 0.0], // Forest
+        17 => [1.5, 1.0, 0.5, -26.0, 0.0],  // City
+        18 => [1.5, 1.0, 0.27, -24.0, 0.0], // Mountains
+        19 => [1.5, 1.0, 1.0, -5.0, 0.0],   // Quarry
+        20 => [1.5, 1.0, 0.21, -28.0, 0.0], // Plain
+        21 => [1.7, 1.0, 1.0, -19.5, 0.0],  // ParkingLot
+        22 => [2.8, 0.6, 0.8, 1.2, 0.0],    // SewerPipe
+        23 => [1.5, 1.0, 1.0, 7.0, 0.0],    // UnderWater
+        _ => [1.5, 1.0, 1.0, -8.0, 0.0],
+    };
+    Some(Effect {
+        id: AMBIENT_REVERB_FX_ID,
+        kind: "ReverbSoundEffect".to_string(),
+        p: params.to_vec(),
+    })
+}
+
+/// Returns `(world_pos, host_basepart_ref)` for a 3D sound parented under a BasePart or Attachment.
+pub fn emitter_pos_and_part(d: &Document, r: Ref) -> Option<(Vec3, Ref)> {
+    let parent = d.dom.get_by_ref(r)?.parent();
+    let c = d.class_of(parent)?;
+    if doc::is_a(&c, "BasePart") {
+        let xf = world(d, parent, 0)?;
+        Some((xf.pos, parent))
+    } else if doc::is_a(&c, "Attachment") {
+        let xf = world(d, parent, 0)?;
+        let mut cur = d.dom.get_by_ref(parent)?.parent();
+        for _ in 0..8 {
+            if d.class_of(cur).is_some_and(|k| doc::is_a(&k, "BasePart")) {
+                return Some((xf.pos, cur));
+            }
+            cur = d.dom.get_by_ref(cur)?.parent();
+        }
+        Some((xf.pos, parent))
+    } else {
+        None
+    }
+}
+
+/// Computes Roblox's 3D Doppler pitch multiplier for a sound from `SoundService.DopplerScale`
+/// and `SoundService.DistanceFactor` (default `3.33` studs/m, speed of sound `343 m/s`).
+pub fn doppler_factor(d: &Document, r: Ref, listener_pos: Vec3, listener_vel: Vec3) -> f32 {
+    let Some((emitter_pos, host_part)) = emitter_pos_and_part(d, r) else {
+        return 1.0;
+    };
+    let service = d
+        .find_child(d.dom.root_ref(), "SoundService")
+        .unwrap_or_else(Ref::none);
+    let doppler_scale = number(d, service, "DopplerScale", 1.0).max(0.0);
+    if doppler_scale <= 1e-4 {
+        return 1.0;
+    }
+    let emitter_vel = match d
+        .prop(host_part, "AssemblyLinearVelocity")
+        .or_else(|| d.prop(host_part, "Velocity"))
+    {
+        Some(Variant::Vector3(v)) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() => {
+            Vec3::new(v.x, v.y, v.z)
+        }
+        _ => Vec3::ZERO,
+    };
+    if listener_vel.length_squared() < 1e-4 && emitter_vel.length_squared() < 1e-4 {
+        return 1.0;
+    }
+    let dir = (emitter_pos - listener_pos).normalize_or_zero();
+    if dir == Vec3::ZERO {
+        return 1.0;
+    }
+    let dist_factor = number(d, service, "DistanceFactor", 3.33).max(0.1);
+    let speed_of_sound = 340.0 * dist_factor;
+    // Positive radial velocity along listener -> emitter means moving away (lower pitch);
+    // negative means approaching (higher pitch).
+    let vl = listener_vel.dot(dir) * doppler_scale;
+    let vs = emitter_vel.dot(dir) * doppler_scale;
+    let num = (speed_of_sound + vl).max(speed_of_sound * 0.25);
+    let den = (speed_of_sound + vs).max(speed_of_sound * 0.25);
+    (num / den).clamp(0.25, 4.0)
+}
+
+/// Applies acoustic occlusion attenuation & low-pass EQ filtering (`occlusion` in `0.0..=1.0`).
+pub fn apply_occlusion(settings: &mut Settings, occlusion: f32) {
+    let occ = occlusion.clamp(0.0, 1.0);
+    if occ <= 0.01 {
+        return;
+    }
+    settings.gain *= 1.0 - 0.5 * occ;
+    settings.effects.push(Effect {
+        id: OCCLUSION_EQ_FX_ID,
+        kind: "EqualizerSoundEffect".to_string(),
+        p: vec![0.0, -6.0 * occ, -22.0 * occ],
+    });
 }
 
 fn key(r: Ref) -> u64 {
@@ -313,5 +446,48 @@ mod tests {
             )),
         );
         assert_eq!(s.gain, 1.);
+    }
+
+    #[test]
+    fn ambient_reverb_doppler_and_occlusion_work() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.workspace().unwrap();
+        let ss = d.find_child(root, "SoundService").unwrap();
+        d.set_prop_live(ss, "AmbientReverb".into(), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(9))); // Cave
+        let car = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property(
+                    "CFrame",
+                    rbx_dom_weak::types::CFrame::new(
+                        rbx_dom_weak::types::Vector3::new(100.0, 0.0, 0.0),
+                        rbx_dom_weak::types::Matrix3::identity(),
+                    ),
+                )
+                .with_property(
+                    "AssemblyLinearVelocity",
+                    rbx_dom_weak::types::Vector3::new(-200.0, 0.0, 0.0), // approaching listener at origin
+                ),
+        );
+        let sound = d.dom.insert(car, InstanceBuilder::new("Sound"));
+        let (groups, mut s) = settings(&d, sound, Vec3::ZERO, Vec3::X, None);
+        assert_eq!(groups.len(), 1, "AmbientReverb should inject shared master reverb bus");
+        assert_eq!(groups[0].1.effects[0].kind, "ReverbSoundEffect");
+
+        let approach = doppler_factor(&d, sound, Vec3::ZERO, Vec3::ZERO);
+        assert!(approach > 1.1, "approaching emitter should pitch up: {approach}");
+        d.set_prop_live(
+            car,
+            "AssemblyLinearVelocity".into(),
+            Variant::Vector3(rbx_dom_weak::types::Vector3::new(200.0, 0.0, 0.0)),
+        );
+        let recede = doppler_factor(&d, sound, Vec3::ZERO, Vec3::ZERO);
+        assert!(recede < 0.9, "receding emitter should pitch down: {recede}");
+
+        let g0 = s.gain;
+        apply_occlusion(&mut s, 0.8);
+        assert!(s.gain < g0 * 0.7, "occlusion should attenuate gain");
+        assert!(s.effects.iter().any(|e| e.kind == "EqualizerSoundEffect"));
     }
 }

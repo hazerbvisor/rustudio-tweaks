@@ -123,6 +123,64 @@ pub fn low_memory() -> bool {
     }
 }
 
+/// Physical RAM thresholds on iOS (`sysctlbyname("hw.memsize")`).
+/// `hw.memsize` reports usable DRAM after carveouts (~1.9–2.0 GiB on 2 GB
+/// iPhones like iPhone 7/8/iPad 6, ~2.85–3.0 GiB on 3 GB iPhone 8 Plus/X/XR/SE 2,
+/// and ~3.75–4.0 GiB on 4 GB iPhone 11/12/13), so 2.5 GB and 3.5 GB cleanly
+/// separate 2 GB and 3 GB devices without ever affecting 4 GB+ devices.
+pub const IOS_ULTRA_LOW_RAM_BYTES: u64 = 2_500_000_000;
+pub const IOS_LOW_RAM_BYTES: u64 = 3_500_000_000;
+
+/// Total device RAM in bytes on iOS (read once via `sysctlbyname("hw.memsize")`).
+pub fn ios_total_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "ios")]
+    {
+        static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        *TOTAL.get_or_init(|| {
+            let mut mem: u64 = 0;
+            let mut size = std::mem::size_of::<u64>();
+            // SAFETY: `"hw.memsize\0"` is a valid NUL-terminated C string and
+            // `mem` is a properly aligned writable `u64` of `size` bytes.
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    b"hw.memsize\0".as_ptr().cast(),
+                    (&raw mut mem).cast(),
+                    &mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (rc == 0 && mem > 0).then_some(mem)
+        })
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        None
+    }
+}
+
+/// True when `total_ram_bytes` corresponds to a 2–3 GB iOS device (<= 3.5 GB).
+pub fn ios_is_low_ram_for(total_ram_bytes: Option<u64>) -> bool {
+    total_ram_bytes.is_some_and(|b| b <= IOS_LOW_RAM_BYTES)
+}
+
+/// True when `total_ram_bytes` corresponds to a 2 GB iOS device (<= 2.5 GB).
+pub fn ios_is_ultra_low_ram_for(total_ram_bytes: Option<u64>) -> bool {
+    total_ram_bytes.is_some_and(|b| b <= IOS_ULTRA_LOW_RAM_BYTES)
+}
+
+/// True on 2–3 GB iOS devices (iPhone 7/8/8 Plus/X/XR/SE 2, iPad 6–9th gen).
+/// Always false on 4 GB+ iOS devices and non-iOS platforms.
+pub fn ios_is_low_ram() -> bool {
+    ios_is_low_ram_for(ios_total_ram_bytes())
+}
+
+/// True on 2 GB iOS devices (iPhone 7/8, iPad 6th gen).
+/// Always false on 3 GB+ iOS devices and non-iOS platforms.
+pub fn ios_is_ultra_low_ram() -> bool {
+    ios_is_ultra_low_ram_for(ios_total_ram_bytes())
+}
+
 /// Returns `(phys_footprint_mib, available_mib)` on iOS/Android for memory diagnostics.
 pub fn memory_stats_mb() -> Option<(u64, u64)> {
     #[cfg(target_os = "ios")]
@@ -676,5 +734,27 @@ mod tests {
     fn shared_documents_url_percent_encodes_spaces() {
         let u = ios_shared_documents_url(Path::new("/var/mobile/Application Support/My Place"));
         assert_eq!(u, "shareddocuments:///var/mobile/Application%20Support/My%20Place");
+    }
+
+    #[test]
+    fn ios_ram_tier_thresholds_separate_2gb_3gb_and_4gb_devices() {
+        const MIB: u64 = 1024 * 1024;
+        // 2 GB iPhone 8 / iPad 6 (~1.92–2.0 GiB usable)
+        assert!(ios_is_ultra_low_ram_for(Some(1950 * MIB)));
+        assert!(ios_is_low_ram_for(Some(1950 * MIB)));
+        assert!(ios_is_ultra_low_ram_for(Some(2048 * MIB)));
+        assert!(ios_is_low_ram_for(Some(2048 * MIB)));
+        // 3 GB iPhone 8 Plus / X / XR (~2.85–3.0 GiB usable)
+        assert!(!ios_is_ultra_low_ram_for(Some(2900 * MIB)));
+        assert!(ios_is_low_ram_for(Some(2900 * MIB)));
+        assert!(!ios_is_ultra_low_ram_for(Some(3072 * MIB)));
+        assert!(ios_is_low_ram_for(Some(3072 * MIB)));
+        // 4 GB iPhone 11 / 12 / 13 (~3.75–4.0 GiB usable) -> unchanged standard tier
+        assert!(!ios_is_ultra_low_ram_for(Some(3800 * MIB)));
+        assert!(!ios_is_low_ram_for(Some(3800 * MIB)));
+        assert!(!ios_is_low_ram_for(Some(4096 * MIB)));
+        // Unknown RAM -> unchanged standard tier
+        assert!(!ios_is_ultra_low_ram_for(None));
+        assert!(!ios_is_low_ram_for(None));
     }
 }

@@ -2354,7 +2354,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         "GetStreamingEnabled" if class == "Workspace" => {
             world(lua).and_then(|w| one(Value::Boolean(crate::replicate_streaming::enabled(w.d()))))
         }
-        "ArePartsTouchingOthers" if doc::is_a(class, "WorldRoot") => touching_others(lua, args),
+        "ArePartsTouchingOthers" if doc::is_a(class, "WorldRoot") => touching_others(lua, this, args),
         "StepPhysics" if doc::is_a(class, "WorldRoot") => step_physics(lua, this, args),
         "IsRegion3Empty" | "IsRegion3EmptyWithIgnoreList" if doc::is_a(class, "WorldRoot") => (|| {
             let reg = match arg(args, 1) {
@@ -2368,7 +2368,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             let empty = {
                 let w = world(lua)?;
                 let d = w.d();
-                !parts_overlapping_box(d, reg.min, reg.max, &ignore)
+                !parts_overlapping_box(d, this, reg.min, reg.max, &ignore)
             };
             one(Value::Boolean(empty))
         })(),
@@ -2481,16 +2481,16 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 })
                 .flatten()
                 .filter(|&(w, _)| w != Vec3::ZERO);
+                let live_v = w.velocities.get(&root).or_else(|| w.velocities.get(&r)).copied();
+                let dom_com = v3p(d, root, "AssemblyLinearVelocity");
                 let v = if let Some((omega, com)) = live_spin {
-                    let v_com = w
-                        .velocities
-                        .get(&root)
-                        .or_else(|| w.velocities.get(&r))
-                        .copied()
-                        .or_else(|| v3p(d, root, "AssemblyLinearVelocity"))
-                        .unwrap_or(Vec3::ZERO);
+                    let v_com = live_v.or(dom_com).unwrap_or(Vec3::ZERO);
                     let pos = xf(d, r, "CFrame").map_or(com, |x| x.pos);
                     v_com + omega.cross(pos - com)
+                } else if let Some(v) = live_v.filter(|v| Some(*v) != dom_com) {
+                    // Physics advanced beyond the property snapshot. With no
+                    // live spin the point and center-of-mass velocities agree.
+                    v
                 } else if let Some(at_root) = v3p(d, root, "Velocity") {
                     if in_world && root != r {
                         let spin = v3p(d, root, "RotVelocity")
@@ -2867,43 +2867,34 @@ fn part_obb(d: &Document, r: Ref) -> Option<(Xform, Vec3)> {
 /// Separating-axis test between two boxes, `pad` shrinking both (positive)
 /// or growing them (negative).
 fn obb_overlap(a: &(Xform, Vec3), b: &(Xform, Vec3), pad: f32) -> bool {
-    let ha = (a.1 * 0.5 - Vec3::splat(pad)).max(Vec3::ZERO);
-    let hb = (b.1 * 0.5 - Vec3::splat(pad)).max(Vec3::ZERO);
-    let ax = [a.0.rot.x_axis, a.0.rot.y_axis, a.0.rot.z_axis];
-    let bx = [b.0.rot.x_axis, b.0.rot.y_axis, b.0.rot.z_axis];
-    let t = b.0.pos - a.0.pos;
-    let proj = |axis: Vec3, h: Vec3, xs: &[Vec3; 3]| {
-        h.x * xs[0].dot(axis).abs() + h.y * xs[1].dot(axis).abs() + h.z * xs[2].dot(axis).abs()
-    };
-    let mut axes: Vec<Vec3> = Vec::with_capacity(15);
-    axes.extend(ax);
-    axes.extend(bx);
-    for i in ax {
-        for j in bx {
-            let c = i.cross(j);
-            if c.length_squared() > 1e-8 {
-                axes.push(c.normalize());
-            }
-        }
-    }
-    axes.iter().all(|axis| t.dot(*axis).abs() <= proj(*axis, ha, &ax) + proj(*axis, hb, &bx))
+    let sa = (a.1 - Vec3::splat(pad * 2.0)).max(Vec3::ZERO);
+    let sb = (b.1 - Vec3::splat(pad * 2.0)).max(Vec3::ZERO);
+    rustudio_physics::query_shapes::obb_obb(&a.0, sa, &b.0, sb)
 }
 
-fn parts_overlapping_box(d: &Document, lo: Vec3, hi: Vec3, ignore: &HashSet<Ref>) -> bool {
-    let Some(ws) = d.workspace() else { return false };
-    let probe = (Xform { pos: (lo + hi) * 0.5, rot: Mat3::IDENTITY }, hi - lo);
-    d.dom.descendants_of(ws).any(|i| {
-        let r = i.referent();
-        doc::is_a(&i.class, "BasePart")
+fn parts_overlapping_box(d: &Document, root: Ref, lo: Vec3, hi: Vec3, ignore: &HashSet<Ref>) -> bool {
+    let probe = (Xform { pos: (lo + hi) * 0.5, rot: Mat3::IDENTITY }, (hi - lo).max(Vec3::ZERO));
+    let mut stack: Vec<Ref> = d.dom.get_by_ref(root).map(|i| i.children().to_vec()).unwrap_or_default();
+    while let Some(r) = stack.pop() {
+        let Some(i) = d.dom.get_by_ref(r) else { continue };
+        if i.class == "WorldModel" {
+            continue;
+        }
+        if doc::is_a(&i.class, "BasePart")
             && i.class != "Terrain"
             && !ignore.iter().any(|g| *g == r || d.is_ancestor(*g, r))
             && part_obb(d, r).is_some_and(|b| obb_overlap(&probe, &b, 0.0))
-    })
+        {
+            return true;
+        }
+        stack.extend_from_slice(i.children());
+    }
+    false
 }
 
 /// WorldRoot:ArePartsTouchingOthers(parts, overlapIgnored = 0.000001):
 /// whether any of `parts` overlaps a part that isn't in the list.
-fn touching_others(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
+fn touching_others(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     let t = match arg(args, 1) {
         Value::Table(t) => t,
         Value::Nil => return Err(missing(1)),
@@ -2926,13 +2917,20 @@ fn touching_others(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
             }
         }
     }
-    let Some(ws) = d.workspace() else { return one(Value::Boolean(false)) };
-    let others: Vec<(Xform, Vec3)> = d
-        .dom
-        .descendants_of(ws)
-        .filter(|i| doc::is_a(&i.class, "BasePart") && i.class != "Terrain" && !set.contains(&i.referent()))
-        .filter_map(|i| part_obb(d, i.referent()))
-        .collect();
+    let mut others: Vec<(Xform, Vec3)> = Vec::new();
+    let mut stack: Vec<Ref> = d.dom.get_by_ref(root).map(|i| i.children().to_vec()).unwrap_or_default();
+    while let Some(r) = stack.pop() {
+        let Some(i) = d.dom.get_by_ref(r) else { continue };
+        if i.class == "WorldModel" {
+            continue;
+        }
+        if doc::is_a(&i.class, "BasePart") && i.class != "Terrain" && !set.contains(&r) {
+            if let Some(obb) = part_obb(d, r) {
+                others.push(obb);
+            }
+        }
+        stack.extend_from_slice(i.children());
+    }
     let hit = set.iter().filter_map(|r| part_obb(d, *r)).any(|a| others.iter().any(|b| obb_overlap(&a, b, pad)));
     one(Value::Boolean(hit))
 }

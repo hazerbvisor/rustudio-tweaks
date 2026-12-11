@@ -90,6 +90,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     nav::step(lua, dt)?;
+    ops::step(lua, dt)?;
     Ok(())
 }
 

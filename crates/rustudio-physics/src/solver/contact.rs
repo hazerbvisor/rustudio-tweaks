@@ -374,7 +374,14 @@ pub struct ContactStore {
     pub events: Vec<(rp::ColliderHandle, rp::ColliderHandle, bool)>,
     /// `class_of`: collider index → (generation, narrow.rs class).
     classes: Vec<(u32, u8)>,
+    /// Per-triangle terrain material bytes keyed by terrain chunk collider index.
+    /// Only queried when a collider's `user_data` has [`TERRAIN_MAT_FLAG`] set.
+    pub terrain_mats: FxHashMap<u32, std::sync::Arc<Vec<u8>>>,
 }
+
+/// Bit in `Collider::user_data` tagging a terrain chunk collider whose triangle
+/// subshapes have per-material friction/elasticity in `ContactStore::terrain_mats`.
+pub const TERRAIN_MAT_FLAG: u128 = 1u128 << 127;
 
 fn cidx(c: rp::ColliderHandle) -> u32 {
     c.into_raw_parts().0
@@ -387,8 +394,26 @@ fn primitive_id(prim_id: &FxHashMap<rp::ColliderHandle, u64>, c: rp::ColliderHan
 /// A collider's friction and elasticity weights, kept in its user data by
 /// physics.rs (physics_humanoid.rs `weights_data`; 0 = the default 1, 1).
 fn weights_of(c: &rp::Collider) -> (f32, f32) {
-    let d = c.user_data;
+    let d = c.user_data & !TERRAIN_MAT_FLAG;
     if d == 0 { (1.0, 1.0) } else { (f32::from_bits((d >> 32) as u32), f32::from_bits(d as u32)) }
+}
+
+#[inline]
+fn collider_phys(
+    c: &rp::Collider,
+    idx: u32,
+    sub: u32,
+    terrain_mats: &FxHashMap<u32, std::sync::Arc<Vec<u8>>>,
+) -> (f32, f32, f32, f32) {
+    if c.user_data & TERRAIN_MAT_FLAG != 0 {
+        if let Some(mats) = terrain_mats.get(&idx) {
+            if let Some(&mat) = mats.get(sub as usize) {
+                return rustudio_core::mech::terrain_material_phys(mat);
+            }
+        }
+    }
+    let (fw, ew) = weights_of(c);
+    (c.friction(), c.restitution(), fw, ew)
 }
 
 /// μ and e of a pair (CONTACT §3, mix Studio): each the weighted mean,
@@ -400,6 +425,27 @@ pub fn mix(c1: &rp::Collider, c2: &rp::Collider) -> (f32, f32) {
     let mu = if wf > 1.0e-6 { (fw1 * c1.friction() + fw2 * c2.friction()) / wf } else { 0.0 };
     let we = ew1 + ew2;
     let e = if we > 1.0e-6 { (ew1 * c1.restitution() + ew2 * c2.restitution()) / we } else { 0.0 };
+    (mu, e)
+}
+
+/// Material mix honoring per-triangle Terrain voxel materials when either collider
+/// is a terrain chunk (`TERRAIN_MAT_FLAG`). Zero HashMap overhead for non-terrain pairs.
+#[inline]
+pub fn mix_with_terrain(
+    c1: &rp::Collider,
+    c2: &rp::Collider,
+    key: ManifoldKey,
+    terrain_mats: &FxHashMap<u32, std::sync::Arc<Vec<u8>>>,
+) -> (f32, f32) {
+    if (c1.user_data | c2.user_data) & TERRAIN_MAT_FLAG == 0 {
+        return mix(c1, c2);
+    }
+    let (f1, e1, fw1, ew1) = collider_phys(c1, key.c1, key.sub1, terrain_mats);
+    let (f2, e2, fw2, ew2) = collider_phys(c2, key.c2, key.sub2, terrain_mats);
+    let wf = fw1 + fw2;
+    let mu = if wf > 1.0e-6 { (fw1 * f1 + fw2 * f2) / wf } else { 0.0 };
+    let we = ew1 + ew2;
+    let e = if we > 1.0e-6 { (ew1 * e1 + ew2 * e2) / we } else { 0.0 };
     (mu, e)
 }
 
@@ -901,7 +947,7 @@ impl ContactStore {
                 st.n += 1;
                 n
             };
-            let (mu, e) = mix(co1, co2);
+            let (mu, e) = mix_with_terrain(co1, co2, st.key, &self.terrain_mats);
             let cc = &mut st.conns[c];
             cc.kind = tp.kind;
             cc.a1 = tp.a1;

@@ -2590,23 +2590,118 @@ mod facs_tests {
         let fallback = union_mesh(&doc3, u3r).expect("AssetId fallback");
         assert_eq!(fallback.id, "rbxassetid://123456");
     }
+    #[test]
+    fn apply_smoothing_angle_dihedral_creases_and_angle_weighting() {
+        // 1. Unit cube (12 tris, 90-degree edges): crisp at 45 deg, smoothed at 95 deg.
+        let cube_tris = [
+            // +Y face
+            (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 1.0)),
+            (Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 0.0)),
+            // +X face
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0)),
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, 0.0, 1.0)),
+        ];
+        let mut positions = Vec::new();
+        for (a, b, c) in cube_tris {
+            positions.extend_from_slice(&[a, b, c]);
+        }
+        let make_mesh = |pos: &[Vec3]| MeshData {
+            positions: pos.to_vec(),
+            normals: vec![Vec3::Y; pos.len()],
+            uvs: vec![Vec2::ZERO; pos.len()],
+            colors: Vec::new(),
+            colors_tint: false,
+            projection_tags: Vec::new(),
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+            skin: None,
+        };
+        let mut crisp = make_mesh(&positions);
+        apply_smoothing_angle(&mut crisp, 45.0);
+        // +Y face keeps pure +Y normal; +X face keeps pure +X normal.
+        assert!((crisp.normals[0] - Vec3::Y).length() < 1e-4, "{:?}", crisp.normals[0]);
+        assert!((crisp.normals[6] - Vec3::X).length() < 1e-4, "{:?}", crisp.normals[6]);
+
+        let mut smooth = make_mesh(&positions);
+        apply_smoothing_angle(&mut smooth, 95.0);
+        // Shared corner (1, 1, 0) blends +Y and +X equally (90 deg corner angle on each face).
+        let n_shared = smooth.normals[5];
+        let expected = (Vec3::Y + Vec3::X).normalize();
+        assert!((n_shared - expected).length() < 1e-4, "got {n_shared:?}, want {expected:?}");
+
+        // 2. Angle-weighting invariance: splitting the +Y face into a fan of 4 thin slivers
+        // at corner (1,1,0) must still yield the exact same 45-deg bisector with +X!
+        let mut fan_pos = Vec::new();
+        let p0 = Vec3::new(1.0, 1.0, 0.0);
+        let ring = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.3),
+            Vec3::new(0.0, 1.0, 0.7),
+            Vec3::new(0.0, 1.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        ];
+        for w in ring.windows(2) {
+            fan_pos.extend_from_slice(&[p0, w[0], w[1]]);
+        }
+        // Single +X triangle meeting at edge (p0, (1,1,1)) with 90-deg corner angle at p0.
+        fan_pos.extend_from_slice(&[p0, Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, 0.0, 0.0)]);
+        let mut fan_mesh = make_mesh(&fan_pos);
+        apply_smoothing_angle(&mut fan_mesh, 95.0);
+        assert!(
+            (fan_mesh.normals[0] - expected).length() < 1e-3,
+            "sliver fan skewed normal: {:?} vs {:?}",
+            fan_mesh.normals[0],
+            expected
+        );
+
+        // 3. Pinch vertex: two faces touching ONLY at a single vertex (no shared edge)
+        // must NOT smooth across the pinch even when their face normals are within angle.
+        let mut pinch_pos = Vec::new();
+        // Face A in XY plane with normal +Z, corner at origin
+        pinch_pos.extend_from_slice(&[Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)]);
+        // Face B tilted 20 deg from +Z, touching ONLY at origin (negative quadrant)
+        let tilt = Vec3::new(-1.0, 0.0, 0.36).normalize();
+        pinch_pos.extend_from_slice(&[Vec3::ZERO, tilt, Vec3::new(0.0, -1.0, 0.0)]);
+        let mut pinch = make_mesh(&pinch_pos);
+        apply_smoothing_angle(&mut pinch, 45.0);
+        assert!(
+            (pinch.normals[0] - Vec3::Z).length() < 1e-4,
+            "pinch vertex bled normal: {:?}",
+            pinch.normals[0]
+        );
+    }
 }
 
 // ------------------------------------------------------------------ unions
 
-/// Recomputes per-corner normals on `mesh` by averaging geometric face normals
-/// of adjacent triangles sharing a vertex position whenever the angle between
-/// their face normals is at most `deg` degrees (Studio `PartOperation.SmoothingAngle`).
+/// Recomputes per-corner normals on `mesh` using dihedral-edge connected
+/// smoothing groups with interior corner-angle weighting (invariant to BSP
+/// sliver/T-junction fan density and immune to pinch-vertex normal bleeding).
 pub fn apply_smoothing_angle(mesh: &mut MeshData, deg: f32) {
     let deg = deg.clamp(0.0, 180.0);
-    if deg <= 0.0 || mesh.positions.len() < 3 {
+    if mesh.positions.len() < 3 {
         return;
     }
     let tri_count = mesh.positions.len() / 3;
-    let cos_thresh = deg.to_radians().cos();
-    let mut face_nrm = Vec::with_capacity(tri_count);
-    let mut buckets: std::collections::HashMap<(i64, i64, i64), Vec<usize>> =
-        std::collections::HashMap::with_capacity(mesh.positions.len());
+    if mesh.normals.len() != mesh.positions.len() {
+        mesh.normals.resize(mesh.positions.len(), Vec3::Y);
+    }
+    if deg <= 1e-3 {
+        for t in 0..tri_count {
+            let a = mesh.positions[t * 3];
+            let b = mesh.positions[t * 3 + 1];
+            let c = mesh.positions[t * 3 + 2];
+            let n = (b - a).cross(c - a).normalize_or_zero();
+            if n.length_squared() >= 1e-12 {
+                mesh.normals[t * 3] = n;
+                mesh.normals[t * 3 + 1] = n;
+                mesh.normals[t * 3 + 2] = n;
+            }
+        }
+        return;
+    }
+
+    let cos_thresh = deg.to_radians().cos() - 1e-5;
     let key = |p: Vec3| -> (i64, i64, i64) {
         (
             (p.x as f64 * 1e4).round() as i64,
@@ -2614,39 +2709,145 @@ pub fn apply_smoothing_angle(mesh: &mut MeshData, deg: f32) {
             (p.z as f64 * 1e4).round() as i64,
         )
     };
+
+    // Assign quantized position IDs for connectivity only (preserving exact float coords).
+    let mut pos_map: std::collections::HashMap<(i64, i64, i64), u32> =
+        std::collections::HashMap::with_capacity(mesh.positions.len());
+    let mut corner_pid = Vec::with_capacity(tri_count * 3);
+    let mut pos_tris: Vec<Vec<(usize, u8)>> = Vec::new();
+    let mut face_nrm = Vec::with_capacity(tri_count);
+    let mut corner_ang = Vec::with_capacity(tri_count);
+    let mut edges: std::collections::HashMap<(u32, u32), Vec<usize>> =
+        std::collections::HashMap::with_capacity(tri_count * 3);
+
     for t in 0..tri_count {
-        let a = mesh.positions[t * 3];
-        let b = mesh.positions[t * 3 + 1];
-        let c = mesh.positions[t * 3 + 2];
-        let n = (b - a).cross(c - a).normalize_or_zero();
+        let p = [mesh.positions[t * 3], mesh.positions[t * 3 + 1], mesh.positions[t * 3 + 2]];
+        let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
         face_nrm.push(n);
+
+        // Interior corner angles via atan2(|u x v|, u . v) in f64.
+        let mut ang = [0.0f32; 3];
         for k in 0..3 {
-            buckets.entry(key(mesh.positions[t * 3 + k])).or_default().push(t);
+            let u = (p[(k + 1) % 3] - p[k]).as_dvec3();
+            let v = (p[(k + 2) % 3] - p[k]).as_dvec3();
+            let a = u.cross(v).length().atan2(u.dot(v));
+            ang[k] = if a.is_finite() && a > 0.0 { a as f32 } else { 0.0 };
+        }
+        corner_ang.push(ang);
+
+        let mut pids = [0u32; 3];
+        for k in 0..3 {
+            let id = *pos_map.entry(key(p[k])).or_insert_with(|| {
+                let next = pos_tris.len() as u32;
+                pos_tris.push(Vec::new());
+                next
+            });
+            pids[k] = id;
+            corner_pid.push(id);
+            pos_tris[id as usize].push((t, k as u8));
+        }
+        if n.length_squared() >= 1e-12 {
+            for k in 0..3 {
+                let u = pids[k];
+                let v = pids[(k + 1) % 3];
+                if u != v {
+                    let e = if u < v { (u, v) } else { (v, u) };
+                    edges.entry(e).or_default().push(t);
+                }
+            }
         }
     }
-    if mesh.normals.len() != mesh.positions.len() {
-        mesh.normals.resize(mesh.positions.len(), Vec3::Y);
-    }
-    for t in 0..tri_count {
-        let nt = face_nrm[t];
-        if nt.length_squared() < 1e-12 {
+
+    // For each unique position, partition incident triangles into dihedral-smooth
+    // connected components traversing only shared incident edges within `deg`.
+    let mut visited: Vec<bool> = Vec::new();
+    let mut queue: Vec<usize> = Vec::new();
+    let mut comp: Vec<usize> = Vec::new();
+
+    for (pid_u, incident) in pos_tris.iter().enumerate() {
+        let pid = pid_u as u32;
+        if incident.is_empty() {
             continue;
         }
-        for k in 0..3 {
-            let idx = t * 3 + k;
-            let mut sum = nt;
-            if let Some(tris) = buckets.get(&key(mesh.positions[idx])) {
-                for &u in tris {
-                    if u == t {
+        if incident.len() == 1 {
+            let (t, k) = incident[0];
+            let nt = face_nrm[t];
+            if nt.length_squared() >= 1e-12 {
+                mesh.normals[t * 3 + k as usize] = nt;
+            }
+            continue;
+        }
+        visited.clear();
+        visited.resize(incident.len(), false);
+
+        for start in 0..incident.len() {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            let (t0, _) = incident[start];
+            let n0 = face_nrm[t0];
+            if n0.length_squared() < 1e-12 {
+                continue;
+            }
+            queue.clear();
+            comp.clear();
+            queue.push(start);
+            comp.push(start);
+
+            let mut qi = 0;
+            while qi < queue.len() {
+                let cur_idx = queue[qi];
+                qi += 1;
+                let (ct, ck) = incident[cur_idx];
+                let nc = face_nrm[ct];
+                let base = ct * 3;
+                let other_a = corner_pid[base + ((ck as usize + 1) % 3)];
+                let other_b = corner_pid[base + ((ck as usize + 2) % 3)];
+
+                for other in [other_a, other_b] {
+                    if other == pid {
                         continue;
                     }
-                    let nu = face_nrm[u];
-                    if nu.length_squared() >= 1e-12 && nt.dot(nu) >= cos_thresh {
-                        sum += nu;
+                    let e = if pid < other { (pid, other) } else { (other, pid) };
+                    let Some(adj) = edges.get(&e) else { continue };
+                    for &nt_idx in adj {
+                        if nt_idx == ct {
+                            continue;
+                        }
+                        let nn = face_nrm[nt_idx];
+                        if nn.length_squared() < 1e-12 || nc.dot(nn) < cos_thresh {
+                            continue;
+                        }
+                        for (j, &(it, _)) in incident.iter().enumerate() {
+                            if it == nt_idx && !visited[j] {
+                                visited[j] = true;
+                                queue.push(j);
+                                comp.push(j);
+                            }
+                        }
                     }
                 }
             }
-            mesh.normals[idx] = sum.normalize_or(nt);
+
+            let mut weighted = Vec3::ZERO;
+            let mut fallback = Vec3::ZERO;
+            for &idx in &comp {
+                let (t, k) = incident[idx];
+                let nt = face_nrm[t];
+                let w = corner_ang[t][k as usize];
+                weighted += nt * w;
+                fallback += nt;
+            }
+            let avg = if weighted.length_squared() >= 1e-12 {
+                weighted.normalize()
+            } else {
+                fallback.normalize_or(n0)
+            };
+            for &idx in &comp {
+                let (t, k) = incident[idx];
+                mesh.normals[t * 3 + k as usize] = avg;
+            }
         }
     }
 }

@@ -135,7 +135,13 @@ pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba,
 
 /// Decodes PNG, JPEG or DDS bytes, detected by magic number.
 pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
-    let max_dim = if cfg!(any(target_os = "ios", target_os = "android")) { 512 } else { 256 };
+    let max_dim = if cfg!(target_os = "ios") {
+        if crate::platform::ios_is_low_ram() { 256 } else { 512 }
+    } else if cfg!(target_os = "android") {
+        512
+    } else {
+        256
+    };
     decode_with_orig_size(bytes, max_dim).map(|(img, _)| img)
 }
 

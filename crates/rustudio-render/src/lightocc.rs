@@ -95,11 +95,22 @@ pub fn fill_of(mesh: MeshKind) -> f32 {
     }
 }
 
+/// One mesh part's normalized triangles for surface-only voxelization
+/// (hollow interiors stay open while solid walls block local lights).
+#[derive(Clone)]
+pub struct SolidMesh {
+    pub pos: Vec3,
+    pub rot: Mat3,
+    pub scale: Vec3,
+    pub tris: std::sync::Arc<Vec<[Vec3; 3]>>,
+}
+
 /// What a worker needs to fill a grid.
 pub struct Gathered {
     pub origin: [i32; 3],
     pub voxel: f32,
     pub solids: Vec<Solid>,
+    pub meshes: Vec<SolidMesh>,
 }
 
 /// A filled grid: occupancy 0..255 per voxel, X fastest, then Y, then Z
@@ -176,6 +187,58 @@ pub fn fill(g: Gathered) -> OccGrid {
             }
         }
     }
+    // Surface-only voxelization for MeshParts: marks only voxels intersected by
+    // actual mesh triangles so hollow interiors (e.g. rooms/arches) remain lit
+    // while walls and ceilings block local lights.
+    let half_v = Vec3::splat(v * 0.5);
+    for m in &g.meshes {
+        // Skip extremely high-poly hero props if a single mesh exceeds cap by striding
+        // so background lightgrid builds stay sub-millisecond.
+        let tri_count = m.tris.len();
+        if tri_count == 0 {
+            continue;
+        }
+        let step = (tri_count / 4096).max(1);
+        for tri in m.tris.iter().step_by(step) {
+            let p0 = m.pos + m.rot * (tri[0] * m.scale);
+            let p1 = m.pos + m.rot * (tri[1] * m.scale);
+            let p2 = m.pos + m.rot * (tri[2] * m.scale);
+            let tlo = p0.min(p1).min(p2);
+            let thi = p0.max(p1).max(p2);
+            let a = ((tlo - lo) / v).floor();
+            let b = ((thi - lo) / v).floor();
+            if b.x < 0.0 || b.y < 0.0 || b.z < 0.0 || a.x >= nx as f32 || a.y >= ny as f32 || a.z >= nz as f32 {
+                continue;
+            }
+            let (x0, y0, z0) = (a.x.max(0.0) as usize, a.y.max(0.0) as usize, a.z.max(0.0) as usize);
+            let (x1, y1, z1) = (
+                (b.x as usize).min(nx - 1),
+                (b.y as usize).min(ny - 1),
+                (b.z as usize).min(nz - 1),
+            );
+            let e0 = p1 - p0;
+            let e1 = p2 - p1;
+            let e2 = p0 - p2;
+            let nrm = e0.cross(p2 - p0);
+            if nrm.length_squared() <= 1e-10 {
+                continue;
+            }
+            for z in z0..=z1 {
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let k = (z * ny + y) * nx + x;
+                        if acc[k] >= 255 {
+                            continue;
+                        }
+                        let c = lo + (Vec3::new(x as f32, y as f32, z as f32) + Vec3::splat(0.5)) * v;
+                        if tri_overlaps_aabb(p0 - c, p1 - c, p2 - c, e0, e1, e2, nrm, half_v) {
+                            acc[k] = acc[k].max(224);
+                        }
+                    }
+                }
+            }
+        }
+    }
     OccGrid {
         origin: g.origin,
         voxel: v,
@@ -183,12 +246,86 @@ pub fn fill(g: Gathered) -> OccGrid {
     }
 }
 
+/// Fast Akenine-Möller separating-axis test between a triangle translated into
+/// box-local space `(v0, v1, v2)` and an axis-aligned box `[-h, +h]`.
+#[inline]
+fn tri_overlaps_aabb(
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    e0: Vec3,
+    e1: Vec3,
+    e2: Vec3,
+    nrm: Vec3,
+    h: Vec3,
+) -> bool {
+    // 1. Triangle plane vs box.
+    let r = h.x * nrm.x.abs() + h.y * nrm.y.abs() + h.z * nrm.z.abs();
+    if nrm.dot(v0).abs() > r {
+        return false;
+    }
+    // 2. 9 edge x axis cross-product separating axes.
+    for e in [e0, e1, e2] {
+        // Cross with X axis: (0, -e.z, e.y)
+        let p0 = -v0.y * e.z + v0.z * e.y;
+        let p1 = -v1.y * e.z + v1.z * e.y;
+        let p2 = -v2.y * e.z + v2.z * e.y;
+        let rad = h.y * e.z.abs() + h.z * e.y.abs();
+        if p0.min(p1).min(p2) > rad || p0.max(p1).max(p2) < -rad {
+            return false;
+        }
+        // Cross with Y axis: (e.z, 0, -e.x)
+        let p0 = v0.x * e.z - v0.z * e.x;
+        let p1 = v1.x * e.z - v1.z * e.x;
+        let p2 = v2.x * e.z - v2.z * e.x;
+        let rad = h.x * e.z.abs() + h.z * e.x.abs();
+        if p0.min(p1).min(p2) > rad || p0.max(p1).max(p2) < -rad {
+            return false;
+        }
+        // Cross with Z axis: (-e.y, e.x, 0)
+        let p0 = -v0.x * e.y + v0.y * e.x;
+        let p1 = -v1.x * e.y + v1.y * e.x;
+        let p2 = -v2.x * e.y + v2.y * e.x;
+        let rad = h.x * e.y.abs() + h.y * e.x.abs();
+        if p0.min(p1).min(p2) > rad || p0.max(p1).max(p2) < -rad {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn grid_with(solid: Solid, voxel: f32) -> OccGrid {
-        fill(Gathered { origin: [0, 0, 0], voxel, solids: vec![solid] })
+        fill(Gathered { origin: [0, 0, 0], voxel, solids: vec![solid], meshes: Vec::new() })
+    }
+
+    #[test]
+    fn hollow_mesh_blocks_walls_without_filling_interior() {
+        // Two vertical wall quads at x = 8 and x = 24 (voxel x = 2 and x = 6, voxel size = 4),
+        // leaving the interior x = 12..20 (voxel x = 3, 4, 5) completely empty!
+        let tris = std::sync::Arc::new(vec![
+            [Vec3::new(-0.5, -0.5, -0.5), Vec3::new(-0.5, 0.5, -0.5), Vec3::new(-0.5, 0.5, 0.5)],
+            [Vec3::new(-0.5, -0.5, -0.5), Vec3::new(-0.5, 0.5, 0.5), Vec3::new(-0.5, -0.5, 0.5)],
+            [Vec3::new(0.5, -0.5, -0.5), Vec3::new(0.5, 0.5, 0.5), Vec3::new(0.5, 0.5, -0.5)],
+            [Vec3::new(0.5, -0.5, -0.5), Vec3::new(0.5, -0.5, 0.5), Vec3::new(0.5, 0.5, 0.5)],
+        ]);
+        let g = fill(Gathered {
+            origin: [0, 0, 0],
+            voxel: 4.0,
+            solids: Vec::new(),
+            meshes: vec![SolidMesh {
+                pos: Vec3::new(18.0, 20.0, 20.0),
+                rot: Mat3::IDENTITY,
+                scale: Vec3::new(16.0, 12.0, 12.0), // walls at x = 10 (voxel 2) and x = 26 (voxel 6)
+                tris,
+            }],
+        });
+        assert!(at(&g, 2, 5, 5) > 0, "left wall voxel should occlude");
+        assert!(at(&g, 6, 5, 5) > 0, "right wall voxel should occlude");
+        assert_eq!(at(&g, 4, 5, 5), 0, "hollow interior voxel must stay unoccluded");
     }
 
     fn at(g: &OccGrid, x: usize, y: usize, z: usize) -> u8 {

@@ -251,7 +251,15 @@ pub fn show_dopesheet(
                 });
                 if let Some(tip) = hovered_tip {
                     ui.ctx().set_cursor_icon(CursorIcon::Grab);
-                    sheet_resp.clone().on_hover_text(tip);
+                    egui::Tooltip::always_open(
+                        ui.ctx().clone(),
+                        ui.layer_id(),
+                        egui::Id::new("dope_kf_tooltip"),
+                        egui::PopupAnchor::Pointer,
+                    )
+                    .show(|ui| {
+                        ui.label(tip);
+                    });
                 }
             }
         }

@@ -4796,7 +4796,7 @@ pub fn show_popup(
     }
     let anchor = ac.anchor_rect?;
     let screen = ctx.content_rect();
-    let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
+    let ime_h = crate::android_bridge::ime_height_for(ctx);
     let visible_bottom = (screen.bottom() - ime_h - 4.0).max(screen.top() + 56.0);
     let avail_h = (visible_bottom - screen.top() - 8.0).max(POPUP_ROW_H + 6.0);
     let max_rows_for_screen = ((avail_h - 6.0) / POPUP_ROW_H).floor().max(1.0) as usize;

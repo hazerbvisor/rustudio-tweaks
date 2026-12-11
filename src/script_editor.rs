@@ -3206,7 +3206,7 @@ impl Editor {
         let desktop_touch_chrome = touch_editor && !rustudio_core::rustudio_settings::mobile_ui();
         let zoom = ui.ctx().zoom_factor().max(0.5);
         let ime_h_raw = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point());
-        let ime_h = ime_h_raw / zoom;
+        let ime_h = crate::android_bridge::scale_ime_height_for_zoom(ime_h_raw, zoom);
         let screen_rect = ui.ctx().content_rect();
         let ime_visible_bottom = if ime_h > 0.0 {
             (screen_rect.bottom() - ime_h - 4.0).max(screen_rect.top() + 56.0)

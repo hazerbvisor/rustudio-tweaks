@@ -266,6 +266,8 @@ pub struct FrameIn {
     pub root_w: Vec3,
     /// The torso up (the Humanoid's RootPart, Studio) for events 7 / 8.
     pub torso_up: Option<Vec3>,
+    /// `RequiresNeck` is enabled and the character's Neck joint was broken/removed.
+    pub no_neck: bool,
 }
 
 /// What the per-step half reads from the root assembly.
@@ -531,7 +533,7 @@ impl Humanoid {
     fn holds(&self, e: Ev, inp: &FrameIn) -> bool {
         match e {
             Ev::Dead => inp.dead,
-            Ev::NoNeck => false,
+            Ev::NoNeck => inp.no_neck,
             Ev::Jump => {
                 if inp.anchored {
                     return false;
@@ -1459,6 +1461,7 @@ mod tests {
             root_v: Vec3::ZERO,
             root_w: Vec3::ZERO,
             torso_up: Some(Vec3::Y),
+            no_neck: false,
         }
     }
 
@@ -1601,6 +1604,7 @@ mod tests {
             root_v: Vec3::ZERO,
             root_w: Vec3::ZERO,
             torso_up: Some(Vec3::Y),
+            no_neck: false,
         };
         let step = StepIn {
             floor: Some(floor),

@@ -483,6 +483,7 @@ impl Editor {
                 } else {
                     match a.source {
                         Some(CookieSource::Keyring) | Some(CookieSource::File { imported: true }) => "login keyring",
+                        Some(CookieSource::LocalFile) => "local file",
                         _ => "cookie file",
                     }
                 };

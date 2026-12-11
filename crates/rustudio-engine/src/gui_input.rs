@@ -1521,7 +1521,7 @@ impl Gui {
                 Some(f) if inp.roots == Roots::View => f.screen,
                 _ => inp.rect,
             };
-            self.draw_adornments(inp.doc, inp.cam, view, painter);
+            self.draw_adornments(inp.doc, inp.cam, view, painter, Some((ctx, inp.store)));
         }
         if inp.roots == Roots::View && inp.playing {
             self.draw_messages(ctx, painter, inp.store, inp.doc, inp.rect);
@@ -4020,6 +4020,17 @@ impl Gui {
                                             let dx = if can_x { -step.x } else { 0.0 };
                                             let dy = if can_y { -step.y } else { 0.0 };
                                             self.events.push(GuiEvent::TouchScroll(ts.sf, [dx, dy]));
+                                            let dt_s = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
+                                            let now_s = ctx.input(|i| i.time);
+                                            let inst_v = [(dx / dt_s).clamp(-4000.0, 4000.0), (dy / dt_s).clamp(-4000.0, 4000.0)];
+                                            self.scroll_inertia
+                                                .entry(ts.sf)
+                                                .and_modify(|(v, t)| {
+                                                    v[0] = v[0] * 0.4 + inst_v[0] * 0.6;
+                                                    v[1] = v[1] * 0.4 + inst_v[1] * 0.6;
+                                                    *t = now_s;
+                                                })
+                                                .or_insert((inst_v, now_s));
                                             took = true;
                                             ts.last = p;
                                         }
@@ -4040,11 +4051,40 @@ impl Gui {
                                     self.pressed = None;
                                     super::share().pressed = None;
                                     took = true;
+                                } else {
+                                    self.scroll_inertia.remove(&ts.sf);
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
+        // Step inertial coasting for released ScrollingFrames (exponential decay).
+        if !self.scroll_inertia.is_empty() {
+            let active_sf = self.pointer_touch_scroll.as_ref().map(|(_, ts)| ts.sf);
+            let now_s = ctx.input(|i| i.time);
+            let dt_s = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.05);
+            let decay = (-6.5 * dt_s).exp();
+            let mut coast_events = Vec::new();
+            self.scroll_inertia.retain(|&sf, (v, last_t)| {
+                if active_sf == Some(sf) {
+                    return true;
+                }
+                if now_s - *last_t > 0.2 && v[0].hypot(v[1]) < 15.0 {
+                    return false;
+                }
+                v[0] *= decay;
+                v[1] *= decay;
+                if v[0].hypot(v[1]) < 12.0 {
+                    return false;
+                }
+                coast_events.push((sf, [v[0] * dt_s, v[1] * dt_s]));
+                *last_t = now_s;
+                true
+            });
+            for (sf, delta) in coast_events {
+                self.events.push(GuiEvent::TouchScroll(sf, delta));
             }
         }
         if touch_scroll_consumed_release {
@@ -4379,6 +4419,7 @@ impl Gui {
                 egui::Event::Cut => actions.push(textbox::EditAction::Cut),
                 egui::Event::Paste(s) => actions.push(textbox::EditAction::Paste(s.clone())),
                 egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
+                    self.ime_preedit.clear();
                     let mut s = t.as_str();
                     if let Some((c, _)) = self.swallow.as_ref() {
                         if let Some(rest) = s.strip_prefix(c.as_str()) {
@@ -4389,6 +4430,12 @@ impl Gui {
                         }
                     }
                     push_text_or_commit_actions(s, multi_line, saw_enter_key, &mut actions);
+                }
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                    self.ime_preedit = text.clone();
+                }
+                egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                    self.ime_preedit.clear();
                 }
                 egui::Event::Ime(egui::ImeEvent::DeleteSurrounding {
                     before_chars,
@@ -4503,9 +4550,6 @@ impl Gui {
         if self.focus.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
-        let Some(gs) = doc.find_child(doc.dom.root_ref(), "GuiService") else {
-            return;
-        };
         let (dir, enter, toggle_nav) = ctx.input(|i| {
             use egui::Key::*;
             let d = if i.key_pressed(ArrowUp) {
@@ -4521,6 +4565,44 @@ impl Gui {
             };
             (d, i.key_pressed(Enter), i.key_pressed(Backslash))
         });
+        if dir.is_none() && !enter && !toggle_nav {
+            return;
+        }
+        self.navigate_step(doc, dir, enter, false, toggle_nav);
+    }
+
+    /// Gamepad UI selection & navigation: D-Pad / Left Stick move `GuiService.SelectedObject`
+    /// (honoring `NextSelection*` and `SelectionBehavior` Stop/Wrap), `ButtonA` activates
+    /// the selected `GuiButton` (or focuses a `TextBox`), `ButtonB` clears selection, and
+    /// `ButtonSelect` toggles UI navigation mode.
+    pub fn navigate_gamepad(
+        &mut self,
+        doc: &Document,
+        dir: Option<(f32, f32, &'static str)>,
+        activate: bool,
+        back: bool,
+        toggle_nav: bool,
+    ) {
+        if self.focus.is_some() {
+            return;
+        }
+        if dir.is_none() && !activate && !back && !toggle_nav {
+            return;
+        }
+        self.navigate_step(doc, dir, activate, back, toggle_nav);
+    }
+
+    fn navigate_step(
+        &mut self,
+        doc: &Document,
+        dir: Option<(f32, f32, &'static str)>,
+        activate: bool,
+        back: bool,
+        toggle_nav: bool,
+    ) {
+        let Some(gs) = doc.find_child(doc.dom.root_ref(), "GuiService") else {
+            return;
+        };
         let selected_core = match doc.prop(gs, "SelectedCoreObject") {
             Some(Variant::Ref(r)) if doc.exists(r) => Some(r),
             _ => None,
@@ -4573,27 +4655,33 @@ impl Gui {
         } else {
             return;
         };
-        if enter
-            && (!is_core || super::share().selection_visible)
-            && doc
-                .class_of(sel)
-                .is_some_and(|c| doc::is_a(&c, "GuiButton"))
-        {
-            self.events
-                .push(GuiEvent::Fire(sel, "MouseButton1Click", vec![]));
-            self.events.push(GuiEvent::Fire(
-                sel,
-                "Activated",
-                vec![
-                    GuiArg::Input {
-                        button: 0,
-                        began: false,
-                        x: 0.0,
-                        y: 0.0,
-                    },
-                    GuiArg::Num(1.0),
-                ],
-            ));
+        if back {
+            super::share().selection_visible = false;
+            if is_core {
+                self.events.push(GuiEvent::SelectCore(None));
+            } else {
+                self.events.push(GuiEvent::Select(None));
+            }
+            return;
+        }
+        if activate && (!is_core || super::share().selection_visible) {
+            if doc.class_of(sel).is_some_and(|c| doc::is_a(&c, "GuiButton")) {
+                self.events
+                    .push(GuiEvent::Fire(sel, "MouseButton1Click", vec![]));
+                self.events.push(GuiEvent::Fire(
+                    sel,
+                    "Activated",
+                    vec![
+                        GuiArg::Input {
+                            button: 0,
+                            began: false,
+                            x: 0.0,
+                            y: 0.0,
+                        },
+                        GuiArg::Num(1.0),
+                    ],
+                ));
+            }
         }
         let Some((dx, dy, prop)) = dir else { return };
         super::share().selection_visible = true;
@@ -4619,14 +4707,16 @@ impl Gui {
             "NextSelectionLeft" => "SelectionBehaviorLeft",
             _ => "SelectionBehaviorRight",
         };
-        let mut stop_container: Option<Ref> = None;
+        // SelectionBehavior: Escape = 0, Stop = 1, Wrap = 2.
+        let mut bound_container: Option<(Ref, u32)> = None;
         let mut anc = doc.dom.get_by_ref(sel).map(|i| i.parent());
         while let Some(a) = anc {
             if a.is_none() {
                 break;
             }
-            if enum_u32(doc.prop(a, behavior_prop)) == Some(1) {
-                stop_container = Some(a);
+            let beh = enum_u32(doc.prop(a, behavior_prop)).unwrap_or(0);
+            if beh == 1 || beh == 2 {
+                bound_container = Some((a, beh));
                 break;
             }
             anc = doc.dom.get_by_ref(a).map(|i| i.parent());
@@ -4649,11 +4739,12 @@ impl Gui {
             from.pos[1] + from.size[1] * 0.5,
         );
         let mut best: Option<(f32, Ref)> = None;
+        let mut wrap_best: Option<(f32, Ref)> = None;
         for h in &self.hits {
             if h.r == sel {
                 continue;
             }
-            if let Some(container) = stop_container {
+            if let Some((container, _)) = bound_container {
                 if !is_inside(h.r, container) {
                     continue;
                 }
@@ -4669,15 +4760,21 @@ impl Gui {
                 b.pos[1] + b.size[1] * 0.5 - c0.1,
             );
             let along = c.0 * dx + c.1 * dy;
-            if along <= 1.0 {
-                continue;
-            }
-            let cost = along + (c.0 * dy - c.1 * dx).abs() * 2.0;
-            if best.is_none_or(|(bc, _)| cost < bc) {
-                best = Some((cost, h.r));
+            let perp = (c.0 * dy - c.1 * dx).abs();
+            if along > 1.0 {
+                let cost = along + perp * 2.0;
+                if best.is_none_or(|(bc, _)| cost < bc) {
+                    best = Some((cost, h.r));
+                }
+            } else if bound_container.is_some_and(|(_, beh)| beh == 2) {
+                // Wrap: pick the farthest selectable sibling behind us along -dir (aligned on perp).
+                let wrap_score = along + perp * 2.0;
+                if wrap_best.is_none_or(|(wc, _)| wrap_score < wc) {
+                    wrap_best = Some((wrap_score, h.r));
+                }
             }
         }
-        if let Some((_, r)) = best {
+        if let Some((_, r)) = best.or(wrap_best) {
             emit_select(&mut self.events, r);
         }
     }
@@ -5324,11 +5421,14 @@ impl Gui {
                 && max_hp > 0.0
                 && (hdt == 1 || (hdt == 0 && hp < max_hp));
             let char_info = char_players.iter().find(|(ch, ..)| *ch == model);
-            let name = match d.prop(hum, "DisplayName") {
+            let name = match d.prop(hum, "InternalDisplayName") {
                 Some(Variant::String(s)) if !s.is_empty() => s.clone(),
-                _ => char_info
-                    .and_then(|(_, _, dn)| dn.clone())
-                    .unwrap_or_else(|| d.dom.get_by_ref(model).map(|m| m.name.clone()).unwrap_or_default()),
+                _ => match d.prop(hum, "DisplayName") {
+                    Some(Variant::String(s)) if !s.is_empty() => s.clone(),
+                    _ => char_info
+                        .and_then(|(_, _, dn)| dn.clone())
+                        .unwrap_or_else(|| d.dom.get_by_ref(model).map(|m| m.name.clone()).unwrap_or_default()),
+                },
             };
             let show_name = name_alpha > 0.0 && !name.is_empty();
             if !show_name && !show_hp {

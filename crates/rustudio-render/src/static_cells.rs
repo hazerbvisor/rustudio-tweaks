@@ -204,6 +204,16 @@ impl StaticLayout {
         cell.dirty_at.get_or_insert_with(Instant::now);
     }
 
+    /// A stationary pending mesh can become visible or change draw keys
+    /// after the worker has snapshotted the cell. Its old rows no longer
+    /// describe this item, even though the cell membership hasn't changed.
+    pub(super) fn invalidate_pending_draws(&mut self, item: &Item) {
+        let cell = &mut self.cells.list[item.cell as usize];
+        if cell.building {
+            cell.gen += 1;
+        }
+    }
+
     /// `item` leaves its cell (before its state changes): its slots, if
     /// any, must be hidden first (`hide`).
     pub(super) fn leave(&mut self, r: Ref, item: &mut Item) {
@@ -547,6 +557,30 @@ mod tests {
     fn row(pass: Pass, mesh: usize, x: f32, size: f32, owner: u32) -> Row {
         let raw = raw_at(x, size);
         Row { pass, key: (mesh, 0), radius: size * 0.866, raw, owner, draw: 0, occluder: None }
+    }
+
+    #[test]
+    fn pending_mesh_arrival_invalidates_invisible_snapshot() {
+        let mut layout = StaticLayout::default();
+        let mut pending = RefSet::default();
+        let r = Ref::new();
+        let mut item = Item {
+            draws: Vec::new(),
+            bias: 0.0,
+            state: ItemState::Pending,
+            moved: Instant::now(),
+            cell: NO_CELL,
+        };
+        layout.join(r, &mut item);
+        pending.insert(r);
+        let c = item.cell as usize;
+        layout.cells.list[c].building = true;
+        let snapshot = build(item.cell, layout.cells.list[c].gen, vec![r], vec![]);
+        // Same bounds, different key/visibility while the worker is busy.
+        super::super::update_item_slots(r, &mut item, &mut layout, &mut pending, false, true, true);
+        assert_ne!(snapshot.gen, layout.cells.list[c].gen);
+        assert_eq!(layout.cells.list[c].pending, 1);
+        assert!(pending.contains(&r));
     }
 
     /// A cell's draws come out grouped by (pass, mesh/texture), each group

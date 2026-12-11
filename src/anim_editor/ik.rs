@@ -264,7 +264,7 @@ fn compute_part_world(
         }
     }
     if let Some(&r) = rig.part_refs.get(part_name) {
-        if let Some(xf) = read_cframe(doc, r, "CFrame") {
+        if let Some(xf) = rustudio_core::doc::xform_of(doc, r) {
             return xf;
         }
     }
@@ -273,7 +273,7 @@ fn compute_part_world(
     }
     if rig.root_part_name.as_deref() == Some(part_name) {
         if let Some(r) = rig.root_part_ref {
-            if let Some(xf) = read_cframe(doc, r, "CFrame") {
+            if let Some(xf) = rustudio_core::doc::xform_of(doc, r) {
                 return xf;
             }
         }

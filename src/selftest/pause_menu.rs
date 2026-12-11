@@ -34,6 +34,7 @@ pub(super) struct PauseMenuTest {
     ok: bool,
     /// The hover sweep over every page is done (phase 255 then resumes).
     swept: bool,
+    core: bool,
 }
 
 impl SelfTest {
@@ -60,7 +61,7 @@ impl SelfTest {
                     GS.MenuClosed:Connect(function() _G.__menuClosed += 1 end)
                     -- Right-button releases while the menu is open still end (processed).
                     _G.__rmbEnded, _G.__rmbBegan = 0, 0
-                    UIS.InputBegan:Connect(function(i, gpe) if i.UserInputType == Enum.UserInputType.MouseButton2 then _G.__rmbBegan += 1 end end)
+                    UIS.InputBegan:Connect(function(i, gpe) if not gpe and i.UserInputType == Enum.UserInputType.MouseButton2 then _G.__rmbBegan += 1 end end)
                     UIS.InputEnded:Connect(function(i, gpe) if i.UserInputType == Enum.UserInputType.MouseButton2 and gpe then _G.__rmbEnded += 1 end end)
                     game:GetService("RunService"):BindToRenderStep("SelfTestMenuLock", Enum.RenderPriority.Last.Value, function()
                         UIS.MouseBehavior = Enum.MouseBehavior.LockCenter
@@ -86,7 +87,7 @@ impl SelfTest {
                 self.queue.push(Event::MouseMoved(Vec2::new(15.0, 0.0)));
             }
             254 if t == 110 => {
-                let open = ed.game.play.as_ref().is_some_and(|s| s.game.menu_open);
+                let open = ed.game.any_menu_open();
                 let released = ed.game.game_grab.is_none();
                 let shown = !ed.game.game_cursor_hidden;
                 let mb = ed.game.play.as_ref().map(|s| s.mouse_behavior).unwrap_or(9);
@@ -102,6 +103,7 @@ impl SelfTest {
                     err.as_deref().unwrap_or("ok")
                 ));
                 ed.game.cursor_log.clear();
+                self.pmenu.core = rustudio_engine::gui::share().core_menu_open;
                 self.r4.phase = 255;
                 self.pmenu.started = f;
             }
@@ -111,14 +113,18 @@ impl SelfTest {
             255 if !self.pmenu.swept => {
                 let k = (t / PAGE_FRAMES) as usize;
                 let at = t % PAGE_FRAMES;
-                if k >= PAGES.len() {
+                // SettingsHub owns its own tabs and input. Exercise its
+                // modal overlay directly, leaving the native page sweep intact.
+                let core = self.pmenu.core;
+                let pages = if core { 1 } else { PAGES.len() };
+                if k >= pages {
                     let err = ed.game.run_luau(
                         Side::Client,
-                        &format!("assert(_G.__rmbEnded == {n} and _G.__rmbBegan == 0, ('right button in the menu: %d began, %d ended processed'):format(_G.__rmbBegan, _G.__rmbEnded))", n = PAGES.len()),
+                        &format!("assert(_G.__rmbEnded == {n} and _G.__rmbBegan == 0, ('right button in the menu: %d began, %d ended processed'):format(_G.__rmbBegan, _G.__rmbEnded))", n = pages),
                     );
                     self.pmenu.ok &= err.is_none();
                     self.pmenu.notes.push(format!(
-                        "right-drags in the menu: presses unheard, releases end processed: {}",
+                        "right-drags in the menu: no unprocessed presses, releases end processed: {}",
                         err.as_deref().unwrap_or("ok")
                     ));
                     if let Some(s) = ed.game.play.as_mut() {
@@ -130,19 +136,26 @@ impl SelfTest {
                     return false;
                 }
                 let page = PAGES[k];
-                if at == 0 {
+                if at == 0 && !core {
                     if let Some(s) = ed.game.play.as_mut() {
                         s.game.menu.page = page;
                     }
                 }
-                let area = ed.game.play.as_ref().and_then(|s| {
+                let area = if core {
+                    let doc = &ed.game.doc;
+                    let cg = doc.find_child(doc.dom.root_ref(), "CoreGui");
+                    cg.and_then(|cg| doc.find_named(cg, "SettingsShield"))
+                        .and_then(|shield| ed.game.gui.layout.get(&shield))
+                        .filter(|b| b.size[0] > 0.0 && b.size[1] > 0.0)
+                        .map(|_| vp)
+                } else { ed.game.play.as_ref().and_then(|s| {
                     let r = &s.game.menu.rects;
                     if matches!(page, MenuPage::ConfirmReset | MenuPage::ConfirmLeave) {
                         r.get("container").copied()
                     } else {
                         r.get("page").copied()
                     }
-                });
+                }) };
                 match (at, area) {
                     // (a frame to draw the page first)
                     (0..=2, _) => {}
@@ -179,14 +192,14 @@ impl SelfTest {
                         self.pmenu.started = f - (k as u64 + 1) * PAGE_FRAMES;
                     }
                     (36, _) => {
-                        let open = ed.game.play.as_ref().is_some_and(|s| s.game.menu_open);
+                        let open = ed.game.any_menu_open();
                         let shown = ed.game.play.as_ref().map(|s| s.game.menu.page);
                         let free = ed.game.game_grab.is_none() && ed.game.look_grab.is_none();
                         let visible = !ed.game.game_cursor_hidden;
                         let mb = ed.game.play.as_ref().map(|s| s.mouse_behavior).unwrap_or(9);
                         let log = std::mem::take(&mut ed.game.cursor_log);
                         let grabbed = log.iter().any(|l| l.contains("grab") && !l.ends_with(":none") && !l.ends_with(":menu"));
-                        let ok = open && shown == Some(page) && free && visible && !grabbed && mb == 1;
+                        let ok = open && (core || shown == Some(page)) && free && visible && !grabbed && mb == 1;
                         self.pmenu.ok &= ok;
                         self.pmenu.notes.push(format!(
                             "hover {page:?}: menu open {open}, page {shown:?}, cursor free {free}, shown {visible}, MouseBehavior {mb}, cursor commands {log:?}"
@@ -196,6 +209,10 @@ impl SelfTest {
                 }
             }
             // Resume, clicked where the menu drew it.
+            255 if t == 10 && self.pmenu.core => {
+                self.queue.push(key(Key::Escape, true, Modifiers::NONE));
+                self.queue.push(key(Key::Escape, false, Modifiers::NONE));
+            }
             255 if t == 10 => {
                 match ed.game.play.as_ref().and_then(|s| s.game.menu.rects.get("resume").copied()) {
                     Some(r) => {
@@ -217,7 +234,7 @@ impl SelfTest {
                 }
             }
             255 if t == 40 => {
-                let open = ed.game.play.as_ref().is_some_and(|s| s.game.menu_open);
+                let open = ed.game.any_menu_open();
                 let held = ed.game.game_grab.is_some();
                 let log = ed.game.cursor_log.clone();
                 let err = ed.game.run_luau(

@@ -218,7 +218,7 @@ impl Editor {
         let Some((name, show)) = s.shots.get(s.i) else {
             let _ = std::fs::write(s.dir.join("rects.json"), serde_json::to_string_pretty(&s.rects).unwrap_or_default());
             s.done = true;
-            if s.view_baseline.is_some() { self.game.doc.mark_saved_at(self.game.doc.revision); }
+            if s.view_baseline.is_some() { self.game.doc.mark_saved_at(self.game.doc.place_revision); }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             self.harness.ui_shots = Some(s);
             return;
@@ -492,7 +492,7 @@ impl Editor {
                                 .with_property("Source", helper_src.to_string()),
                         )
                     });
-                self.game.doc.mark_saved_at(self.game.doc.revision);
+                self.game.doc.mark_saved_at(self.game.doc.place_revision);
                 self.open_script.push(main_ref);
                 if *which == "split" {
                     self.open_script.push(helper_ref);
@@ -587,7 +587,7 @@ impl Editor {
             s.queue.push(Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
             if matches!(show,Show::LiveDraft) {
                 let reference=self.game.doc.dom.descendants().find(|i|i.class.as_str()=="ModuleScript" && i.name=="rustudio_script_probe" && self.game.doc.dom.get_by_ref(i.parent()).is_some_and(|p|p.name=="rustudio_tc_test")).map(|i|i.referent());
-                if let Some(reference)=reference {self.discard_live_draft(reference);self.game.doc.mark_saved_at(self.game.doc.revision);}
+                if let Some(reference)=reference {self.discard_live_draft(reference);self.game.doc.mark_saved_at(self.game.doc.place_revision);}
             }
             s.i += 1;
             s.t = 0;

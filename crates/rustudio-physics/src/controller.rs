@@ -176,6 +176,8 @@ pub struct SensorCfg {
     pub kind: SensorKind,
     pub collision_group: String,
     pub exclude_parts: Vec<Ref>,
+    /// `Enum.SensorUpdateType.Manual` (1): preserve script-written results instead of auto-casting.
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -187,6 +189,7 @@ pub struct SensorHit {
     pub floor_friction: f32,
     pub floor_friction_weight: f32,
     pub floor_dynamic: bool,
+    pub floor_material: u32,
 }
 
 impl Default for SensorHit {
@@ -199,6 +202,7 @@ impl Default for SensorHit {
             floor_friction: 0.3,
             floor_friction_weight: 1.0,
             floor_dynamic: false,
+            floor_material: rustudio_core::mech::MATERIAL_AIR,
         }
     }
 }
@@ -242,6 +246,8 @@ pub struct BodyIn {
     pub mass: f32,
     pub inertia: Mat3,
     pub gravity: f32,
+    /// Whether the root body is in/touching water (from BuoyancySensor or terrain water).
+    pub submerged: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -373,7 +379,7 @@ pub fn compute_force(
                 body.inertia,
                 cfg.balance_max_torque,
                 cfg.balance_speed,
-                cfg.balance_rigidity_enabled || cfg.rigidity_enabled,
+                cfg.balance_rigidity_enabled,
                 dt,
             ) + yaw_torque(cur_fwd, mgr.facing_direction, up, body.w, body.inertia, max_turn, turn_torque, false, dt);
 
@@ -404,7 +410,7 @@ pub fn compute_force(
 
                 let w_sum = (cfg.friction_weight + hit.floor_friction_weight).max(1e-4);
                 let mu = ((cfg.friction * cfg.friction_weight + hit.floor_friction * hit.floor_friction_weight) / w_sum)
-                    .max(0.1);
+                    .max(0.0);
                 let f_fric = if cfg.rigidity_enabled {
                     f32::INFINITY
                 } else {
@@ -416,7 +422,7 @@ pub fn compute_force(
                     cfg.deceleration_time
                 };
                 let f_accel = if a_time > 1e-4 && !cfg.rigidity_enabled {
-                    body.mass * (target_speed.max(16.0) / a_time)
+                    body.mass * (target_speed.max(1.0) / a_time)
                 } else {
                     f32::INFINITY
                 };
@@ -438,7 +444,7 @@ pub fn compute_force(
                 body.inertia,
                 cfg.balance_max_torque,
                 cfg.balance_speed,
-                cfg.balance_rigidity_enabled || cfg.rigidity_enabled,
+                cfg.balance_rigidity_enabled,
                 dt,
             ) + yaw_torque(
                 cur_fwd,
@@ -457,7 +463,16 @@ pub fn compute_force(
             let mut f = cfg.vector_force;
             if move_flat.length_squared() > 1e-5 || !cfg.maintain_linear_momentum {
                 let v_flat = body.v - up * body.v.dot(up);
-                let dv = move_flat * target_speed - v_flat;
+                let v_goal = if cfg.maintain_linear_momentum {
+                    let move_mag = move_flat.length();
+                    let move_u = move_flat / move_mag;
+                    let v_along = v_flat.dot(move_u);
+                    let desired_along = (move_mag * target_speed).max(v_along);
+                    move_u * desired_along
+                } else {
+                    move_flat * target_speed
+                };
+                let dv = v_goal - v_flat;
                 let cap = if cfg.rigidity_enabled { 1e7 } else { cfg.move_max_force.max(0.0) };
                 f += (body.mass * dv / dt).clamp_length_max(cap);
             }
@@ -468,29 +483,65 @@ pub fn compute_force(
             }
         }
         ActiveKind::Swim(cfg) => {
-            let target_speed = (mgr.base_move_speed * cfg.move_speed_factor).max(0.0);
-            let move_3d = mgr.moving_direction.clamp_length_max(1.0);
-            let dv = move_3d * target_speed - body.v;
-            let a_cap = if cfg.acceleration_time > 1e-4 && !cfg.rigidity_enabled {
-                target_speed.max(16.0) / cfg.acceleration_time
-            } else {
-                200.0
-            };
-            let f_propel = (body.mass * dv / dt).clamp_length_max(body.mass * a_cap);
-            out.force = f_propel + Vec3::Y * (body.mass * body.gravity);
+            if body.submerged {
+                let target_speed = (mgr.base_move_speed * cfg.move_speed_factor).max(0.0);
+                let move_3d = mgr.moving_direction.clamp_length_max(1.0);
+                let dv = move_3d * target_speed - body.v;
+                let a_cap = if cfg.acceleration_time > 1e-4 && !cfg.rigidity_enabled {
+                    target_speed.max(1.0) / cfg.acceleration_time
+                } else {
+                    200.0
+                };
+                let f_propel = (body.mass * dv / dt).clamp_length_max(body.mass * a_cap);
+                out.force = f_propel + Vec3::Y * (body.mass * body.gravity);
 
-            let max_turn = (mgr.base_turn_speed * cfg.turn_speed_factor).abs();
-            let bal_torque = cfg.pitch_max_torque.min(cfg.roll_max_torque).max(0.0);
-            let bal_speed = 100.0 * cfg.pitch_speed_factor.max(cfg.roll_speed_factor).max(0.1);
-            out.torque = balance_torque(cur_up, up, body.w, body.inertia, bal_torque, bal_speed, cfg.rigidity_enabled, dt)
-                + yaw_torque(cur_fwd, mgr.facing_direction, up, body.w, body.inertia, max_turn, bal_torque.max(10_000.0), false, dt);
+                // Decompose upright tilt into local pitch (about X) and roll (about Z)
+                // so PitchMaxTorque/PitchSpeedFactor and RollMaxTorque/RollSpeedFactor act independently.
+                let cross = cur_up.cross(up);
+                let sin_a = cross.length();
+                let cos_a = cur_up.dot(up).clamp(-1.0, 1.0);
+                let theta = if sin_a > 1e-5 {
+                    (cross / sin_a) * sin_a.atan2(cos_a)
+                } else if cos_a < 0.0 {
+                    cur_up.any_orthonormal_vector() * std::f32::consts::PI
+                } else {
+                    Vec3::ZERO
+                };
+                let axis_torque = |axis: Vec3, max_t: f32, speed_fac: f32| -> Vec3 {
+                    if max_t <= 0.0 {
+                        return Vec3::ZERO;
+                    }
+                    let ax = axis.normalize_or(Vec3::X);
+                    let ang = theta.dot(ax);
+                    let w_ax = body.w.dot(ax);
+                    let spd = (100.0 * speed_fac.abs()).max(1.0);
+                    let w_new = if cfg.rigidity_enabled {
+                        ang * (0.65 / dt)
+                    } else {
+                        let k = (spd * 0.35).clamp(4.0, 45.0);
+                        let denom = 1.0 + 2.0 * dt * k + dt * dt * k * k;
+                        ((w_ax + dt * k * k * ang) / denom).clamp(-spd, spd)
+                    };
+                    let t_mag = (body.inertia * (ax * ((w_new - w_ax) / dt))).dot(ax).clamp(-max_t, max_t);
+                    ax * t_mag
+                };
+                let pitch_t = axis_torque(body.rot.x_axis, cfg.pitch_max_torque, cfg.pitch_speed_factor);
+                let roll_t = axis_torque(body.rot.z_axis, cfg.roll_max_torque, cfg.roll_speed_factor);
+                let max_turn = (mgr.base_turn_speed * cfg.turn_speed_factor).abs();
+                let yaw_cap = cfg.pitch_max_torque.max(cfg.roll_max_torque).max(10_000.0);
+                out.torque = pitch_t + roll_t + yaw_torque(cur_fwd, mgr.facing_direction, up, body.w, body.inertia, max_turn, yaw_cap, false, dt);
+            }
         }
         ActiveKind::Climb(cfg) => {
             let max_turn = (mgr.base_turn_speed * cfg.turn_speed_factor).abs();
-            let face_goal = climb
-                .filter(|h| h.sensed_part.is_some())
-                .map(|h| -h.hit_normal)
-                .unwrap_or(mgr.facing_direction);
+            let face_goal = if mgr.facing_direction.length_squared() > 1e-6 {
+                mgr.facing_direction
+            } else {
+                climb
+                    .filter(|h| h.sensed_part.is_some())
+                    .map(|h| -h.hit_normal)
+                    .unwrap_or(Vec3::NEG_Z)
+            };
             out.torque = balance_torque(
                 cur_up,
                 up,
@@ -512,7 +563,7 @@ pub fn compute_force(
                 let v_goal = up * (climb_in * target_speed) + lateral_axis * (lat_in * target_speed * 0.5);
                 let dv = v_goal - (body.v - hit.floor_vel);
                 let a_cap = if cfg.acceleration_time > 1e-4 && !cfg.rigidity_enabled {
-                    target_speed.max(16.0) / cfg.acceleration_time
+                    target_speed.max(1.0) / cfg.acceleration_time
                 } else {
                     250.0
                 };
@@ -548,6 +599,7 @@ mod tests {
             mass: 10.0,
             inertia: Mat3::from_diagonal(Vec3::splat(5.0)),
             gravity: 196.2,
+            submerged: false,
         }
     }
 
@@ -638,5 +690,57 @@ mod tests {
         mgr.impulse_applied = true;
         let second = compute_force(&mgr, &body, None, None, dt);
         assert_eq!(second.dv, Vec3::ZERO);
+    }
+
+    #[test]
+    fn air_maintain_linear_momentum_does_not_brake_fast_dash() {
+        let dt = 1.0 / 240.0;
+        let mgr = ManagerCfg {
+            inst: Ref::new(),
+            root_part: Ref::new(),
+            active_controller: Ref::new(),
+            ground_sensor: None,
+            climb_sensor: None,
+            base_move_speed: 16.0,
+            base_turn_speed: 8.0,
+            moving_direction: Vec3::X,
+            facing_direction: Vec3::X,
+            up_direction: Vec3::Y,
+            kind: ActiveKind::Air(AirCfg { maintain_linear_momentum: true, ..Default::default() }),
+            impulse_applied: true,
+        };
+        let body = test_body(Vec3::new(0.0, 10.0, 0.0), Mat3::IDENTITY, Vec3::new(40.0, 0.0, 0.0), Vec3::ZERO);
+        let cf = compute_force(&mgr, &body, None, None, dt);
+        assert!(cf.force.x >= -1e-4, "MaintainLinearMomentum must not brake forward dash, got {:?}", cf.force);
+    }
+
+    #[test]
+    fn ground_zero_friction_allows_ice_slide_and_swim_does_not_levitate_in_air() {
+        let dt = 1.0 / 240.0;
+        let hit = SensorHit {
+            sensed_part: Some(Ref::new()),
+            hit_frame: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            hit_normal: Vec3::Y,
+            floor_friction: 0.0,
+            floor_friction_weight: 1.0,
+            ..Default::default()
+        };
+        let mut mgr = ground_mgr(Vec3::X, Vec3::X);
+        mgr.kind = ActiveKind::Ground(GroundCfg { friction: 0.0, friction_weight: 1.0, ..Default::default() });
+        let body = test_body(Vec3::new(0.0, 2.0, 0.0), Mat3::IDENTITY, Vec3::ZERO, Vec3::ZERO);
+        let cf = compute_force(&mgr, &body, Some(&hit), None, dt);
+        assert!(cf.force.x.abs() < 1e-4, "Friction=0 on Friction=0 floor must yield zero planar traction, got {:?}", cf.force);
+
+        let swim = ManagerCfg {
+            kind: ActiveKind::Swim(SwimCfg::default()),
+            moving_direction: Vec3::Y,
+            ..mgr
+        };
+        let dry = compute_force(&swim, &body, None, None, dt);
+        assert_eq!(dry.force, Vec3::ZERO, "SwimController must not levitate in dry air");
+        let mut wet_body = body;
+        wet_body.submerged = true;
+        let wet = compute_force(&swim, &wet_body, None, None, dt);
+        assert!(wet.force.y > wet_body.mass * wet_body.gravity, "SwimController must propel upward when submerged");
     }
 }

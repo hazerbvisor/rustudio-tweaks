@@ -116,6 +116,8 @@ pub fn cookie_file() -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CookieSource {
     Keyring,
+    /// Stored in a local 0o600 file because no system keyring was available.
+    LocalFile,
     /// Read from the import file (and copied into the keyring if it could be).
     File {
         imported: bool,
@@ -196,32 +198,58 @@ mod legacy {
     }
 }
 
+fn backend_source(backend: crate::store::StorageBackend) -> CookieSource {
+    match backend {
+        crate::store::StorageBackend::Keyring => CookieSource::Keyring,
+        crate::store::StorageBackend::LocalFile => CookieSource::LocalFile,
+    }
+}
+
 /// Reads a session from the keyring (entry `user` under service
 /// `rustudio`), else from where `secret-tool` kept it before.
-fn secret_lookup(user: &str, legacy_attrs: &[&str]) -> Option<Cookie> {
+fn secret_lookup_with_source(user: &str, legacy_attrs: &[&str]) -> Option<(Cookie, CookieSource)> {
     if keyring_disabled() {
         return None;
     }
     match crate::store::load(user) {
-        Ok(Some(v)) => return Cookie::new(&String::from_utf8_lossy(&v)),
+        Ok(Some((v, backend))) => {
+            return Cookie::new(&String::from_utf8_lossy(&v))
+                .map(|c| (c, backend_source(backend)));
+        }
         Ok(None) => {}
         // Don't fall back to an older `secret-tool` copy on a transient keyring
         // error, or a stale cookie could replace/masquerade as the active one.
         Err(_) => return None,
     }
     let c = legacy::lookup(legacy_attrs)?;
-    if crate::store::save(user, c.0.as_bytes()).is_ok() {
+    if let Ok(crate::store::StorageBackend::Keyring) = crate::store::save(user, c.0.as_bytes()) {
         legacy::clear(legacy_attrs);
     }
-    Some(c)
+    Some((c, CookieSource::Keyring))
 }
 
-fn secret_store(user: &str, c: &Cookie) -> Result<()> {
+fn secret_lookup(user: &str, legacy_attrs: &[&str]) -> Option<Cookie> {
+    secret_lookup_with_source(user, legacy_attrs).map(|(c, _)| c)
+}
+
+fn secret_store_with_source(user: &str, c: &Cookie) -> Result<CookieSource> {
     if keyring_disabled() {
         return Err(Error::new("keyring disabled (RUSTUDIO_NO_KEYRING)"));
     }
     crate::store::save(user, c.0.as_bytes())
-        .map_err(|_| Error::new("the login keyring refused to store the session"))
+        .map(backend_source)
+        .map_err(|e| {
+            let detail = if c.appears_in(&e.0) {
+                "storage error".to_string()
+            } else {
+                e.0
+            };
+            Error::new(format!("the login keyring refused to store the session: {detail}"))
+        })
+}
+
+fn secret_store(user: &str, c: &Cookie) -> Result<()> {
+    secret_store_with_source(user, c).map(|_| ())
 }
 
 /// Removes the keyring entry and any copy `secret-tool` kept, so an old one
@@ -241,10 +269,18 @@ pub fn keyring_cookie() -> Option<Cookie> {
     secret_lookup(KEYRING_KEY, &LEGACY_COOKIE)
 }
 
-/// Stores the cookie in the keyring as the active session.
+fn keyring_cookie_with_source() -> Option<(Cookie, CookieSource)> {
+    secret_lookup_with_source(KEYRING_KEY, &LEGACY_COOKIE)
+}
+
+/// Stores the cookie in the keyring (or Linux local fallback) as the active session.
 pub fn keyring_store(c: &Cookie) -> Result<()> {
+    keyring_store_with_source(c).map(|_| ())
+}
+
+pub(crate) fn keyring_store_with_source(c: &Cookie) -> Result<CookieSource> {
     let _storage = SESSION_STORAGE.lock().unwrap_or_else(|e| e.into_inner());
-    secret_store(KEYRING_KEY, c)
+    secret_store_with_source(KEYRING_KEY, c)
 }
 
 /// Removes the keyring copy (sign out). The import file is the person's and
@@ -264,12 +300,16 @@ fn account_user(user_id: u64) -> String {
     format!("{ACCOUNT_KEY}-{user_id}")
 }
 
-pub fn account_cookie(user_id: u64) -> Option<Cookie> {
+fn account_cookie_with_source(user_id: u64) -> Option<(Cookie, CookieSource)> {
     let id = user_id.to_string();
-    secret_lookup(
+    secret_lookup_with_source(
         &account_user(user_id),
         &["service", KEYRING_SERVICE, "key", ACCOUNT_KEY, "user", &id],
     )
+}
+
+pub fn account_cookie(user_id: u64) -> Option<Cookie> {
+    account_cookie_with_source(user_id).map(|(c, _)| c)
 }
 
 pub fn account_store(user_id: u64, c: &Cookie) -> Result<()> {
@@ -363,8 +403,8 @@ pub fn load_cookie(allow_file: bool) -> Result<Option<(Cookie, CookieSource)>> {
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
     {
-        if let Some(c) = account_cookie(uid) {
-            return Ok(Some((c, CookieSource::Keyring)));
+        if let Some(found) = account_cookie_with_source(uid) {
+            return Ok(Some(found));
         }
     }
     load_cookie_from(allow_file, &cookie_file(), std::env::var_os("RUSTUDIO_COOKIE_FILE").is_some())
@@ -376,23 +416,28 @@ fn load_cookie_from(allow_file: bool, file: &Path, explicit: bool) -> Result<Opt
     if explicit {
         return explicit_cookie(file);
     }
-    let keyring = keyring_cookie();
+    let stored = keyring_cookie_with_source();
     if !allow_file {
-        return Ok(keyring.map(|c| (c, CookieSource::Keyring)));
+        return Ok(stored);
     }
     let from_file = match read_cookie_file(file) {
         Ok(f) => f,
-        Err(e) if keyring.is_none() => return Err(e),
+        Err(e) if stored.is_none() => return Err(e),
         Err(_) => None,
     };
-    match (keyring, from_file) {
-        (Some(k), Some(f)) if k.0 == f.0 || file_seen(file, &f) => Ok(Some((k, CookieSource::Keyring))),
+    match (stored, from_file) {
+        (Some((k, src)), Some(f)) if k.0 == f.0 || file_seen(file, &f) => Ok(Some((k, src))),
         (_, Some(f)) => {
-            let imported = keyring_store(&f).is_ok();
+            let source = match keyring_store_with_source(&f) {
+                Ok(CookieSource::Keyring) => CookieSource::File { imported: true },
+                Ok(CookieSource::LocalFile) => CookieSource::LocalFile,
+                Ok(other) => other,
+                Err(_) => CookieSource::File { imported: false },
+            };
             mark_seen(file, &f);
-            Ok(Some((f, CookieSource::File { imported })))
+            Ok(Some((f, source)))
         }
-        (Some(k), None) => Ok(Some((k, CookieSource::Keyring))),
+        (Some((k, src)), None) => Ok(Some((k, src))),
         (None, None) => Ok(None),
     }
 }
@@ -1407,7 +1452,7 @@ mod tests {
     fn stored(user: &str) -> Option<String> {
         crate::store::load(user)
             .unwrap()
-            .map(|v| String::from_utf8(v).unwrap())
+            .map(|(v, _)| String::from_utf8(v).unwrap())
     }
 
     #[test]

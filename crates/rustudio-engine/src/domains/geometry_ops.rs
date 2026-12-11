@@ -16,6 +16,9 @@
 //! queries); BasePart's calls centre the result on its geometry. Both keep
 //! the main part's rotation.
 
+use std::collections::HashMap;
+use std::sync::mpsc;
+
 use glam::{DVec3, Mat3, Vec3};
 use mlua::{Lua, MultiValue, Value};
 use rbx_dom_weak::types::{Enum, Ref, SharedString, Variant};
@@ -25,6 +28,8 @@ use super::csg::{self, Poly, Shape};
 use rustudio_core::doc::{self, Document};
 use crate::ltypes::*;
 use rustudio_core::math::Xform;
+use rustudio_core::time::{Duration, Instant};
+use rustudio_physics::physics_mesh::{self, PhysicalConfig};
 use crate::runtime::*;
 
 pub const METHODS: &[(&str, &str)] = &[
@@ -165,9 +170,15 @@ pub struct Piece {
     pub size: Vec3,
     pub blob: Vec<u8>,
     pub tris: usize,
+    pub phys: PhysicalConfig,
 }
 
-fn piece_in_str(tris: &[([DVec3; 3], [f32; 3])], frame: Xform, centred: bool) -> Result<Piece, String> {
+fn piece_in_str(
+    tris: &[([DVec3; 3], [f32; 3])],
+    frame: Xform,
+    centred: bool,
+    collision_fidelity: u32,
+) -> Result<Piece, String> {
     let rot = frame.rot;
     let inv = rot.transpose().as_dmat3();
     let origin = if centred { DVec3::ZERO } else { frame.pos.as_dvec3() };
@@ -186,11 +197,18 @@ fn piece_in_str(tris: &[([DVec3; 3], [f32; 3])], frame: Xform, centred: bool) ->
         return Err("CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".into());
     }
     let blob = csg::csgmdl(&out).map_err(|_| "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string())?;
+    let size = (hi - lo).as_vec3().max(Vec3::splat(0.001));
+    let mut positions = Vec::with_capacity(out.len() * 3);
+    for (tri, _) in &out {
+        positions.extend_from_slice(tri);
+    }
+    let phys = physics_mesh::build_physical_config_in_part_space(&positions, &[], size, collision_fidelity);
     Ok(Piece {
         xf: if centred { Xform { pos: (rot.as_dmat3() * center).as_vec3(), rot } } else { frame },
-        size: (hi - lo).as_vec3().max(Vec3::splat(0.001)),
+        size,
         blob,
         tris: out.len(),
+        phys,
     })
 }
 
@@ -199,7 +217,7 @@ fn piece_in_str(tris: &[([DVec3; 3], [f32; 3])], frame: Xform, centred: bool) ->
 /// With `centred` false the result keeps `frame` (its CFrame) and the
 /// geometry stays where it is in it (GeometryService).
 pub fn piece_in(tris: &[([DVec3; 3], [f32; 3])], frame: Xform, centred: bool) -> mlua::Result<Piece> {
-    piece_in_str(tris, frame, centred).map_err(rt_err)
+    piece_in_str(tris, frame, centred, physics_mesh::FIDELITY_DEFAULT).map_err(rt_err)
 }
 
 /// A result centred on its geometry, with rotation `rot`.
@@ -207,9 +225,75 @@ pub fn piece(tris: &[([DVec3; 3], [f32; 3])], rot: Mat3) -> mlua::Result<Piece> 
     piece_in(tris, Xform { pos: Vec3::ZERO, rot }, true)
 }
 
+#[derive(Clone, Copy)]
 pub struct Fid {
     pub collision: u32,
     pub render: u32,
+    pub fluid: u32,
+}
+
+impl Default for Fid {
+    fn default() -> Self {
+        Self { collision: 0, render: 0, fluid: 0 }
+    }
+}
+
+struct MainPropsSnapshot {
+    copied: Vec<(&'static str, Variant)>,
+    smoothing_angle: f32,
+}
+
+fn snapshot_main_props(doc: &Document, main: Option<Ref>) -> MainPropsSnapshot {
+    let mut copied = Vec::new();
+    let mut smoothing_angle = 0.0f32;
+    if let Some(r) = main {
+        if let Some(inst) = doc.dom.get_by_ref(r) {
+            for &k in COPIED {
+                if let Some(v) = inst.properties.get(&ustr(k)) {
+                    copied.push((k, v.clone()));
+                }
+            }
+            if is_part_operation(doc, r) {
+                if let Some(Variant::Float32(a)) = inst.properties.get(&ustr("SmoothingAngle")) {
+                    smoothing_angle = a.clamp(0.0, 180.0);
+                }
+            }
+        }
+    }
+    MainPropsSnapshot { copied, smoothing_angle }
+}
+
+fn build_result_from_snapshot(
+    snap: &MainPropsSnapshot,
+    class: &str,
+    name: &str,
+    p: &Piece,
+    fid: &Fid,
+    child_data: Option<Vec<u8>>,
+) -> InstanceBuilder {
+    let mut b = InstanceBuilder::new(class).with_name(name);
+    for (k, v) in &snap.copied {
+        b = b.with_property(*k, v.clone());
+    }
+    let (s, xf) = (p.size, p.xf);
+    b = b
+        .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
+        .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
+        .with_property("InitialSize", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
+        .with_property("MeshData2", Variant::SharedString(SharedString::new(p.blob.clone())))
+        .with_property("UsePartColor", Variant::Bool(false))
+        .with_property("SmoothingAngle", Variant::Float32(snap.smoothing_angle))
+        .with_property("TriangleCount", Variant::Int32(p.tris as i32))
+        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
+        .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
+        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)));
+    for (k, v) in p.phys.dom_properties() {
+        b = b.with_property(k, v);
+    }
+    if let Some(child) = child_data {
+        b = b.with_property("ChildData2", Variant::SharedString(SharedString::new(child)));
+    }
+    b
 }
 
 fn build_result(
@@ -221,37 +305,8 @@ fn build_result(
     fid: &Fid,
     child_data: Option<Vec<u8>>,
 ) -> InstanceBuilder {
-    let mut b = InstanceBuilder::new(class).with_name(name);
-    if let Some(inst) = doc.dom.get_by_ref(main) {
-        for k in COPIED {
-            if let Some(v) = inst.properties.get(&ustr(k)) {
-                b = b.with_property(*k, v.clone());
-            }
-        }
-    }
-    let (s, xf) = (p.size, p.xf);
-    b = b
-        .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
-        .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
-        .with_property("InitialSize", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
-        .with_property("MeshData2", Variant::SharedString(SharedString::new(p.blob.clone())))
-        .with_property("UsePartColor", Variant::Bool(false))
-        .with_property("SmoothingAngle", Variant::Float32(0.0))
-        .with_property("TriangleCount", Variant::Int32(p.tris as i32))
-        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
-        .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)));
-    if let Some(child) = child_data {
-        b = b.with_property("ChildData2", Variant::SharedString(SharedString::new(child)));
-    }
-    b
-}
-
-/// Makes the result instance (unparented) from the main part.
-fn make_result(lua: &Lua, main: Ref, class: &str, name: &str, p: &Piece, fid: &Fid) -> mlua::Result<Ref> {
-    let mut w = world(lua)?;
-    let d = w.dm();
-    let b = build_result(d, main, class, name, p, fid, None);
-    Ok(d.dom.insert(Ref::none(), b))
+    let snap = snapshot_main_props(doc, Some(main));
+    build_result_from_snapshot(&snap, class, name, p, fid, child_data)
 }
 
 /// Runs `op` of `main` with `others`: the result's world triangles, or
@@ -283,8 +338,23 @@ fn run_op_str(doc: &Document, op: Op, main: Ref, others: &[Ref]) -> Result<(Vec<
     Ok((csg::triangles(&acc), xf))
 }
 
-fn run_op(doc: &Document, op: Op, main: Ref, others: &[Ref]) -> mlua::Result<(Vec<([DVec3; 3], [f32; 3])>, Xform)> {
-    run_op_str(doc, op, main, others).map_err(rt_err)
+fn run_op_snapshots(
+    op: Op,
+    mut acc: Vec<Poly>,
+    positives: Vec<Vec<Poly>>,
+    negatives: Vec<Vec<Poly>>,
+) -> Vec<([DVec3; 3], [f32; 3])> {
+    for p in positives {
+        acc = match op {
+            Op::Union => csg::union(acc, p),
+            Op::Subtract => csg::subtract(acc, p),
+            Op::Intersect => csg::intersect(acc, p),
+        };
+    }
+    for p in negatives {
+        acc = csg::subtract(acc, p);
+    }
+    csg::triangles(&acc)
 }
 
 fn instances(v: &Value) -> mlua::Result<Vec<Ref>> {
@@ -322,7 +392,7 @@ struct Opts {
 }
 
 fn csg_options(lua: &Lua, v: &Value) -> mlua::Result<Opts> {
-    let mut o = Opts { fid: Fid { collision: 0, render: 0 }, split: true };
+    let mut o = Opts { fid: Fid::default(), split: true };
     let Value::Table(t) = v else { return Ok(o) };
     for pair in t.clone().pairs::<Value, Value>() {
         let (k, val) = pair?;
@@ -337,9 +407,7 @@ fn csg_options(lua: &Lua, v: &Value) -> mlua::Result<Opts> {
         match key.as_str() {
             "CollisionFidelity" => o.fid.collision = enum_arg(&val, "CollisionFidelity", 0)?,
             "RenderFidelity" => o.fid.render = enum_arg(&val, "RenderFidelity", 0)?,
-            "FluidFidelity" => {
-                enum_arg(&val, "FluidFidelity", 0)?;
-            }
+            "FluidFidelity" => o.fid.fluid = enum_arg(&val, "FluidFidelity", 0)?,
             "SplitApart" => o.split = want_bool(&val)?,
             "RebuildHistory" => {
                 want_bool(&val)?;
@@ -368,52 +436,172 @@ fn result_class(op: Op) -> (&'static str, &'static str) {
     }
 }
 
+// ------------------------------------------------------------ async worker pool
+
+#[cfg(test)]
+pub(crate) static CSG_SOLVED_OFF_MAIN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn csg_spawn(job: Box<dyn FnOnce() + Send>) {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static POOL: OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
+    let tx = POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..2 {
+            let rx = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("rustudio-csg-{i}"))
+                .spawn(move || loop {
+                    let task = {
+                        let g = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        g.recv()
+                    };
+                    let Ok(task) = task else { break };
+                    let _s = rustudio_core::bench::scope("csg_compute");
+                    #[cfg(test)]
+                    CSG_SOLVED_OFF_MAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    task();
+                });
+        }
+        tx
+    });
+    let _ = tx.send(job);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn csg_spawn(job: Box<dyn FnOnce() + Send>) {
+    job();
+}
+
+enum CsgOutput {
+    PartOp {
+        class: &'static str,
+        name: &'static str,
+        piece: Option<Piece>,
+    },
+    ServiceOp {
+        class: &'static str,
+        name: &'static str,
+        pieces: Vec<Piece>,
+    },
+    Fragments {
+        rows: Vec<(usize, Piece)>,
+    },
+    Sweep {
+        piece: Piece,
+    },
+}
+
+struct CsgJob {
+    rx: mpsc::Receiver<Result<CsgOutput, String>>,
+    snap: MainPropsSnapshot,
+    fid: Fid,
+    created: Instant,
+}
+
+#[derive(Default)]
+struct CsgJobs {
+    next: u64,
+    pending: HashMap<u64, CsgJob>,
+}
+
+fn enqueue_csg_job(
+    lua: &Lua,
+    snap: MainPropsSnapshot,
+    fid: Fid,
+    work: impl FnOnce() -> Result<CsgOutput, String> + Send + 'static,
+) -> u64 {
+    let (tx, rx) = mpsc::channel();
+    csg_spawn(Box::new(move || {
+        let _ = tx.send(work());
+    }));
+    let mut jobs = lua.app_data_mut::<CsgJobs>().unwrap();
+    jobs.next += 1;
+    let id = jobs.next;
+    jobs.pending.insert(id, CsgJob { rx, snap, fid, created: Instant::now() });
+    id
+}
+
+fn snapshot_op_inputs(
+    doc: &Document,
+    op: Op,
+    main: Ref,
+    others: &[Ref],
+) -> mlua::Result<(Vec<Poly>, Xform, Vec<Vec<Poly>>, Vec<Vec<Poly>>, MainPropsSnapshot)> {
+    let (acc, xf) = polys_of(doc, main)?;
+    let mut positives = Vec::new();
+    let mut negatives = Vec::new();
+    for &r in others {
+        if r == main {
+            continue;
+        }
+        let negate = doc.class_of(r).is_some_and(|c| c == "NegateOperation");
+        let (p, _) = polys_of(doc, r)?;
+        if negate && op != Op::Subtract {
+            negatives.push(p);
+        } else {
+            positives.push(p);
+        }
+    }
+    let snap = snapshot_main_props(doc, Some(main));
+    Ok((acc, xf, positives, negatives, snap))
+}
+
 /// BasePart:UnionAsync(parts, collisionFidelity, renderFidelity).
-fn part_op(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+fn begin_part_op(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<u64> {
     let op = op_of(name);
     let others = instances(&arg(args, 0))?;
     let fid = Fid {
         collision: enum_arg(&arg(args, 1), "CollisionFidelity", 0)?,
         render: enum_arg(&arg(args, 2), "RenderFidelity", 0)?,
+        fluid: 0,
     };
-    let (tris, xf) = {
+    let (acc, xf, positives, negatives, snap) = {
         let w = world(lua)?;
-        run_op(w.d(), op, this, &others)?
+        snapshot_op_inputs(w.d(), op, this, &others)?
     };
-    if tris.is_empty() {
-        if op == Op::Intersect {
-            return Ok(MultiValue::from_iter([Value::Nil]));
+    let (class, res_name) = result_class(op);
+    let col_fid = fid.collision;
+    Ok(enqueue_csg_job(lua, snap, fid, move || {
+        let tris = run_op_snapshots(op, acc, positives, negatives);
+        if tris.is_empty() {
+            if op == Op::Intersect {
+                return Ok(CsgOutput::PartOp { class, name: res_name, piece: None });
+            }
+            return Err("CSG: Result is empty (error -3)".into());
         }
-        return Err(rt_err("CSG: Result is empty (error -3)"));
-    }
-    let p = piece(&tris, xf.rot)?;
-    let (class, n) = result_class(op);
-    let r = make_result(lua, this, class, n, &p, &fid)?;
-    Ok(MultiValue::from_iter([inst_value(lua, r)?]))
+        let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true, col_fid)?;
+        Ok(CsgOutput::PartOp { class, name: res_name, piece: Some(p) })
+    }))
 }
 
 /// GeometryService:UnionAsync(part, parts, options) → array.
-fn service_op(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
+fn begin_service_op(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<u64> {
     let op = op_of(name);
     let main = opt_inst(&arg(args, 0)).ok_or_else(|| rt_err(UNKNOWN))?;
     let others = instances(&arg(args, 1))?;
     let o = csg_options(lua, &arg(args, 2))?;
-    let (tris, xf) = {
+    let (acc, xf, positives, negatives, snap) = {
         let w = world(lua)?;
-        run_op(w.d(), op, main, &others)?
+        snapshot_op_inputs(w.d(), op, main, &others)?
     };
-    let t = lua.create_table()?;
-    if tris.is_empty() {
-        return Ok(MultiValue::from_iter([Value::Table(t)]));
-    }
-    let groups = if o.split { csg::split_apart(tris) } else { vec![tris] };
-    let (class, n) = result_class(op);
-    for (i, g) in groups.iter().enumerate() {
-        let p = piece_in(g, xf, false)?;
-        let r = make_result(lua, main, class, n, &p, &o.fid)?;
-        t.raw_set(i + 1, inst_value(lua, r)?)?;
-    }
-    Ok(MultiValue::from_iter([Value::Table(t)]))
+    let (class, res_name) = result_class(op);
+    let col_fid = o.fid.collision;
+    let split = o.split;
+    Ok(enqueue_csg_job(lua, snap, o.fid, move || {
+        let tris = run_op_snapshots(op, acc, positives, negatives);
+        if tris.is_empty() {
+            return Ok(CsgOutput::ServiceOp { class, name: res_name, pieces: Vec::new() });
+        }
+        let groups = if split { csg::split_apart(tris) } else { vec![tris] };
+        let mut pieces = Vec::with_capacity(groups.len());
+        for g in &groups {
+            pieces.push(piece_in_str(g, xf, false, col_fid)?);
+        }
+        Ok(CsgOutput::ServiceOp { class, name: res_name, pieces })
+    }))
 }
 
 // ------------------------------------------------------------ fragments
@@ -538,7 +726,7 @@ fn fragment_sites(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
 /// Studio: an array of {Index = the site entry, Instance = MeshPart}, each
 /// MeshPart unparented with the part's CFrame and properties, its geometry
 /// off-centre in it, Size its extents.
-fn fragment(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
+fn begin_fragment(lua: &Lua, args: &MultiValue) -> mlua::Result<u64> {
     let part = opt_inst(&arg(args, 0)).ok_or_else(|| rt_err(UNKNOWN))?;
     let bad = || rt_err("GeometryService:FragmentAsync: `sites` must be an array where each element is either a Vector3 or an array of Vector3");
     let groups: Vec<Vec<Vec3>> = match arg(args, 1) {
@@ -568,53 +756,55 @@ fn fragment(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
     }
     option_keys(&arg(args, 2), &["CollisionFidelity", "RenderFidelity", "FluidFidelity"])?;
     let o = csg_options(lua, &arg(args, 2))?;
-    let _ = &o;
-    let (base, xf) = {
+    let (base, xf, snap) = {
         let w = world(lua)?;
-        polys_of(w.d(), part)?
+        let (base, xf) = polys_of(w.d(), part)?;
+        let snap = snapshot_main_props(w.d(), Some(part));
+        (base, xf, snap)
     };
-    // A cell: the part's polygons less every bisector's far half-space.
-    let (lo, hi) = base.iter().flat_map(|p| p.v.iter()).fold((DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)), |(a, b), v| (a.min(*v), b.max(*v)));
-    let big = (hi - lo).length() * 2.0 + 10.0;
-    let t = lua.create_table()?;
-    let mut k = 0;
-    for (gi, g) in groups.iter().enumerate() {
-        let mut acc: Vec<Poly> = Vec::new();
-        for s in g {
-            let s = s.as_dvec3();
-            let mut cell = base.clone();
-            for o2 in &all {
-                let o2 = o2.as_dvec3();
-                if g.iter().any(|x| x.as_dvec3() == o2) || o2 == s {
-                    continue;
+    let col_fid = o.fid.collision;
+    Ok(enqueue_csg_job(lua, snap, o.fid, move || {
+        // A cell: the part's polygons less every bisector's far half-space.
+        let (lo, hi) = base.iter().flat_map(|p| p.v.iter()).fold(
+            (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)),
+            |(a, b), v| (a.min(*v), b.max(*v)),
+        );
+        let big = (hi - lo).length() * 2.0 + 10.0;
+        let mut rows = Vec::new();
+        for (gi, g) in groups.iter().enumerate() {
+            let mut acc: Vec<Poly> = Vec::new();
+            for s in g {
+                let s = s.as_dvec3();
+                let mut cell = base.clone();
+                for o2 in &all {
+                    let o2 = o2.as_dvec3();
+                    if g.iter().any(|x| x.as_dvec3() == o2) || o2 == s {
+                        continue;
+                    }
+                    let n = (o2 - s).normalize_or_zero();
+                    if n == DVec3::ZERO {
+                        continue;
+                    }
+                    let mid = (s + o2) * 0.5;
+                    let box_center = mid + n * big * 0.5;
+                    let half = Xform { pos: box_center.as_vec3(), rot: basis(n).as_mat3() };
+                    let cutter = csg::part_polys(&Shape::Block, &half, Vec3::splat(big as f32), [1.0; 3]);
+                    cell = csg::subtract(cell, cutter);
+                    if cell.is_empty() {
+                        break;
+                    }
                 }
-                let n = (o2 - s).normalize_or_zero();
-                if n == DVec3::ZERO {
-                    continue;
-                }
-                let mid = (s + o2) * 0.5;
-                let box_center = mid + n * big * 0.5;
-                let half = Xform { pos: box_center.as_vec3(), rot: basis(n).as_mat3() };
-                let cutter = csg::part_polys(&Shape::Block, &half, Vec3::splat(big as f32), [1.0; 3]);
-                cell = csg::subtract(cell, cutter);
-                if cell.is_empty() {
-                    break;
-                }
+                acc = csg::union(acc, cell);
             }
-            acc = csg::union(acc, cell);
+            let tris = csg::triangles(&acc);
+            if tris.is_empty() {
+                continue;
+            }
+            let p = piece_in_str(&tris, xf, false, col_fid)?;
+            rows.push((gi + 1, p));
         }
-        let tris = csg::triangles(&acc);
-        if tris.is_empty() {
-            continue;
-        }
-        let r = mesh_part_in(lua, Some(part), piece_in(&tris, xf, false)?)?;
-        let row = lua.create_table()?;
-        row.set("Index", (gi + 1) as f64)?;
-        row.set("Instance", inst_value(lua, r)?)?;
-        k += 1;
-        t.raw_set(k, row)?;
-    }
-    Ok(MultiValue::from_iter([Value::Table(t)]))
+        Ok(CsgOutput::Fragments { rows })
+    }))
 }
 
 /// An orthonormal basis whose Z axis is `n`.
@@ -627,15 +817,9 @@ fn basis(n: DVec3) -> glam::DMat3 {
 
 // ------------------------------------------------------------ meshes
 
-/// A MeshPart from world triangles (BakeToMeshAsync, SweepPartAsync): the
-/// mesh registered as generated content.
-fn mesh_part(lua: &Lua, main: Option<Ref>, tris: &[([DVec3; 3], [f32; 3])], rot: Mat3) -> mlua::Result<Ref> {
-    mesh_part_in(lua, main, piece(tris, rot)?)
-}
-
 /// A MeshPart from a laid-out piece (its mesh registered as generated
 /// content; off-centre pieces keep their frame, mesh_bvh::union_offset).
-fn mesh_part_in(lua: &Lua, main: Option<Ref>, p: Piece) -> mlua::Result<Ref> {
+fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Piece) -> mlua::Result<Ref> {
     let n = {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
@@ -645,61 +829,33 @@ fn mesh_part_in(lua: &Lua, main: Option<Ref>, p: Piece) -> mlua::Result<Ref> {
     let mut w = world(lua)?;
     let d = w.dm();
     let mut b = InstanceBuilder::new("MeshPart").with_name("MeshPart");
-    if let Some(inst) = main.and_then(|m| d.dom.get_by_ref(m)) {
-        for k in COPIED {
-            if let Some(v) = inst.properties.get(&ustr(k)) {
-                b = b.with_property(*k, v.clone());
-            }
-        }
+    for (k, v) in &snap.copied {
+        b = b.with_property(*k, v.clone());
     }
     let s = p.size;
+    let sv = Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z));
     b = b
         .with_property("CFrame", Variant::CFrame(p.xf.to_cframe()))
-        .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
+        .with_property("Size", sv.clone())
+        .with_property("InitialSize", sv.clone())
+        .with_property("MeshSize", sv)
+        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
+        .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
+        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
         .with_property("MeshId", Variant::ContentId(id.clone().into()))
         .with_property("MeshContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(id)));
-    Ok(d.dom.insert(Ref::none(), b))
-}
-
-fn bake(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
-    let input = opt_inst(&arg(args, 0)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-    let (tris, rot, main) = {
-        let w = world(lua)?;
-        let d = w.d();
-        let class = d.class_of(input).ok_or_else(|| rt_err(UNKNOWN))?;
-        let parts: Vec<Ref> = if doc::is_a(&class, "BasePart") {
-            vec![input]
-        } else if doc::is_a(&class, "Model") {
-            d.subtree(input).into_iter().filter(|r| d.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart"))).collect()
-        } else {
-            return Err(rt_err("Selected instance is not a Model"));
-        };
-        let mut all = Vec::new();
-        let mut rot = Mat3::IDENTITY;
-        for (i, r) in parts.iter().enumerate() {
-            let (p, xf) = polys_of(d, *r)?;
-            if i == 0 {
-                rot = xf.rot;
-            }
-            all.extend(csg::triangles(&p));
-        }
-        (all, rot, parts.first().copied())
-    };
-    if tris.is_empty() {
-        return Err(rt_err("CSG: Result is empty (error -3)"));
+    for (k, v) in p.phys.dom_properties() {
+        b = b.with_property(k, v);
     }
-    let r = mesh_part(lua, main, &tris, rot)?;
-    Ok(MultiValue::from_iter([inst_value(lua, r)?]))
+    Ok(d.dom.insert(Ref::none(), b))
 }
 
 /// SweepPartAsync(part, cframes, options): the union of the part's convex
 /// hull swept between consecutive CFrames (world placements of the part's
 /// shape). As Studio (measured): a MeshPart keeping the part's CFrame, its
 /// geometry off-centre in it, Size its extents in the part's frame; option
-/// keys as CSG's, others "Key 'X' is not a valid option.". (Studio crashes
-/// on an empty or non-CFrame list; rustudio errors with the messages its
-/// program carries.)
-fn sweep(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
+/// keys as CSG's, others "Key 'X' is not a valid option.".
+fn begin_sweep(lua: &Lua, args: &MultiValue) -> mlua::Result<u64> {
     let part = opt_inst(&arg(args, 0)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
     let cfs: Vec<Xform> = match arg(args, 1) {
         Value::Table(t) => {
@@ -716,38 +872,50 @@ fn sweep(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
         return Err(rt_err("GeometryService:SweepPartAsync: CFrames must be a non-empty array of Vector3"));
     }
     option_keys(&arg(args, 2), &["CollisionFidelity", "RenderFidelity", "FluidFidelity"])?;
-    let (local_pts, color, part_xf) = {
+    let o = csg_options(lua, &arg(args, 2))?;
+    let (local_pts, color, part_xf, snap) = {
         let w = world(lua)?;
         let d = w.d();
         let (p, xf) = polys_of(d, part)?;
         let inv = xf.inverse();
         let pts: Vec<Vec3> = p.iter().flat_map(|q| q.v.iter().map(|v| inv.apply(v.as_vec3()))).collect();
-        (pts, color_of(d, part), xf)
+        let snap = snapshot_main_props(d, Some(part));
+        (pts, color_of(d, part), xf, snap)
     };
-    let mut acc: Vec<Poly> = Vec::new();
-    let pairs: Vec<(Xform, Xform)> = if cfs.len() == 1 { vec![(cfs[0], cfs[0])] } else { cfs.windows(2).map(|w| (w[0], w[1])).collect() };
-    for (a, b) in pairs {
-        let pts: Vec<rapier3d::math::Vector> = local_pts
-            .iter()
-            .flat_map(|p| [a.apply(*p), b.apply(*p)])
-            .map(|p| rapier3d::math::Vector::new(p.x, p.y, p.z))
-            .collect();
-        let Ok((verts, idx)) = rapier3d::parry::transformation::try_convex_hull(&pts) else { continue };
-        let hull: Vec<Poly> = idx
-            .iter()
-            .filter_map(|t| {
-                let v = t.iter().map(|&i| DVec3::new(verts[i as usize].x as f64, verts[i as usize].y as f64, verts[i as usize].z as f64)).collect();
-                Poly::new(v, color)
-            })
-            .collect();
-        acc = csg::union(acc, hull);
-    }
-    let tris = csg::triangles(&acc);
-    if tris.is_empty() {
-        return Err(rt_err("CSG: Result is empty (error -3)"));
-    }
-    let r = mesh_part_in(lua, Some(part), piece_in(&tris, part_xf, false)?)?;
-    Ok(MultiValue::from_iter([inst_value(lua, r)?]))
+    let col_fid = o.fid.collision;
+    Ok(enqueue_csg_job(lua, snap, o.fid, move || {
+        let mut acc: Vec<Poly> = Vec::new();
+        let pairs: Vec<(Xform, Xform)> = if cfs.len() == 1 {
+            vec![(cfs[0], cfs[0])]
+        } else {
+            cfs.windows(2).map(|w| (w[0], w[1])).collect()
+        };
+        for (a, b) in pairs {
+            let pts: Vec<rapier3d::math::Vector> = local_pts
+                .iter()
+                .flat_map(|p| [a.apply(*p), b.apply(*p)])
+                .map(|p| rapier3d::math::Vector::new(p.x, p.y, p.z))
+                .collect();
+            let Ok((verts, idx)) = rapier3d::parry::transformation::try_convex_hull(&pts) else { continue };
+            let hull: Vec<Poly> = idx
+                .iter()
+                .filter_map(|t| {
+                    let v = t
+                        .iter()
+                        .map(|&i| DVec3::new(verts[i as usize].x as f64, verts[i as usize].y as f64, verts[i as usize].z as f64))
+                        .collect();
+                    Poly::new(v, color)
+                })
+                .collect();
+            acc = csg::union(acc, hull);
+        }
+        let tris = csg::triangles(&acc);
+        if tris.is_empty() {
+            return Err("CSG: Result is empty (error -3)".into());
+        }
+        let p = piece_in_str(&tris, part_xf, false, col_fid)?;
+        Ok(CsgOutput::Sweep { piece: p })
+    }))
 }
 
 // ------------------------------------------------------------ constraints
@@ -921,7 +1089,28 @@ fn constraints_to_preserve(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiVa
 
 // ------------------------------------------------------------ dispatch
 
-const MESH_PROPS: &[&str] = &["MeshData", "MeshData2", "SolidMeshHolder", "PhysicalConfigData", "PhysicsData", "AssetId", "ChildData", "ChildData2", "InitialSize", "MeshSize", "TriangleCount", "FormFactor"];
+const MESH_PROPS: &[&str] = &[
+    "MeshData",
+    "MeshData2",
+    "SolidMeshHolder",
+    "PhysicalConfigData",
+    "PhysicsData",
+    "UnscaledVolume",
+    "UnscaledCofm",
+    "UnscaledVolInertiaDiags",
+    "UnscaledVolInertiaOffDiags",
+    "CollisionFidelity",
+    "RenderFidelity",
+    "FluidFidelity",
+    "SmoothingAngle",
+    "AssetId",
+    "ChildData",
+    "ChildData2",
+    "InitialSize",
+    "MeshSize",
+    "TriangleCount",
+    "FormFactor",
+];
 
 pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
     if !METHODS.iter().any(|(m, _)| *m == name) {
@@ -969,9 +1158,14 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
             }
             if let Some(p) = built {
                 let s = p.size;
+                let sv = Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z));
                 store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(p.blob)))?;
                 store_prop(lua, this, "TriangleCount", Variant::Int32(p.tris as i32))?;
-                store_prop(lua, this, "Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))?;
+                store_prop(lua, this, "Size", sv.clone())?;
+                store_prop(lua, this, "InitialSize", sv)?;
+                for (k, v) in p.phys.dom_properties() {
+                    store_prop(lua, this, k.as_str(), v)?;
+                }
             }
             Ok(MultiValue::new())
         }
@@ -1029,47 +1223,164 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
     })())
 }
 
-/// `__geo_ops(name, self, ...)`: the yielding calls' work.
-fn ops_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+/// `__geo_ops_begin(name, self, ...)`: validates args, snapshots inputs, and
+/// dispatches BSP + convex decomposition onto `csg_pool`.
+fn ops_begin(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<u64> {
     let class = world(lua)?.d().class_of(this).map(|c| c.to_string()).unwrap_or_default();
     match (class.as_str(), name) {
-        ("GeometryService", "UnionAsync" | "SubtractAsync" | "IntersectAsync") => service_op(lua, name, args),
-        ("GeometryService", "FragmentAsync") => fragment(lua, args),
-        ("GeometryService", "SweepPartAsync") => sweep(lua, args),
+        ("GeometryService", "UnionAsync" | "SubtractAsync" | "IntersectAsync") => begin_service_op(lua, name, args),
+        ("GeometryService", "FragmentAsync") => begin_fragment(lua, args),
+        ("GeometryService", "SweepPartAsync") => begin_sweep(lua, args),
         // Studio (this build) hasn't the member switched on.
         ("GeometryService", "BakeToMeshAsync") => {
-            let _ = bake;
             Err(rt_err("BakeToMeshAsync is not a valid member of GeometryService \"GeometryService\""))
         }
         // Studio (this build): the API is switched off.
         ("MeshPart", "GetSurfaceSlotsAsync") => Err(rt_err("MeshPart:GetSurfaceSlotsAsync is not yet enabled")),
-        (c, "UnionAsync" | "SubtractAsync" | "IntersectAsync") if doc::is_a(c, "BasePart") => part_op(lua, name, this, args),
+        (c, "UnionAsync" | "SubtractAsync" | "IntersectAsync") if doc::is_a(c, "BasePart") => begin_part_op(lua, name, this, args),
         _ => Err(rt_err(format!("{name} is not a valid member of {class}"))),
     }
 }
 
+/// `__geo_ops_poll(id)`: returns `(false)` while the worker is still running,
+/// `(true, true, result)` on completion, or `(true, false, err)` on failure.
+fn ops_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
+    let outcome = {
+        let mut jobs = lua.app_data_mut::<CsgJobs>().unwrap();
+        let Some(job) = jobs.pending.get(&id) else {
+            return Ok(MultiValue::from_iter([
+                Value::Boolean(true),
+                Value::Boolean(false),
+                Value::String(lua.create_string("CSG job not found")?),
+            ]));
+        };
+        let polled = if cfg!(test) {
+            match job.rx.recv() {
+                Ok(v) => Some(v),
+                Err(_) => Some(Err("CSG worker exited unexpectedly".into())),
+            }
+        } else {
+            match rustudio_core::sim_clock::job_recv(&job.rx) {
+                Ok(v) => Some(v),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("CSG worker exited unexpectedly".into())),
+            }
+        };
+        let Some(res) = polled else {
+            return Ok(MultiValue::from_iter([Value::Boolean(false)]));
+        };
+        let job = jobs.pending.remove(&id).unwrap();
+        (res, job.snap, job.fid)
+    };
+
+    let (res, snap, fid) = outcome;
+    let output = match res {
+        Ok(o) => o,
+        Err(msg) => {
+            return Ok(MultiValue::from_iter([
+                Value::Boolean(true),
+                Value::Boolean(false),
+                Value::String(lua.create_string(msg)?),
+            ]));
+        }
+    };
+
+    let val = match output {
+        CsgOutput::PartOp { class, name, piece } => match piece {
+            None => Value::Nil,
+            Some(p) => {
+                let r = {
+                    let mut w = world(lua)?;
+                    let b = build_result_from_snapshot(&snap, class, name, &p, &fid, None);
+                    w.dm().dom.insert(Ref::none(), b)
+                };
+                inst_value(lua, r)?
+            }
+        },
+        CsgOutput::ServiceOp { class, name, pieces } => {
+            let t = lua.create_table()?;
+            for (i, p) in pieces.iter().enumerate() {
+                let r = {
+                    let mut w = world(lua)?;
+                    let b = build_result_from_snapshot(&snap, class, name, p, &fid, None);
+                    w.dm().dom.insert(Ref::none(), b)
+                };
+                t.raw_set(i + 1, inst_value(lua, r)?)?;
+            }
+            Value::Table(t)
+        }
+        CsgOutput::Fragments { rows } => {
+            let t = lua.create_table()?;
+            for (i, (index, p)) in rows.into_iter().enumerate() {
+                let r = mesh_part_from_snapshot(lua, &snap, &fid, p)?;
+                let row = lua.create_table()?;
+                row.set("Index", index as f64)?;
+                row.set("Instance", inst_value(lua, r)?)?;
+                t.raw_set(i + 1, row)?;
+            }
+            Value::Table(t)
+        }
+        CsgOutput::Sweep { piece } => {
+            let r = mesh_part_from_snapshot(lua, &snap, &fid, piece)?;
+            inst_value(lua, r)?
+        }
+    };
+
+    Ok(MultiValue::from_iter([Value::Boolean(true), Value::Boolean(true), val]))
+}
+
+pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
+    let Some(mut jobs) = lua.app_data_mut::<CsgJobs>() else {
+        return Ok(());
+    };
+    if jobs.pending.is_empty() {
+        return Ok(());
+    }
+    let now = Instant::now();
+    jobs.pending.retain(|_, j| now.duration_since(j.created) < Duration::from_secs(30));
+    Ok(())
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
-    lua.globals().set(
-        "__geo_ops",
+    lua.set_app_data(CsgJobs::default());
+    let g = lua.globals();
+    g.set(
+        "__geo_ops_begin",
         lua.create_function(|lua, (name, this, rest): (String, Value, MultiValue)| {
             let r = opt_inst(&this).ok_or_else(|| rt_err(format!("Expected ':' not '.' calling member function {name}")))?;
-            // (true, results…) or (false, Studio's message) for the Luau side.
-            Ok(match ops_call(lua, &name, r, &rest) {
-                Ok(v) => std::iter::once(Value::Boolean(true)).chain(v).collect::<MultiValue>(),
+            Ok(match ops_begin(lua, &name, r, &rest) {
+                Ok(id) => MultiValue::from_iter([Value::Boolean(true), Value::Number(id as f64)]),
                 Err(e) => MultiValue::from_iter([Value::Boolean(false), Value::String(lua.create_string(super::plain_error(&e))?)]),
             })
         })?,
     )?;
+    g.set(
+        "__geo_ops_poll",
+        lua.create_function(|lua, id: f64| ops_poll(lua, id as u64))?,
+    )?;
     lua.load(
         r#"
 local M = __rs_lua_methods
-local ops = __geo_ops
+local begin_op = __geo_ops_begin
+local poll_op = __geo_ops_poll
 for _, name in {"UnionAsync", "SubtractAsync", "IntersectAsync", "FragmentAsync", "SweepPartAsync", "BakeToMeshAsync", "GetSurfaceSlotsAsync"} do
     M[name] = function(self, ...)
-        local r = table.pack(ops(name, self, ...))
-        task.wait()
-        if not r[1] then error(r[2], 0) end
-        return table.unpack(r, 2, r.n)
+        local ok, id_or_err = begin_op(name, self, ...)
+        if not ok then
+            task.wait()
+            error(id_or_err, 0)
+        end
+        if not coroutine.isyieldable() then
+            error("thread is not yieldable", 0)
+        end
+        while true do
+            task.wait()
+            local done, rok, res = poll_op(id_or_err)
+            if done then
+                if not rok then error(res, 0) end
+                return res
+            end
+        end
     end
 end
 "#,
@@ -1290,7 +1601,8 @@ fn build_editor_csg(doc: &Document, op: &str, raw_parts: &[Ref]) -> Result<(Ref,
     if tris.is_empty() {
         return Err(format!("{op} failed: the result is empty"));
     }
-    let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true)?;
+    let col_fid = if all_neg { physics_mesh::FIDELITY_BOX } else { physics_mesh::FIDELITY_DEFAULT };
+    let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true, col_fid)?;
     let child = encode_child_data(doc, &parts, p.xf);
     let (class, name) = if all_neg {
         ("NegateOperation", "NegativePart")
@@ -1299,7 +1611,7 @@ fn build_editor_csg(doc: &Document, op: &str, raw_parts: &[Ref]) -> Result<(Ref,
     } else {
         ("UnionOperation", "Union")
     };
-    let builder = build_result(doc, main, class, name, &p, &Fid { collision: 0, render: 0 }, Some(child));
+    let builder = build_result(doc, main, class, name, &p, &Fid { collision: col_fid, render: 0, fluid: 0 }, Some(child));
     Ok((main, builder))
 }
 
@@ -1312,9 +1624,17 @@ fn build_editor_negate(doc: &Document, part: Ref) -> Result<InstanceBuilder, Str
     if tris.is_empty() {
         return Err("Negate failed: the result is empty".into());
     }
-    let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true)?;
+    let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true, physics_mesh::FIDELITY_BOX)?;
     let child = encode_child_data(doc, &[part], p.xf);
-    Ok(build_result(doc, part, "NegateOperation", "NegativePart", &p, &Fid { collision: 0, render: 0 }, Some(child)))
+    Ok(build_result(
+        doc,
+        part,
+        "NegateOperation",
+        "NegativePart",
+        &p,
+        &Fid { collision: physics_mesh::FIDELITY_BOX, render: 0, fluid: 0 },
+        Some(child),
+    ))
 }
 
 fn parent_or_default(doc: &Document, r: Ref) -> Ref {

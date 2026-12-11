@@ -391,7 +391,7 @@ impl Editor {
         let mut close = false;
         let screen = ctx.content_rect();
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
-        let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
+        let ime_h = crate::android_bridge::ime_height_for(ctx);
         let insets = crate::android_bridge::safe_insets_for(ctx);
         let top_min = screen.min.y + insets[1].max(6.0);
         let avail_bottom = (screen.max.y - ime_h - insets[3].max(6.0)).max(top_min + 140.0);

@@ -155,6 +155,20 @@ pub fn ime_height_dp(_ppp: f32) -> f32 {
     0.0
 }
 
+/// Scales a raw platform soft-keyboard / IME height (Android `dp`, iOS `pt`,
+/// Web CSS `px`) into egui logical points for the active `zoom_factor`.
+pub fn scale_ime_height_for_zoom(ime_h: f32, zoom: f32) -> f32 {
+    let z = if zoom.is_finite() { zoom.max(0.5) } else { 1.0 };
+    if ime_h.is_finite() { ime_h.max(0.0) / z } else { 0.0 }
+}
+
+/// Returns the soft-keyboard / IME height in egui logical points (adjusted for
+/// `ctx.zoom_factor()`). Prefer this over [`ime_height_dp`] whenever comparing
+/// against `ctx.content_rect()` or positioning egui widgets.
+pub fn ime_height_for(ctx: &egui::Context) -> f32 {
+    scale_ime_height_for_zoom(ime_height_dp(ctx.pixels_per_point()), ctx.zoom_factor())
+}
+
 pub fn is_ime_visible() -> bool {
     ime_height_dp(1.0) > 40.0
 }
@@ -915,6 +929,20 @@ mod tests {
 
         let nan_zoom = scale_insets_for_zoom([24.0, 12.0, 0.0, 0.0], f32::NAN);
         assert_eq!(nan_zoom, [24.0, 12.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn scale_ime_height_for_zoom_compensates_for_mobile_ui_scale() {
+        // iPhone default zoom is 0.85: a 370pt keyboard + toolbar occupies
+        // ~435.3 egui logical points.
+        let scaled = scale_ime_height_for_zoom(370.0, 0.85);
+        assert!((scaled - (370.0 / 0.85)).abs() < 1e-3);
+
+        // Zoom below 0.5 clamps to 0.5; invalid inputs return 0.
+        assert!((scale_ime_height_for_zoom(300.0, 0.1) - 600.0).abs() < 1e-4);
+        assert_eq!(scale_ime_height_for_zoom(-10.0, 0.85), 0.0);
+        assert_eq!(scale_ime_height_for_zoom(f32::NAN, 0.85), 0.0);
+        assert_eq!(scale_ime_height_for_zoom(240.0, f32::NAN), 240.0);
     }
 
     #[test]

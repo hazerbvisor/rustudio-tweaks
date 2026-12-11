@@ -195,13 +195,12 @@ impl Game {
             if health <= 0.0 || anchored {
                 return None;
             }
-            // A rig with any anchored part isn't added to `by_model` below;
-            // exclude it here so it doesn't stay counted as `new` and force a
-            // full Workspace walk on every scan.
+            // Only disqualify when the root or core torso is anchored (not an
+            // arbitrary accessory/tool descendant).
             if !by_model.is_some_and(|m| m.contains_key(&model))
-                && doc.dom.descendants_of(model).any(|i| {
-                    doc::is_a(&i.class, "BasePart")
-                        && matches!(doc.prop(i.referent(), "Anchored"), Some(Variant::Bool(true)))
+                && ["Torso", "LowerTorso", "UpperTorso"].iter().any(|name| {
+                    doc.find_named(model, name)
+                        .is_some_and(|p| matches!(doc.prop(p, "Anchored"), Some(Variant::Bool(true))))
                 })
             {
                 return None;
@@ -271,9 +270,12 @@ impl Game {
                 .filter(|i| doc::is_a(&i.class, "BasePart"))
                 .map(|i| i.referent())
                 .collect();
-            // A rig whose parts are welded to something anchored, or with
-            // anchored parts of its own, isn't a free character.
-            if parts.iter().any(|p| matches!(self.doc.prop(*p, "Anchored"), Some(Variant::Bool(true)))) {
+            // Core torso anchored check (matches `drivable` above).
+            if ["Torso", "LowerTorso", "UpperTorso"].iter().any(|name| {
+                self.doc
+                    .find_named(model, name)
+                    .is_some_and(|p| matches!(self.doc.prop(p, "Anchored"), Some(Variant::Bool(true))))
+            }) {
                 continue;
             }
             let rig = rig::Rig::read(&self.doc, model);
@@ -466,7 +468,9 @@ impl Game {
                 let s = self.play.as_mut().expect("playing");
                 let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
                 let view = n.view.as_mut().expect("npc view");
-                if !s.physics.has_humanoid(model) {
+                if s.physics.is_humanoid_articulated(model) {
+                    // Articulated Ragdoll/Physics NPC: parts live in general physics.
+                } else if !s.physics.has_humanoid(model) {
                     let parts = posed(&self.doc, &view.parts);
                     s.physics.add_humanoid(&self.doc, model, root, &parts);
                     view.verified = None;
@@ -495,6 +499,19 @@ impl Game {
                 if let Some(body) = s.physics.humanoid_body_handle(model) {
                     if view.applied_collide != Some(body) {
                         s.physics.sync_humanoid_collide(model, &view.collide);
+                        let cg_key = rustudio_core::ukey!("CollisionGroup");
+                        let groups: Vec<(Ref, &str)> = view
+                            .parts
+                            .iter()
+                            .map(|&r| {
+                                let g = match self.doc.dom.get_by_ref(r).and_then(|i| i.properties.get(&cg_key)) {
+                                    Some(Variant::String(s)) if !s.is_empty() => s.as_str(),
+                                    _ => rustudio_core::collision_groups::DEFAULT,
+                                };
+                                (r, g)
+                            })
+                            .collect();
+                        s.physics.sync_humanoid_groups(model, groups);
                         view.applied_collide = Some(body);
                     }
                 }
@@ -635,7 +652,25 @@ impl Game {
             }
             let sit_eff = sit && !unseat_jump && !is_off("Seated");
             let platform_eff = platform && !is_off("PlatformStanding");
-            let (in_water, submerged) = s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, n.shape.root_size);
+            let (in_water, submerged) = if is_off("Swimming") {
+                (false, false)
+            } else {
+                s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, n.shape.root_size)
+            };
+            let scale = rustudio_render::scene::f32_of(self.doc.prop(model, "Scale"))
+                .filter(|v| v.is_finite() && *v > 1e-3)
+                .unwrap_or(1.0);
+            let ladder = if !is_off("Climbing")
+                && matches!(n.hum.state, State::Running | State::Freefall | State::Climbing)
+            {
+                let facing = -root_xf.rot.z_axis;
+                let facing = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
+                let reach = (if n.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * scale;
+                let height = n.shape.hip + n.shape.root_size.y * 0.5;
+                s.physics.ladder_normal_scaled(&self.doc, root_xf.pos, facing, height, reach, &view.own).is_some()
+            } else {
+                false
+            };
             let inp = FrameIn {
                 dt,
                 move_dir: dir,
@@ -653,15 +688,16 @@ impl Game {
                 floor: floor.map(|f| f.0),
                 full_hip,
                 cos_max_slope: max_slope.to_radians().cos(),
-                ladder: false,
+                ladder,
                 in_water,
                 submerged,
-                scale: 1.0,
+                scale,
                 root_rot: root_xf.rot,
                 root_pos: root_xf.pos,
                 root_v,
                 root_w,
                 torso_up: Some(root_xf.rot.y_axis),
+                no_neck: false,
             };
             let mut want_die = false;
             let change = if let Some(req) = forced {
@@ -726,9 +762,19 @@ impl Game {
                     });
                 }
             }
-            let step = StepIn { floor: floor.map(|f| f.0), full_hip, cos_max_slope: inp.cos_max_slope, ladder: false, jump_velocity, accel_scale: 1.0, ceiling: false };
+            let ceiling = n.hum.state == State::Jumping
+                && n.view.as_ref().is_some_and(|v| {
+                    let head_y = v
+                        .head
+                        .and_then(|h| rustudio_render::scene::vec3_of(self.doc.prop(h, "Size")))
+                        .map(|sz| sz.y);
+                    let rot = glam::Quat::from_mat3(&root_xf.rot);
+                    s.physics.jump_ceiling(root_xf.pos, rot, n.shape.root_size, head_y, &v.own)
+                });
+            let step = StepIn { floor: floor.map(|f| f.0), full_hip, cos_max_slope: inp.cos_max_slope, ladder, jump_velocity, accel_scale: 1.0, ceiling };
+            let state_after = n.hum.state;
             let ctl = HumCtl { hum: n.hum.clone(), step, floor_part: n.floor_part, hrp: root, last: Default::default(), level };
-            let freefall = n.hum.state == State::Freefall;
+            let freefall = state_after == State::Freefall;
             s.npcs.events.extend(ev);
             s.physics.set_humanoid_ctl(model, Some(ctl));
             if let (Some(body), Some(view)) = (
@@ -739,6 +785,28 @@ impl Game {
                     let parts = [root, view.head.unwrap_or(root)];
                     s.physics.humanoid_air_friction(model, &parts, freefall);
                     view.applied_freefall = Some((body, freefall));
+                }
+            }
+            let want_art = matches!(state_after, State::Ragdoll | State::Physics);
+            let is_art = s.physics.is_humanoid_articulated(model);
+            if want_art {
+                let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, state_after == State::Ragdoll);
+            } else if is_art {
+                let recoupled = s.physics.set_humanoid_articulated(&mut self.doc, model, root, false, false);
+                if let Some((rxf, v_avg)) = recoupled {
+                    let parts: Vec<(Ref, Xform)> = self
+                        .doc
+                        .dom
+                        .descendants_of(model)
+                        .filter(|i| doc::is_a(&i.class, "BasePart"))
+                        .filter_map(|i| {
+                            let r = i.referent();
+                            rustudio_render::scene::xform_of(&self.doc, r).map(|x| (r, x))
+                        })
+                        .collect();
+                    s.physics.add_humanoid(&self.doc, model, root, &parts);
+                    s.physics.teleport_humanoid(model, &rxf);
+                    s.physics.set_velocity(root, v_avg);
                 }
             }
         }
@@ -959,6 +1027,9 @@ impl Game {
         let key = rustudio_core::ukey!("Transform");
         let mut local = std::mem::take(&mut s.npcs.pose_local_scratch);
         for (model, n) in s.npcs.by_model.iter_mut() {
+            if s.physics.is_humanoid_articulated(*model) {
+                continue;
+            }
             let body = s.physics.humanoid_body_handle(*model);
             let mut count = 0usize;
             let mut changed = body.is_none() || n.posed_on != body;
@@ -1006,10 +1077,12 @@ impl Game {
             let _scope = rustudio_core::bench::scope("npc_solve_pose");
             let inputs: Vec<_> = s.npcs.by_model.iter().filter_map(|(&model, npc)| {
                 let (root, _, _) = s.physics.humanoid_root_shown(model)?;
-                let needs_pose = npc.transforms_dirty
-                    || !npc.last_posed_root.is_some_and(|prev| {
-                        prev.pos.abs_diff_eq(root.pos, 1e-5) && prev.rot.abs_diff_eq(root.rot, 1e-6)
-                    });
+                let articulated = s.physics.is_humanoid_articulated(model);
+                let needs_pose = !articulated
+                    && (npc.transforms_dirty
+                        || !npc.last_posed_root.is_some_and(|prev| {
+                            prev.pos.abs_diff_eq(root.pos, 1e-5) && prev.rot.abs_diff_eq(root.rot, 1e-6)
+                        }));
                 Some((model, root, needs_pose, &npc.rig, &npc.transforms))
             }).collect();
             let solve = |(model, root, needs_pose, rig, transforms): (Ref, Xform, bool, &rig::Rig, &rustc_hash::FxHashMap<Ref, Xform>)| {
@@ -1036,6 +1109,12 @@ impl Game {
             let humanoid = n.humanoid;
             let floor = match n.floor_part.filter(|_| senses_floor(state) && n.had_floor) {
                 None => mech::MATERIAL_AIR,
+                Some(p) if self.doc.class_of(p).is_some_and(|k| k == "Terrain") => s
+                    .physics
+                    .terrain_material_under(root_xf.pos - Vec3::Y * (n.shape.hip + n.shape.root_size.y * 0.5) + Vec3::Y * 0.1)
+                    .and_then(|m| rustudio_engine::ltypes::LEnumItem::from_name("Material", rustudio_core::terrain::material_name(m)))
+                    .map(|e| e.value)
+                    .unwrap_or(256),
                 Some(p) => rustudio_render::scene::enum_u32(
                     self.doc.dom.get_by_ref(p).and_then(|i| i.properties.get(&mat_key)).cloned(),
                 )
@@ -1289,6 +1368,113 @@ mod tests {
                     assert(b.dead_state == 1, 'Dead StateChanged count ' .. b.dead_state)
                     assert(b.h:GetState() == Enum.HumanoidStateType.Dead, 'state=' .. tostring(b.h:GetState()))
                     assert(b.root:FindFirstChild("Neck") == nil, 'Motor6D joint should be broken on death')
+                "#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ragdoll_articulates_limbs_and_break_joints_on_death_false_preserves_joints() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        assert!(game.is_playing());
+        let setup = r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(100, 1, 100)
+            floor.CFrame = CFrame.new(5000, 500, 5000)
+            floor.Parent = workspace
+
+            local m = Instance.new("Model")
+            m.Name = "RagdollNpc"
+            local root = Instance.new("Part")
+            root.Name = "HumanoidRootPart"
+            root.Size = Vector3.new(2, 2, 1)
+            root.CFrame = CFrame.new(5000, 508, 5000)
+            root.Parent = m
+            local torso = Instance.new("Part")
+            torso.Name = "Torso"
+            torso.Size = Vector3.new(2, 2, 1)
+            torso.CFrame = CFrame.new(5000, 508, 5000)
+            torso.Parent = m
+            local head = Instance.new("Part")
+            head.Name = "Head"
+            head.Size = Vector3.new(1, 1, 1)
+            head.CFrame = CFrame.new(5000, 509.5, 5000)
+            head.Parent = m
+            local rj = Instance.new("Motor6D")
+            rj.Name = "RootJoint"
+            rj.Part0 = root
+            rj.Part1 = torso
+            rj.Parent = root
+            local neck = Instance.new("Motor6D")
+            neck.Name = "Neck"
+            neck.Part0 = torso
+            neck.Part1 = head
+            neck.C0 = CFrame.new(0, 1, 0)
+            neck.C1 = CFrame.new(0, -0.5, 0)
+            neck.Parent = torso
+            local h = Instance.new("Humanoid")
+            h.BreakJointsOnDeath = false
+            h.RequiresNeck = true
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            _G.rag = { h = h, m = m, root = root, torso = torso, head = head, neck = neck }
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Enter live Ragdoll with GettingUp disabled (as Roblox ragdoll scripts do
+        // so stationary characters stay ragdolled): DOM Motor6D stays intact, limbs articulate.
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                "_G.rag.h:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false); _G.rag.h:ChangeState(Enum.HumanoidStateType.Ragdoll)"
+            ),
+            None
+        );
+        for _ in 0..20 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local r = _G.rag
+                    assert(r.h:GetState() == Enum.HumanoidStateType.Ragdoll, 'state=' .. tostring(r.h:GetState()))
+                    assert(r.torso:FindFirstChild("Neck") ~= nil, 'Ragdoll must not destroy DOM Motor6D')
+                "#
+            ),
+            None
+        );
+        // Re-enable GettingUp and recover to Running, then disable Neck with RequiresNeck=true ->
+        // kills Humanoid; BreakJointsOnDeath=false keeps Neck intact!
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                "_G.rag.h:SetStateEnabled(Enum.HumanoidStateType.GettingUp, true); _G.rag.h:ChangeState(Enum.HumanoidStateType.Running)"
+            ),
+            None
+        );
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(game.run_luau(Side::Server, "_G.rag.neck.Enabled = false"), None);
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local r = _G.rag
+                    assert(r.h:GetState() == Enum.HumanoidStateType.Dead, 'expected Dead on disabled Neck, got ' .. tostring(r.h:GetState()))
+                    assert(r.h.Health == 0, 'expected Health == 0, got ' .. tostring(r.h.Health))
+                    assert(r.torso:FindFirstChild("Neck") ~= nil, 'BreakJointsOnDeath=false must keep Neck intact')
                 "#
             ),
             None

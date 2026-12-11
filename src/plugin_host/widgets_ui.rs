@@ -482,7 +482,7 @@ struct ViewIn {
 pub struct PluginUi {
     slots: Vec<Slot>,
     /// CoreGui over the edit viewport.
-    core: Gui,
+    pub(crate) core: Gui,
     /// Input for the edit VM, and for the Play server / client VMs (their
     /// widgets), in order.
     queue: Vec<In>,
@@ -515,6 +515,7 @@ pub struct PluginUi {
     /// workspace.CurrentCamera as last written from the editor's view
     /// (CFrame, Focus position, FieldOfView): a plugin's write since moves
     /// the view.
+    cam_document: Option<u64>,
     cam_sent: Option<(rustudio_core::math::Xform, glam::Vec3, f32)>,
     /// `--action plugin-widget:…:shot:FILE`: (widget key, file) waiting for
     /// the frame's picture.
@@ -2034,6 +2035,13 @@ impl Editor {
             let rot = glam::Mat3::from_cols(c.right(), c.up(), -c.forward());
             (rustudio_core::math::Xform { pos: c.pos, rot }, c.focus, c.fov_deg)
         });
+        // Identical views in two documents still need separate initial
+        // writes. Otherwise the new Camera's default pose looks like a
+        // plugin move when plugin_camera_follow runs after the tick.
+        if self.plugin_ui.cam_document != Some(self.game.doc.id) {
+            self.plugin_ui.cam_sent = None;
+            self.plugin_ui.cam_document = Some(self.game.doc.id);
+        }
         let cam_sent = self.plugin_ui.cam_sent;
         let dt = self.plugin_ui.dt;
         let vp_rect = Some(self.game.viewport_rect).filter(|r| r.is_finite() && r.is_positive());
@@ -2956,6 +2964,22 @@ mod tests {
             out.extend(h.take_log().into_iter().map(|(_, t)| t.split("  —").next().unwrap_or("").to_string()));
         }
         out
+    }
+
+    #[test]
+    fn unchanged_view_is_sent_again_for_a_new_document() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        let view = ed.prepare_plugin_ui_flush().cam_now.unwrap();
+        ed.finish_plugin_ui_flush(Some(view));
+        assert!(ed.prepare_plugin_ui_flush().cam_sent.is_some());
+        ed.game.doc = Document::new_place();
+        let flush = ed.prepare_plugin_ui_flush();
+        assert!(same_cam(&view, &flush.cam_now.unwrap()));
+        assert!(flush.cam_sent.is_none());
     }
 
     #[test]

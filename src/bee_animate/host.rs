@@ -138,7 +138,14 @@ impl NativePlugin for BeeAnimatePlugin {
 
     fn render_widget(&mut self, ui: &mut Ui, ctx: &mut NativeHostCtx<'_>) {
         // Multi-touch Pinch-to-Zoom on the timeline / curve canvas!
-        let panel_rect = ui.available_rect_before_wrap();
+        let avail_rect = ui.available_rect_before_wrap();
+        let clipped_rect = avail_rect.intersect(ui.clip_rect());
+        let panel_rect = if clipped_rect.width() > 20.0 && clipped_rect.height() > 20.0 {
+            clipped_rect
+        } else {
+            avail_rect
+        };
+        ui.allocate_rect(panel_rect, egui::Sense::hover());
         if ui
             .ctx()
             .pointer_hover_pos()

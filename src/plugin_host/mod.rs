@@ -943,7 +943,6 @@ impl PluginHost {
         }
         let mut w = e.world.take()?;
         let was_clean = !doc.dirty();
-        let rev = doc.revision;
         let place_rev = doc.place_revision;
         // Edits the editor made since the last frame reach the plugins
         // first (signals, deleted instances lent back): otherwise the
@@ -969,8 +968,8 @@ impl PluginHost {
         let touched = self.sync.after_frame(doc);
         if !touched {
             doc.place_revision = place_rev;
-            if was_clean && doc.revision != rev {
-                doc.mark_saved_at(doc.revision);
+            if was_clean {
+                doc.mark_saved_at(doc.place_revision);
             }
         }
         Some(r)
@@ -1051,7 +1050,6 @@ impl PluginHost {
             return;
         }
         let was_clean = !doc.dirty();
-        let rev = doc.revision;
         let place_rev = doc.place_revision;
         // A different document: running plugins load again into it; deferred
         // stubs stay deferred until used.
@@ -1330,8 +1328,8 @@ impl PluginHost {
         // doesn't make the place unsaved or count as a local place edit.
         if !touched {
             doc.place_revision = place_rev;
-            if was_clean && doc.revision != rev {
-                doc.mark_saved_at(doc.revision);
+            if was_clean {
+                doc.mark_saved_at(doc.place_revision);
             }
         }
     }

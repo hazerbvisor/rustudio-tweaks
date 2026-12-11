@@ -435,6 +435,7 @@ struct Sig {
     mass: f32,
     massless: bool,
     root_priority: i32,
+    fluid_forces: bool,
 }
 
 fn root_priority(doc: &Document, r: Ref) -> i32 {
@@ -690,6 +691,7 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
             mass: if anchored { 0.0 } else { part_mass(doc, r).mass },
             massless: matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true))),
             root_priority: root_priority(doc, r),
+            fluid_forces: !matches!(doc.prop(r, "EnableFluidForces"), Some(Variant::Bool(false))),
         },
     ))
 }
@@ -1442,6 +1444,7 @@ struct BuoyPart {
     size: Vec3,
     volume: f32,
     active: bool,
+    aero: bool,
 }
 
 impl BuoyPart {
@@ -1450,6 +1453,7 @@ impl BuoyPart {
         size: Vec3::ZERO,
         volume: 0.0,
         active: false,
+        aero: false,
     };
 }
 
@@ -1752,6 +1756,12 @@ pub struct Physics {
     /// the same moves, replicated: follow_client skips them).
     server_moved: HashSet<Ref>,
     pub gravity: f32,
+    /// Workspace.FluidForces == Enabled (1).
+    pub fluid_forces: bool,
+    /// Workspace.AirDensity (default 0.0012).
+    pub air_density: f32,
+    /// Workspace.GlobalWind (studs/s).
+    pub global_wind: Vec3,
     /// Workspace.FallenPartsDestroyHeight (default -500): a moved part below it is reported in
     /// `StepResult::fallen` (both solvers).
     pub fallen_height: f32,
@@ -1856,6 +1866,8 @@ pub struct Physics {
     controllers: Vec<crate::controller::ManagerCfg>,
     sensors: Vec<crate::controller::SensorCfg>,
     sensor_results: HashMap<Ref, crate::controller::SensorRuntime>,
+    /// Bodies currently driven by an active `ControllerManager` (skipped by legacy `humanoid_forces`).
+    pub(super) controller_bodies: HashSet<rp::RigidBodyHandle>,
 }
 
 /// Default maximum resident terrain collider chunks in Play mode.
@@ -2143,6 +2155,9 @@ impl Physics {
             mesh_checked: None,
             controller,
             gravity,
+            fluid_forces: false,
+            air_density: mech::AIR_DENSITY_DEFAULT,
+            global_wind: Vec3::ZERO,
             fallen_height: mech::FALLEN_PARTS_HEIGHT,
             steps: 0,
             rebuilt: 0,
@@ -2193,6 +2208,7 @@ impl Physics {
             controllers: Default::default(),
             sensors: Default::default(),
             sensor_results: Default::default(),
+            controller_bodies: Default::default(),
         };
         p.skip = skip;
         if let Some(src) = seed_from {
@@ -2472,6 +2488,9 @@ impl Physics {
             mesh_checked: None,
             controller,
             gravity,
+            fluid_forces: false,
+            air_density: mech::AIR_DENSITY_DEFAULT,
+            global_wind: Vec3::ZERO,
             fallen_height: mech::FALLEN_PARTS_HEIGHT,
             steps: 0,
             rebuilt: 0,
@@ -2523,6 +2542,7 @@ impl Physics {
             controllers: Default::default(),
             sensors: Default::default(),
             sensor_results: Default::default(),
+            controller_bodies: Default::default(),
         };
         let _ = p.journal.take_main(doc);
         let _ = p.journal.take_joints(doc);
@@ -2757,7 +2777,10 @@ impl Physics {
         } else {
             class.is_some_and(|c| is_rigid_joint(&c))
         };
-        let live = rigid && doc.is_ancestor(ws, j) && joint_enabled(doc, j);
+        let live = rigid
+            && !self.hums.articulated_non_rigid.contains(&j)
+            && doc.is_ancestor(ws, j)
+            && joint_enabled(doc, j);
         if live {
             let parts = if animc {
                 joint_frames(doc, j).map(|(a, b, _, _)| (a, b))
@@ -3160,7 +3183,14 @@ impl Physics {
             // a Massless part that isn't the assembly's root adds none.
             let own_root = weightless && *r == root;
             let (mp, buoy) = if sig.massless && *r != root {
-                (rp::MassProperties::default(), BuoyPart::NONE)
+                let buoy = BuoyPart {
+                    shape: Shape::Block,
+                    size: sig.size,
+                    volume: 0.0,
+                    active: false,
+                    aero: sig.fluid_forces,
+                };
+                (rp::MassProperties::default(), buoy)
             } else {
                 let pm = if own_root { own_mass(doc, *r) } else { part_mass(doc, *r) };
                 let rho = phys_props(doc, *r).density;
@@ -3177,6 +3207,7 @@ impl Physics {
                     size: sig.size,
                     volume: vol,
                     active: vol > 0.0,
+                    aero: sig.fluid_forces,
                 };
                 let mp = if crate::solver::kind() != crate::solver::SolverKind::Rapier {
                     // Studio's own record (STEP §5b [L2]): the full tensor (a wedge's
@@ -4017,6 +4048,9 @@ impl Physics {
             sv.region_changed(lo, hi);
         }
         for (_, chunk) in self.terrain_chunks.drain() {
+            if let Some(sv) = self.studio.as_mut() {
+                sv.contacts.terrain_mats.remove(&chunk.handle.into_raw_parts().0);
+            }
             self.by_collider.remove(&chunk.handle);
             self.world.remove_collider(chunk.handle);
         }
@@ -4057,6 +4091,9 @@ impl Physics {
             self.terrain_empty_chunks.remove(k);
             if let Some(chunk) = self.terrain_chunks.remove(k) {
                 self.terrain_tris = self.terrain_tris.saturating_sub(chunk.tris);
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.contacts.terrain_mats.remove(&chunk.handle.into_raw_parts().0);
+                }
                 self.by_collider.remove(&chunk.handle);
                 self.world.remove_collider(chunk.handle);
             }
@@ -4209,11 +4246,12 @@ impl Physics {
 
         if !to_build.is_empty() {
             let _col_scope = rustudio_core::bench::scope("pt_stream_colliders");
+            type CachedTerrainChunk = Option<(rp::SharedShape, usize, std::sync::Arc<Vec<u8>>)>;
             static TERRAIN_CHUNK_SHAPE_CACHE: Mutex<
-                Option<((usize, u64), HashMap<[i32; 3], Option<(rp::SharedShape, usize)>>)>,
+                Option<((usize, u64), HashMap<[i32; 3], CachedTerrainChunk>)>,
             > = Mutex::new(None);
 
-            let mut ready: Vec<([i32; 3], Option<(rp::SharedShape, usize)>)> =
+            let mut ready: Vec<([i32; 3], CachedTerrainChunk)> =
                 Vec::with_capacity(to_build.len());
             let mut uncached: Vec<[i32; 3]> = Vec::new();
             if let Some(sig) = self.terrain_grid_sig {
@@ -4240,14 +4278,14 @@ impl Physics {
             if !uncached.is_empty() {
                 let meshes = {
                     let _ms = rustudio_core::bench::scope("pt_mesh");
-                    terrain::chunk_solid_collision_meshes_many(voxels, &uncached)
+                    terrain::chunk_solid_collision_meshes_with_mats_many(voxels, &uncached)
                 };
                 use rapier3d::rayon::prelude::*;
-                let build = || -> Vec<([i32; 3], Option<(rp::SharedShape, usize)>)> {
+                let build = || -> Vec<([i32; 3], CachedTerrainChunk)> {
                     uncached
                         .par_iter()
                         .zip(meshes.par_iter())
-                        .map(|(&key, (pos, idx))| {
+                        .map(|(&key, (pos, idx, mats))| {
                             if idx.len() < 3 {
                                 return (key, None);
                             }
@@ -4256,13 +4294,18 @@ impl Physics {
                             let faces: Vec<[u32; 3]> =
                                 idx.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
                             let n = faces.len();
-                            let flags = rapier3d::parry::shape::TriMeshFlags::FIX_INTERNAL_EDGES
-                                | rapier3d::parry::shape::TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
+                            // Degenerates were pre-filtered in lockstep with `mats`, so
+                            // `FIX_INTERNAL_EDGES` alone preserves 1:1 subshape -> material order.
+                            let flags = rapier3d::parry::shape::TriMeshFlags::FIX_INTERNAL_EDGES;
                             let shape =
                                 rp::SharedShape::trimesh_with_flags(verts.clone(), faces.clone(), flags)
                                     .or_else(|_| rp::SharedShape::trimesh(verts, faces))
                                     .ok();
-                            (key, shape.map(|s| (s, n)))
+                            let mats = std::sync::Arc::new(mats.clone());
+                            (key, shape.map(|s| {
+                                debug_assert_eq!(s.as_trimesh().map(|t| t.num_triangles()), Some(mats.len()));
+                                (s, n, mats)
+                            }))
                         })
                         .collect()
                 };
@@ -4295,12 +4338,16 @@ impl Physics {
                     None => {
                         self.terrain_empty_chunks.insert(key);
                     }
-                    Some((shape, n)) => {
+                    Some((shape, n, mats)) => {
                         let b = rp::ColliderBuilder::new(shape)
                             .friction(mech::TERRAIN_FRICTION)
                             .restitution(mech::TERRAIN_ELASTICITY)
+                            .user_data(crate::solver::contact::TERRAIN_MAT_FLAG)
                             .active_events(rp::ActiveEvents::COLLISION_EVENTS);
                         let c = self.world.insert_collider(b, None);
+                        if let Some(sv) = self.studio.as_mut() {
+                            sv.contacts.terrain_mats.insert(c.into_raw_parts().0, mats);
+                        }
                         self.register_collider(c, terrain_ref);
                         self.terrain_chunks.insert(
                             key,
@@ -4343,6 +4390,9 @@ impl Physics {
             let Some(vk) = victim else { break };
             if let Some(chunk) = self.terrain_chunks.remove(&vk) {
                 self.terrain_tris = self.terrain_tris.saturating_sub(chunk.tris);
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.contacts.terrain_mats.remove(&chunk.handle.into_raw_parts().0);
+                }
                 self.by_collider.remove(&chunk.handle);
                 self.world.remove_collider(chunk.handle);
             }
@@ -5144,6 +5194,95 @@ impl Physics {
         }
     }
 
+    /// Aerodynamic drag & wind pressure forces (`Workspace.FluidForces == Enabled`,
+    /// `Workspace.AirDensity`, `Workspace.GlobalWind`, `BasePart.EnableFluidForces`).
+    /// Single-branch no-op when `FluidForces` is off.
+    fn apply_aerodynamics(&mut self, h: f32) {
+        if !self.fluid_forces || self.air_density <= 0.0 || self.asms.is_empty() {
+            return;
+        }
+        let base_rho = self.air_density;
+        let wind = self.global_wind;
+        let has_wind = wind.length_squared() > 1e-8;
+        let dt_max = (if self.studio.is_some() { 4.0 * h } else { h }).max(1.0 / 60.0);
+
+        let mut pushes: Vec<(rp::RigidBodyHandle, Vec3, Vec3, bool)> = Vec::new();
+        for asm in self.asms.values() {
+            let Some(b) = self.world.bodies.get(asm.body) else { continue };
+            if !b.is_dynamic() {
+                continue;
+            }
+            if b.is_sleeping() && !has_wind {
+                continue;
+            }
+            let Some(st) = BodyState::of(b) else { continue };
+            if !has_wind && st.v.length_squared() < 1e-6 && st.w.length_squared() < 1e-6 {
+                continue;
+            }
+            let body_pose = *b.position();
+            let mut f_total = Vec3::ZERO;
+            let mut t_total = Vec3::ZERO;
+            let mut max_v_rel_sq = 0.0f32;
+            for &part_ref in &asm.parts {
+                let Some(pb) = self.parts.get(&part_ref) else { continue };
+                if !pb.buoy.aero || pb.buoy.size == Vec3::ZERO {
+                    continue;
+                }
+                let p_xf = xform(&(body_pose * pb.local));
+                let rho = mech::air_density_at(base_rho, p_xf.pos.y);
+                if rho <= 0.0 {
+                    continue;
+                }
+                let r = p_xf.pos - st.com;
+                let v_part = st.v + st.w.cross(r);
+                let v_wind = if has_wind { wind * mech::wind_scale_at(p_xf.pos.y) } else { Vec3::ZERO };
+                let v_rel = v_part - v_wind;
+                let vr2 = v_rel.length_squared();
+                if vr2 < 1e-8 && st.w.length_squared() < 1e-8 {
+                    continue;
+                }
+                max_v_rel_sq = max_v_rel_sq.max(vr2);
+                let (fp, tp) = mech::fluid_box_force(pb.buoy.size, p_xf.rot, v_rel, st.w, rho);
+                f_total += fp;
+                t_total += tp + r.cross(fp);
+            }
+            let f_len = f_total.length();
+            let t_len = t_total.length();
+            if f_len <= 1e-6 && t_len <= 1e-6 {
+                continue;
+            }
+            // Stability clamp against relative-velocity momentum over dt_max so light panels
+            // cannot reverse or oscillate under explicit integration.
+            if max_v_rel_sq > 0.0 && st.mass > 0.0 {
+                let max_f = 0.5 * st.mass * max_v_rel_sq.sqrt() / dt_max;
+                if f_len > max_f {
+                    let s = max_f / f_len;
+                    f_total *= s;
+                    t_total *= s;
+                }
+            }
+            let wake = b.is_sleeping() && f_total.length() > st.mass * 0.05;
+            if f_total.is_finite() && t_total.is_finite() && (!b.is_sleeping() || wake) {
+                pushes.push((asm.body, f_total, t_total, wake));
+            }
+        }
+        for (body, f, t, wake) in pushes {
+            if let Some(b) = self.world.bodies.get_mut(body) {
+                b.add_force(rv(f), wake);
+                b.add_torque(rv(t), wake);
+                self.pushed.insert(body);
+            }
+            if wake {
+                if let Some(sv) = self.studio.as_mut() {
+                    let (idx, gen) = body.into_raw_parts();
+                    if let Some(p) = sv.bodies.persist.get_mut(idx as usize).filter(|p| p.live && p.generation == gen) {
+                        p.sleep.poked = true;
+                    }
+                }
+            }
+        }
+    }
+
     /// A script set a part's CFrame: move its collider, or its whole assembly.
     fn teleport(&mut self, r: Ref, xf: &Xform) {
         let Some(pb) = self.parts.get(&r) else { return };
@@ -5481,17 +5620,32 @@ impl Physics {
     }
 
     pub fn sync_gravity(&mut self, doc: &Document) {
-        let g = doc
-            .workspace()
+        let ws = doc.workspace();
+        let g = ws
             .and_then(|w| f32_of(doc.prop(w, "Gravity")))
             .unwrap_or(mech::GRAVITY);
         if g.is_finite() && g != self.gravity {
             self.gravity = g;
             self.world.gravity = rp::Vector::new(0.0, -g, 0.0);
         }
-        let h = doc.workspace().and_then(|w| f32_of(doc.prop(w, "FallenPartsDestroyHeight"))).unwrap_or(mech::FALLEN_PARTS_HEIGHT);
+        let h = ws.and_then(|w| f32_of(doc.prop(w, "FallenPartsDestroyHeight"))).unwrap_or(mech::FALLEN_PARTS_HEIGHT);
         // Studio clamps the property to -50 000 (it cannot be set lower).
         self.fallen_height = if h.is_finite() { h.max(-50_000.0) } else { mech::FALLEN_PARTS_HEIGHT };
+        self.fluid_forces = ws
+            .and_then(|w| enum_u32(doc.prop(w, "FluidForces")))
+            == Some(1);
+        let rho = ws
+            .and_then(|w| f32_of(doc.prop(w, "AirDensity")))
+            .unwrap_or(mech::AIR_DENSITY_DEFAULT);
+        self.air_density = if rho.is_finite() { rho.max(0.0) } else { mech::AIR_DENSITY_DEFAULT };
+        self.global_wind = ws
+            .and_then(|w| match doc.prop(w, "GlobalWind") {
+                Some(Variant::Vector3(v)) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() => {
+                    Some(Vec3::new(v.x, v.y, v.z))
+                }
+                _ => None,
+            })
+            .unwrap_or(Vec3::ZERO);
     }
 
     /// Advances the simulation in fixed steps and writes moved parts' CFrames
@@ -6018,6 +6172,7 @@ impl Physics {
             self.controller_forces(h);
             self.link_forces(h);
             self.apply_buoyancy(h);
+            self.apply_aerodynamics(h);
             self.apply_vehicle_steering(h);
             let wsc = rustudio_core::bench::scope("ph_world_step");
             self.world_step();
@@ -6104,6 +6259,7 @@ impl Physics {
                 self.apply_springs(doc, h);
             }
             self.apply_buoyancy(h);
+            self.apply_aerodynamics(h);
             self.apply_vehicle_steering(h);
             let wsc = rustudio_core::bench::scope("ph_world_step");
             self.world_step();
@@ -6405,13 +6561,13 @@ impl Physics {
     }
 
     /// FindLadder's contact normal is retained for the climbing velocity basis.
-    pub fn ladder_normal_scaled(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, own: &std::collections::HashSet<Ref>) -> Option<Vec3> {
+    pub fn ladder_normal_scaled<S: std::hash::BuildHasher>(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, own: &std::collections::HashSet<Ref, S>) -> Option<Vec3> {
         self.ladder_hit_scaled(doc, root, dir, height, reach, own).map(|(_, _, n)| n)
     }
 
     /// Ladder scan returning `(hit_part, hit_point, hit_normal)` for both the
     /// legacy Humanoid ladder sensor and `ControllerPartSensor` (`SensorMode.Ladder`).
-    pub fn ladder_hit_scaled(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, own: &std::collections::HashSet<Ref>) -> Option<(Ref, Vec3, Vec3)> {
+    pub fn ladder_hit_scaled<S: std::hash::BuildHasher>(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, own: &std::collections::HashSet<Ref, S>) -> Option<(Ref, Vec3, Vec3)> {
         if height <= mech::CLIMB_BOTTOM_MARGIN || reach <= 0.0 { return None; }
         let max_drop = height - mech::CLIMB_BOTTOM_MARGIN;
         let by_collider = &self.by_collider;
@@ -6703,6 +6859,7 @@ impl Physics {
     fn snapshot_controllers_and_sensors(&mut self, doc: &mut Document) {
         self.controllers.clear();
         self.sensors.clear();
+        self.controller_bodies.clear();
         if self.controller_refs.is_empty() && self.sensor_refs.is_empty() {
             self.sensor_results.clear();
             return;
@@ -6889,11 +7046,31 @@ impl Physics {
             let kind = match class.as_str() {
                 "ControllerPartSensor" => crate::controller::SensorKind::Part {
                     search_distance: num(doc, s, "SearchDistance", 2.0).max(0.0),
-                    ladder: enum_u32(doc.prop(s, "SensorMode")) == Some(1),
+                    ladder: matches!(enum_u32(doc.prop(s, "SensorMode")), Some(1 | 3)),
                 },
                 "BuoyancySensor" => crate::controller::SensorKind::Buoyancy,
                 _ => continue,
             };
+            let manual = enum_u32(doc.prop(s, "UpdateType")) == Some(1);
+            if manual && class == "ControllerPartSensor" {
+                let sensed_part = ref_prop(doc, s, "SensedPart").filter(|r| doc.exists(*r));
+                let hit_frame = match doc.prop(s, "HitFrame") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                };
+                let hit_normal = vec(doc, s, "HitNormal");
+                let floor_material = enum_u32(doc.prop(s, "SensedMaterial")).unwrap_or(rustudio_core::mech::MATERIAL_AIR);
+                self.sensor_results.insert(
+                    s,
+                    crate::controller::SensorRuntime::Part(crate::controller::SensorHit {
+                        sensed_part,
+                        hit_frame,
+                        hit_normal,
+                        floor_material,
+                        ..Default::default()
+                    }),
+                );
+            }
             let group = match doc.prop(host_part, "CollisionGroup") {
                 Some(Variant::String(g)) if !g.is_empty() => g,
                 _ => rustudio_core::collision_groups::DEFAULT.to_string(),
@@ -6908,7 +7085,13 @@ impl Physics {
                 kind,
                 collision_group: group,
                 exclude_parts: exclude_for(self, doc, host_part),
+                manual,
             });
+        }
+        for c in &self.controllers {
+            if let Some(bh) = self.body_of(c.root_part) {
+                self.controller_bodies.insert(bh);
+            }
         }
         self.sensor_results.retain(|r, _| self.sensor_refs.contains(r));
         if !self.sensors.is_empty() {
@@ -6935,6 +7118,9 @@ impl Physics {
     fn update_sensors(&mut self) {
         for i in 0..self.sensors.len() {
             let s = &self.sensors[i];
+            if s.manual {
+                continue;
+            }
             let Some(pxf) = self.live_part_xform(s.host_part) else {
                 let empty = match s.kind {
                     crate::controller::SensorKind::Part { .. } => {
@@ -7055,8 +7241,21 @@ impl Physics {
                             } else {
                                 (Vec3::ZERO, false)
                             };
-                            let floor_friction =
-                                self.world.colliders.get(ch).map(|c| c.friction()).unwrap_or(0.3);
+                            let (floor_friction, floor_friction_weight, floor_material) =
+                                if part.is_some() && part == self.terrain {
+                                    if let Some(m) = self.terrain_material_under(hit_pos + Vec3::Y * 0.1) {
+                                        let (fr, _, fw, _) = mech::terrain_material_phys(m);
+                                        (fr, fw, 256)
+                                    } else {
+                                        (mech::TERRAIN_FRICTION, 1.0, 256)
+                                    }
+                                } else {
+                                    (
+                                        self.world.colliders.get(ch).map(|c| c.friction()).unwrap_or(0.3),
+                                        1.0,
+                                        256,
+                                    )
+                                };
                             hit_out = crate::controller::SensorHit {
                                 sensed_part: part,
                                 hit_frame: crate::controller::hit_frame_from_normal(
@@ -7065,8 +7264,9 @@ impl Physics {
                                 hit_normal: hit_normal.normalize_or(s.up_direction),
                                 floor_vel,
                                 floor_friction,
-                                floor_friction_weight: 1.0,
+                                floor_friction_weight,
                                 floor_dynamic,
+                                floor_material,
                             };
                         }
                     }
@@ -7108,6 +7308,16 @@ impl Physics {
             else {
                 continue;
             };
+            let submerged = matches!(self.controllers[idx].kind, crate::controller::ActiveKind::Swim(_))
+                && (self.sensors.iter().any(|s| {
+                    s.host_part == root_part
+                        && matches!(s.kind, crate::controller::SensorKind::Buoyancy)
+                        && matches!(
+                            self.sensor_results.get(&s.inst),
+                            Some(crate::controller::SensorRuntime::Buoyancy { touching_surface, fully_submerged })
+                            if *touching_surface || *fully_submerged
+                        )
+                }) || self.is_point_underwater(root_xf.pos).is_some());
             let body_in = crate::controller::BodyIn {
                 pos: root_xf.pos,
                 rot: root_xf.rot,
@@ -7116,6 +7326,7 @@ impl Physics {
                 mass: st.mass,
                 inertia: st.inertia,
                 gravity: self.gravity,
+                submerged,
             };
             let ground = self.controllers[idx]
                 .ground_sensor
@@ -7461,7 +7672,7 @@ impl Physics {
     /// Studio = 0.4), each 1.5 × the root's height (.rdata Studio)
     /// plus the Head's height long, sizes not under 0.05; anything that is
     /// not the character ends the take-off.
-    pub fn jump_ceiling(&self, root: Vec3, rot: Quat, root_size: Vec3, head_height: Option<f32>, own: &std::collections::HashSet<Ref>) -> bool {
+    pub fn jump_ceiling<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, root_size: Vec3, head_height: Option<f32>, own: &std::collections::HashSet<Ref, S>) -> bool {
         let size = root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
         let len = 1.5 * size.y + head_height.map_or(0.0, |h| h.max(mech::FLOOR_RAY_MIN_SIZE));
         let groups = self.interaction(&self.char_group);
@@ -7476,6 +7687,35 @@ impl Physics {
         let s = size * 0.4;
         hit(Vec3::new(0.0, -s.y, 0.0))
             || [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].iter().any(|(i, j)| hit(Vec3::new(i * s.x, -s.y, j * s.z)))
+    }
+
+    /// Casts a fast BVH ray from `from` (audio listener) to `to` (3D sound emitter)
+    /// ignoring `ignore_part` and sensors, returning acoustic occlusion in `0.0..=1.0`
+    /// weighted by the obstructing part's `PhysicalProperties.AcousticAbsorption`.
+    pub fn acoustic_occlusion(&self, doc: &Document, from: Vec3, to: Vec3, ignore_part: Ref) -> f32 {
+        let delta = to - from;
+        let len = delta.length();
+        if len <= 1.5 {
+            return 0.0;
+        }
+        let dir = delta / len;
+        let by_collider = &self.by_collider;
+        let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
+            by_collider.get(&h).is_none_or(|&r| r != ignore_part)
+        };
+        let qp = self.world.query_pipeline_with_filter(
+            rp::QueryFilter::default().exclude_sensors().predicate(&keep),
+        );
+        // Stop 0.25 studs short of emitter center so we don't hit the emitter's own surface.
+        let ray = rp::Ray::new(rv(from + dir * 0.25), rv(dir));
+        let Some((hit_h, _toi)) = qp.cast_ray(&ray, (len - 0.5).max(0.0), true) else {
+            return 0.0;
+        };
+        let Some(&hit_part) = self.by_collider.get(&hit_h) else {
+            return 0.5;
+        };
+        let absorption = phys_props(doc, hit_part).acoustic_absorption;
+        (0.35 + 0.65 * absorption.clamp(0.0, 1.0)).clamp(0.25, 1.0)
     }
 
     pub fn find_floor<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, sh: &HumShape, had_floor: bool, own: &std::collections::HashSet<Ref, S>) -> Option<HumFloor> {
@@ -7614,8 +7854,12 @@ impl Physics {
     /// The friction between a character and its floor: Roblox's weighted
     /// mix (f₁w₁ + f₂w₂) / (w₁ + w₂), the character's parts being Plastic
     /// (0.3, weight 1).
-    fn floor_friction(&self, doc: &Document, part: Ref) -> f32 {
+    fn floor_friction(&self, doc: &Document, part: Ref, at: Vec3) -> f32 {
         if doc.class_of(part).is_some_and(|c| c == "Terrain") {
+            if let Some(m) = self.terrain_material_under(at + Vec3::Y * 0.1) {
+                let (f, _, w, _) = mech::terrain_material_phys(m);
+                return (f * w + mech::PART_FRICTION) / (w + 1.0);
+            }
             return (mech::TERRAIN_FRICTION + mech::PART_FRICTION) * 0.5;
         }
         if let Some((f, w)) = self.link.friction_of(part) {
@@ -7793,7 +8037,7 @@ impl Physics {
                 // allows, speeding up and braking alike (Studio: 0 → 16 in
                 // 0.13 s and back on Friction 0.05; at once on Plastic).
                 (true, Some(f)) => {
-                    let mu = f.part.map(|p| self.floor_friction(doc, p)).unwrap_or(mech::PART_FRICTION);
+                    let mu = f.part.map(|p| self.floor_friction(doc, p, Vec3::new(c.pos.x, f.y, c.pos.z))).unwrap_or(mech::PART_FRICTION);
                     let a = mech::HUMANOID_BRAKE_BASE + mech::HUMANOID_BRAKE_PER_FRICTION * mu;
                     let d = want - cur;
                     let step = a * h;
@@ -7900,7 +8144,7 @@ impl Physics {
                         c.wall_friction = self
                             .by_collider
                             .get(&hd)
-                            .map(|p| self.floor_friction(doc, *p))
+                            .map(|p| self.floor_friction(doc, *p, c.pos))
                             .unwrap_or(mech::PART_FRICTION);
                     } else if !on_floor {
                         c.wall_bounce = false;
@@ -9711,7 +9955,7 @@ mod tests {
             InstanceBuilder::new("Part")
                 .with_name("RocketCollider")
                 .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
-                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 30.0, 0.0), rbx_dom_weak::types::Matrix3::identity()))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 30.0, 0.0), rbx_dom_weak::types::CFrame::identity().orientation))
                 .with_property("Anchored", true),
         );
         doc.mark_tree(part);
@@ -10772,6 +11016,7 @@ mod tests {
                     root_v: vel,
                     root_w: ang,
                     torso_up: Some(xf.rot.y_axis),
+                    no_neck: false,
                 };
                 hum.frame(&inp);
                 let step = StepIn {
@@ -10922,6 +11167,7 @@ mod tests {
                 root_v: vel,
                 root_w: ang,
                 torso_up: Some(xf.rot.y_axis),
+                no_neck: false,
             };
             hum.frame(&inp);
             let step = StepIn {
@@ -11106,6 +11352,181 @@ mod tests {
         }
         let y_after = xform_of(&doc, root).unwrap().pos.y;
         assert!(y_after > y_before + 1.5, "expected jump lift, before={y_before} after={y_after}");
+    }
+
+    #[test]
+    fn ccd_prevents_fast_part_tunneling_through_thin_wall() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let wall = doc.dom.insert(
+            ws,
+            part("ThinWall", Vec3::new(10.0, 20.0, 0.0), true)
+                .with_property("Size", Vector3::new(0.2, 20.0, 20.0)),
+        );
+        let bullet = doc.dom.insert(
+            ws,
+            part("Bullet", Vec3::new(4.0, 20.0, 0.0), false)
+                .with_property("Size", Vector3::new(0.5, 0.5, 0.5)),
+        );
+        doc.mark_all();
+        let mut phys = Physics::new(&mut doc);
+        phys.set_velocity(bullet, Vec3::new(600.0, 0.0, 0.0));
+        let mut saw_touch = false;
+        for _ in 0..10 {
+            phys.sync(&mut doc);
+            let res = phys.step(&mut doc, 1.0 / 60.0);
+            if res.touches.iter().any(|&(a, b, started)| started && ((a == bullet && b == wall) || (a == wall && b == bullet))) {
+                saw_touch = true;
+            }
+        }
+        let pos = xform_of(&doc, bullet).unwrap().pos;
+        assert!(pos.x < 10.0, "fast bullet tunneled past thin wall at x=10: pos={pos:?}");
+        assert!(saw_touch, "expected Touched event on CCD wall impact");
+    }
+
+    #[test]
+    fn aerodynamics_global_wind_pushes_enabled_parts_only() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+        doc.set_prop_live(ws, "FluidForces".into(), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
+        doc.set_prop_live(ws, "AirDensity".into(), Variant::Float32(0.005));
+        doc.set_prop_live(ws, "GlobalWind".into(), Variant::Vector3(Vector3::new(80.0, 0.0, 0.0)));
+        let sail = doc.dom.insert(
+            ws,
+            part("Sail", Vec3::new(0.0, 20.0, 0.0), false)
+                .with_property("EnableFluidForces", true)
+                .with_property("Size", Vector3::new(1.0, 8.0, 8.0)),
+        );
+        let exempt = doc.dom.insert(
+            ws,
+            part("Exempt", Vec3::new(0.0, 20.0, 20.0), false)
+                .with_property("EnableFluidForces", false)
+                .with_property("Size", Vector3::new(1.0, 8.0, 8.0)),
+        );
+        doc.mark_all();
+        let mut phys = Physics::new(&mut doc);
+        for _ in 0..60 {
+            phys.sync(&mut doc);
+            phys.step(&mut doc, 1.0 / 60.0);
+        }
+        let x_sail = xform_of(&doc, sail).unwrap().pos.x;
+        let x_exempt = xform_of(&doc, exempt).unwrap().pos.x;
+        assert!(x_sail > 5.0, "expected GlobalWind to push Sail +X, got x={x_sail}");
+        assert!(x_exempt.abs() < 1e-3, "expected EnableFluidForces=false part to stay put, got x={x_exempt}");
+    }
+
+    #[test]
+    fn terrain_per_material_friction_ice_slides_farther_than_asphalt() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let terrain_ref = doc.find_child(ws, "Terrain").unwrap();
+        let mut vox = terrain::Voxels::empty();
+        let ice = terrain::material_index("Ice").unwrap();
+        let asphalt = terrain::material_index("Asphalt").unwrap();
+        for x in 1..26 {
+            for y in 4..=5 {
+                for z in 2..6 {
+                    vox.set([x, y, z], ice, 1.0);
+                }
+                for z in 10..14 {
+                    vox.set([x, y, z], asphalt, 1.0);
+                }
+            }
+        }
+        let p_ice = doc.dom.insert(
+            ws,
+            part("IceSlider", Vec3::new(12.0, 26.0, 16.0), false)
+                .with_property("Size", Vector3::new(4.0, 1.0, 4.0)),
+        );
+        let p_asphalt = doc.dom.insert(
+            ws,
+            part("AsphaltSlider", Vec3::new(12.0, 26.0, 48.0), false)
+                .with_property("Size", Vector3::new(4.0, 1.0, 4.0)),
+        );
+        doc.mark_all();
+        let mut phys = Physics::new(&mut doc);
+        phys.terrain = Some(terrain_ref);
+        phys.terrain_bounds = vox.world_bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
+        phys.voxels = Some(std::sync::Arc::new(vox));
+        phys.sync_terrain_colliders();
+        for _ in 0..30 {
+            phys.sync(&mut doc);
+            phys.step(&mut doc, 1.0 / 60.0);
+        }
+        phys.set_velocity(p_ice, Vec3::new(30.0, 0.0, 0.0));
+        phys.set_velocity(p_asphalt, Vec3::new(30.0, 0.0, 0.0));
+        for _ in 0..90 {
+            phys.sync(&mut doc);
+            phys.step(&mut doc, 1.0 / 60.0);
+        }
+        let x_ice = xform_of(&doc, p_ice).unwrap().pos.x - 12.0;
+        let x_asphalt = xform_of(&doc, p_asphalt).unwrap().pos.x - 12.0;
+        assert!(
+            x_ice > x_asphalt + 5.0,
+            "expected Ice terrain slide ({x_ice}) >> Asphalt terrain slide ({x_asphalt})"
+        );
+    }
+
+    #[test]
+    fn vehicle_seat_does_not_auto_drive_hinge_constraint_motors() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let _floor = doc.dom.insert(
+            ws,
+            part("Road", Vec3::new(0.0, -1.0, 0.0), true)
+                .with_property("Size", Vector3::new(200.0, 2.0, 200.0)),
+        );
+        let seat = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("DriverSeat")
+                .with_property("Anchored", false)
+                .with_property("ThrottleFloat", 1.0f32)
+                .with_property("MaxSpeed", 30.0f32)
+                .with_property("Torque", 15.0f32)
+                .with_property("Size", Vector3::new(4.0, 1.0, 6.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 2.0, 0.0), CFrame::identity().orientation)),
+        );
+        for (idx, (wx, wz)) in [(-2.5, -2.0), (2.5, -2.0), (-2.5, 2.0), (2.5, 2.0)].into_iter().enumerate() {
+            let wheel = doc.dom.insert(
+                ws,
+                part(&format!("Wheel{idx}"), Vec3::new(wx, 1.6, wz), false)
+                    .with_property("Shape", rbx_dom_weak::types::Enum::from_u32(2))
+                    .with_property("Size", Vector3::new(0.8, 3.0, 3.0)),
+            );
+            let a0 = doc.dom.insert(
+                seat,
+                InstanceBuilder::new("Attachment")
+                    .with_property("CFrame", CFrame::new(Vector3::new(wx, -0.4, wz), CFrame::identity().orientation)),
+            );
+            let a1 = doc.dom.insert(
+                wheel,
+                InstanceBuilder::new("Attachment")
+                    .with_property("CFrame", CFrame::identity()),
+            );
+            doc.dom.insert(
+                seat,
+                InstanceBuilder::new("HingeConstraint")
+                    .with_property("Attachment0", a0)
+                    .with_property("Attachment1", a1)
+                    .with_property("ActuatorType", rbx_dom_weak::types::Enum::from_u32(1))
+                    .with_property("AngularVelocity", 0.0f32)
+                    .with_property("MotorMaxTorque", 10000.0f32),
+            );
+        }
+        doc.mark_all();
+        let mut phys = Physics::new(&mut doc);
+        let z0 = xform_of(&doc, seat).unwrap().pos.z;
+        for _ in 0..90 {
+            phys.sync(&mut doc);
+            phys.step(&mut doc, 1.0 / 60.0);
+        }
+        let z1 = xform_of(&doc, seat).unwrap().pos.z;
+        assert!(
+            (z1 - z0).abs() < 0.5,
+            "VehicleSeat must only drive legacy Rotate joints, not idle HingeConstraint motors: z0={z0} z1={z1}"
+        );
     }
 }
 

@@ -1024,7 +1024,7 @@ impl Editor {
                         .to_string()
                 });
             live.save_pending = Some(cloud_ui::LiveSave {
-                revision: self.game.doc.revision,
+                revision: self.game.doc.place_revision,
                 vt,
                 from_dialog,
                 sent: None,
@@ -1108,7 +1108,7 @@ impl Editor {
             .to_string();
         let job = cloud_ui::SaveJob {
             document: self.game.doc.id,
-            revision: self.game.doc.revision,
+            revision: self.game.doc.place_revision,
             universe,
             place,
             vt,
@@ -2621,7 +2621,7 @@ impl Editor {
             self.game.doc.place_revision = place_rev_before;
             self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
             if !was_dirty {
-                self.game.doc.mark_saved_at(self.game.doc.revision);
+                self.game.doc.mark_saved_at(self.game.doc.place_revision);
             }
         }
 

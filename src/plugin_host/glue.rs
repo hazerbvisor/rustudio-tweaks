@@ -431,6 +431,7 @@ impl Editor {
                 }
             }
         }
+        self.game.doc.clear_all_visual_poses();
     }
 
     /// Temporarily restores the Animation Editor's active rig to its pre-edit

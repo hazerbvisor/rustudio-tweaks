@@ -314,7 +314,7 @@ impl StudioSolver {
         world.collision_pipeline.contact_recycle_distance = if recycle() { world.integration_parameters.contact_recycle_distance() } else { 0.0 };
         // Pairs narrow.rs makes get no parry manifolds (rapier pairs them, filters them, and
         // stops there): `ExternalHooks`.
-        let hooks = ExternalHooks { inner: hooks, class: &self.shape_class };
+        let ext_hooks = ExternalHooks { inner: hooks, class: &self.shape_class };
         input_hash(self, world);
         static COLLISION_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let collision_stats = *COLLISION_STATS.get_or_init(|| std::env::var_os("RUSTUDIO_SOLVER_COLLISION_STATS").is_some());
@@ -329,7 +329,7 @@ impl StudioSolver {
         // Parry's manifold query, without the separating-axis test first.
         static CYLINDER_AXES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         world.narrow_phase.cylinder_separation_test = !*CYLINDER_AXES.get_or_init(|| std::env::var_os("RUSTUDIO_SOLVER_NO_CYLINDER_AXES").is_some());
-        let ((), c0) = rustudio_core::bench::measure(|| world.detect_collisions(&hooks, events));
+        let ((), c0) = rustudio_core::bench::measure(|| world.detect_collisions(&ext_hooks, events));
         if collision_stats {
             for (name, ms) in ["sv_broad_wall", "sv_narrow_wall", "sv_sensor_wall"].into_iter().zip(world.collision_pipeline.stage_times_ms()) {
                 rustudio_core::bench::add(name, ms, 1);
@@ -383,6 +383,7 @@ impl StudioSolver {
         });
         let ((), c4) = rustudio_core::bench::measure(|| {
             kinematic(&mut self.bodies, h);
+            self.ccd_clamp(world, hooks, events);
             self.bodies.scatter(&mut world.bodies, &mut world.colliders);
             super::sleep::sync_rapier(&self.bodies, &self.sleep.changed, &mut world.bodies);
             // SLEEP §4.3: history for awake bodies not integrated this tick.
@@ -431,6 +432,145 @@ impl StudioSolver {
             }
             let e = if started { rp::CollisionEvent::Started(c1, c2, rp::CollisionEventFlags::empty()) } else { rp::CollisionEvent::Stopped(c1, c2, rp::CollisionEventFlags::empty()) };
             events.handle_collision_event(&world.bodies, &world.colliders, e, None);
+        }
+    }
+
+    /// Zero-overhead continuous collision detection (CCD) pass before pose scatter:
+    /// bodies moving less than `0.2` studs in a substep (or half their smallest collider
+    /// half-extent) are skipped in one comparison. Fast-moving dynamic bodies sweep their
+    /// solid colliders along the substep displacement to prevent tunneling through thin
+    /// walls/floors, clamping the pose, applying bounce/friction impulse, waking dynamic
+    /// targets, and firing `Started` touch events.
+    fn ccd_clamp(&mut self, world: &rp::PhysicsWorld, hooks: &dyn rp::PhysicsHooks, events: &dyn rp::EventHandler) {
+        let n = self.bodies.len();
+        for s in 0..n {
+            if self.bodies.flags[s] & (flag::DYNAMIC | flag::DIRTY) != (flag::DYNAMIC | flag::DIRTY) {
+                continue;
+            }
+            let rb_h = self.bodies.handle[s];
+            let Some(rb) = world.bodies.get(rb_h) else { continue };
+            let prev_pos = super::body::v(rb.position().translation);
+            let delta = self.bodies.pos[s] - prev_pos;
+            let dist_sq = delta.length_squared();
+            // Fast-path: < 0.2 studs/substep (< 48 studs/s at 240 Hz) cannot tunnel normal parts.
+            if dist_sq <= 0.04 {
+                continue;
+            }
+            let colliders = rb.colliders();
+            if colliders.is_empty() {
+                continue;
+            }
+            let mut min_he = f32::INFINITY;
+            for &ch in colliders {
+                let Some(col) = world.colliders.get(ch) else { continue };
+                if col.is_sensor() {
+                    continue;
+                }
+                let he = col.shape().compute_local_aabb().half_extents();
+                min_he = min_he.min(he.x.min(he.y).min(he.z));
+            }
+            if !min_he.is_finite() {
+                continue;
+            }
+            let thresh = (min_he * 0.5).max(0.05);
+            if dist_sq <= thresh * thresh {
+                continue;
+            }
+
+            let opts = rapier3d::parry::query::ShapeCastOptions {
+                max_time_of_impact: 1.0,
+                target_distance: 0.0,
+                stop_at_penetration: false,
+                compute_impact_geometry_on_penetration: true,
+            };
+            let mut best: Option<(f32, Vec3, rp::ColliderHandle, rp::ColliderHandle)> = None;
+            let no_collide = &self.contacts.no_collide;
+            for &ch in colliders {
+                let Some(col) = world.colliders.get(ch) else { continue };
+                if col.is_sensor() {
+                    continue;
+                }
+                let ci = ch.into_raw_parts().0;
+                let pred = |h: rp::ColliderHandle, col2: &rp::Collider| {
+                    let hi = h.into_raw_parts().0;
+                    if no_collide.contains(&(ci.min(hi), ci.max(hi))) {
+                        return false;
+                    }
+                    if world.narrow_phase.contact_pair(ch, h).is_some_and(|p| p.has_any_active_contact()) {
+                        return false;
+                    }
+                    let ctx = rp::PairFilterContext {
+                        bodies: &world.bodies,
+                        colliders: &world.colliders,
+                        collider1: ch,
+                        collider2: h,
+                        rigid_body1: Some(rb_h),
+                        rigid_body2: col2.parent(),
+                    };
+                    hooks
+                        .filter_contact_pair(&ctx)
+                        .is_some_and(|f| f.contains(rp::SolverFlags::COMPUTE_RIGID_IMPULSES))
+                };
+                let filter = rp::QueryFilter::default()
+                    .exclude_rigid_body(rb_h)
+                    .exclude_sensors()
+                    .groups(col.collision_groups())
+                    .predicate(&pred);
+                let qp = world.query_pipeline_with_filter(filter);
+                if let Some((hit_h, hit)) = qp.cast_shape(col.position(), super::body::rv(delta), col.shape(), opts) {
+                    let normal = super::body::v(hit.normal1);
+                    if normal.dot(delta) < -1e-4 && hit.time_of_impact < best.map_or(1.0, |b| b.0) {
+                        best = Some((hit.time_of_impact, normal, ch, hit_h));
+                    }
+                }
+            }
+
+            let Some((toi, raw_n, hit_self, hit_other)) = best else { continue };
+            let n = raw_n.normalize_or_zero();
+            if n == Vec3::ZERO {
+                continue;
+            }
+            let safe_toi = (toi - 1e-3).max(0.0);
+            let shift = delta * (safe_toi - 1.0);
+            self.bodies.pos[s] += shift;
+            self.bodies.com[s] += shift;
+
+            if let (Some(c1), Some(c2)) = (world.colliders.get(hit_self), world.colliders.get(hit_other)) {
+                let (mu, e) = contact::mix(c1, c2);
+                let other_slot = c2.parent().map(|h| self.bodies.slot(h)).filter(|&sl| sl != NONE);
+                let other_dyn = other_slot.filter(|&sl| self.bodies.flags[sl as usize] & flag::DYNAMIC != 0);
+                let v2 = other_slot.map_or(Vec3::ZERO, |sl| self.bodies.linvel[sl as usize]);
+                let v_rel = self.bodies.linvel[s] - v2;
+                let vn = v_rel.dot(n);
+                if vn < 0.0 {
+                    let inv_m1 = self.bodies.inv_mass[s];
+                    let inv_m2 = other_dyn.map_or(0.0, |sl| self.bodies.inv_mass[sl as usize]);
+                    let inv_sum = inv_m1 + inv_m2;
+                    if inv_sum > 0.0 {
+                        let jn = -(1.0 + e) * vn / inv_sum;
+                        let mut impulse = n * jn;
+                        let vt = v_rel - n * vn;
+                        let vt_len = vt.length();
+                        if vt_len > 1e-5 && mu > 0.0 {
+                            let jt = (vt_len / inv_sum).min(mu * jn);
+                            impulse -= (vt / vt_len) * jt;
+                        }
+                        self.bodies.linvel[s] += impulse * inv_m1;
+                        if let Some(sl2) = other_dyn {
+                            self.bodies.linvel[sl2 as usize] -= impulse * inv_m2;
+                            self.bodies.flags[sl2 as usize] |= flag::DIRTY;
+                            let idx2 = self.bodies.handle[sl2 as usize].into_raw_parts().0 as usize;
+                            self.bodies.persist[idx2].sleep.poked = true;
+                        }
+                    }
+                }
+            }
+            events.handle_collision_event(
+                &world.bodies,
+                &world.colliders,
+                rp::CollisionEvent::Started(hit_self, hit_other, rp::CollisionEventFlags::empty()),
+                None,
+            );
         }
     }
 

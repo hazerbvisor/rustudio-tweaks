@@ -1851,35 +1851,122 @@ impl Game {
                     continue;
                 }
                 if let Some((source, tris)) = tris {
-                    let key = format!("decal-projection2|{}|{}", source, dec.face);
+                    let is_ball = is_shape && sp.draw.mesh == rustudio_render::render::MeshKind::Ball;
+                    let is_cyl = is_shape && sp.draw.mesh == rustudio_render::render::MeshKind::Cylinder;
+                    let key = format!("decal-projection3|{}|{}", source, dec.face);
                     let index = *clothing_meshes.entry(key).or_insert_with(|| {
                         let mut positions = Vec::new();
                         let mut normals = Vec::new();
                         let mut uvs = Vec::new();
-                        for tri in tris.iter() {
-                            let normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
-                            if is_shape {
-                                if normal[axis] * sign <= 0.01 { continue; }
-                            } else {
-                                // A mesh: the face its normal (mesh space)
-                                // points most along (decal_face_of).
-                                let geo = (tri[1] - tri[0]).cross(tri[2] - tri[0])
-                                    * Vec3::new(ext.y * ext.z, ext.x * ext.z, ext.x * ext.y);
-                                if rustudio_render::scene::decal_face_of(geo) != Some(dec.face) { continue; }
+                        if is_ball {
+                            // Cube-projected spherical patch covering the face's full [0, 1]^2 UV domain.
+                            const N: usize = 12;
+                            let cube_pt = |u: f32, v: f32| match dec.face {
+                                0 => Vec3::new(0.5, 0.5 - v, 0.5 - u),
+                                1 => Vec3::new(0.5 - u, 0.5, 0.5 - v),
+                                2 => Vec3::new(u - 0.5, 0.5 - v, 0.5),
+                                3 => Vec3::new(-0.5, 0.5 - v, u - 0.5),
+                                4 => Vec3::new(u - 0.5, -0.5, 0.5 - v),
+                                _ => Vec3::new(0.5 - u, 0.5 - v, -0.5),
+                            };
+                            let sample = |iu: usize, iv: usize| {
+                                let u = iu as f32 / N as f32;
+                                let v = iv as f32 / N as f32;
+                                let n = cube_pt(u, v).normalize();
+                                (n * 0.502, n, glam::Vec2::new(u, v))
+                            };
+                            for iv in 0..N {
+                                for iu in 0..N {
+                                    let p00 = sample(iu, iv);
+                                    let p10 = sample(iu + 1, iv);
+                                    let p01 = sample(iu, iv + 1);
+                                    let p11 = sample(iu + 1, iv + 1);
+                                    for (p, n, uv) in [p00, p01, p11, p00, p11, p10] {
+                                        positions.push(p);
+                                        normals.push(n);
+                                        uvs.push(uv);
+                                    }
+                                }
                             }
-                            for v in tri {
-                                positions.push(*v + normal * 0.0005);
-                                normals.push(normal);
-                                // A wedge's slope takes its Front or Top image in
-                                // its own frame, the same for both (measured against
-                                // Studio with a Texture on each face of a WedgePart).
-                                let slope = is_shape && normal.y > 0.01 && normal.z < -0.01;
-                                let uv = if slope {
-                                    glam::Vec2::new(0.5 - v.x, 0.5 - v.z)
-                                } else {
-                                    rustudio_render::scene::decal_face_uv(dec.face, *v)
+                        } else if is_cyl {
+                            if dec.face == 0 || dec.face == 3 {
+                                // Circular end cap at x = ±0.501.
+                                const SEGS: usize = 32;
+                                let sx = if dec.face == 0 { 1.0_f32 } else { -1.0_f32 };
+                                let n = Vec3::new(sx, 0.0, 0.0);
+                                let center = Vec3::new(sx * 0.501, 0.0, 0.0);
+                                let c_uv = rustudio_render::scene::decal_face_uv(dec.face, center);
+                                for i in 0..SEGS {
+                                    let a0 = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                                    let a1 = ((i + 1) as f32 / SEGS as f32) * std::f32::consts::TAU;
+                                    let p0 = Vec3::new(sx * 0.501, 0.5 * a0.cos(), 0.5 * a0.sin());
+                                    let p1 = Vec3::new(sx * 0.501, 0.5 * a1.cos(), 0.5 * a1.sin());
+                                    // Outward CCW winding: +X cap uses (center, p0, p1), -X cap reverses.
+                                    let tri = if sx > 0.0 { [center, p0, p1] } else { [center, p1, p0] };
+                                    for p in tri {
+                                        positions.push(p);
+                                        normals.push(n);
+                                        uvs.push(if p == center { c_uv } else { rustudio_render::scene::decal_face_uv(dec.face, p) });
+                                    }
+                                }
+                            } else {
+                                // 90-degree curved cylindrical barrel quadrant covering full [0, 1]^2 UVs.
+                                const N: usize = 12;
+                                let cube_pt = |u: f32, v: f32| match dec.face {
+                                    1 => Vec3::new(0.5 - u, 0.5, 0.5 - v),
+                                    2 => Vec3::new(u - 0.5, 0.5 - v, 0.5),
+                                    4 => Vec3::new(u - 0.5, -0.5, 0.5 - v),
+                                    _ => Vec3::new(0.5 - u, 0.5 - v, -0.5),
                                 };
-                                uvs.push(uv);
+                                let sample = |iu: usize, iv: usize| {
+                                    let u = iu as f32 / N as f32;
+                                    let v = iv as f32 / N as f32;
+                                    let c = cube_pt(u, v);
+                                    let radial = glam::Vec2::new(c.y, c.z).normalize();
+                                    let p = Vec3::new(c.x, radial.x * 0.502, radial.y * 0.502);
+                                    let n = Vec3::new(0.0, radial.x, radial.y);
+                                    (p, n, glam::Vec2::new(u, v))
+                                };
+                                for iv in 0..N {
+                                    for iu in 0..N {
+                                        let p00 = sample(iu, iv);
+                                        let p10 = sample(iu + 1, iv);
+                                        let p01 = sample(iu, iv + 1);
+                                        let p11 = sample(iu + 1, iv + 1);
+                                        for (p, n, uv) in [p00, p01, p11, p00, p11, p10] {
+                                            positions.push(p);
+                                            normals.push(n);
+                                            uvs.push(uv);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for tri in tris.iter() {
+                                let normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
+                                if is_shape {
+                                    if normal[axis] * sign <= 0.01 { continue; }
+                                } else {
+                                    // A mesh: the face its normal (mesh space)
+                                    // points most along (decal_face_of).
+                                    let geo = (tri[1] - tri[0]).cross(tri[2] - tri[0])
+                                        * Vec3::new(ext.y * ext.z, ext.x * ext.z, ext.x * ext.y);
+                                    if rustudio_render::scene::decal_face_of(geo) != Some(dec.face) { continue; }
+                                }
+                                for v in tri {
+                                    positions.push(*v + normal * 0.0005);
+                                    normals.push(normal);
+                                    // A wedge's slope takes its Front or Top image in
+                                    // its own frame, the same for both (measured against
+                                    // Studio with a Texture on each face of a WedgePart).
+                                    let slope = is_shape && normal.y > 0.01 && normal.z < -0.01;
+                                    let uv = if slope {
+                                        glam::Vec2::new(0.5 - v.x, 0.5 - v.z)
+                                    } else {
+                                        rustudio_render::scene::decal_face_uv(dec.face, *v)
+                                    };
+                                    uvs.push(uv);
+                                }
                             }
                         }
                         renderer.add_mesh(&device, &positions, &normals, &uvs)
@@ -3686,8 +3773,15 @@ impl Game {
                 // The post chain over the scene and its effects, on to the
                 // render thread with the rest of the frame's commands.
                 r.finish_frame(rs);
-                // 3D viewport adornments (Team Create collaborator camera gizmos, adorn.rs).
-                r.draw_adorn(rs, &self.extra_adorn);
+                // 3D viewport adornments (Team Create collaborator camera gizmos + depth-tested
+                // HandleAdornments/SelectionBox, adorn.rs).
+                if self.play.is_some() {
+                    let mut adorn_list = self.extra_adorn.clone();
+                    adorn_list.extend(self.gui.collect_depth_tested_adornments(&self.doc));
+                    r.draw_adorn(rs, &adorn_list);
+                } else {
+                    r.draw_adorn(rs, &self.extra_adorn);
+                }
                 // Highlights last, over the finished image (highlight.rs).
                 r.draw_highlights(rs, &hl);
             }
@@ -4678,14 +4772,53 @@ impl Game {
             let hosts = st.lights.hosts(&mut self.doc);
             let (lo, hi) = rustudio_render::lightocc::Gathered::bounds(origin, voxel);
             let mut solids = Vec::new();
+            let mut meshes = Vec::new();
             self.scene.query_aabb(lo, hi, |_, sp| {
-                if sp.draw.alpha >= mech::LIGHTOCC_MIN_ALPHA
-                    && !hosts.contains(&sp.r)
-                    // MeshParts and unions don't block: their box is no guide
-                    // to their shape (Place A's chapel went dark behind its meshes).
-                    && sp.mesh_asset.is_none()
-                    && sp.draw.custom_mesh.is_none()
-                {
+                if sp.draw.alpha < mech::LIGHTOCC_MIN_ALPHA || hosts.contains(&sp.r) {
+                    return true;
+                }
+                if let Some(a) = sp.mesh_asset.as_ref() {
+                    if let Some(tris) = rustudio_core::assets::mesh_triangles(&a.id) {
+                        meshes.push(rustudio_render::lightocc::SolidMesh {
+                            pos: sp.draw.xf.pos,
+                            rot: sp.draw.xf.rot,
+                            scale: sp.draw.size,
+                            tris,
+                        });
+                    }
+                } else if sp.draw.custom_mesh.is_some() {
+                    // CSG Unions: voxelize each PhysicalConfigData convex hull individually
+                    // so hollow arches/doorways stay open while solid walls block local lights.
+                    if let Some(geom) = rustudio_physics::physics_mesh::of_part(&self.doc, sp.r) {
+                        match geom {
+                            rustudio_physics::physics_mesh::Geometry::Block => {
+                                solids.push(rustudio_render::lightocc::Solid {
+                                    pos: sp.draw.xf.pos,
+                                    rot: sp.draw.xf.rot,
+                                    half: sp.draw.size * 0.5,
+                                    fill: 1.0,
+                                });
+                            }
+                            rustudio_physics::physics_mesh::Geometry::Pieces(p) => {
+                                let init = rustudio_render::scene::vec3_of(self.doc.prop(sp.r, "InitialSize"))
+                                    .unwrap_or(sp.draw.size);
+                                let sc = rustudio_physics::physics_mesh::scale(init, sp.draw.size);
+                                for h in &p.hulls {
+                                    let h_lo = h.lo * sc;
+                                    let h_hi = h.hi * sc;
+                                    let half = ((h_hi - h_lo) * 0.5).max(Vec3::splat(0.05));
+                                    let center = (h_lo + h_hi) * 0.5;
+                                    solids.push(rustudio_render::lightocc::Solid {
+                                        pos: sp.draw.xf.pos + sp.draw.xf.rot * center,
+                                        rot: sp.draw.xf.rot,
+                                        half,
+                                        fill: if h.flat { 0.75 } else { 0.85 },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else {
                     solids.push(rustudio_render::lightocc::Solid {
                         pos: sp.draw.xf.pos,
                         rot: sp.draw.xf.rot,
@@ -4695,7 +4828,7 @@ impl Game {
                 }
                 true
             });
-            let gathered = rustudio_render::lightocc::Gathered { origin, voxel, solids };
+            let gathered = rustudio_render::lightocc::Gathered { origin, voxel, solids, meshes };
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = rustudio_core::task::spawn_named("lightgrid-build", move || {
                 let _ = tx.send(rustudio_render::lightocc::fill(gathered));
@@ -5330,7 +5463,7 @@ fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
         } else if cfg!(target_os = "android") {
             if rustudio_render::gpu_caps::android_is_low_ram() { 256 } else { 512 }
         } else if cfg!(target_os = "ios") {
-            512
+            if rustudio_render::gpu_caps::ios_is_low_ram() { 256 } else { 512 }
         } else {
             2048
         };

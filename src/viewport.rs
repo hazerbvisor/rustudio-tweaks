@@ -2815,6 +2815,11 @@ impl Editor {
             self.game.game_viewport(ui, rect, &resp, gui_took);
             return;
         }
+        if self.game.play.is_none() {
+            self.game
+                .extra_adorn
+                .extend(self.plugin_ui.core.collect_depth_tested_adornments(&self.game.doc));
+        }
         self.game.finish_view_gui(&ctx, rect, dt);
         // The frame's rounded screen corners and cut-out, over the picture.
         if let (Some(v), Some(art)) = (&self.game.device, &frame_art) {
@@ -5200,7 +5205,7 @@ impl Editor {
     }
 
     /// Appends wireframe BlastRadius spheres for selected `Explosion` instances
-    /// (Studio `RBX::Explosion::render3dAdorn` `0x140bbdb20`).
+    /// in Studio.
     pub(crate) fn append_explosion_guide_lines(&self, lines: &mut Vec<LineVertex>) {
         use rustudio_core::doc::{f32_of, vec3_of};
         let doc = &self.game.doc;
@@ -10049,8 +10054,8 @@ pub(crate) mod gizmo_tests {
             scale_test_editor(Vec3::new(512.0, 16.0, 512.0), Vec3::new(0.0, -8.0, 0.0));
         let ed = &mut app.ed;
         let ws = ed.game.doc.workspace().unwrap();
-        let model = ed.game.doc.insert(ws, InstanceBuilder::new("Model").with_name("Monk Fennec"));
-        let fennec_cf = CFrame::new(
+        let model = ed.game.doc.insert(ws, InstanceBuilder::new("Model").with_name("Display Model"));
+        let panel_cf = CFrame::new(
             Vector3::new(0.0, 1.5, 0.0),
             Matrix3::new(
                 Vector3::new(-0.9978205, 0.0, 0.0659859),
@@ -10061,12 +10066,12 @@ pub(crate) mod gizmo_tests {
         let part = ed.game.doc.insert(
             model,
             InstanceBuilder::new("Part")
-                .with_name("Fennec")
+                .with_name("Panel")
                 .with_property("Anchored", true)
                 .with_property("CanCollide", false)
                 .with_property("Transparency", 1.0_f32)
                 .with_property("Size", Vector3::new(3.0, 3.0, 0.001))
-                .with_property("CFrame", fennec_cf),
+                .with_property("CFrame", panel_cf),
         );
         for face in [2u32, 5u32] {
             let sg = ed.game.doc.insert(
@@ -10097,7 +10102,7 @@ pub(crate) mod gizmo_tests {
         // Clicking a SurfaceGui must not be intercepted as a 2D ScreenGui click.
         assert_eq!(ed.screen_gui_at(center), None);
 
-        // Normal viewport pick selects the parent Model (Monk Fennec), not the Baseplate behind it.
+        // Normal viewport pick selects the parent Model (Display Model), not the Baseplate behind it.
         assert_eq!(ed.pick(rect, center, false), Some(model));
         assert_ne!(ed.pick(rect, center, false), Some(baseplate));
 
@@ -10105,7 +10110,7 @@ pub(crate) mod gizmo_tests {
         assert_eq!(ed.pick(rect, center, true), Some(part));
 
         // Hit-distance pick and Lock-tool pick also hit the transparent Part.
-        let (hit_ref, hit_pos) = ed.pick_with_hit(rect, center, false).expect("should hit Monk Fennec");
+        let (hit_ref, hit_pos) = ed.pick_with_hit(rect, center, false).expect("should hit Display Model");
         assert_eq!(hit_ref, model);
         assert!(hit_pos.z.abs() < 0.05, "expected hit near z=0, got {hit_pos:?}");
         assert_eq!(ed.pick_lock_target(rect, center, true), Some(part));

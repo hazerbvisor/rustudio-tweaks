@@ -1115,7 +1115,7 @@ impl Editor {
     fn properties_ui_inner(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("properties_build");
         self.props.enum_popup_open = false;
-        let ime_h = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point());
+        let ime_h = crate::android_bridge::ime_height_for(ui.ctx());
         self.props.ime_grew_this_frame = ime_h > self.props.last_ime_h + 1.0;
         self.props.last_ime_h = ime_h;
         // Studio: the filter field always, its shortcut in the hint; the

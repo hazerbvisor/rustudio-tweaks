@@ -2,14 +2,14 @@ name: Rustudio
 options:
   bundleIdPrefix: io.github.rippelz
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "15.0"
   createIntermediateGroups: true
 
 targets:
   Rustudio:
     type: application
     platform: iOS
-    deploymentTarget: "16.0"
+    deploymentTarget: "15.0"
     sources:
       - path: Sources
       - path: Assets.xcassets

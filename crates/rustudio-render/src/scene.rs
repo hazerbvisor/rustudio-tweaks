@@ -1015,6 +1015,8 @@ pub struct Scene {
     scratch_moved: rustc_hash::FxHashSet<Ref>,
     scratch_restyled: rustc_hash::FxHashSet<Ref>,
     scratch_retinted: rustc_hash::FxHashSet<Ref>,
+    /// Last `Document::visual_pose_revision` synced into `parts` / `changes`.
+    visual_pose_rev: u64,
 }
 
 /// A colour channel in linear light the way Studio's shaders take it:
@@ -1154,6 +1156,75 @@ impl Scene {
             doc::Marks::Some(m) if m.is_empty() => {}
             doc::Marks::Some(m) => self.apply(doc, &m),
         }
+        if self.visual_pose_rev != doc.visual_pose_revision {
+            self.apply_visual_poses(doc);
+        }
+    }
+
+    /// Applies transient Edit-mode visual pose updates (`Document::visual_part_cframes`
+    /// and `visual_facs`) directly to local render transforms without touching
+    /// serialized DOM `BasePart.CFrame` or Team Create.
+    fn apply_visual_poses(&mut self, doc: &Document) {
+        let mut moved = std::mem::take(&mut self.scratch_moved);
+        moved.clear();
+        let mut reposed: rustc_hash::FxHashSet<Ref> = Default::default();
+        match doc.visual_pose_dirty_since(self.visual_pose_rev) {
+            Some(refs) => {
+                for r in refs {
+                    if self.index.contains_key(&r) {
+                        moved.insert(r);
+                    }
+                    if let Some(owners) = self.motion_owners.get(&r) {
+                        reposed.extend(owners.iter().copied());
+                    } else if let Some(owners) = self.owners.get(&r) {
+                        if doc.class_of(r).is_some_and(|c| c == "FaceControls") {
+                            reposed.extend(owners.iter().copied());
+                        }
+                    }
+                }
+            }
+            None => {
+                for p in &self.parts {
+                    if let Some(xf) = xform_of(doc, p.r) {
+                        if !p.xf.pos.abs_diff_eq(xf.pos, 1e-6)
+                            || !p.xf.rot.abs_diff_eq(xf.rot, 1e-5)
+                        {
+                            moved.insert(p.r);
+                        }
+                    }
+                    if p.skinned {
+                        reposed.insert(p.r);
+                    }
+                }
+            }
+        }
+        for r in moved.drain() {
+            let (Some(&i), Some(xf)) = (self.index.get(&r), xform_of(doc, r)) else {
+                continue;
+            };
+            let p = &mut self.parts[i];
+            p.xf = xf;
+            p.draw.xf = Xform {
+                pos: xf.pos + xf.rot * p.draw_offset,
+                rot: xf.rot * p.draw_rot,
+            };
+            if let Some(lp) = &mut p.light {
+                *lp = crate::lightgrid::Prim::new(lp.kind, lp.size, &xf, lp.transparency);
+            }
+            if p.skinned {
+                reposed.insert(r);
+            }
+            self.bounds[i] = bound_of(p);
+            self.bvh.get_mut().mark_updated(i, &self.parts[i]);
+            self.changes.moved.push(r);
+        }
+        for r in reposed {
+            if self.index.contains_key(&r) {
+                self.changes.reposed.push(r);
+            }
+        }
+        self.scratch_moved = moved;
+        self.visual_pose_rev = doc.visual_pose_revision;
     }
 
     /// Parts removed since `take_changes`, without taking them.
@@ -1503,6 +1574,7 @@ impl Scene {
     fn rebuild(&mut self, doc: &Document) {
         crate::skin::rig_changed();
         self.doc_id = doc.id;
+        self.visual_pose_rev = doc.visual_pose_revision;
         self.glass_generation = self.glass_generation.wrapping_add(1);
         self.parts.clear();
         self.index.clear();
@@ -1636,6 +1708,7 @@ impl Scene {
 
         let _ = new_doc.marks_for(doc::Reader::Scene);
         self.doc_id = new_doc.id;
+        self.visual_pose_rev = new_doc.visual_pose_revision;
         crate::skin::rig_changed();
 
         // Check whether Terrain changed; avoid re-hashing SmoothGrid if untouched.
@@ -4148,5 +4221,59 @@ mod tests {
         scene.sync(&mut doc);
         verify(&scene, "after_repush", 400);
         assert_eq!(scene.bvh_rebuild_count(), 1);
+    }
+
+    #[test]
+    fn visual_pose_moves_scene_without_mutating_dom_or_team_create() {
+        let mut doc = Document::empty();
+        let ws = doc.insert(doc.dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let rest_xf = Xform {
+            pos: Vec3::new(1.0, 2.0, 3.0),
+            rot: Mat3::IDENTITY,
+        };
+        let part = doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", Variant::CFrame(rest_xf.to_cframe())),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        let _ = scene.take_changes();
+        let _ = doc.marks_for(doc::Reader::TeamCreate);
+        let place_rev_before = doc.place_revision;
+
+        // Pose visually (matching Studio's Animator::stepAnimations + BasePart::notifyVisuallyMoved).
+        let posed_xf = Xform {
+            pos: Vec3::new(10.0, 20.0, 30.0),
+            rot: Mat3::from_rotation_y(0.75),
+        };
+        doc.set_visual_part_cframe(part, posed_xf);
+
+        // Serialized DOM CFrame, place_revision, and Team Create journal stay untouched!
+        assert_eq!(doc.place_revision, place_rev_before);
+        match doc.marks_for(doc::Reader::TeamCreate) {
+            doc::Marks::Some(m) => assert!(m.is_empty(), "visual pose must not emit Team Create marks: {m:?}"),
+            doc::Marks::All => panic!("unexpected Marks::All"),
+        }
+        let dom_cf = match doc.prop(part, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("unexpected DOM CFrame: {other:?}"),
+        };
+        assert!(dom_cf.pos.abs_diff_eq(rest_xf.pos, 1e-5));
+
+        // Local viewport Scene & xform_of immediately reflect the posed transform!
+        scene.sync(&mut doc);
+        let changes = scene.take_changes();
+        assert!(changes.moved.contains(&part));
+        assert!(scene.get(part).unwrap().xf.pos.abs_diff_eq(posed_xf.pos, 1e-4));
+
+        // Clearing visual pose immediately snaps Scene back to untouched DOM rest pose!
+        doc.clear_all_visual_poses();
+        assert_eq!(doc.place_revision, place_rev_before);
+        scene.sync(&mut doc);
+        let changes = scene.take_changes();
+        assert!(changes.moved.contains(&part));
+        assert!(scene.get(part).unwrap().xf.pos.abs_diff_eq(rest_xf.pos, 1e-4));
     }
 }

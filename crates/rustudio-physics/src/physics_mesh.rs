@@ -264,6 +264,40 @@ pub struct Pieces {
     pub tri_bvh: PieceBvh,
 }
 
+impl Pieces {
+    /// Tight `(lo, hi)` bounds of all convex hulls and explicit triangles in `InitialSize` space.
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
+        if let Some(root) = self.hull_bvh.nodes.first() {
+            lo = lo.min(root.lo);
+            hi = hi.max(root.hi);
+            any = true;
+        } else {
+            for h in &self.hulls {
+                lo = lo.min(h.lo);
+                hi = hi.max(h.hi);
+                any = true;
+            }
+        }
+        if let Some(root) = self.tri_bvh.nodes.first() {
+            lo = lo.min(root.lo);
+            hi = hi.max(root.hi);
+            any = true;
+        } else {
+            for t in &self.tris {
+                for &v in t {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                any = true;
+            }
+        }
+        (any && lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+}
+
 /// What a PhysicalConfigData blob says.
 #[derive(Debug, Clone)]
 pub enum Geometry {
@@ -1262,6 +1296,184 @@ pub fn build_physical_config(positions: &[Vec3], initial_size: Vec3, fidelity: u
     build_physical_config_from_hulls(&unit_hulls, size, fidelity)
 }
 
+/// Exact f64 tetrahedral volume, center of mass, and volume-inertia tensor for
+/// a closed triangle mesh (either indexed via `indices` or flat triangle soup
+/// when `indices` is empty). Returns `None` if the mesh is degenerate or has
+/// non-positive signed volume.
+pub fn integrate_closed_mesh_mass_props(
+    positions: &[Vec3],
+    indices: &[u32],
+) -> Option<(f32, Vec3, Vec3, Vec3)> {
+    let tri_count = if indices.is_empty() {
+        positions.len() / 3
+    } else {
+        indices.len() / 3
+    };
+    if tri_count == 0 {
+        return None;
+    }
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for &p in positions {
+        if p.is_finite() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    // Shift origin to bounds center before tetrahedral integration to avoid
+    // catastrophic cancellation on off-center CSG meshes.
+    let ref_p = ((lo + hi) * 0.5).as_dvec3();
+    let mut total_vol = 0.0f64;
+    let mut weighted_c = DVec3::ZERO;
+    let mut c_xx = 0.0f64;
+    let mut c_yy = 0.0f64;
+    let mut c_zz = 0.0f64;
+    let mut c_xy = 0.0f64;
+    let mut c_xz = 0.0f64;
+    let mut c_yz = 0.0f64;
+
+    for t in 0..tri_count {
+        let (v0, v1, v2) = if indices.is_empty() {
+            (
+                positions[t * 3].as_dvec3() - ref_p,
+                positions[t * 3 + 1].as_dvec3() - ref_p,
+                positions[t * 3 + 2].as_dvec3() - ref_p,
+            )
+        } else {
+            let (i0, i1, i2) = (
+                indices[t * 3] as usize,
+                indices[t * 3 + 1] as usize,
+                indices[t * 3 + 2] as usize,
+            );
+            if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+                continue;
+            }
+            (
+                positions[i0].as_dvec3() - ref_p,
+                positions[i1].as_dvec3() - ref_p,
+                positions[i2].as_dvec3() - ref_p,
+            )
+        };
+        let dv = v0.dot(v1.cross(v2)) / 6.0;
+        if dv.abs() < 1e-18 || !dv.is_finite() {
+            continue;
+        }
+        total_vol += dv;
+        let s = v0 + v1 + v2;
+        weighted_c += s * (dv * 0.25);
+        let k = dv / 20.0;
+        c_xx += k * (s.x * s.x + v0.x * v0.x + v1.x * v1.x + v2.x * v2.x);
+        c_yy += k * (s.y * s.y + v0.y * v0.y + v1.y * v1.y + v2.y * v2.y);
+        c_zz += k * (s.z * s.z + v0.z * v0.z + v1.z * v1.z + v2.z * v2.z);
+        c_xy += k * (s.x * s.y + v0.x * v0.y + v1.x * v1.y + v2.x * v2.y);
+        c_xz += k * (s.x * s.z + v0.x * v0.z + v1.x * v1.z + v2.x * v2.z);
+        c_yz += k * (s.y * s.z + v0.y * v0.z + v1.y * v1.z + v2.y * v2.z);
+    }
+
+    if total_vol <= 1e-9 || !total_vol.is_finite() {
+        return None;
+    }
+    let c_rel = weighted_c / total_vol;
+    let xx = (c_xx - total_vol * c_rel.x * c_rel.x).max(0.0);
+    let yy = (c_yy - total_vol * c_rel.y * c_rel.y).max(0.0);
+    let zz = (c_zz - total_vol * c_rel.z * c_rel.z).max(0.0);
+    let xy = c_xy - total_vol * c_rel.x * c_rel.y;
+    let xz = c_xz - total_vol * c_rel.x * c_rel.z;
+    let yz = c_yz - total_vol * c_rel.y * c_rel.z;
+
+    let diags = Vec3::new((yy + zz) as f32, (xx + zz) as f32, (xx + yy) as f32);
+    let off_diags = Vec3::new((-xy) as f32, (-xz) as f32, (-yz) as f32);
+    if !diags.is_finite() || !off_diags.is_finite() || diags.min_element() <= 0.0 {
+        return None;
+    }
+    let c_abs = (c_rel + ref_p).as_vec3();
+    Some((total_vol as f32, c_abs, diags, off_diags))
+}
+
+/// Computes `PhysicalConfigData` (`CSGPHS` v8) and `Unscaled*` mass/inertia
+/// properties directly in part-local `InitialSize` space (preserving off-center
+/// bounds centers for `GeometryService:*Async` parts and using exact closed-mesh
+/// tetrahedral integration for concave `Default`/`Precise` CSG geometry).
+pub fn build_physical_config_in_part_space(
+    positions: &[Vec3],
+    indices: &[u32],
+    initial_size: Vec3,
+    fidelity: u32,
+) -> PhysicalConfig {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for &p in positions {
+        if p.is_finite() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    let (ext, centre) = if lo.is_finite() && hi.is_finite() {
+        ((hi - lo).max(Vec3::splat(1e-4)), (lo + hi) * 0.5)
+    } else {
+        (initial_size.max(Vec3::splat(0.05)), Vec3::ZERO)
+    };
+    let box_cfg = |c: Vec3| {
+        let mut b = build_box_physical_config(initial_size.max(Vec3::splat(0.05)));
+        b.unscaled_cofm = c;
+        b
+    };
+    if fidelity == FIDELITY_BOX || positions.len() < 3 {
+        return box_cfg(centre);
+    }
+
+    // Build flat triangle positions when indexed so `collision::compute_from_positions`
+    // sees the exact triangle list.
+    let flat_owned;
+    let tri_pos: &[Vec3] = if indices.is_empty() {
+        positions
+    } else {
+        flat_owned = indices
+            .iter()
+            .filter_map(|&i| positions.get(i as usize).copied())
+            .collect::<Vec<_>>();
+        &flat_owned
+    };
+
+    let Some(unit_hulls) = crate::collision::compute_from_positions(tri_pos, fidelity) else {
+        return box_cfg(centre);
+    };
+    if unit_hulls.is_empty() {
+        return box_cfg(centre);
+    }
+    let part_hulls: Vec<Vec<Vec3>> = unit_hulls
+        .iter()
+        .map(|pts| pts.iter().map(|&u| u * ext + centre).collect())
+        .collect();
+    let Ok(data) = encode_hulls(fidelity, &part_hulls) else {
+        return box_cfg(centre);
+    };
+
+    let (unscaled_volume, unscaled_cofm, unscaled_vol_inertia_diags, unscaled_vol_inertia_off_diags) =
+        if fidelity == FIDELITY_HULL {
+            let canonical: Vec<CanonicalHull> =
+                part_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
+            integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05)))
+        } else if let Some(props) = integrate_closed_mesh_mass_props(positions, indices) {
+            props
+        } else {
+            let canonical: Vec<CanonicalHull> =
+                part_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
+            integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05)))
+        };
+
+    PhysicalConfig {
+        data,
+        unscaled_volume,
+        unscaled_cofm,
+        unscaled_vol_inertia_diags,
+        unscaled_vol_inertia_off_diags,
+    }
+}
+
 /// (runtime_ext's raycast test in the root crate builds this hull, so it is
 /// not test-only code in this crate; its own tests use it too.)
 #[cfg(any(test, feature = "test-support"))]
@@ -1451,5 +1663,41 @@ pub(crate) mod tests {
         let Geometry::Pieces(def_p) = decode(&def_cfg.data).unwrap() else { panic!("pieces") };
         assert_eq!(def_p.fidelity, FIDELITY_DEFAULT);
         assert!(def_p.hulls.len() >= 2, "concave L prism should decompose into >= 2 hulls, got {}", def_p.hulls.len());
+    }
+
+    #[test]
+    fn build_physical_config_in_part_space_off_center_and_hollow() {
+        // 1. Off-center 2x2x2 cube shifted by (+5, -3, +2) in part-local space.
+        let shift = Vec3::new(5.0, -3.0, 2.0);
+        let shifted: Vec<Vec3> = cube_positions(Vec3::splat(2.0)).into_iter().map(|p| p + shift).collect();
+        let cfg = build_physical_config_in_part_space(&shifted, &[], Vec3::splat(2.0), FIDELITY_DEFAULT);
+        assert!((cfg.unscaled_volume - 8.0).abs() < 1e-3, "vol={}", cfg.unscaled_volume);
+        assert!((cfg.unscaled_cofm - shift).length() < 1e-3, "cofm={:?} want={shift:?}", cfg.unscaled_cofm);
+        let Geometry::Pieces(pieces) = decode(&cfg.data).expect("decode off-center") else {
+            panic!("expected Pieces");
+        };
+        assert_eq!(pieces.hulls.len(), 1);
+        assert!((pieces.hulls[0].lo - (shift - Vec3::ONE)).length() < 1e-3);
+        assert!((pieces.hulls[0].hi - (shift + Vec3::ONE)).length() < 1e-3);
+
+        // 2. Hollow cube: 4x4x4 outer (vol 64) minus inverted 2x2x2 inner cavity (vol 8) => exact vol 56.
+        let mut hollow = cube_positions(Vec3::splat(4.0));
+        let inner = cube_positions(Vec3::splat(2.0));
+        for tri in inner.chunks_exact(3) {
+            // Flip winding for interior cavity.
+            hollow.extend_from_slice(&[tri[0], tri[2], tri[1]]);
+        }
+        let h_def = build_physical_config_in_part_space(&hollow, &[], Vec3::splat(4.0), FIDELITY_DEFAULT);
+        assert!(
+            (h_def.unscaled_volume - 56.0).abs() < 0.25,
+            "hollow Default volume should match exact closed mesh (56), got {}",
+            h_def.unscaled_volume
+        );
+        let h_hull = build_physical_config_in_part_space(&hollow, &[], Vec3::splat(4.0), FIDELITY_HULL);
+        assert!(
+            (h_hull.unscaled_volume - 64.0).abs() < 0.25,
+            "Hull fidelity volume should match outer convex hull (64), got {}",
+            h_hull.unscaled_volume
+        );
     }
 }

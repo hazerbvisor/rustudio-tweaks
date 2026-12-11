@@ -12693,6 +12693,7 @@ fn update_item_slots(
             st.leave(r, item);
             item.state = ItemState::Dynamic;
         }
+        ItemState::Pending if !same_place => st.invalidate_pending_draws(item),
         _ => {}
     }
     if !same_bounds {
@@ -13587,6 +13588,21 @@ pub fn shape_triangles(kind: MeshKind) -> Option<Vec<[Vec3; 3]>> {
             out.push([apex, b0, b1]);
             out.push([apex, b2, b3]);
             out.push([apex, b3, b0]);
+        }
+        MeshKind::Ball | MeshKind::Cylinder => {
+            static BUILT_IN_TRIS: std::sync::OnceLock<(Vec<[Vec3; 3]>, Vec<[Vec3; 3]>)> =
+                std::sync::OnceLock::new();
+            let (ball, cyl) = BUILT_IN_TRIS.get_or_init(|| {
+                let meshes = build_meshes();
+                let to_tris = |verts: &[Vertex]| -> Vec<[Vec3; 3]> {
+                    verts
+                        .chunks_exact(3)
+                        .map(|t| [Vec3::from(t[0].pos), Vec3::from(t[1].pos), Vec3::from(t[2].pos)])
+                        .collect()
+                };
+                (to_tris(&meshes[MeshKind::Ball as usize]), to_tris(&meshes[MeshKind::Cylinder as usize]))
+            });
+            return Some(if kind == MeshKind::Ball { ball.clone() } else { cyl.clone() });
         }
         _ => return None,
     }

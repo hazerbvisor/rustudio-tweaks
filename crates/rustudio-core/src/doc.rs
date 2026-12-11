@@ -254,7 +254,8 @@ pub struct Document {
     pub revision: u64,
     /// Bumped only on real place-content edits (excluding CoreGui/PluginGui
     /// unsaved services, Studio's local Camera, and render-only `mark_all()`),
-    /// so Team Create auto-reconnect isn't paused by background UI/plugin ticks.
+    /// so dirty state and Team Create auto-reconnect ignore camera moves and
+    /// background UI/plugin ticks.
     pub place_revision: u64,
     saved_revision: u64,
     pub selection: Vec<Ref>,
@@ -277,6 +278,18 @@ pub struct Document {
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
+    /// Transient Edit-mode visual CFrame overrides for animation previews.
+    /// Never serialized, pushed to ChangeHistory, or replicated over Team Create.
+    pub visual_part_cframes: std::collections::HashMap<Ref, Xform>,
+    /// Transient Edit-mode `FaceControls` FACS preview weights (`(fc_ref, prop)`).
+    /// Never serialized or replicated over Team Create.
+    pub visual_facs: std::collections::HashMap<(Ref, Ustr), f32>,
+    /// Monotonic counter bumped whenever `visual_part_cframes` or `visual_facs`
+    /// changes so local viewport renderers update immediately.
+    pub visual_pose_revision: u64,
+    /// Rolling log of `(visual_pose_revision, ref)` notifications for local
+    /// viewport renderers (`BasePart::notifyVisuallyMoved`).
+    visual_pose_events: Vec<(u64, Ref)>,
 }
 
 #[path = "doc_history.rs"]
@@ -1053,6 +1066,9 @@ pub fn vec3_of(v: Option<Variant>) -> Option<Vec3> {
 
 #[inline]
 pub fn xform_of(doc: &Document, r: Ref) -> Option<Xform> {
+    if let Some(&xf) = doc.visual_part_cframes.get(&r) {
+        return Some(xf.orthonormalized());
+    }
     let key = crate::ukey!("CFrame");
     let inst = doc.dom.get_by_ref(r)?;
     // The pose journal normally points to a saved CFrame. Read the borrowed
@@ -1582,6 +1598,10 @@ impl Document {
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
             },
             history: Default::default(),
+            visual_part_cframes: std::collections::HashMap::new(),
+            visual_facs: std::collections::HashMap::new(),
+            visual_pose_revision: 0,
+            visual_pose_events: Vec::new(),
         }
     }
 
@@ -1603,6 +1623,11 @@ impl Document {
             || self.dom.get_by_ref(r).is_some_and(|i| {
                 i.class.as_str() == "Camera"
                     || (i.class.as_str() == "Workspace" && s == "CurrentCamera")
+                    || (s == "Transform"
+                        && matches!(
+                            i.class.as_str(),
+                            "Motor6D" | "AnimationConstraint" | "Bone"
+                        ))
             });
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
@@ -1620,6 +1645,109 @@ impl Document {
             self.push_style_mark(mark);
         }
         self.push_mark(mark);
+    }
+
+    fn notify_visual_pose(&mut self, r: Ref) {
+        const MAX_VISUAL_POSE_EVENTS: usize = 8192;
+        self.revision = self.revision.wrapping_add(1);
+        self.visual_pose_revision = self.visual_pose_revision.wrapping_add(1);
+        self.visual_pose_events.push((self.visual_pose_revision, r));
+        if self.visual_pose_events.len() > MAX_VISUAL_POSE_EVENTS {
+            let drain_n = self.visual_pose_events.len() - MAX_VISUAL_POSE_EVENTS / 2;
+            self.visual_pose_events.drain(..drain_n);
+        }
+    }
+
+    /// Sets a transient Edit-mode visual `CFrame` override for `BasePart` `r`
+    /// without mutating `doc.dom`, `place_revision`, undo history, or Team Create.
+    pub fn set_visual_part_cframe(&mut self, r: Ref, xf: Xform) {
+        self.visual_part_cframes.insert(r, xf);
+        self.notify_visual_pose(r);
+    }
+
+    /// Clears a transient Edit-mode visual `CFrame` override for `r`, snapping
+    /// the local viewport back to the untouched DOM `CFrame`.
+    pub fn clear_visual_part_cframe(&mut self, r: Ref) {
+        if self.visual_part_cframes.remove(&r).is_some() {
+            self.notify_visual_pose(r);
+        }
+    }
+
+    /// Clears transient visual `CFrame` overrides for a set of parts.
+    pub fn clear_visual_part_cframes(&mut self, refs: impl IntoIterator<Item = Ref>) {
+        for r in refs {
+            self.clear_visual_part_cframe(r);
+        }
+    }
+
+    /// Sets a transient Edit-mode `FaceControls` FACS weight preview without
+    /// mutating `doc.dom`, `place_revision`, or Team Create.
+    pub fn set_visual_facs(&mut self, fc_ref: Ref, prop: Ustr, val: f32) {
+        let prev = self.visual_facs.insert((fc_ref, prop), val);
+        if prev.is_none_or(|p| (p - val).abs() > 1e-6) {
+            self.notify_visual_pose(fc_ref);
+            if let Some(parent) = self.dom.get_by_ref(fc_ref).map(|i| i.parent()) {
+                if parent.is_some() {
+                    self.notify_visual_pose(parent);
+                }
+            }
+        }
+    }
+
+    /// Clears all transient `FaceControls` preview weights for `fc_ref`.
+    pub fn clear_visual_facs(&mut self, fc_ref: Ref) {
+        let before = self.visual_facs.len();
+        self.visual_facs.retain(|&(r, _), _| r != fc_ref);
+        if self.visual_facs.len() != before {
+            self.notify_visual_pose(fc_ref);
+            if let Some(parent) = self.dom.get_by_ref(fc_ref).map(|i| i.parent()) {
+                if parent.is_some() {
+                    self.notify_visual_pose(parent);
+                }
+            }
+        }
+    }
+
+    /// Clears all transient Edit-mode visual pose overrides (parts + FACS).
+    pub fn clear_all_visual_poses(&mut self) {
+        let parts: Vec<Ref> = self.visual_part_cframes.drain().map(|(r, _)| r).collect();
+        for r in parts {
+            self.notify_visual_pose(r);
+        }
+        let mut fc_refs = Vec::new();
+        for ((fc, _), _) in self.visual_facs.drain() {
+            if !fc_refs.contains(&fc) {
+                fc_refs.push(fc);
+            }
+        }
+        for fc in fc_refs {
+            self.notify_visual_pose(fc);
+            if let Some(parent) = self.dom.get_by_ref(fc).map(|i| i.parent()) {
+                if parent.is_some() {
+                    self.notify_visual_pose(parent);
+                }
+            }
+        }
+    }
+
+    /// Returns the `Ref`s notified via visual pose updates strictly after
+    /// `since_rev`, or `None` if the rolling log wrapped past `since_rev`.
+    pub fn visual_pose_dirty_since(&self, since_rev: u64) -> Option<Vec<Ref>> {
+        if since_rev == self.visual_pose_revision {
+            return Some(Vec::new());
+        }
+        if let Some(&(oldest, _)) = self.visual_pose_events.first() {
+            if since_rev.saturating_add(1) < oldest {
+                return None;
+            }
+        }
+        let mut out = Vec::new();
+        for &(rev, r) in &self.visual_pose_events {
+            if rev > since_rev {
+                out.push(r);
+            }
+        }
+        Some(out)
     }
 
     /// Notes that `r`'s subtree was created, moved or removed.
@@ -3349,7 +3477,7 @@ impl Document {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.saved_revision = self.revision;
+        self.saved_revision = self.place_revision;
         Ok(())
     }
 
@@ -3363,13 +3491,14 @@ impl Document {
     }
 
     pub fn dirty(&self) -> bool {
-        self.revision != self.saved_revision
+        self.place_revision != self.saved_revision
     }
 
-    /// Marks the document saved as of `revision` (a save that ran in the
-    /// background: edits made since stay unsaved).
-    pub fn mark_saved_at(&mut self, revision: u64) {
-        self.saved_revision = revision;
+    /// Marks the document saved as of `place_revision` (a save that ran in the
+    /// background: real place edits made since stay unsaved, while camera moves,
+    /// plugin/CoreGui ticks, and render rebuilds during the upload do not).
+    pub fn mark_saved_at(&mut self, place_revision: u64) {
+        self.saved_revision = place_revision;
     }
 
     /// Marks the document as having unsaved changes (used when opening a
@@ -3378,6 +3507,7 @@ impl Document {
     pub fn mark_dirty(&mut self) {
         if !self.dirty() {
             self.revision = self.revision.wrapping_add(1);
+            self.place_revision = self.place_revision.wrapping_add(1);
         }
     }
 
@@ -3963,7 +4093,7 @@ impl Document {
         self.undo.clear();
         self.redo.clear();
         self.chs_reset();
-        self.saved_revision = self.revision;
+        self.saved_revision = self.place_revision;
     }
 
     fn prune_selection(&mut self) {
@@ -8861,16 +8991,40 @@ mod spill_tests {
         doc.mark_prop(orphan, ustr("Visible"));
         doc.mark_all();
         assert_eq!(doc.place_revision, base);
+        assert!(!doc.dirty(), "camera, CoreGui/plugin ticks, and mark_all must not dirty the doc");
 
         // Real place edits (including unparenting/deleting a place instance) MUST
-        // bump `place_revision`.
+        // bump `place_revision` and dirty the document.
         doc.mark_prop(part, ustr("Anchored"));
         assert_eq!(doc.place_revision, base + 1);
+        assert!(doc.dirty());
+
+        // Async cloud save snapshots `place_revision` before upload: camera moves
+        // and plugin/CoreGui ticks while the upload is in flight bump `revision`
+        // only, so completing the save at the snapshotted `place_revision` must
+        // leave the document clean.
+        let save_rev = doc.place_revision;
+        doc.mark_prop(cam, ustr("CFrame"));
+        doc.mark_prop(widget, ustr("Position"));
+        doc.mark_all();
+        doc.mark_saved_at(save_rev);
+        assert!(!doc.dirty(), "camera/plugin ticks during async save must not leave doc dirty");
+
+        // Moving or updating the camera after saving keeps the document clean.
+        doc.mark_prop(cam, ustr("Focus"));
+        doc.mark_tree(cam);
+        doc.mark_prop(ws, ustr("CurrentCamera"));
+        assert!(!doc.dirty(), "camera changes after save must not dirty the doc");
+
+        // A real place edit made while an async save is in flight stays dirty.
         doc.mark_tree(part);
         assert_eq!(doc.place_revision, base + 2);
+        let save_rev_before_extra = doc.place_revision;
         doc.dom.transfer_within(part, Ref::none());
         doc.mark_tree(part);
         assert_eq!(doc.place_revision, base + 3);
+        doc.mark_saved_at(save_rev_before_extra);
+        assert!(doc.dirty(), "real place edit made during async save must remain dirty");
     }
 
     #[test]
@@ -8888,7 +9042,7 @@ mod spill_tests {
         let _ = doc.marks_for(Reader::RenderSnapshot);
         let _ = doc.marks_for(Reader::Gui);
         let _ = doc.marks_for(Reader::Highlights);
-        doc.mark_saved_at(doc.revision);
+        doc.mark_saved_at(doc.place_revision);
 
         let rev_before = doc.revision;
         let place_rev_before = doc.place_revision;
@@ -8919,7 +9073,7 @@ mod spill_tests {
         }
 
         // Calling mark_render_readers on a clean document must not mark it dirty.
-        doc.mark_saved_at(doc.revision);
+        doc.mark_saved_at(doc.place_revision);
         doc.mark_render_readers();
         assert!(!doc.dirty());
         assert!(matches!(doc.marks_for(Reader::TeamCreate), Marks::Some(m) if m.is_empty()));

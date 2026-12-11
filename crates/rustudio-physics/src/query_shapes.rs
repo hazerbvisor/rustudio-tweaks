@@ -236,14 +236,53 @@ fn parry_pose(xf: &Xform, off: Mat3) -> rp::Pose {
 
 /// Whether two parts' true shapes overlap (GetPartsInPart).
 pub fn part_part(a: &Xform, a_size: Vec3, a_kind: u8, b: &Xform, b_size: Vec3, b_kind: u8) -> bool {
-    if a_kind == BOX && b_kind == BOX {
-        return obb_obb(a, a_size, b, b_size);
+    part_part_tol(a, a_size, a_kind, b, b_size, b_kind, 0.0)
+}
+
+/// Whether two parts' true shapes are within `tol` studs (`OverlapParams.Tolerance >= 0`).
+pub fn part_part_tol(
+    a: &Xform,
+    a_size: Vec3,
+    a_kind: u8,
+    b: &Xform,
+    b_size: Vec3,
+    b_kind: u8,
+    tol: f32,
+) -> bool {
+    let tol = tol.max(0.0);
+    if tol == 0.0 {
+        if a_kind == BOX && b_kind == BOX {
+            return obb_obb(a, a_size, b, b_size);
+        }
+        if a_kind == BALL && b_kind == BOX {
+            return sphere_obb(a.pos, a_size.min_element() * 0.5, b, b_size);
+        }
+        if a_kind == BOX && b_kind == BALL {
+            return sphere_obb(b.pos, b_size.min_element() * 0.5, a, a_size);
+        }
+        if a_kind == BALL && b_kind == BALL {
+            let r = a_size.min_element() * 0.5 + b_size.min_element() * 0.5;
+            return (a.pos - b.pos).length_squared() <= r * r;
+        }
+    } else if a_kind == BALL && b_kind == BOX {
+        return sphere_obb(a.pos, a_size.min_element() * 0.5 + tol, b, b_size);
+    } else if a_kind == BOX && b_kind == BALL {
+        return sphere_obb(b.pos, b_size.min_element() * 0.5 + tol, a, a_size);
+    } else if a_kind == BALL && b_kind == BALL {
+        let r = a_size.min_element() * 0.5 + b_size.min_element() * 0.5 + tol;
+        return (a.pos - b.pos).length_squared() <= r * r;
     }
     let (sa, oa) = parry_shape(a_kind, a_size);
     let (sb, ob) = parry_shape(b_kind, b_size);
-    parry::query::intersection_test(&parry_pose(a, oa), &*sa, &parry_pose(b, ob), &*sb)
-        .map(|i| i.intersecting)
-        .unwrap_or_else(|_| obb_obb(a, a_size, b, b_size))
+    if tol == 0.0 {
+        parry::query::intersection_test(&parry_pose(a, oa), &*sa, &parry_pose(b, ob), &*sb)
+            .map(|i| i.intersecting)
+            .unwrap_or_else(|_| obb_obb(a, a_size, b, b_size))
+    } else {
+        parry::query::contact(&parry_pose(a, oa), &*sa, &parry_pose(b, ob), &*sb, tol)
+            .map(|c| c.is_some())
+            .unwrap_or_else(|_| obb_obb(a, a_size + Vec3::splat(tol * 2.0), b, b_size))
+    }
 }
 
 /// Whether a probe shape overlaps any collision piece of a part (GetPartsInPart).
@@ -258,12 +297,31 @@ pub fn part_pieces(
     pieces: &crate::physics_mesh::Pieces,
     hull_shapes: &[Option<rp::SharedShape>],
 ) -> bool {
+    part_pieces_tol(probe, probe_size, probe_kind, part, scale, pieces, hull_shapes, 0.0)
+}
+
+/// Tolerance-aware variant of [`part_pieces`] (`tol >= 0` expands contact distance).
+#[allow(clippy::too_many_arguments)]
+pub fn part_pieces_tol(
+    probe: &Xform,
+    probe_size: Vec3,
+    probe_kind: u8,
+    part: &Xform,
+    scale: Vec3,
+    pieces: &crate::physics_mesh::Pieces,
+    hull_shapes: &[Option<rp::SharedShape>],
+    tol: f32,
+) -> bool {
+    let tol = tol.max(0.0);
     let s = scale.abs().max(Vec3::splat(1e-6));
     let inv = part.rot.transpose();
     let rel_pos = inv * (probe.pos - part.pos);
     let rel_rot = inv * probe.rot;
     let h = probe_size * 0.5;
-    let ex = rel_rot.x_axis.abs() * h.x + rel_rot.y_axis.abs() * h.y + rel_rot.z_axis.abs() * h.z;
+    let ex = rel_rot.x_axis.abs() * h.x
+        + rel_rot.y_axis.abs() * h.y
+        + rel_rot.z_axis.abs() * h.z
+        + Vec3::splat(tol);
     // Probe AABB in the part's unscaled InitialSize space (the BVH's space).
     let plo = (rel_pos - ex) / s;
     let phi = (rel_pos + ex) / s;
@@ -273,6 +331,14 @@ pub fn part_pieces(
         let (sp, op) = parry_shape(probe_kind, probe_size);
         let rel_xf = Xform { pos: rel_pos, rot: rel_rot };
         (sp, parry_pose(&rel_xf, op))
+    };
+
+    let shapes_hit = |pose: &rp::Pose, sp: &dyn parry::shape::Shape, other: &dyn parry::shape::Shape| -> bool {
+        if tol == 0.0 {
+            matches!(parry::query::intersection_test(pose, sp, &rp::Pose::IDENTITY, other), Ok(i) if i.intersecting)
+        } else {
+            matches!(parry::query::contact(pose, sp, &rp::Pose::IDENTITY, other, tol), Ok(Some(_)))
+        }
     };
 
     // 1. Convex hulls (BVH-culled).
@@ -287,10 +353,7 @@ pub fn part_pieces(
         }
         let (sp, pose) = sp_pose.get_or_insert_with(make_probe);
         if let Some(sh) = hull_shapes.get(idx).and_then(|o| o.as_ref()) {
-            if matches!(
-                parry::query::intersection_test(pose, &**sp, &rp::Pose::IDENTITY, &**sh),
-                Ok(i) if i.intersecting
-            ) {
+            if shapes_hit(pose, &**sp, &**sh) {
                 hit = true;
                 return true;
             }
@@ -298,10 +361,7 @@ pub fn part_pieces(
             let p0 = rv(hull.points[0] * s);
             for w in hull.points[1..].windows(2) {
                 let tri = parry::shape::Triangle::new(p0, rv(w[0] * s), rv(w[1] * s));
-                if matches!(
-                    parry::query::intersection_test(pose, &**sp, &rp::Pose::IDENTITY, &tri),
-                    Ok(i) if i.intersecting
-                ) {
+                if shapes_hit(pose, &**sp, &tri) {
                     hit = true;
                     return true;
                 }
@@ -313,10 +373,8 @@ pub fn part_pieces(
         return true;
     }
 
-    // 2. Explicit / thin triangles (BVH-culled, zero allocations).
-    if probe_kind == BOX {
-        // Transform part-space scaled vertices straight into the probe's box frame
-        // and run pure SAT (`aabb_triangle`) with zero parry overhead.
+    // 2. Explicit / thin triangles (BVH-culled, zero allocations when tol == 0 & BOX).
+    if probe_kind == BOX && tol == 0.0 {
         let to_probe_rot = probe.rot.transpose() * part.rot;
         let to_probe_pos = probe.rot.transpose() * (part.pos - probe.pos);
         pieces.tri_bvh.walk_aabb(plo, phi, |idx| {
@@ -354,10 +412,7 @@ pub fn part_pieces(
             }
             let (sp, pose) = sp_pose.get_or_insert_with(make_probe);
             let tri = parry::shape::Triangle::new(rv(t[0] * s), rv(t[1] * s), rv(t[2] * s));
-            if matches!(
-                parry::query::intersection_test(pose, &**sp, &rp::Pose::IDENTITY, &tri),
-                Ok(i) if i.intersecting
-            ) {
+            if shapes_hit(pose, &**sp, &tri) {
                 hit = true;
                 true
             } else {
@@ -381,6 +436,23 @@ pub fn pieces_pieces(
     b_pieces: &crate::physics_mesh::Pieces,
     b_hulls: &[Option<rp::SharedShape>],
 ) -> bool {
+    pieces_pieces_tol(a, a_scale, a_pieces, a_hulls, b, b_scale, b_pieces, b_hulls, 0.0)
+}
+
+/// Tolerance-aware variant of [`pieces_pieces`] (`tol >= 0` expands contact distance).
+#[allow(clippy::too_many_arguments)]
+pub fn pieces_pieces_tol(
+    a: &Xform,
+    a_scale: Vec3,
+    a_pieces: &crate::physics_mesh::Pieces,
+    a_hulls: &[Option<rp::SharedShape>],
+    b: &Xform,
+    b_scale: Vec3,
+    b_pieces: &crate::physics_mesh::Pieces,
+    b_hulls: &[Option<rp::SharedShape>],
+    tol: f32,
+) -> bool {
+    let tol = tol.max(0.0);
     let sa = a_scale.abs().max(Vec3::splat(1e-6));
     let sb = b_scale.abs().max(Vec3::splat(1e-6));
     let inv_b = b.rot.transpose();
@@ -388,20 +460,28 @@ pub fn pieces_pieces(
     let rel_pos = inv_b * (a.pos - b.pos);
     let a_in_b = parry_pose(&Xform { pos: rel_pos, rot: rel_rot }, Mat3::IDENTITY);
 
+    let shapes_hit = |ash: &dyn parry::shape::Shape, bsh: &dyn parry::shape::Shape| -> bool {
+        if tol == 0.0 {
+            matches!(parry::query::intersection_test(&a_in_b, ash, &rp::Pose::IDENTITY, bsh), Ok(i) if i.intersecting)
+        } else {
+            matches!(parry::query::contact(&a_in_b, ash, &rp::Pose::IDENTITY, bsh, tol), Ok(Some(_)))
+        }
+    };
+
     let test_shape_vs_b = |alo_s: Vec3, ahi_s: Vec3, ash: &dyn parry::shape::Shape| -> bool {
         let ac = (alo_s + ahi_s) * 0.5;
         let ah = (ahi_s - alo_s) * 0.5;
         let ac_b = rel_pos + rel_rot * ac;
-        let ex = rel_rot.x_axis.abs() * ah.x + rel_rot.y_axis.abs() * ah.y + rel_rot.z_axis.abs() * ah.z;
+        let ex = rel_rot.x_axis.abs() * ah.x
+            + rel_rot.y_axis.abs() * ah.y
+            + rel_rot.z_axis.abs() * ah.z
+            + Vec3::splat(tol);
         let plo = (ac_b - ex) / sb;
         let phi = (ac_b + ex) / sb;
         let mut hit = false;
         b_pieces.hull_bvh.walk_aabb(plo, phi, |bi| {
             if let Some(bsh) = b_hulls.get(bi).and_then(|o| o.as_ref()) {
-                if matches!(
-                    parry::query::intersection_test(&a_in_b, ash, &rp::Pose::IDENTITY, &**bsh),
-                    Ok(i) if i.intersecting
-                ) {
+                if shapes_hit(ash, &**bsh) {
                     hit = true;
                     return true;
                 }
@@ -414,10 +494,7 @@ pub fn pieces_pieces(
         b_pieces.tri_bvh.walk_aabb(plo, phi, |bi| {
             let t = &b_pieces.tris[bi];
             let tri = parry::shape::Triangle::new(rv(t[0] * sb), rv(t[1] * sb), rv(t[2] * sb));
-            if matches!(
-                parry::query::intersection_test(&a_in_b, ash, &rp::Pose::IDENTITY, &tri),
-                Ok(i) if i.intersecting
-            ) {
+            if shapes_hit(ash, &tri) {
                 hit = true;
                 return true;
             }
@@ -724,37 +801,208 @@ pub fn sweep_triangles(
     Ok(best)
 }
 
-/// Separating-axis test between two oriented boxes (centre, rotation, size).
+/// Zero-allocation Gottschalk 15-axis separating-axis test between two oriented boxes.
+#[inline]
 pub fn obb_obb(a: &Xform, a_size: Vec3, b: &Xform, b_size: Vec3) -> bool {
-    let ha = a_size * 0.5;
-    let hb = b_size * 0.5;
-    let ra: [Vec3; 3] = [a.rot.x_axis, a.rot.y_axis, a.rot.z_axis];
-    let rb: [Vec3; 3] = [b.rot.x_axis, b.rot.y_axis, b.rot.z_axis];
-    let d = b.pos - a.pos;
-    let mut axes: Vec<Vec3> = Vec::with_capacity(15);
-    axes.extend_from_slice(&ra);
-    axes.extend_from_slice(&rb);
-    for x in &ra {
-        for y in &rb {
-            let c = x.cross(*y);
-            if c.length_squared() > 1e-10 {
-                axes.push(c.normalize());
+    let ha = (a_size * 0.5).max(Vec3::ZERO);
+    let hb = (b_size * 0.5).max(Vec3::ZERO);
+    // Express B in A's local orthonormal frame: r = A^T * B, t = A^T * (b.pos - a.pos).
+    let r = a.rot.transpose() * b.rot;
+    let t = a.rot.transpose() * (b.pos - a.pos);
+    let ar = Mat3::from_cols(
+        r.x_axis.abs() + Vec3::splat(1e-6),
+        r.y_axis.abs() + Vec3::splat(1e-6),
+        r.z_axis.abs() + Vec3::splat(1e-6),
+    );
+    // Columns of r are B's axes in A's frame; rows are A's axes in B's frame.
+    let (r00, r01, r02) = (r.x_axis.x, r.y_axis.x, r.z_axis.x);
+    let (r10, r11, r12) = (r.x_axis.y, r.y_axis.y, r.z_axis.y);
+    let (r20, r21, r22) = (r.x_axis.z, r.y_axis.z, r.z_axis.z);
+    let (a00, a01, a02) = (ar.x_axis.x, ar.y_axis.x, ar.z_axis.x);
+    let (a10, a11, a12) = (ar.x_axis.y, ar.y_axis.y, ar.z_axis.y);
+    let (a20, a21, a22) = (ar.x_axis.z, ar.y_axis.z, ar.z_axis.z);
+
+    // 3 axes of A.
+    if t.x.abs() > ha.x + hb.x * a00 + hb.y * a01 + hb.z * a02 { return false; }
+    if t.y.abs() > ha.y + hb.x * a10 + hb.y * a11 + hb.z * a12 { return false; }
+    if t.z.abs() > ha.z + hb.x * a20 + hb.y * a21 + hb.z * a22 { return false; }
+    // 3 axes of B.
+    if (t.x * r00 + t.y * r10 + t.z * r20).abs() > ha.x * a00 + ha.y * a10 + ha.z * a20 + hb.x { return false; }
+    if (t.x * r01 + t.y * r11 + t.z * r21).abs() > ha.x * a01 + ha.y * a11 + ha.z * a21 + hb.y { return false; }
+    if (t.x * r02 + t.y * r12 + t.z * r22).abs() > ha.x * a02 + ha.y * a12 + ha.z * a22 + hb.z { return false; }
+    // 9 cross-product axes A_i × B_j.
+    if (t.z * r10 - t.y * r20).abs() > ha.y * a20 + ha.z * a10 + hb.y * a02 + hb.z * a01 { return false; }
+    if (t.z * r11 - t.y * r21).abs() > ha.y * a21 + ha.z * a11 + hb.x * a02 + hb.z * a00 { return false; }
+    if (t.z * r12 - t.y * r22).abs() > ha.y * a22 + ha.z * a12 + hb.x * a01 + hb.y * a00 { return false; }
+    if (t.x * r20 - t.z * r00).abs() > ha.x * a20 + ha.z * a00 + hb.y * a12 + hb.z * a11 { return false; }
+    if (t.x * r21 - t.z * r01).abs() > ha.x * a21 + ha.z * a01 + hb.x * a12 + hb.z * a10 { return false; }
+    if (t.x * r22 - t.z * r02).abs() > ha.x * a22 + ha.z * a02 + hb.x * a11 + hb.y * a10 { return false; }
+    if (t.y * r00 - t.x * r10).abs() > ha.x * a10 + ha.y * a00 + hb.y * a22 + hb.z * a21 { return false; }
+    if (t.y * r01 - t.x * r11).abs() > ha.x * a11 + ha.y * a01 + hb.x * a22 + hb.z * a20 { return false; }
+    if (t.y * r02 - t.x * r12).abs() > ha.x * a12 + ha.y * a02 + hb.x * a21 + hb.y * a20 { return false; }
+    true
+}
+
+/// Whether a sphere `(center, radius)` overlaps an oriented box `(b, b_size)`.
+#[inline]
+pub fn sphere_obb(center: Vec3, radius: f32, b: &Xform, b_size: Vec3) -> bool {
+    let r = radius.max(0.0);
+    let h = (b_size * 0.5).max(Vec3::ZERO);
+    let local = b.rot.transpose() * (center - b.pos);
+    let closest = local.clamp(-h, h);
+    (local - closest).length_squared() <= r * r
+}
+
+/// Whether an oriented box `(a, a_size)` overlaps an axis-aligned box `[lo, hi]`.
+#[inline]
+pub fn obb_aabb(a: &Xform, a_size: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    let b = Xform { pos: (lo + hi) * 0.5, rot: Mat3::IDENTITY };
+    obb_obb(a, a_size, &b, (hi - lo).max(Vec3::ZERO))
+}
+
+/// Closest-point squared-distance test between a sphere `(center, radius)` and a triangle.
+#[inline]
+pub fn sphere_triangle(center: Vec3, radius: f32, t: [Vec3; 3]) -> bool {
+    let r = radius.max(0.0);
+    let (a, b, c) = (t[0], t[1], t[2]);
+    let ab = b - a;
+    let ac = c - a;
+    let ap = center - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    let closest = if d1 <= 0.0 && d2 <= 0.0 {
+        a
+    } else {
+        let bp = center - b;
+        let d3 = ab.dot(bp);
+        let d4 = ac.dot(bp);
+        if d3 >= 0.0 && d4 <= d3 {
+            b
+        } else {
+            let vc = d1 * d4 - d3 * d2;
+            if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+                a + ab * (d1 / (d1 - d3))
+            } else {
+                let cp = center - c;
+                let d5 = ab.dot(cp);
+                let d6 = ac.dot(cp);
+                if d6 >= 0.0 && d5 <= d6 {
+                    c
+                } else {
+                    let vb = d5 * d2 - d1 * d6;
+                    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+                        a + ac * (d2 / (d2 - d6))
+                    } else {
+                        let va = d3 * d6 - d5 * d4;
+                        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                            b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)))
+                        } else {
+                            let denom = 1.0 / (va + vb + vc);
+                            let v = vb * denom;
+                            let w = vc * denom;
+                            a + ab * v + ac * w
+                        }
+                    }
+                }
             }
         }
+    };
+    (center - closest).length_squared() <= r * r
+}
+
+/// Whether a part (`xf`, `size`, `kind`) is within `tol >= 0` of a world-space triangle.
+pub fn part_overlaps_triangle(xf: &Xform, size: Vec3, kind: u8, tri: [Vec3; 3], tol: f32) -> bool {
+    let tol = tol.max(0.0);
+    if kind == BOX && tol == 0.0 {
+        let inv = xf.rot.transpose();
+        let h = (size * 0.5).max(Vec3::ZERO);
+        return aabb_triangle(
+            h,
+            [inv * (tri[0] - xf.pos), inv * (tri[1] - xf.pos), inv * (tri[2] - xf.pos)],
+        );
     }
-    for ax in axes {
-        let pa = ha.x * ra[0].dot(ax).abs() + ha.y * ra[1].dot(ax).abs() + ha.z * ra[2].dot(ax).abs();
-        let pb = hb.x * rb[0].dot(ax).abs() + hb.y * rb[1].dot(ax).abs() + hb.z * rb[2].dot(ax).abs();
-        if d.dot(ax).abs() > pa + pb {
-            return false;
+    if kind == BALL {
+        return sphere_triangle(xf.pos, size.min_element().max(0.0) * 0.5 + tol, tri);
+    }
+    let (sp, off) = parry_shape(kind, size);
+    let t = parry::shape::Triangle::new(rv(tri[0]), rv(tri[1]), rv(tri[2]));
+    if tol == 0.0 {
+        matches!(parry::query::intersection_test(&parry_pose(xf, off), &*sp, &rp::Pose::IDENTITY, &t), Ok(i) if i.intersecting)
+    } else {
+        matches!(parry::query::contact(&parry_pose(xf, off), &*sp, &rp::Pose::IDENTITY, &t, tol), Ok(Some(_)))
+    }
+}
+
+/// Whether a `PhysicalConfigData` pieces set overlaps a world-space triangle within `tol >= 0`.
+pub fn pieces_overlaps_triangle(
+    part: &Xform,
+    scale: Vec3,
+    pieces: &crate::physics_mesh::Pieces,
+    hulls: &[Option<rp::SharedShape>],
+    tri: [Vec3; 3],
+    tol: f32,
+) -> bool {
+    let tol = tol.max(0.0);
+    let inv = part.rot.transpose();
+    let s = scale.abs().max(Vec3::splat(1e-6));
+    let lt = [
+        inv * (tri[0] - part.pos),
+        inv * (tri[1] - part.pos),
+        inv * (tri[2] - part.pos),
+    ];
+    let tlo = (lt[0].min(lt[1]).min(lt[2]) - Vec3::splat(tol)) / s;
+    let thi = (lt[0].max(lt[1]).max(lt[2]) + Vec3::splat(tol)) / s;
+    let rtri = parry::shape::Triangle::new(rv(lt[0]), rv(lt[1]), rv(lt[2]));
+    let mut hit = false;
+    pieces.hull_bvh.walk_aabb(tlo, thi, |idx| {
+        if let Some(sh) = hulls.get(idx).and_then(|o| o.as_ref()) {
+            let ok = if tol == 0.0 {
+                matches!(
+                    parry::query::intersection_test(&rp::Pose::IDENTITY, &**sh, &rp::Pose::IDENTITY, &rtri),
+                    Ok(i) if i.intersecting
+                )
+            } else {
+                matches!(
+                    parry::query::contact(&rp::Pose::IDENTITY, &**sh, &rp::Pose::IDENTITY, &rtri, tol),
+                    Ok(Some(_))
+                )
+            };
+            if ok {
+                hit = true;
+                return true;
+            }
         }
+        false
+    });
+    if hit {
+        return true;
     }
-    true
+    pieces.tri_bvh.walk_aabb(tlo, thi, |idx| {
+        let pt = &pieces.tris[idx];
+        let ptri = parry::shape::Triangle::new(rv(pt[0] * s), rv(pt[1] * s), rv(pt[2] * s));
+        let ok = if tol == 0.0 {
+            matches!(
+                parry::query::intersection_test(&rp::Pose::IDENTITY, &ptri, &rp::Pose::IDENTITY, &rtri),
+                Ok(i) if i.intersecting
+            )
+        } else {
+            matches!(
+                parry::query::contact(&rp::Pose::IDENTITY, &ptri, &rp::Pose::IDENTITY, &rtri, tol),
+                Ok(Some(_))
+            )
+        };
+        if ok {
+            hit = true;
+            return true;
+        }
+        false
+    });
+    hit
 }
 
 /// Separating-axis test between an axis-aligned box (half extents `h`, at
 /// the origin) and a triangle.
-fn aabb_triangle(h: Vec3, t: [Vec3; 3]) -> bool {
+pub fn aabb_triangle(h: Vec3, t: [Vec3; 3]) -> bool {
     let e = [t[1] - t[0], t[2] - t[1], t[0] - t[2]];
     let sep = |ax: Vec3| -> bool {
         if ax.length_squared() < 1e-12 {

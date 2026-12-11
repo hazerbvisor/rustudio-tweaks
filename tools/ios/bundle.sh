@@ -23,7 +23,7 @@ CORE_VERSION="${VERSION%%[-+]*}"
 BUILD_NUM="${IOS_BUILD_NUMBER:-1}"
 BUNDLE_ID="${IOS_BUNDLE_ID:-io.github.rippelz.rustudio}"
 
-export IPHONEOS_DEPLOYMENT_TARGET=16.0
+export IPHONEOS_DEPLOYMENT_TARGET=15.0
 
 if [ "$SIM" = 1 ]; then
     TARGET="aarch64-apple-ios-sim"

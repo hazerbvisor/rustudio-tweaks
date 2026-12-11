@@ -162,6 +162,8 @@ pub struct GameState {
     pub states_off: HashSet<String>,
     audio: Option<Audio>,
     tracks: HashMap<u64, Track>,
+    last_listener: Option<(Vec3, f64)>,
+    occlusion_ema: HashMap<u64, f32>,
     removed_sounds: Vec<rustudio_engine::audio_scene::RemovedSound>,
     /// SoundService:PlayLocalSound calls so far (keys their copies).
     local_plays: u64,
@@ -3438,6 +3440,17 @@ impl Game {
                         .collect()
                 })
                 .unwrap_or_default();
+            let listener_vel = if let Some(s) = self.play.as_mut() {
+                let prev = s.game.last_listener.replace((cam, now));
+                match prev {
+                    Some((p0, t0)) if now > t0 + 1e-4 && now - t0 < 0.25 => {
+                        ((cam - p0) / (now - t0) as f32).clamp_length_max(500.0)
+                    }
+                    _ => Vec3::ZERO,
+                }
+            } else {
+                Vec3::ZERO
+            };
             for (k, server, client, detached) in tracks {
                 let playing = self
                     .play
@@ -3459,21 +3472,46 @@ impl Game {
                     });
                 }
                 let settings = self.sound_doc(server, client).map(|(d, r)| {
+                    let base_speed = f32_prop(d, r, "PlaybackSpeed", 1.);
+                    let doppler = rustudio_engine::audio_scene::doppler_factor(d, r, cam, listener_vel);
+                    let (groups, s_cfg) =
+                        rustudio_engine::audio_scene::settings(d, r, cam, cam_right, self.audio_listener());
+                    let occ_raw = if let Some((emit_pos, emit_part)) =
+                        rustudio_engine::audio_scene::emitter_pos_and_part(d, r)
+                    {
+                        self.play
+                            .as_ref()
+                            .map(|ps| ps.physics.acoustic_occlusion(d, cam, emit_pos, emit_part))
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
                     (
                         f32_prop(d, r, "Volume", 0.5).clamp(0., 10.),
-                        f32_prop(d, r, "PlaybackSpeed", 1.),
+                        base_speed * doppler,
                         matches!(d.prop(r, "Looped"), Some(Variant::Bool(true))),
-                        rustudio_engine::audio_scene::settings(d, r, cam, cam_right, self.audio_listener()),
+                        occ_raw,
+                        groups,
+                        s_cfg,
                     )
                 });
-                if let (Some((vol, speed, looped, (groups, settings))), Some(a)) = (
+                if let (Some((vol, speed, looped, occ_raw, groups, mut settings)), Some(ps)) = (
                     settings,
-                    self.play.as_mut().and_then(|s| s.game.audio.as_mut()),
+                    self.play.as_mut(),
                 ) {
-                    a.configure(k, groups, settings);
-                    a.set_volume(k, vol);
-                    a.set_speed(k, speed);
-                    a.set_looped(k, looped);
+                    let smoothed = ps
+                        .game
+                        .occlusion_ema
+                        .entry(k)
+                        .and_modify(|e| *e += (occ_raw - *e) * 0.25)
+                        .or_insert(occ_raw);
+                    rustudio_engine::audio_scene::apply_occlusion(&mut settings, *smoothed);
+                    if let Some(a) = ps.game.audio.as_mut() {
+                        a.configure(k, groups, settings);
+                        a.set_volume(k, vol);
+                        a.set_speed(k, speed);
+                        a.set_looped(k, looped);
+                    }
                 }
             }
         }

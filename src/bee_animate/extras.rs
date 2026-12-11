@@ -9,8 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 use glam::{Mat3, Vec3};
-use rbx_dom_weak::types::{Ref, Variant};
-use rbx_dom_weak::ustr;
+use rbx_dom_weak::types::Ref;
 use rustudio_core::doc::{self, Document};
 use rustudio_core::math::{cf_inv, cf_mul, Xform};
 use rustudio_render::camera::Camera;
@@ -348,25 +347,13 @@ pub fn step_animated_props(doc: &mut Document, state: &EditorState, props: &[Ani
             continue;
         }
         let world = prop.evaluate_world(&rig_world, state.playback.playhead);
-        let key = ustr("CFrame");
-        if let Some(inst) = doc.dom.get_by_ref_mut(prop.part_ref) {
-            inst.properties.insert(key, Variant::CFrame(world.to_cframe()));
-        }
-        doc.mark_prop(prop.part_ref, key);
+        doc.set_visual_part_cframe(prop.part_ref, world);
     }
 }
 
 pub fn reset_animated_props(doc: &mut Document, props: &[AnimatedProp]) {
     for prop in props {
-        if !doc.exists(prop.part_ref) {
-            continue;
-        }
-        let key = ustr("CFrame");
-        if let Some(inst) = doc.dom.get_by_ref_mut(prop.part_ref) {
-            inst.properties
-                .insert(key, Variant::CFrame(prop.initial_cframe.to_cframe()));
-        }
-        doc.mark_prop(prop.part_ref, key);
+        doc.clear_visual_part_cframe(prop.part_ref);
     }
 }
 

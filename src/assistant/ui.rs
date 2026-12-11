@@ -619,6 +619,7 @@ impl Editor {
     /// Main dockable AI Assistant panel UI.
     pub fn assistant_ui(&mut self, ui: &mut egui::Ui) {
         let panel_rect = ui.available_rect_before_wrap();
+        ui.set_max_width(panel_rect.width().max(80.0));
         ui.painter().rect_filled(panel_rect, 0.0, canvas_bg());
 
         let mut send_prompt: Option<String> = None;
@@ -629,7 +630,7 @@ impl Editor {
         // When the panel height is very tight (e.g. mobile soft keyboard open in
         // landscape), hide redundant header/plan/footer chrome so the composer
         // stays inside the clip rect and egui/eframe never drops IME focus.
-        let ime_open = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point()) > 40.0;
+        let ime_open = crate::android_bridge::ime_height_for(ui.ctx()) > 40.0;
         let compact_ime = !self.assistant.settings_open
             && (panel_rect.height() < 240.0 || (ime_open && panel_rect.height() < 320.0));
 
@@ -760,88 +761,21 @@ impl Editor {
         if let Some(plan) = plan_opt {
             let show_plan_body =
                 self.assistant.plan_expanded && !ime_open && ui.available_height() >= 280.0;
-            Frame::new()
-                .inner_margin(Margin {
-                    left: 12,
-                    right: 12,
-                    top: 8,
-                    bottom: 0,
-                })
-                .show(ui, |ui| {
-                    Frame::new()
-                        .fill(composer_bg())
-                        .stroke(Stroke::new(1.0, border_subtle()))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width().max(80.0));
-                            let done_cnt = plan.items.iter().filter(|i| i.done).count();
-                            let total = plan.items.len();
-                            ui.horizontal(|ui| {
-                                let chev = if show_plan_body {
-                                    "chevron-down"
-                                } else {
-                                    "chevron-right"
-                                };
-                                let title = if total > 0 {
-                                    format!("{}  ({done_cnt}/{total})", plan.title)
-                                } else {
-                                    plan.title.clone()
-                                };
-                                let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                                ti::paint(ui.painter(), ir, chev, text_muted());
-                                if ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(title).size(12.5).strong().color(text_bright()),
-                                        )
-                                        .sense(Sense::click()),
-                                    )
-                                    .clicked()
-                                {
-                                    self.assistant.plan_expanded = !self.assistant.plan_expanded;
-                                }
-                                if plan.finalized
-                                    && self.assistant.mode == AssistantMode::Plan
-                                    && !self.assistant.is_busy()
-                                {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if pill_button(ui, "Implement", theme::accent(), theme::text_on(theme::accent()))
-                                            .clicked()
-                                        {
-                                            switch_to_agent_and_implement = true;
-                                        }
-                                    });
-                                }
-                            });
-                            if show_plan_body {
-                                if !plan.summary.is_empty() {
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(&plan.summary).size(12.0).color(text_muted()));
-                                }
-                                if !plan.items.is_empty() {
-                                    ui.add_space(4.0);
-                                    for item in &plan.items {
-                                        ui.horizontal(|ui| {
-                                            let (ir, _) =
-                                                ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                                            if item.done {
-                                                ti::paint(ui.painter(), ir, "check", OK_GREEN);
-                                            } else {
-                                                ui.painter().circle_stroke(
-                                                    ir.center(),
-                                                    4.0,
-                                                    Stroke::new(1.1, text_faint()),
-                                                );
-                                            }
-                                            let col = if item.done { text_muted() } else { theme::text() };
-                                            ui.label(RichText::new(&item.text).size(12.0).color(col));
-                                        });
-                                    }
-                                }
-                            }
-                        });
-                });
+            let can_implement = plan.finalized
+                && self.assistant.mode == AssistantMode::Plan
+                && !self.assistant.is_busy();
+            let max_body_h = (panel_rect.height() * 0.36).clamp(72.0, 200.0);
+            if render_plan_card(
+                ui,
+                &plan,
+                panel_rect.width(),
+                max_body_h,
+                &mut self.assistant.plan_expanded,
+                show_plan_body,
+                can_implement,
+            ) {
+                switch_to_agent_and_implement = true;
+            }
         }
 
         // ── 4. Compute exact transcript vs composer heights ──────────────────
@@ -891,11 +825,11 @@ impl Editor {
         // ── 5. Scrollable message canvas ─────────────────────────────────────
         if transcript_h >= 24.0 {
         egui::ScrollArea::vertical()
-            .id_salt("assistant_transcript_scroll")
+            .id_salt(("assistant_transcript_scroll", &self.assistant.active_thread_id))
             .min_scrolled_height(transcript_h)
             .max_height(transcript_h)
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
+            .stick_to_bottom(!is_empty)
             .show(ui, |ui| {
                 Frame::new()
                     .inner_margin(Margin {
@@ -1144,7 +1078,7 @@ impl Editor {
         }
 
         // ── 6. Unified rounded bottom composer (Studio-style) ────────────────
-        self.assistant_composer_ui(ui, compact_ime, composer_input_h, &mut send_prompt);
+        self.assistant_composer_ui(ui, panel_rect.width(), compact_ime, composer_input_h, &mut send_prompt);
 
         // Apply deferred actions cleanly outside borrows
         if let Some((mi, ti, allow, always)) = tool_decision {
@@ -1661,6 +1595,7 @@ impl Editor {
     fn assistant_composer_ui(
         &mut self,
         ui: &mut egui::Ui,
+        panel_w: f32,
         compact_ime: bool,
         input_max_h: f32,
         send_prompt: &mut Option<String>,
@@ -1669,6 +1604,10 @@ impl Editor {
         let has_text = !self.assistant.input.trim().is_empty();
         let focus_id = ui.id().with("assistant_input_focused");
         let was_focused = ui.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
+
+        let side_pad = if compact_ime { 6.0 } else { 12.0 };
+        let outer_w = (panel_w - side_pad * 2.0).max(120.0);
+        let card_inner_w = (outer_w - 22.0).max(80.0);
 
         let mut card_rect = Rect::NOTHING;
         Frame::new()
@@ -1679,7 +1618,8 @@ impl Editor {
                 bottom: if compact_ime { 2 } else { 8 },
             })
             .show(ui, |ui| {
-                ui.set_width(ui.available_width().max(120.0));
+                ui.set_width(outer_w);
+                ui.set_max_width(outer_w);
 
                 let border_col = if was_focused {
                     composer_border_focus()
@@ -1697,7 +1637,8 @@ impl Editor {
                         bottom: if compact_ime { 6 } else { 8 },
                     })
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width().max(80.0));
+                        ui.set_width(card_inner_w);
+                        ui.set_max_width(card_inner_w);
 
                         // Frameless multiline input with a stable explicit ID so
                         // layout changes above (mobile keyboard opening, banners,
@@ -2239,12 +2180,17 @@ impl Editor {
                 // Optional status caption below composer (only for actionable status / BYOK info;
                 // omits the redundant AI disclaimer banner to maximize chat space).
                 let ime_open_footer =
-                    crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point()) > 40.0;
+                    crate::android_bridge::ime_height_for(ui.ctx()) > 40.0;
                 if !compact_ime && !ime_open_footer {
                     if let Some(footer) = self.assistant_footer_caption() {
                         ui.add_space(4.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new(footer).size(10.5).color(text_faint()));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(footer).size(10.5).color(text_faint()),
+                                )
+                                .truncate(),
+                            );
                         });
                     }
                 }
@@ -2320,6 +2266,229 @@ impl Editor {
             }
         }
     }
+}
+
+fn render_plan_card(
+    ui: &mut egui::Ui,
+    plan: &super::PlanState,
+    panel_w: f32,
+    max_body_h: f32,
+    plan_expanded: &mut bool,
+    show_plan_body: bool,
+    can_implement: bool,
+) -> bool {
+    let mut implement_clicked = false;
+    let card_outer_w = (panel_w - 24.0).max(80.0);
+    let card_inner_w = (card_outer_w - 22.0).max(60.0);
+    Frame::new()
+        .inner_margin(Margin {
+            left: 12,
+            right: 12,
+            top: 8,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            ui.set_width(card_outer_w);
+            ui.set_max_width(card_outer_w);
+            Frame::new()
+                .fill(composer_bg())
+                .stroke(Stroke::new(1.0, border_subtle()))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
+                    let spacing_x = ui.spacing().item_spacing.x;
+                    let done_cnt = plan.items.iter().filter(|i| i.done).count();
+                    let total = plan.items.len();
+                    let impl_reserve = if can_implement { 82.0 + spacing_x } else { 0.0 };
+                    let title_w = (card_inner_w - 13.0 - spacing_x - impl_reserve).max(40.0);
+                    ui.horizontal_top(|ui| {
+                        ui.set_max_width(card_inner_w);
+                        let chev = if show_plan_body {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        };
+                        let title = if total > 0 {
+                            format!("{}  ({done_cnt}/{total})", plan.title)
+                        } else {
+                            plan.title.clone()
+                        };
+                        let (ir, chev_resp) =
+                            ui.allocate_exact_size(Vec2::new(13.0, 16.0), Sense::click());
+                        ti::paint(
+                            ui.painter(),
+                            Rect::from_center_size(ir.center(), Vec2::splat(13.0)),
+                            chev,
+                            text_muted(),
+                        );
+                        let title_clicked = ui
+                            .vertical(|ui| {
+                                ui.set_width(title_w);
+                                ui.set_max_width(title_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(title)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(text_bright()),
+                                    )
+                                    .wrap()
+                                    .sense(Sense::click()),
+                                )
+                                .clicked()
+                            })
+                            .inner;
+                        if chev_resp.clicked() || title_clicked {
+                            *plan_expanded = !*plan_expanded;
+                        }
+                        if can_implement {
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                if pill_button(
+                                    ui,
+                                    "Implement",
+                                    theme::accent(),
+                                    theme::text_on(theme::accent()),
+                                )
+                                .clicked()
+                                {
+                                    implement_clicked = true;
+                                }
+                            });
+                        }
+                    });
+                    if show_plan_body {
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("assistant_plan_body_scroll")
+                            .max_width(card_inner_w)
+                            .max_height(max_body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let body_w = ui.available_width().min(card_inner_w).max(56.0);
+                                ui.set_width(body_w);
+                                ui.set_max_width(body_w);
+                                if !plan.summary.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&plan.summary)
+                                                .size(12.0)
+                                                .color(text_muted()),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if !plan.items.is_empty() {
+                                    if !plan.summary.is_empty() {
+                                        ui.add_space(4.0);
+                                    }
+                                    let item_text_w = (body_w - 13.0 - spacing_x).max(40.0);
+                                    for item in &plan.items {
+                                        ui.horizontal_top(|ui| {
+                                            ui.set_max_width(body_w);
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                Vec2::new(13.0, 16.0),
+                                                Sense::hover(),
+                                            );
+                                            if item.done {
+                                                ti::paint(
+                                                    ui.painter(),
+                                                    Rect::from_center_size(
+                                                        ir.center(),
+                                                        Vec2::splat(13.0),
+                                                    ),
+                                                    "check",
+                                                    OK_GREEN,
+                                                );
+                                            } else {
+                                                ui.painter().circle_stroke(
+                                                    ir.center(),
+                                                    4.0,
+                                                    Stroke::new(1.1, text_faint()),
+                                                );
+                                            }
+                                            let col = if item.done {
+                                                text_muted()
+                                            } else {
+                                                theme::text()
+                                            };
+                                            ui.vertical(|ui| {
+                                                ui.set_width(item_text_w);
+                                                ui.set_max_width(item_text_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&item.text)
+                                                            .size(12.0)
+                                                            .color(col),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                        });
+                                    }
+                                }
+                            });
+                    }
+                });
+        });
+    implement_clicked
+}
+
+/// Paints a crisp rotating arc strictly centered inside `rect`. Unlike
+/// `ui.spinner()`, this never allocates `spacing.interact_size.y` or overflows
+/// out of compact icon slots.
+fn paint_compact_spinner(ui: &egui::Ui, rect: Rect, color: Color32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.request_repaint();
+    let radius = (rect.width().min(rect.height()) * 0.5 - 1.25).max(2.5);
+    let n_points = 20u32;
+    let time = ui.input(|i| i.time);
+    let start_angle = time * std::f64::consts::TAU;
+    let span = 220f64.to_radians() + 60f64.to_radians() * (time * 1.6).sin();
+    let end_angle = start_angle + span;
+    let points: Vec<Pos2> = (0..=n_points)
+        .map(|i| {
+            let t = i as f64 / n_points as f64;
+            let angle = start_angle + (end_angle - start_angle) * t;
+            let (sin, cos) = angle.sin_cos();
+            rect.center() + Vec2::new(cos as f32, sin as f32) * radius
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(1.6, color)));
+}
+
+/// Lays out a single-line galley truncated with `…` to fit within `max_w`.
+fn layout_ellipsized_single_line(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    if full.size().x <= max_w || max_w <= 12.0 {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = painter.layout_no_wrap("…".to_string(), font.clone(), color);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand = format!("{}…", chars[..mid].iter().collect::<String>());
+        let g = painter.layout_no_wrap(cand, font.clone(), color);
+        if g.size().x <= max_w {
+            best = g;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
 }
 
 fn render_user_bubble(ui: &mut egui::Ui, text: &str, max_w: f32) {
@@ -2551,11 +2720,10 @@ fn render_activity_group(
     if any_running {
         let sp_r = Rect::from_center_size(
             Pos2::new(text_x + 6.0, hdr_r.center().y),
-            Vec2::splat(11.0),
+            Vec2::splat(12.0),
         );
-        let mut sp_ui = ui.new_child(egui::UiBuilder::new().max_rect(sp_r));
-        sp_ui.spinner();
-        text_x += 17.0;
+        paint_compact_spinner(ui, sp_r, text_muted());
+        text_x += 18.0;
     }
 
     let label_col = if any_error && !any_running {
@@ -2565,9 +2733,14 @@ fn render_activity_group(
     } else {
         text_muted()
     };
-    let g = ui
-        .painter()
-        .layout_no_wrap(summary, FontId::proportional(12.0), label_col);
+    let max_summary_w = (hdr_r.max.x - text_x - 6.0).max(40.0);
+    let g = layout_ellipsized_single_line(
+        ui.painter(),
+        &summary,
+        FontId::proportional(12.0),
+        label_col,
+        max_summary_w,
+    );
     ui.painter().galley(
         Pos2::new(text_x, hdr_r.center().y - g.size().y / 2.0),
         g,
@@ -2677,8 +2850,7 @@ fn render_thinking_block(
         Vec2::splat(12.0),
     );
     if actively_thinking && show_spinner {
-        let mut sp_ui = ui.new_child(egui::UiBuilder::new().max_rect(ir));
-        sp_ui.spinner();
+        paint_compact_spinner(ui, ir, text_muted());
     } else {
         ti::paint(ui.painter(), ir, chev, text_faint());
     }
@@ -2705,10 +2877,11 @@ fn render_thinking_block(
             let start_y = ui.cursor().min.y;
             ui.add_space(10.0);
             let inner = ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(thinking)
-                        .size(12.0)
-                        .color(text_muted()),
+                let think_w = (row_w - 14.0).max(60.0);
+                ui.set_width(think_w);
+                ui.set_max_width(think_w);
+                ui.add(
+                    egui::Label::new(RichText::new(thinking).size(12.0).color(text_muted())).wrap(),
                 );
             });
             let rail_x = inner.response.rect.min.x - 7.0;
@@ -2739,14 +2912,17 @@ fn render_tool_row(
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(80.0));
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                     ti::paint(ui.painter(), ir, tool_icon(&tc.name), theme::warn());
-                    ui.label(
-                        RichText::new(tool_human_title(tc))
-                            .size(12.5)
-                            .strong()
-                            .color(text_bright()),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tool_human_title(tc))
+                                .size(12.5)
+                                .strong()
+                                .color(text_bright()),
+                        )
+                        .wrap(),
                     );
                 });
                 if let Some(preview) = tool_approval_preview(tc) {
@@ -2793,8 +2969,7 @@ fn render_tool_row(
     match tc.status {
         ToolCallStatus::Running => {
             if show_spinner {
-                let mut sp_ui = ui.new_child(egui::UiBuilder::new().max_rect(icon_r));
-                sp_ui.spinner();
+                paint_compact_spinner(ui, icon_r, theme::select());
             } else {
                 ti::paint(ui.painter(), icon_r, tool_icon(&tc.name), theme::select());
             }
@@ -2808,19 +2983,23 @@ fn render_tool_row(
         ToolCallStatus::AwaitingApproval => {}
     }
 
-    let g = ui.painter().layout_no_wrap(
-        truncate_label(&title, 48),
+    let title_col = if matches!(tc.status, ToolCallStatus::Error | ToolCallStatus::Denied) {
+        theme::error()
+    } else {
+        text_muted()
+    };
+    let max_title_w = (row_r.width() - 48.0).max(40.0);
+    let g = layout_ellipsized_single_line(
+        ui.painter(),
+        &title,
         FontId::proportional(12.0),
-        if matches!(tc.status, ToolCallStatus::Error | ToolCallStatus::Denied) {
-            theme::error()
-        } else {
-            text_muted()
-        },
+        title_col,
+        max_title_w,
     );
     ui.painter().galley(
         Pos2::new(row_r.min.x + 25.0, row_r.center().y - g.size().y / 2.0),
         g,
-        text_muted(),
+        title_col,
     );
 
     if resp.hovered() || tc.expanded {
@@ -2845,42 +3024,51 @@ fn render_tool_row(
     }
 
     if tc.expanded {
-        ui.add_space(4.0);
-        Frame::new()
-            .fill(code_bg())
-            .corner_radius(CornerRadius::same(6))
-            .stroke(Stroke::new(1.0, border_subtle()))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().max(60.0));
-                if let Some(code) = tc.input.get("code").and_then(|v| v.as_str()) {
-                    ui.label(
-                        RichText::new(truncate_label(code, 1200))
-                            .font(FontId::monospace(11.0))
-                            .color(Color32::from_rgb(198, 208, 228)),
-                    );
-                } else {
-                    let pretty = serde_json::to_string_pretty(&tc.input).unwrap_or_default();
-                    if !pretty.is_empty() && pretty != "{}" {
+        let code_input = tc.input.get("code").and_then(|v| v.as_str());
+        let pretty_input = if code_input.is_none() {
+            let s = serde_json::to_string_pretty(&tc.input).unwrap_or_default();
+            (!s.is_empty() && s != "{}" && s != "null").then_some(s)
+        } else {
+            None
+        };
+        let has_input = code_input.is_some() || pretty_input.is_some();
+        if has_input || !tc.output_preview.is_empty() {
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(code_bg())
+                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(1.0, border_subtle()))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(60.0));
+                    if let Some(code) = code_input {
                         ui.label(
-                            RichText::new(truncate_label(&pretty, 1000))
+                            RichText::new(truncate_label(code, 1200))
+                                .font(FontId::monospace(11.0))
+                                .color(Color32::from_rgb(198, 208, 228)),
+                        );
+                    } else if let Some(pretty) = &pretty_input {
+                        ui.label(
+                            RichText::new(truncate_label(pretty, 1000))
                                 .font(FontId::monospace(10.5))
                                 .color(text_muted()),
                         );
                     }
-                }
-                if !tc.output_preview.is_empty() {
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(2.0);
-                    let col = if tc.is_error { theme::error() } else { text_muted() };
-                    ui.label(
-                        RichText::new(truncate_label(&tc.output_preview, 1200))
-                            .font(FontId::monospace(10.5))
-                            .color(col),
-                    );
-                }
-            });
+                    if !tc.output_preview.is_empty() {
+                        if has_input {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(2.0);
+                        }
+                        let col = if tc.is_error { theme::error() } else { text_muted() };
+                        ui.label(
+                            RichText::new(truncate_label(&tc.output_preview, 1200))
+                                .font(FontId::monospace(10.5))
+                                .color(col),
+                        );
+                    }
+                });
+        }
     }
 
     decision
@@ -4522,6 +4710,123 @@ mod tests {
         assert!(
             assistant_actions_h > 0.0 && assistant_actions_h < 36.0,
             "assistant actions row expanded vertically: {assistant_actions_h}dp"
+        );
+    }
+
+    #[test]
+    fn expanded_plan_card_wraps_long_items_without_inflating_panel_width() {
+        let ctx = egui::Context::default();
+        ti::install(&ctx);
+        let plan = super::super::PlanState {
+            id: "plan-1".into(),
+            title: "Christmas spawn decoration with a very long title".into(),
+            summary: "Decorate the spawn pavilion area for Christmas, all contained in one Workspace folder for one-click cleanup.".into(),
+            items: vec![
+                super::super::PlanItem {
+                    text: "Create the single clean-up folder Workspace.ChristmasDecorations".into(),
+                    done: false,
+                },
+                super::super::PlanItem {
+                    text: "Source and vet toolbox assets (trees, snowmen, gifts, candy canes, wreaths)".into(),
+                    done: false,
+                },
+                super::super::PlanItem {
+                    text: "Build the snow-covered ground ring around the spawn pavilion".into(),
+                    done: true,
+                },
+                super::super::PlanItem {
+                    text: "Add string lights / garlands and falling-snow FX around spawn".into(),
+                    done: false,
+                },
+                super::super::PlanItem {
+                    text: "Verify with screenshots and confirm everything lives in the folder".into(),
+                    done: false,
+                },
+            ],
+            finalized: false,
+        };
+        let panel_w = 310.0;
+        let max_body_h = 130.0;
+        let mut expanded = true;
+        let mut used_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let max_r = Rect::from_min_size(Pos2::ZERO, Vec2::new(panel_w, 400.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(max_r));
+            child.set_max_width(panel_w);
+            render_plan_card(&mut child, &plan, panel_w, max_body_h, &mut expanded, true, false);
+            used_rect = child.min_rect();
+        });
+        out.textures_delta.clear();
+        assert!(
+            used_rect.width() <= panel_w + 1.0,
+            "expanded plan card inflated panel width: {} > {panel_w}",
+            used_rect.width()
+        );
+        assert!(
+            used_rect.height() <= max_body_h + 90.0,
+            "expanded plan card exceeded bounded height: {}",
+            used_rect.height()
+        );
+    }
+
+    #[test]
+    fn running_activity_group_spinner_stays_within_row_bounds() {
+        let ctx = egui::Context::default();
+        ti::install(&ctx);
+        let mut msgs = vec![super::super::ChatMessage {
+            id: "a1".into(),
+            role: "assistant".into(),
+            text: String::new(),
+            thinking: String::new(),
+            thinking_signature: None,
+            thinking_blocks: Vec::new(),
+            tool_calls: vec![
+                ToolCallRecord {
+                    id: "t1".into(),
+                    name: "search_asset".into(),
+                    input: serde_json::json!({"query": "santa sleigh reindeer"}),
+                    thought_signature: None,
+                    status: ToolCallStatus::Done,
+                    output_preview: "ok".into(),
+                    result_content: Vec::new(),
+                    is_error: false,
+                    expanded: false,
+                },
+                ToolCallRecord {
+                    id: "t2".into(),
+                    name: "insert_asset".into(),
+                    input: serde_json::json!({"assetId": 123, "assetName": "T4_Wreath"}),
+                    thought_signature: None,
+                    status: ToolCallStatus::Running,
+                    output_preview: String::new(),
+                    result_content: Vec::new(),
+                    is_error: false,
+                    expanded: false,
+                },
+            ],
+            model_name: None,
+            context_note: None,
+            thinking_expanded: false,
+        }];
+        let steps = vec![
+            ActivityStep::Tool { msg_idx: 0, tool_idx: 0 },
+            ActivityStep::Tool { msg_idx: 0, tool_idx: 1 },
+        ];
+        let mut expanded = std::collections::HashSet::new();
+        let panel_w = 280.0;
+        let mut used_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let max_r = Rect::from_min_size(Pos2::ZERO, Vec2::new(panel_w, 300.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(max_r));
+            child.set_width(panel_w);
+            render_activity_group(&mut child, "k1", &steps, true, &mut msgs, &mut expanded);
+            used_rect = child.min_rect();
+        });
+        out.textures_delta.clear();
+        assert!(
+            used_rect.width() <= panel_w + 1.0,
+            "activity group overflowed panel width: {} > {panel_w}",
+            used_rect.width()
         );
     }
 }

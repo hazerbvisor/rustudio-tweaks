@@ -2549,6 +2549,7 @@ pub(super) fn prop_hidden_from_scripts(class: &str, name: &str) -> bool {
         || (class == "Terrain" && matches!(name, "Decoration" | "GrassLength"))
         || (doc::is_a(class, "TriangleMeshPart")
             && matches!(name, "CollisionFidelity" | "CollisionPrecision" | "FluidFidelity"))
+        || security::rule(class, name).is_some_and(|r| !r.not_scriptable)
     {
         return false;
     }
@@ -2597,8 +2598,17 @@ fn prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'stati
             if let PropertyKind::Alias { alias_for } = &p.kind {
                 return prop_desc(class, alias_for);
             }
-            let read_only = p.tags.contains(&PropertyTag::ReadOnly)
-                || matches!(p.scriptability, Scriptability::Read | Scriptability::None);
+            let privileged_scriptable = matches!(p.scriptability, Scriptability::None)
+                && security::rule(class, p.name).is_some_and(|r| !r.not_scriptable);
+            let read_only = if privileged_scriptable {
+                p.tags.contains(&PropertyTag::ReadOnly)
+                    || rustudio_core::api::get()
+                        .and_then(|a| a.lookup(class, p.name))
+                        .is_some_and(|(_, m)| m.read_only)
+            } else {
+                p.tags.contains(&PropertyTag::ReadOnly)
+                    || matches!(p.scriptability, Scriptability::Read | Scriptability::None)
+            };
             return Some((p.name, p.data_type.clone(), read_only));
         }
     }
@@ -13934,6 +13944,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         let mut looked = 0usize;
         let mut freed: Vec<Ref> = Vec::new();
         let mut subtree = Vec::new();
+        let mut internal = HashMap::<Ref, usize>::new();
         let started = Instant::now();
         let limit = Duration::from_secs_f64(mech::GC_PASS_MS / 1000.0);
         let deterministic = rbx_dom_weak::deterministic();
@@ -13965,7 +13976,6 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             let held = |x: Ref| {
                 pinned(x)
                     || actor_roots.contains(&x)
-                    || w.prop_ref_counts.get(&x).is_some_and(|&n| n > 0)
                     || c.slots.get(&x).is_some_and(|slot| {
                         // Slots contain only userdata or nil. Luau's
                         // truth test avoids rooting each checked userdata.
@@ -13997,6 +14007,25 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             }
             if next != subtree.len() {
                 continue;
+            }
+            // Only incoming references from outside this detached tree keep it
+            // alive. A Beam and its Attachments, for example, die together.
+            // Reuse scratch space and skip edge counting for unreferenced trees.
+            if subtree.iter().any(|x| w.prop_ref_counts.contains_key(x)) {
+                internal.clear();
+                for owner in &subtree {
+                    if let Some(edges) = w.prop_ref_edges.get(owner) {
+                        for &(_, target) in edges {
+                            *internal.entry(target).or_default() += 1;
+                        }
+                    }
+                }
+                if subtree.iter().any(|x| {
+                    w.prop_ref_counts.get(x).copied().unwrap_or(0)
+                        > internal.get(x).copied().unwrap_or(0)
+                }) {
+                    continue;
+                }
             }
             w.orphans.remove(&r);
             let dm = w.dm();
@@ -19896,6 +19925,28 @@ mod weld_offset_tests {
     }
 
     #[test]
+    fn falling_part_velocity_uses_live_motion_over_stored_zero() {
+        let mut d = Document::new_place();
+        let part = d.dom.insert(
+            d.workspace().unwrap(),
+            InstanceBuilder::new("Part").with_name("Falling")
+                .with_property("Velocity", rbx_types::Vector3::new(0.0, 0.0, 0.0)),
+        );
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let script = d.dom.insert(sss, InstanceBuilder::new("Script").with_property(
+            "Source", "local p = workspace.Falling; print('FALL', p.Velocity.Y, p.AssemblyLinearVelocity.Y)".to_string(),
+        ));
+        let mut w = World::new(d, RunMode::Play);
+        w.velocities.insert(part, Vec3::new(0.0, -113.0, 0.0));
+        let rt = Runtime::new().unwrap();
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        let out = rt.leave().output;
+        assert_eq!(line(&out, "FALL").split_whitespace().collect::<Vec<_>>(), ["-113", "-113"], "{out:?}");
+    }
+
+    #[test]
     fn part_velocity_includes_angular_lever_arm() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
@@ -19950,13 +20001,13 @@ mod weld_offset_tests {
                     players,
                     InstanceBuilder::new("Player")
                         .with_name("Alice")
-                        .with_property("UserId", 111067068i64),
+                        .with_property("UserId", 123456789i64),
                 );
             },
             r#"
             local Players = game:GetService("Players")
-            local p1 = Players:GetPlayerByUserId(111067068)
-            local p2 = Players:GetPlayerByUserId("111067068")
+            local p1 = Players:GetPlayerByUserId(123456789)
+            local p2 = Players:GetPlayerByUserId("123456789")
             local ok, err = pcall(Players.GetPlayerByUserId, Players, "not-a-number")
             print("RES", p1 and p1.Name, p2 and p2.Name, ok, err)
             "#,
@@ -20233,6 +20284,37 @@ mod weld_offset_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+
+    #[test]
+    fn detached_beam_tree_only_survives_external_references() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let script = d.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", r#"
+            local holder = Instance.new("ObjectValue", workspace)
+            for _, name in {"Free", "Held"} do
+                local part = Instance.new("Part", workspace)
+                part.Name = name
+                local a = Instance.new("Attachment", part)
+                local beam = Instance.new("Beam", part)
+                beam.Attachment0 = a
+                beam.Attachment1 = Instance.new("Attachment", part)
+                if name == "Held" then holder.Value = a end
+                part.Parent = nil
+            end
+        "#.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.collect(&|_| false, 1000);
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        let names: Vec<_> = w.orphans.iter().filter_map(|r| w.d().dom.get_by_ref(*r))
+            .map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Held"]);
     }
 
     /// Unparented instances a script keeps (templates in a table) don't hold

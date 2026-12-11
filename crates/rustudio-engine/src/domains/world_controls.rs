@@ -82,10 +82,23 @@ struct State {
     staged: BTreeMap<String, Val>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BoardMount {
+    humanoid: Ref,
+    controller: Option<Ref>,
+    weld: Option<Ref>,
+    throttle: i32,
+    steer: i32,
+    /// MoveState enum value: 0 = Stopped, 1 = Coasting, 2 = Pushing, 3 = Stopping, 4 = Airborne.
+    move_state: u32,
+}
+
 thread_local! {
     static STATES: RefCell<HashMap<(u64, Ref), State>> = RefCell::new(HashMap::new());
-    /// (document, platform) → (humanoid, its SkateboardController if mounted).
-    static BOARDS: RefCell<HashMap<(u64, Ref), (Ref, Option<Ref>)>> = RefCell::new(HashMap::new());
+    /// (document, platform) → active mount state.
+    static BOARDS: RefCell<HashMap<(u64, Ref), BoardMount>> = RefCell::new(HashMap::new());
+    /// (document, platform) → remaining remount cooldown ticks after dismount.
+    static BOARD_COOLDOWN: RefCell<HashMap<(u64, Ref), u8>> = RefCell::new(HashMap::new());
     /// (document, controller) → bound buttons → last held state.
     static BUTTONS: RefCell<HashMap<(u64, Ref), HashMap<u32, bool>>> = RefCell::new(HashMap::new());
 }
@@ -376,9 +389,29 @@ fn sensor_extents(d: &doc::Document, sensor: Ref) -> (Vec3, Vec3) {
     ((lo + hi) * 0.5, hi - lo)
 }
 
+fn move_state_name(ms: u32) -> &'static str {
+    match ms {
+        1 => "Coasting",
+        2 => "Pushing",
+        3 => "Stopping",
+        4 => "Airborne",
+        _ => "Stopped",
+    }
+}
+
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     Ok(Some(match (class, key) {
-        ("SkateboardController", "Steer" | "Throttle") => Value::Number(0.0),
+        ("SkateboardController", "Steer" | "Throttle") => {
+            let id = world(lua)?.d().id;
+            let v = BOARDS.with(|m| {
+                m.borrow()
+                    .iter()
+                    .find(|((i, _), bm)| *i == id && bm.controller == Some(r))
+                    .map(|(_, bm)| if key == "Steer" { bm.steer as f64 } else { bm.throttle as f64 })
+                    .unwrap_or(0.0)
+            });
+            Value::Number(v)
+        }
         (_, "Active") if doc::is_a(class, "ControllerBase") => {
             let w = world(lua)?;
             let d = w.d();
@@ -393,11 +426,16 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             let id = world(lua)?.d().id;
             let b = BOARDS.with(|m| m.borrow().get(&(id, r)).copied());
             let v = match (key, b) {
-                ("Controller", Some((_, Some(c)))) => c,
-                ("ControllingHumanoid", Some((h, _))) => h,
+                ("Controller", Some(bm)) => bm.controller.unwrap_or_else(Ref::none),
+                ("ControllingHumanoid", Some(bm)) => bm.humanoid,
                 _ => Ref::none(),
             };
             inst_value(lua, v)?
+        }
+        ("SkateboardPlatform", "MoveState") => {
+            let id = world(lua)?.d().id;
+            let ms = BOARDS.with(|m| m.borrow().get(&(id, r)).map(|bm| bm.move_state).unwrap_or(0));
+            enum_item(lua, "MoveState", move_state_name(ms))?
         }
         _ => return Ok(None),
     }))
@@ -474,13 +512,13 @@ impl BoardList {
     }
 }
 
-/// Server: humanoids standing on free SkateboardPlatforms take them.
+/// Server: mounts, drives, and dismounts SkateboardPlatforms.
 fn skateboards(lua: &Lua) -> mlua::Result<()> {
     let _scope = rustudio_core::bench::scope("control_skateboards");
     if lua.app_data_ref::<BoardList>().is_none() {
         lua.set_app_data(BoardList::default());
     }
-    let mounts: Vec<(Ref, Ref, bool)> = {
+    let (id, is_server, boards_snapshot) = {
         let w = world(lua)?;
         if w.side != Side::Server {
             return Ok(());
@@ -488,17 +526,181 @@ fn skateboards(lua: &Lua) -> mlua::Result<()> {
         let d = w.d();
         let mut board_list = lua.app_data_mut::<BoardList>().expect("skateboard platforms");
         board_list.update(d);
-        let boards = &board_list.boards;
-        if boards.is_empty() {
-            return Ok(());
+        (d.id, true, board_list.boards.clone())
+    };
+    if !is_server || boards_snapshot.is_empty() {
+        return Ok(());
+    }
+    // Tick remount cooldowns.
+    BOARD_COOLDOWN.with(|c| {
+        let mut c = c.borrow_mut();
+        c.retain(|(i, _), ticks| {
+            if *i != id {
+                return true;
+            }
+            if *ticks > 1 {
+                *ticks -= 1;
+                true
+            } else {
+                false
+            }
+        });
+    });
+
+    // 1. Update currently mounted boards (dismount check + input/drive + events).
+    let active: Vec<(Ref, BoardMount)> = BOARDS.with(|m| {
+        m.borrow()
+            .iter()
+            .filter(|((i, _), _)| *i == id)
+            .map(|((_, b), bm)| (*b, *bm))
+            .collect()
+    });
+    for (b, mut bm) in active {
+        let h = bm.humanoid;
+        let (should_dismount, axis_events, state_change) = {
+            let mut w = world(lua)?;
+            let board_ok = w.d().exists(b);
+            let hum_ok = w.d().exists(h);
+            let weld_ok = bm.weld.is_none_or(|wr| w.d().exists(wr));
+            let health = if hum_ok { f32p(w.d(), h, "Health", 100.0) } else { 0.0 };
+            let jump = hum_ok && matches!(w.d().prop(h, "Jump"), Some(Variant::Bool(true)));
+            let pstand = hum_ok && matches!(w.d().prop(h, "PlatformStand"), Some(Variant::Bool(true)));
+            if !board_ok || !hum_ok || !weld_ok || health <= 0.0 || jump || !pstand {
+                (true, Vec::new(), None)
+            } else if bm.controller.is_some() {
+                let d = w.d();
+                let bx = xf(d, b, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+                let prop_throttle = f32p(d, b, "Throttle", 0.0).round().clamp(-1.0, 1.0) as i32;
+                let prop_steer = f32p(d, b, "Steer", 0.0).round().clamp(-1.0, 1.0) as i32;
+                let move_dir = v3p(d, h, "MoveDirection").unwrap_or(Vec3::ZERO);
+                let fwd = (-bx.rot.z_axis).normalize_or(Vec3::NEG_Z);
+                let right = bx.rot.x_axis.normalize_or(Vec3::X);
+                let throttle = if prop_throttle != 0 {
+                    prop_throttle
+                } else {
+                    let df = move_dir.dot(fwd);
+                    if df > 0.25 { 1 } else if df < -0.25 { -1 } else { 0 }
+                };
+                let steer = if prop_steer != 0 {
+                    prop_steer
+                } else {
+                    let dr = move_dir.dot(right);
+                    if dr > 0.25 { 1 } else if dr < -0.25 { -1 } else { 0 }
+                };
+                let mut ax = Vec::new();
+                if throttle != bm.throttle {
+                    bm.throttle = throttle;
+                    ax.push("Throttle");
+                }
+                if steer != bm.steer {
+                    bm.steer = steer;
+                    ax.push("Steer");
+                }
+                let sticky = matches!(d.prop(b, "StickyWheels"), Some(Variant::Bool(true)));
+                let anchored = matches!(d.prop(b, "Anchored"), Some(Variant::Bool(true)));
+                let vel = w.velocities.get(&b).copied().unwrap_or(Vec3::ZERO);
+                let fwd_speed = vel.dot(fwd);
+                let airborne = vel.y.abs() > 4.0;
+                let next_state = if airborne {
+                    4 // Airborne
+                } else if throttle > 0 {
+                    2 // Pushing
+                } else if throttle < 0 && fwd_speed > 1.0 {
+                    3 // Stopping
+                } else if vel.length() > 1.0 {
+                    1 // Coasting
+                } else {
+                    0 // Stopped
+                };
+                let sc = if next_state != bm.move_state {
+                    let old = bm.move_state;
+                    bm.move_state = next_state;
+                    Some((next_state, old))
+                } else {
+                    None
+                };
+                if !anchored && (throttle != 0 || steer != 0 || sticky) {
+                    const MAX_SPEED: f32 = 30.0;
+                    const ACCEL: f32 = 36.0;
+                    const TURN_RATE: f32 = 2.4;
+                    let dt = 1.0 / 60.0;
+                    let mut new_vel = vel;
+                    if throttle != 0 {
+                        let target_fwd = throttle as f32 * MAX_SPEED;
+                        let delta_v = (target_fwd - fwd_speed).clamp(-ACCEL * dt, ACCEL * dt);
+                        new_vel += fwd * delta_v;
+                    }
+                    if sticky && !airborne {
+                        // Gentle downward adhesion along board -Y when StickyWheels is enabled.
+                        new_vel -= bx.rot.y_axis * (12.0 * dt);
+                    }
+                    if (new_vel - vel).length_squared() > 1e-6 {
+                        w.velocity_requests.push((b, new_vel));
+                    }
+                    if steer != 0 {
+                        let yaw_vel = bx.rot.y_axis * (-steer as f32 * TURN_RATE);
+                        w.dm().set_prop_live(
+                            b,
+                            "AssemblyAngularVelocity".into(),
+                            Variant::Vector3(rbx_dom_weak::types::Vector3::new(yaw_vel.x, yaw_vel.y, yaw_vel.z)),
+                        );
+                    }
+                }
+                (false, ax, sc)
+            } else {
+                (false, Vec::new(), None)
+            }
+        };
+
+        if should_dismount {
+            BOARDS.with(|m| m.borrow_mut().remove(&(id, b)));
+            BOARD_COOLDOWN.with(|c| c.borrow_mut().insert((id, b), 20));
+            if let Some(wr) = bm.weld {
+                if world(lua)?.d().exists(wr) {
+                    let _ = world(lua)?.dm().remove(&[wr]);
+                }
+            }
+            if world(lua)?.d().exists(h) {
+                let _ = store_prop(lua, h, "PlatformStand", Variant::Bool(false));
+                world(lua)?.fire(h, "PlatformStanding", vec![Value::Boolean(false)]);
+            }
+            if world(lua)?.d().exists(b) && bm.controller.is_some() {
+                let args = vec![inst_value(lua, h)?];
+                let mut w = world(lua)?;
+                w.fire(b, "Unequipped", args.clone());
+                w.fire(b, "unequipped", args);
+            }
+        } else {
+            BOARDS.with(|m| m.borrow_mut().insert((id, b), bm));
+            if let Some(ctrl) = bm.controller {
+                for axis in axis_events {
+                    let s = Value::String(lua.create_string(axis)?);
+                    world(lua)?.fire(ctrl, "AxisChanged", vec![s]);
+                }
+            }
+            if let Some((new_s, old_s)) = state_change {
+                let new_v = enum_item(lua, "MoveState", move_state_name(new_s))?;
+                let old_v = enum_item(lua, "MoveState", move_state_name(old_s))?;
+                world(lua)?.fire(b, "MoveStateChanged", vec![new_v, old_v]);
+            }
         }
-        let taken: Vec<Ref> = BOARDS.with(|m| m.borrow().keys().filter(|(i, _)| *i == d.id).map(|(_, r)| *r).collect());
+    }
+
+    // 2. Check for new humanoids stepping onto free SkateboardPlatforms.
+    let mounts: Vec<(Ref, Ref, Ref, f32, bool)> = {
+        let w = world(lua)?;
+        let d = w.d();
+        let taken: HashSet<Ref> = BOARDS.with(|m| m.borrow().keys().filter(|(i, _)| *i == d.id).map(|(_, r)| *r).collect());
+        let cooling: HashSet<Ref> = BOARD_COOLDOWN.with(|c| c.borrow().keys().filter(|(i, _)| *i == d.id).map(|(_, r)| *r).collect());
         let mut v = Vec::new();
-        for b in boards.iter().copied().filter(|b| !taken.contains(b) && d.exists(*b)) {
+        for b in boards_snapshot.iter().copied().filter(|b| !taken.contains(b) && !cooling.contains(b) && d.exists(*b)) {
             let (Some(bx), Some(bs)) = (xf(d, b, "CFrame"), v3p(d, b, "Size")) else { continue };
             let top = bx.pos.y + bs.y * 0.5;
             // A humanoid's root over the board, its feet on it.
             for h in d.dom.descendants().filter(|i| i.class == "Humanoid").map(|i| i.referent()) {
+                if f32p(d, h, "Health", 100.0) <= 0.0 {
+                    continue;
+                }
                 let model = d.dom.get_by_ref(h).map(|i| i.parent()).unwrap_or_else(Ref::none);
                 let Some(root) = d.dom.get_by_ref(model).and_then(|m| m.children().iter().copied().find(|c| d.dom.get_by_ref(*c).is_some_and(|i| i.name == "HumanoidRootPart"))) else { continue };
                 let Some(rx) = xf(d, root, "CFrame") else { continue };
@@ -509,17 +711,43 @@ fn skateboards(lua: &Lua) -> mlua::Result<()> {
                 if local.x.abs() <= bs.x * 0.5 && local.z.abs() <= bs.z * 0.5 && gap.abs() < 1.0 {
                     let parent = d.dom.get_by_ref(b).map(|i| i.parent()).unwrap_or_else(Ref::none);
                     let same_model = parent == model && d.class_of(model).is_some_and(|c| doc::is_a(&c, "Model"));
-                    v.push((b, h, same_model));
+                    v.push((b, h, root, bs.y * 0.5 + hip + rh, same_model));
                     break;
                 }
             }
         }
         v
     };
-    for (b, h, same_model) in mounts {
-        let id = world(lua)?.d().id;
+    for (b, h, root, ride_y, same_model) in mounts {
         let controller = if same_model { Some(crate::runtime::ext::create_any(lua, "SkateboardController")?) } else { None };
-        BOARDS.with(|m| m.borrow_mut().insert((id, b), (h, controller)));
+        let weld = if same_model {
+            let mut w = world(lua)?;
+            let c0 = rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(0.0, ride_y, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            );
+            let builder = rbx_dom_weak::InstanceBuilder::new("Weld")
+                .with_name("SkateboardWeld")
+                .with_property("Part0", Variant::Ref(b))
+                .with_property("Part1", Variant::Ref(root))
+                .with_property("C0", Variant::CFrame(c0));
+            Some(w.dm().insert(b, builder))
+        } else {
+            None
+        };
+        BOARDS.with(|m| {
+            m.borrow_mut().insert(
+                (id, b),
+                BoardMount {
+                    humanoid: h,
+                    controller,
+                    weld,
+                    throttle: 0,
+                    steer: 0,
+                    move_state: 0,
+                },
+            );
+        });
         let was = matches!(world(lua)?.d().prop(h, "PlatformStand"), Some(Variant::Bool(true)));
         store_prop(lua, h, "PlatformStand", Variant::Bool(true))?;
         if !was {

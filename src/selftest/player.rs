@@ -211,9 +211,11 @@ impl SelfTest {
                 // MouseSensitivity setting (0.52 by default): Studio 0.747
                 // turns 0.04538 rad for 10 px
                 // (checks/humanoid-physics/feel/traces/studio-ias.log).
-                self.pm.ok &= (turned + 52.0).abs() < 2.0;
+                let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
+                let expected = -200.0 * 0.5 * 0.52 * scale;
+                self.pm.ok &= (turned - expected).abs() < 2.0;
                 self.pm.notes.push(format!(
-                    "right-drag 200 px turned the camera {turned:.1}° (Studio: −52° at MouseSensitivity 0.52)"
+                    "right-drag 200 px turned the camera {turned:.1}° (expected {expected:.1}° at MouseSensitivity 0.52, input scale {scale})"
                 ));
                 // A tap that comes and goes inside one frame (a quick press,
                 // or any press during a hitch): the frame's modifier state

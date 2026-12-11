@@ -22,6 +22,14 @@ const MIN_DISK: usize = if cfg!(any(target_os = "android", target_os = "ios")) {
 /// Bytecode held in memory at most (later sources compile as before).
 const MEMORY_CAP: usize = if cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32")) { 128 * 1024 * 1024 } else { 768 * 1024 * 1024 };
 
+fn memory_cap() -> usize {
+    if cfg!(target_os = "ios") && rustudio_core::platform::ios_is_low_ram() {
+        32 * 1024 * 1024
+    } else {
+        MEMORY_CAP
+    }
+}
+
 /// Luau optimization level: Studio on desktop compiles at `-O1` (no inlining)
 /// so Output stack traces and the Script Profiler preserve every frame; mobile
 /// builds use `-O2` for higher script throughput on ARM CPUs.
@@ -128,7 +136,7 @@ pub fn get(source: &str) -> Option<Arc<Vec<u8>>> {
     };
     let b = Arc::new(bytes);
     if let Ok(mut m) = memory().lock() {
-        if m.bytes + b.len() <= MEMORY_CAP {
+        if m.bytes + b.len() <= memory_cap() {
             m.bytes += b.len();
             m.map.insert(key, b.clone());
         }

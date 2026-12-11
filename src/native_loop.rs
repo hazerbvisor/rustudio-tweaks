@@ -218,22 +218,31 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         }
         rustudio_core::rustudio_settings::flush();
         crate::plugin_host::widgets_ui::on_exit();
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
-                if let Ok(mut app) = app.try_borrow_mut() {
-                    app.ed.game.assets.trim_memory();
-                    app.ed.game.textures.evict_all_loose();
+            // On Android always trim caches on suspend; on iOS only trim on
+            // low-RAM devices (<= 3 GB, e.g. iPhone 8/X/XR) or when under OS
+            // memory pressure so 4 GB+ iPhones keep instant resume without
+            // re-uploading textures.
+            let should_trim = cfg!(target_os = "android")
+                || rustudio_core::platform::ios_is_low_ram()
+                || rustudio_core::platform::low_memory();
+            if should_trim {
+                if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+                    if let Ok(mut app) = app.try_borrow_mut() {
+                        app.ed.game.assets.trim_memory();
+                        app.ed.game.textures.evict_all_loose();
+                    }
                 }
+                rustudio_core::assets::clear_mesh_triangles_cache();
+                rustudio_core::mesh_bvh::clear_cache();
+                rustudio_physics::physics::clear_caches();
+                rustudio_engine::gui::clear_measured_cache();
+                rustudio_engine::bytecode_cache::clear_memory();
+                rustudio_core::core_scripts::clear_cache();
+                rustudio_engine::runtime::domains::media::clear_pcm_cache();
+                rustudio_core::heap::trim();
             }
-            rustudio_core::assets::clear_mesh_triangles_cache();
-            rustudio_core::mesh_bvh::clear_cache();
-            rustudio_physics::physics::clear_caches();
-            rustudio_engine::gui::clear_measured_cache();
-            rustudio_engine::bytecode_cache::clear_memory();
-            rustudio_core::core_scripts::clear_cache();
-            rustudio_engine::runtime::domains::media::clear_pcm_cache();
-            rustudio_core::heap::trim();
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {

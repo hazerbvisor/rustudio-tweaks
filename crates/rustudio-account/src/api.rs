@@ -765,9 +765,9 @@ impl Client {
     /// made the active session and saved for switching.
     pub fn sign_in_with(config: AccountConfig, raw: &str) -> std::result::Result<Client, SignedOut> {
         let cookie = Cookie::new(raw).ok_or(SignedOut::NoCookie)?;
-        let c = Self::open_with(config, cookie, CookieSource::Keyring)?;
+        let mut c = Self::open_with(config, cookie, CookieSource::Keyring)?;
         session::mark_file_seen();
-        session::keyring_store(&c.session.cookie())
+        c.source = session::keyring_store_with_source(&c.session.cookie())
             .map_err(|e| SignedOut::Rejected(format!("signed in, but {e}")))?;
         let _ = c.remember_account();
         Ok(c)
@@ -779,12 +779,12 @@ impl Client {
         let cookie = session::account_cookie(user_id).ok_or_else(|| {
             SignedOut::Rejected("that account's saved session is gone from the login keyring; sign in to it again".into())
         })?;
-        let c = Self::open_with(config, cookie, CookieSource::Keyring)?;
+        let mut c = Self::open_with(config, cookie, CookieSource::Keyring)?;
         if c.session.profile.id != user_id {
             return Err(SignedOut::Rejected("the saved session belongs to another account".into()));
         }
         session::mark_file_seen();
-        session::keyring_store(&c.session.cookie())
+        c.source = session::keyring_store_with_source(&c.session.cookie())
             .map_err(|e| SignedOut::Rejected(format!("signed in, but {e}")))?;
         Ok(c)
     }

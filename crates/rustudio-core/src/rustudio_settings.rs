@@ -1309,7 +1309,7 @@ fn choice_default(key: &str) -> Option<&'static str> {
     }
     if cfg!(target_os = "ios") {
         return match key {
-            "resolution" => Some("75"),
+            "resolution" => Some(if crate::platform::ios_is_ultra_low_ram() { "50" } else { "75" }),
             "ssao" => Some("off"),
             "shadows" => Some("reduced"),
             "grass" => Some("reduced"),

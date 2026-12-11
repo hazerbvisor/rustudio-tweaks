@@ -120,8 +120,9 @@ fn platform_device_model_tag() -> String {
 fn platform_device_info() -> String {
     let (machine, sysname, release) = ios_uname();
     let (used_mb, avail_mb) = crate::ios_ffi::memory_stats_mb();
+    let ram_mb = crate::platform::ios_total_ram_bytes().map_or(0, |b| b >> 20);
     format!(
-        "machine={machine} sys={sysname} rel={release} footprint={used_mb}MiB avail={avail_mb}MiB"
+        "machine={machine} sys={sysname} rel={release} ram={ram_mb}MiB footprint={used_mb}MiB avail={avail_mb}MiB"
     )
 }
 

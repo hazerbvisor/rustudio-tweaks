@@ -1235,6 +1235,7 @@ pub mod session {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CookieSource {
         Keyring,
+        LocalFile,
         File { imported: bool },
     }
 

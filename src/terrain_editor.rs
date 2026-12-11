@@ -168,8 +168,9 @@ pub enum FillMode {
 
 /// A Transform in progress: the terrain as it was when the box was
 /// lifted and what the box held, placed again (turned and stretched to the
-/// box) every time the box changes. Ends when anything else changes the
-/// document (undo included): the next change lifts what the box holds then.
+/// box) every time the box changes. Only place edits (including undo) invalidate
+/// the lift. Camera motion and plugin UI updates can change the general
+/// document revision on every frame of a drag.
 struct Lift {
     base: Option<Variant>,
     content: Region,
@@ -177,7 +178,7 @@ struct Lift {
     /// Duplicate, which leave the source alone.
     from: Option<RegionBox>,
     rot: Rot,
-    revision: u64,
+    place_revision: u64,
     base_grid: Option<Voxels>,
     preview: Option<(RegionBox, Rot)>,
 }
@@ -1476,7 +1477,7 @@ impl Editor {
                 };
                 let base = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
                 self.terrain_ed.selection = Some(at);
-                self.terrain_ed.lift = Some(Lift { base, content, from: None, rot: region::IDENTITY, revision: self.game.doc.revision, base_grid: None, preview: None });
+                self.terrain_ed.lift = Some(Lift { base, content, from: None, rot: region::IDENTITY, place_revision: self.game.doc.place_revision, base_grid: None, preview: None });
                 self.place_lift("Terrain Paste");
                 self.terrain_ed.tool = Some(Tool::Transform);
                 return true;
@@ -1519,7 +1520,7 @@ impl Editor {
                 // A copy lifted in place: moving it leaves the original.
                 let base = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
                 let content = Region::copy(&grid_of(base.as_ref()), b.lo, b.size);
-                self.terrain_ed.lift = Some(Lift { base, content, from: None, rot: region::IDENTITY, revision: self.game.doc.revision, base_grid: None, preview: None });
+                self.terrain_ed.lift = Some(Lift { base, content, from: None, rot: region::IDENTITY, place_revision: self.game.doc.place_revision, base_grid: None, preview: None });
                 self.terrain_ed.tool = Some(Tool::Transform);
             }
             _ => {
@@ -1549,12 +1550,12 @@ impl Editor {
     /// Starts a Transform of what `at` holds, unless one is going on that
     /// nothing else has changed since.
     fn lift_region(&mut self, at: RegionBox) {
-        if self.terrain_ed.lift.as_ref().is_some_and(|l| l.revision == self.game.doc.revision) {
+        if self.terrain_ed.lift.as_ref().is_some_and(|l| l.place_revision == self.game.doc.place_revision) {
             return;
         }
         let base = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
         let content = Region::copy(&grid_of(base.as_ref()), at.lo, at.size);
-        self.terrain_ed.lift = Some(Lift { base, content, from: Some(at), rot: region::IDENTITY, revision: self.game.doc.revision, base_grid: None, preview: None });
+        self.terrain_ed.lift = Some(Lift { base, content, from: Some(at), rot: region::IDENTITY, place_revision: self.game.doc.place_revision, base_grid: None, preview: None });
     }
 
     /// Places the lifted terrain in the selected box, as one undo step
@@ -1564,12 +1565,20 @@ impl Editor {
         let (Some(b), Some(lift)) = (self.terrain_ed.selection, self.terrain_ed.lift.as_ref()) else {
             return;
         };
+        if lift.place_revision != self.game.doc.place_revision {
+            // A concurrent edit must not be overwritten by the pre-drag grid.
+            self.terrain_ed.lift = None;
+            self.game.terrain_brushed = None;
+            self.game.terrain_grid_sig = None;
+            self.game.scene.terrain_dirty = true;
+            return;
+        }
         let mut v = grid_of(lift.base.as_ref());
         place(&mut v, &lift.content, lift.from, &lift.rot, b, self.terrain_ed.merge_empty);
         self.commit_terrain(label, &v);
-        let revision = self.game.doc.revision;
+        let revision = self.game.doc.place_revision;
         if let Some(l) = self.terrain_ed.lift.as_mut() {
-            l.revision = revision;
+            l.place_revision = revision;
             l.preview = Some((b, l.rot));
         }
     }
@@ -1581,7 +1590,7 @@ impl Editor {
         let Some(lift) = self.terrain_ed.lift.as_mut() else {
             return;
         };
-        if lift.revision != self.game.doc.revision || lift.preview == Some((to, rot)) {
+        if lift.place_revision != self.game.doc.place_revision || lift.preview == Some((to, rot)) {
             return;
         }
         let Some((id, r, mut v)) = self.game.terrain_drawn.take() else {
@@ -1933,4 +1942,36 @@ fn convex_hull(mut pts: Vec<Pos2>) -> Vec<Pos2> {
     upper.pop();
     lower.extend(upper);
     lower
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_preview_survives_ui_updates_but_cannot_overwrite_new_edits() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        let terrain = ed.terrain_ref().unwrap();
+        let from = RegionBox { lo: [0; 3], size: [1; 3] };
+        let to = RegionBox { lo: [3, 0, 0], ..from };
+        let mut grid = Voxels::empty();
+        region::set_box(&mut grid, from.lo, from.size, 1);
+        ed.commit_terrain("Seed", &grid);
+        ed.game.terrain_drawn = Some((ed.game.doc.id, terrain, grid));
+        ed.lift_region(from);
+        ed.game.doc.revision += 1;
+        ed.preview_lift(to, region::IDENTITY);
+        let preview = &ed.game.terrain_brushed.as_ref().unwrap().0;
+        assert_eq!(preview.get(3, 0, 0).0, 1);
+        assert_eq!(ed.terrain_voxels().get(3, 0, 0).0, 0);
+        ed.commit_terrain("Clear", &Voxels::empty());
+        ed.terrain_ed.selection = Some(to);
+        ed.place_lift("Stale drag");
+        assert_eq!(ed.terrain_voxels().count(), 0);
+        assert!(ed.game.terrain_brushed.is_none());
+    }
 }

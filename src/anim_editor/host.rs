@@ -1199,7 +1199,7 @@ impl NativePlugin for AnimationEditorPlugin {
     }
 
     fn on_widget_close(&mut self, ctx: &mut NativeHostCtx<'_>) {
-        if self.state.active {
+        if self.state.active || self.state.rig_cache.root_ref.is_some() {
             self.release(ctx.doc);
         }
         self.state.last_synced_selection.clear();
@@ -1207,7 +1207,14 @@ impl NativePlugin for AnimationEditorPlugin {
 
     fn tick(&mut self, ctx: &mut NativeHostCtx<'_>, widget_open: bool) {
         self.poll_publish_msgs(ctx);
-        if self.state.active && !widget_open {
+        let rig_missing = self
+            .state
+            .rig_cache
+            .root_ref
+            .is_some_and(|r| !ctx.doc.exists(r));
+        if (self.state.active || self.state.rig_cache.root_ref.is_some())
+            && (!widget_open || rig_missing)
+        {
             self.release(ctx.doc);
         }
         self.sync_selection(ctx, widget_open);

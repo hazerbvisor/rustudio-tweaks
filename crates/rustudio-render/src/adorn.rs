@@ -66,6 +66,8 @@ pub enum AdornShape {
     Sphere,
     Cylinder,
     Cone,
+    Box,
+    Pyramid,
 }
 
 /// One 3D adornment mesh instance to draw in world space, depth-tested against
@@ -1270,6 +1272,57 @@ fn build_cone_mesh() -> (Vec<AdornVertex>, Vec<u32>) {
     (verts, idxs)
 }
 
+/// Unit box spanning `[-0.5, +0.5]` on each axis, outward CCW faces.
+fn build_box_mesh() -> (Vec<AdornVertex>, Vec<u32>) {
+    let mut verts = Vec::with_capacity(24);
+    let mut idxs = Vec::with_capacity(36);
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        ([1.0, 0.0, 0.0], [[0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5]]),
+        ([-1.0, 0.0, 0.0], [[-0.5, -0.5, -0.5], [-0.5, -0.5, 0.5], [-0.5, 0.5, 0.5], [-0.5, 0.5, -0.5]]),
+        ([0.0, 1.0, 0.0], [[-0.5, 0.5, 0.5], [0.5, 0.5, 0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5]]),
+        ([0.0, -1.0, 0.0], [[-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, -0.5, 0.5]]),
+        ([0.0, 0.0, 1.0], [[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]]),
+        ([0.0, 0.0, -1.0], [[0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5]]),
+    ];
+    for (n, q) in faces {
+        let base = verts.len() as u32;
+        for p in q {
+            verts.push(AdornVertex { pos: p, normal: n });
+        }
+        idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (verts, idxs)
+}
+
+/// Unit 4-sided pyramid: square base at `z = 0` (`x, y in [-0.5, 0.5]`), apex at `(0, 0, -1)`,
+/// matching Roblox's `PyramidHandleAdornment` local orientation.
+fn build_pyramid_mesh() -> (Vec<AdornVertex>, Vec<u32>) {
+    let mut verts = Vec::with_capacity(16);
+    let mut idxs = Vec::with_capacity(18);
+    let b0 = Vec3::new(-0.5, -0.5, 0.0);
+    let b1 = Vec3::new(0.5, -0.5, 0.0);
+    let b2 = Vec3::new(0.5, 0.5, 0.0);
+    let b3 = Vec3::new(-0.5, 0.5, 0.0);
+    let apex = Vec3::new(0.0, 0.0, -1.0);
+    // 4 triangular sides (CCW outward)
+    for (p0, p1) in [(b0, b1), (b1, b2), (b2, b3), (b3, b0)] {
+        let n = (apex - p0).cross(p1 - p0).normalize_or(Vec3::NEG_Z).to_array();
+        let base = verts.len() as u32;
+        verts.push(AdornVertex { pos: p0.to_array(), normal: n });
+        verts.push(AdornVertex { pos: apex.to_array(), normal: n });
+        verts.push(AdornVertex { pos: p1.to_array(), normal: n });
+        idxs.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+    // Base cap facing +Z (CCW outward when viewed from +Z: b0 -> b3 -> b2 -> b1 -> wait: (b1-b0)x(b2-b0) = (+X)x(+Y) = +Z!)
+    let base = verts.len() as u32;
+    let bn = [0.0, 0.0, 1.0];
+    for p in [b0, b1, b2, b3] {
+        verts.push(AdornVertex { pos: p.to_array(), normal: bn });
+    }
+    idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    (verts, idxs)
+}
+
 fn upload_mesh(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, verts: &[AdornVertex], idxs: &[u32]) -> GpuMesh {
     let vb = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -1369,6 +1422,8 @@ pub struct AdornPass {
     sphere: GpuMesh,
     cylinder: GpuMesh,
     cone: GpuMesh,
+    box_mesh: GpuMesh,
+    pyramid: GpuMesh,
 }
 
 impl AdornPass {
@@ -1471,6 +1526,8 @@ impl AdornPass {
         let (sv, si) = build_sphere_mesh();
         let (cv, ci) = build_cylinder_mesh();
         let (kv, ki) = build_cone_mesh();
+        let (bv, bi) = build_box_mesh();
+        let (pv, pi) = build_pyramid_mesh();
         Self {
             pipe,
             layout,
@@ -1480,6 +1537,8 @@ impl AdornPass {
             sphere: upload_mesh(device, queue, "adorn sphere", &sv, &si),
             cylinder: upload_mesh(device, queue, "adorn cylinder", &cv, &ci),
             cone: upload_mesh(device, queue, "adorn cone", &kv, &ki),
+            box_mesh: upload_mesh(device, queue, "adorn box", &bv, &bi),
+            pyramid: upload_mesh(device, queue, "adorn pyramid", &pv, &pi),
         }
     }
 
@@ -1569,6 +1628,8 @@ impl AdornPass {
                     AdornShape::Sphere => &self.sphere,
                     AdornShape::Cylinder => &self.cylinder,
                     AdornShape::Cone => &self.cone,
+                    AdornShape::Box => &self.box_mesh,
+                    AdornShape::Pyramid => &self.pyramid,
                 };
                 pass.set_vertex_buffer(0, mesh.vb.slice(..));
                 pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);

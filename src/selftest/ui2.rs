@@ -222,8 +222,10 @@ impl SelfTest {
             }
             (109, 4) => {
                 use crate::output_panel::{kind_color, line_job, parse, Context, Kind, OutputState};
-                let n = ed.game.log.len();
-                let lines = &ed.game.log[n.saturating_sub(5)..];
+                // Plug-ins may append diagnostics between the write and paint.
+                let lines = ed.game.log.windows(5).rev()
+                    .find(|w| w[0].text.contains("hello from a script  —  ServerScriptService.RefScript:1"))
+                    .unwrap_or_default();
                 let st = OutputState::default();
                 let shown: Vec<_> = lines.iter().map(|l| (parse(l), l)).collect();
                 let kinds: Vec<Kind> = shown.iter().map(|(s, _)| s.kind).collect();
@@ -231,8 +233,8 @@ impl SelfTest {
                 let colours_ok = kind_color(Kind::Print) == egui::Color32::from_rgb(188, 190, 200)
                     && kind_color(Kind::Info) == egui::Color32::from_rgb(143, 180, 255);
                 let colours: Vec<String> = kinds.iter().map(|k| format!("{:?}", kind_color(*k).to_array())).collect();
-                let text = line_job(&st, shown[0].1, &shown[0].0).text;
-                let ctx_ok = shown[0].0.context == Context::Server && shown[3].0.context == Context::Client;
+                let text = shown.first().map(|(s, l)| line_job(&st, l, s).text).unwrap_or_default();
+                let ctx_ok = shown.len() == 5 && shown[0].0.context == Context::Server && shown[3].0.context == Context::Client;
                 self.steps.push(Step {
                     step: "output-studio-format",
                     passed: kinds == want && colours_ok && text == "hello from a script - RefScript:1" && ctx_ok && ed.hud.output_lines > 0,

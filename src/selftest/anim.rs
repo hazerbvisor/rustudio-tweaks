@@ -32,7 +32,8 @@ local function playing()
     return out
 end
 local t0 = os.clock()
-repeat RunService.Heartbeat:Wait() until #playing() > 0 or os.clock() - t0 > 90
+repeat RunService.Heartbeat:Wait() until (hum.FloorMaterial ~= Enum.Material.Air and #playing() > 0
+    and not table.concat(playing(), " "):find("FallAnim")) or os.clock() - t0 > 90
 local idle = playing()
 local joint = rig == "R15" and char:FindFirstChild("RightShoulder", true) or char:FindFirstChild("Right Shoulder", true)
 local moved = 0
@@ -58,7 +59,8 @@ action.AnimationId = "rbxassetid://" .. (idle[1] and idle[1]:match("%((%d+)") or
 local tr = animator:LoadAnimation(action)
 tr.Priority = Enum.AnimationPriority.Action
 tr:Play(0, 0.5)
-for _ = 1, 5 do RunService.Heartbeat:Wait() end
+local started = os.clock()
+repeat RunService.Heartbeat:Wait() until tr.WeightCurrent > 0 or os.clock() - started > 5
 print(string.format("anim-report %s animator=%s idle=[%s] joint=%.3f walk=[%s] action=%s/%.2f",
     rig, tostring(animator ~= nil and animator.Parent == hum), table.concat(idle, " "), moved,
     table.concat(walk, " "), tr.Priority.Name, tr.WeightCurrent))
@@ -162,7 +164,7 @@ impl SelfTest {
         let line = find("anim-report");
         let kfs = find("anim-kfs").unwrap_or_default();
         let waited = self.r6.t0.map_or(0, |t| t.elapsed().as_secs());
-        if line.is_none() && waited < 200 {
+        if (line.is_none() || kfs.is_empty()) && waited < 200 {
             return false;
         }
         let installed = rustudio_core::default_scripts::studio_dir().is_some();

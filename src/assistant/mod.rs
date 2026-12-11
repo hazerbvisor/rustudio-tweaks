@@ -1329,7 +1329,6 @@ impl Editor {
                 turn_cache_read_tokens: None,
                 last_event: Instant::now(),
             });
-            self.assistant.scroll_to_bottom = true;
 
             let ctx_opt = self.assistant.egui_ctx.clone();
             #[cfg(not(target_arch = "wasm32"))]
@@ -1461,7 +1460,6 @@ impl Editor {
             turn_cache_read_tokens: None,
             last_event: Instant::now(),
         });
-        self.assistant.scroll_to_bottom = true;
 
         let _ = worker_tx.send(WorkerCmd::SendTurn {
             request_id,
@@ -1706,7 +1704,6 @@ impl Editor {
                         m.text.push_str(&text);
                     }
                 }
-                self.assistant.scroll_to_bottom = true;
             }
             StreamEvent::ThinkingDelta {
                 content_id,
@@ -2288,7 +2285,6 @@ impl Editor {
                 }
             }
         }
-        self.assistant.scroll_to_bottom = true;
         self.assistant.save_store();
     }
 
@@ -3374,18 +3370,24 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 
 fn summarize_tool_content(content: &[J]) -> String {
     let mut parts = Vec::new();
+    let mut has_image = false;
     for block in content {
         match block.get("type").and_then(|v| v.as_str()) {
             Some("text") => {
                 if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                    parts.push(t.to_string());
+                    if !t.trim().is_empty() {
+                        parts.push(t.to_string());
+                    }
                 }
             }
             Some("image") => {
-                parts.push("[Captured viewport screenshot]".into());
+                has_image = true;
             }
             _ => {}
         }
+    }
+    if has_image && parts.is_empty() {
+        parts.push("Captured viewport screenshot.".into());
     }
     let joined = parts.join("\n");
     if joined.len() > 2400 {
@@ -3826,5 +3828,23 @@ mod tests {
         assert!(!is_retryable_stream_error("api_status_error", "HTTP 400"));
         assert!(!is_retryable_stream_error("api_status_error", "Quota exceeded"));
         assert!(!is_retryable_stream_error("invalid_request_error", "bad input"));
+    }
+
+    #[test]
+    fn summarize_tool_content_avoids_duplicate_screenshot_placeholder() {
+        let with_note = vec![
+            json!({ "type": "image", "mimeType": "image/jpeg", "data": "abc" }),
+            json!({ "type": "text", "text": "Captured viewport screenshot (1620x749)." }),
+        ];
+        assert_eq!(
+            summarize_tool_content(&with_note),
+            "Captured viewport screenshot (1620x749)."
+        );
+
+        let image_only = vec![json!({ "type": "image", "mimeType": "image/jpeg", "data": "abc" })];
+        assert_eq!(
+            summarize_tool_content(&image_only),
+            "Captured viewport screenshot."
+        );
     }
 }

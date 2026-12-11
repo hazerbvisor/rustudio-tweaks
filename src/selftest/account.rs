@@ -9,7 +9,7 @@
 //! - "rig-picker": with the place set to R15, picking R6 gives an R6
 //!   character in Play (and says the picker won); Auto gives the place's R15.
 //! - "catalog-assets": signed in, an R15 character keeps Roblox's current
-//!   dynamic head (mesh 123480233606534, Draco-compressed, login only), and
+//!   dynamic head (Draco-compressed, login only), and
 //!   a real catalog layered garment — Roblox's "Hooded Jacket - Gray"
 //!   (8516620262) — is downloaded, put on and fitted onto the body cages.
 
@@ -22,7 +22,7 @@ use crate::app::Editor;
 use rustudio_core::doc::Document;
 
 const JACKET: u64 = 8516620262;
-const V2_HEAD_MESH: u64 = 123480233606534;
+const V2_HEAD_MESHES: [u64; 2] = [123480233606534, 75303002884456];
 
 const DRESS_SRC: &str = r#"local Players = game:GetService("Players")
 local function dress(c)
@@ -289,7 +289,8 @@ impl SelfTest {
         let head_drawn = head
             .and_then(|h| ed.game.renderer.as_ref()?.item_draws(h)?.first().copied())
             .is_some_and(|d| d.custom_mesh.is_some());
-        let head_ok = head_mesh.ends_with(&V2_HEAD_MESH.to_string()) && head_drawn;
+        let head_ok = head_drawn && rustudio_core::assets::asset_ref(&head_mesh)
+            .is_some_and(|asset| V2_HEAD_MESHES.contains(&asset.id));
         notes.push(format!(
             "R15 head mesh {head_mesh} (Roblox's current dynamic head, login only, Draco-compressed) drawn: {head_drawn}"
         ));

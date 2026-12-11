@@ -943,6 +943,14 @@ pub struct Gui {
     tb_last_click: Option<(Ref, f64, Pos2)>,
     /// Caret blink anchor in `egui` input time (reset on every edit/navigation).
     tb_blink: f64,
+    /// Active IME preedit composition string shown inline at the focused TextBox caret.
+    pub(crate) ime_preedit: String,
+    /// Per-TextBox vertical scroll offset (px) for multiline TextBoxes.
+    pub(crate) tb_scroll_y: HashMap<Ref, f32>,
+    /// Per-ScrollingFrame inertial coast velocity `([vx, vy] px/s, last_time_s)`.
+    pub(crate) scroll_inertia: HashMap<Ref, ([f32; 2], f64)>,
+    /// Last quantized gamepad thumbstick direction `(dx, dy)` for UI navigation edges.
+    pub pad_nav_stick: (i8, i8),
     /// Last focused `Ref` that published `PlatformOutput::ime` (detects focus
     /// switches so `should_interrupt_composition` clears stale mobile/IME buffers).
     tb_ime_last_focus: Option<Ref>,
@@ -992,6 +1000,9 @@ pub struct Gui {
     /// frame (used for immediate touch hit-testing of plugin 3D gizmos on
     /// frame 1 before mobile camera look-touch claims the finger).
     pub(crate) adorn_screen_rects: Vec<Rect>,
+    /// True once the viewport has collected depth-tested 3D adornments for GPU `AdornPass`,
+    /// so the 2D `egui` adornment pass skips overdrawing `AlwaysOnTop = false` 3D shapes.
+    pub(crate) depth_tested_adorn_gpu: bool,
     /// When true (`Roots::CoreGui`), 2D ScreenGui shapes are held aside in
     /// `deferred_screen` so the viewport can paint Studio's 3D gizmos and
     /// ViewCube underneath CoreGui ScreenGuis, then call `flush_deferred_screen`.

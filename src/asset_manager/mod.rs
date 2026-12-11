@@ -1957,17 +1957,17 @@ mod tests {
     #[test]
     fn places_never_mislabel_first_place_as_start_when_root_unknown_and_apply_fetched_root() {
         let mut am = AssetManager::default();
-        am.places.universe_id = 7156261961;
+        am.places.universe_id = 42;
         am.places.root_place_id = None;
         let places = vec![
-            CloudPlace { id: 94774043038848, universe_id: 7156261961, name: "Sky Kingdom".into() },
-            CloudPlace { id: 95434197422236, universe_id: 7156261961, name: "Assets".into() },
-            CloudPlace { id: 119603541601063, universe_id: 7156261961, name: "Find the Fennecs".into() },
+            CloudPlace { id: 100, universe_id: 42, name: "Test Level".into() },
+            CloudPlace { id: 200, universe_id: 42, name: "Assets".into() },
+            CloudPlace { id: 300, universe_id: 42, name: "Lobby".into() },
         ];
 
-        // Unknown root with multiple places: never guess index 0 ("Sky Kingdom").
+        // Unknown root with multiple places: never guess index 0 ("Test Level").
         let _ = am.pool.tx.send(Msg::Places {
-            universe_id: 7156261961,
+            universe_id: 42,
             result: Ok((places.clone(), None)),
         });
         assert!(am.poll());
@@ -1975,12 +1975,12 @@ mod tests {
 
         // Authoritative fetched rootPlaceId marks only the true Start Place.
         let _ = am.pool.tx.send(Msg::Places {
-            universe_id: 7156261961,
-            result: Ok((places, Some(119603541601063))),
+            universe_id: 42,
+            result: Ok((places, Some(300))),
         });
         assert!(am.poll());
-        assert_eq!(am.places.root_place_id, Some(119603541601063));
-        assert!(!am.places.places.iter().find(|p| p.id == 94774043038848).unwrap().is_start_place);
-        assert!(am.places.places.iter().find(|p| p.id == 119603541601063).unwrap().is_start_place);
+        assert_eq!(am.places.root_place_id, Some(300));
+        assert!(!am.places.places.iter().find(|p| p.id == 100).unwrap().is_start_place);
+        assert!(am.places.places.iter().find(|p| p.id == 300).unwrap().is_start_place);
     }
 }

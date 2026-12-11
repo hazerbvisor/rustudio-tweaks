@@ -337,12 +337,29 @@ impl rp::PhysicsHooks for OwnerHooks<'_> {
     }
 }
 
+/// State of a living character whose limbs are temporarily articulated as
+/// separate dynamic bodies (`State::Ragdoll` / `State::Physics` / loose-joint `FallingDown`).
+pub struct ArticulatedHum {
+    pub root: Ref,
+    pub parts: Vec<Ref>,
+    pub non_rigid_motors: Vec<Ref>,
+    pub synth_joints: Vec<rp::ImpulseJointHandle>,
+    pub synth_studio_descs: Vec<(Ref, crate::solver::joints::instance::Desc)>,
+    pub synth_no_collide: Vec<(u32, u32)>,
+    pub ragdoll_synth: bool,
+}
+
 #[derive(Default)]
 pub struct Hums {
     force_models: Vec<Ref>,
     pub by_model: HashMap<Ref, HumBody>,
     /// Part → its character model.
     pub of_part: HashMap<Ref, Ref>,
+    /// Characters currently articulated as multi-body ragdolls/physics assemblies.
+    pub articulated: HashMap<Ref, ArticulatedHum>,
+    /// `Motor6D`/`Motor` joints temporarily excluded from rigid assembly merging
+    /// while their character is in `Ragdoll` state.
+    pub articulated_non_rigid: HashSet<Ref>,
     /// Force / torque this step from force-type movers (VectorForce,
     /// BodyForce, BodyThrust, Torque) by body: Studio's accumulator reads them.
     pub fext: HashMap<rp::RigidBodyHandle, (Vec3, Vec3)>,
@@ -1372,8 +1389,228 @@ impl Physics {
         self.hums.by_model.contains_key(&model)
     }
 
+    /// Whether `model` is currently articulated as separate dynamic limb bodies
+    /// (`State::Ragdoll` / `State::Physics`).
+    pub fn is_humanoid_articulated(&self, model: Ref) -> bool {
+        self.hums.articulated.contains_key(&model)
+    }
+
+    /// Switches a living character between a single rigid compound `HumBody`
+    /// and articulated multi-body limb simulation (`Ragdoll` / `Physics`).
+    ///
+    /// - When `articulate == true`: releases the character's parts from `skip`
+    ///   into general physics so any enabled `BallSocketConstraint`s / `HingeConstraint`s
+    ///   articulate naturally, and when `ragdoll_synth == true` treats non-root
+    ///   `Motor6D`/`Motor` joints as synthetic spherical joints (without mutating
+    ///   the DOM) with parent-child self-collision disabled.
+    /// - When `articulate == false`: removes synthetic joints, restores rigid
+    ///   assembly merging, re-adds parts to `skip`, and returns the composite
+    ///   `(root_xf, mass_weighted_vel)` so the caller can re-couple cleanly.
+    pub fn set_humanoid_articulated(
+        &mut self,
+        doc: &mut Document,
+        model: Ref,
+        root: Ref,
+        articulate: bool,
+        ragdoll_synth: bool,
+    ) -> Option<(Xform, Vec3)> {
+        if articulate {
+            if let Some(existing) = self.hums.articulated.get(&model) {
+                if existing.ragdoll_synth == ragdoll_synth {
+                    return None;
+                }
+            }
+            let snap = self.humanoid_root(model);
+            let parts: Vec<Ref> = doc
+                .dom
+                .descendants_of(model)
+                .filter(|i| doc::is_a(&i.class, "BasePart"))
+                .map(|i| i.referent())
+                .collect();
+            if parts.is_empty() {
+                return None;
+            }
+            // Tear down any previous articulation first if switching ragdoll_synth mode.
+            if self.hums.articulated.contains_key(&model) {
+                let _ = self.set_humanoid_articulated(doc, model, root, false, false);
+            }
+            let mut non_rigid_motors: Vec<Ref> = Vec::new();
+            if ragdoll_synth {
+                for inst in doc.dom.descendants_of(model) {
+                    if !matches!(inst.class.as_str(), "Motor6D" | "Motor") {
+                        continue;
+                    }
+                    let jr = inst.referent();
+                    if !joint_enabled(doc, jr) {
+                        continue;
+                    }
+                    let Some((p0, p1)) = joint_parts(doc, jr) else { continue };
+                    // Keep the Root / RootJoint between HumanoidRootPart and Torso/LowerTorso rigid
+                    // so the root part stays coupled to the torso (matching Studio).
+                    if p0 == root || p1 == root {
+                        continue;
+                    }
+                    non_rigid_motors.push(jr);
+                }
+            }
+            for &jr in &non_rigid_motors {
+                self.hums.articulated_non_rigid.insert(jr);
+            }
+            self.remove_humanoid(model);
+            self.skip.retain(|r| !parts.contains(r));
+            if let Some(ws) = self.root_of(doc) {
+                for &jr in &non_rigid_motors {
+                    let _ = self.read_joint(doc, ws, jr);
+                }
+            }
+            self.refresh(parts.iter().copied());
+            self.sync(doc);
+
+            // Transfer assembly linear + angular velocity to every articulated limb body.
+            if let Some((rxf, rv_lin, rv_ang)) = snap {
+                let mut seen_bodies: HashSet<rp::RigidBodyHandle> = HashSet::default();
+                for &p in &parts {
+                    let Some(bh) = self.body_of(p) else { continue };
+                    if !seen_bodies.insert(bh) {
+                        continue;
+                    }
+                    if let Some(b) = self.world.bodies.get_mut(bh) {
+                        if b.is_dynamic() {
+                            let com = gv(b.center_of_mass());
+                            let v_part = rv_lin + rv_ang.cross(com - rxf.pos);
+                            b.set_linvel(rv(v_part), true);
+                            b.set_angvel(rv(rv_ang), true);
+                        }
+                    }
+                }
+            }
+
+            // Synthesize spherical joints for non-rigid Motor6Ds so standard rigs
+            // ragdoll smoothly under both Rapier and StudioSolver.
+            let mut synth_joints = Vec::new();
+            let mut synth_studio_descs = Vec::new();
+            let mut synth_no_collide = Vec::new();
+            for &jr in &non_rigid_motors {
+                let Some((p0, p1)) = joint_parts(doc, jr) else { continue };
+                let (Some(b0), Some(b1)) = (self.body_of(p0), self.body_of(p1)) else { continue };
+                if b0 == b1 {
+                    continue;
+                }
+                let c0 = match doc.prop(jr, "C0") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                };
+                let c1 = match doc.prop(jr, "C1") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                };
+                let f0 = self.parts.get(&p0).map(|pb| pb.local * pose(&c0)).unwrap_or_else(|| pose(&c0));
+                let f1 = self.parts.get(&p1).map(|pb| pb.local * pose(&c1)).unwrap_or_else(|| pose(&c1));
+                let gj = rp::GenericJointBuilder::new(rp::JointAxesMask::LOCKED_SPHERICAL_AXES)
+                    .local_frame1(f0)
+                    .local_frame2(f1)
+                    .contacts_enabled(false)
+                    .build();
+                synth_joints.push(self.world.impulse_joints.insert(b0, b1, gj, true));
+
+                let x0 = xform(&f0);
+                let x1 = xform(&f1);
+                let m0 = self.world.bodies.get(b0).map(|b| b.mass()).unwrap_or(1.0);
+                let m1 = self.world.bodies.get(b1).map(|b| b.mass()).unwrap_or(1.0);
+                let desc = crate::solver::joints::instance::Desc {
+                    class: crate::solver::joints::instance::Class::BallSocket {
+                        max_friction: 5.0,
+                        restitution: 0.0,
+                        twist_lower: -45.0,
+                        twist_upper: 45.0,
+                        upper: 75.0,
+                        limits: true,
+                        twist_limits: true,
+                    },
+                    a: crate::solver::joints::instance::End {
+                        body: Some(b0),
+                        pos: x0.pos,
+                        rot: x0.rot,
+                        mass: m0,
+                    },
+                    b: crate::solver::joints::instance::End {
+                        body: Some(b1),
+                        pos: x1.pos,
+                        rot: x1.rot,
+                        mass: m1,
+                    },
+                    in_world: false,
+                };
+                synth_studio_descs.push((jr, desc));
+                if let (Some(pb0), Some(pb1)) = (self.parts.get(&p0), self.parts.get(&p1)) {
+                    let (i0, i1) = (pb0.collider.into_raw_parts().0, pb1.collider.into_raw_parts().0);
+                    synth_no_collide.push(if i0 <= i1 { (i0, i1) } else { (i1, i0) });
+                }
+            }
+            self.hums.articulated.insert(
+                model,
+                ArticulatedHum {
+                    root,
+                    parts,
+                    non_rigid_motors,
+                    synth_joints,
+                    synth_studio_descs,
+                    synth_no_collide,
+                    ragdoll_synth,
+                },
+            );
+            return snap.map(|(xf, v, _)| (xf, v));
+        }
+
+        // De-articulate: compute composite momentum, remove synthetic joints, restore `skip`.
+        let Some(art) = self.hums.articulated.remove(&model) else { return None };
+        let root_xf = self.live_part_xform(art.root);
+        let mut total_m = 0.0f32;
+        let mut mom = Vec3::ZERO;
+        let mut seen_bodies: HashSet<rp::RigidBodyHandle> = HashSet::default();
+        for &p in &art.parts {
+            if let Some(bh) = self.body_of(p) {
+                if seen_bodies.insert(bh) {
+                    if let Some(b) = self.world.bodies.get(bh) {
+                        if b.is_dynamic() {
+                            let m = b.mass();
+                            total_m += m;
+                            mom += gv(b.linvel()) * m;
+                        }
+                    }
+                }
+            }
+        }
+        let v_avg = if total_m > 1e-6 { mom / total_m } else { Vec3::ZERO };
+        for jh in art.synth_joints {
+            self.world.impulse_joints.remove(jh, true);
+        }
+        for &jr in &art.non_rigid_motors {
+            self.hums.articulated_non_rigid.remove(&jr);
+        }
+        if let Some(ws) = self.root_of(doc) {
+            for &jr in &art.non_rigid_motors {
+                if doc.exists(jr) {
+                    let _ = self.read_joint(doc, ws, jr);
+                }
+            }
+        }
+        self.skip.extend(art.parts.iter().copied());
+        self.refresh(art.parts.iter().copied());
+        self.sync(doc);
+        root_xf.map(|xf| (xf, v_avg))
+    }
+
     /// Takes a character's body out of the world (death splits it; Play stops).
     pub fn remove_humanoid(&mut self, model: Ref) {
+        if let Some(art) = self.hums.articulated.remove(&model) {
+            for jh in art.synth_joints {
+                self.world.impulse_joints.remove(jh, true);
+            }
+            for jr in art.non_rigid_motors {
+                self.hums.articulated_non_rigid.remove(&jr);
+            }
+        }
         let Some(h) = self.hums.by_model.remove(&model) else { return };
         for p in &h.parts {
             self.by_collider.remove(&p.collider);
@@ -1448,10 +1685,22 @@ impl Physics {
     /// The root's world pose, its velocity and the assembly's angular
     /// velocity, as of the assembly's last solve (`HumBody::shown`).
     pub fn humanoid_root(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
-        match self.hums.by_model.get(&model)?.shown {
-            Some(s) => Some(s),
-            None => self.humanoid_root_now(model),
+        if let Some(h) = self.hums.by_model.get(&model) {
+            return match h.shown {
+                Some(s) => Some(s),
+                None => self.humanoid_root_now(model),
+            };
         }
+        if let Some(art) = self.hums.articulated.get(&model) {
+            let xf = self.live_part_xform(art.root)?;
+            let (v, w) = self
+                .body_of(art.root)
+                .and_then(|bh| self.world.bodies.get(bh))
+                .map(|b| (gv(b.linvel()), gv(b.angvel())))
+                .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+            return Some((xf, v, w));
+        }
+        None
     }
 
     /// `humanoid_root` as it is drawn and published: between two solves of
@@ -1460,7 +1709,9 @@ impl Physics {
     /// `humanoid_root`.
     pub fn humanoid_root_shown(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
         let (xf, v, w) = self.humanoid_root(model)?;
-        let body = self.hums.by_model.get(&model)?.body;
+        let Some(body) = self.hums.by_model.get(&model).map(|h| h.body) else {
+            return Some((xf, v, w));
+        };
         let rot = glam::Quat::from_mat3(&xf.rot).normalize();
         match self.studio.as_ref().and_then(|sv| sv.shown_pose(body, xf.pos, rot)) {
             Some((pos, rot)) => Some((Xform { pos, rot: glam::Mat3::from_quat(rot) }, v, w)),
@@ -2825,6 +3076,9 @@ impl Physics {
         for &model in &models {
             let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             let handle = hb.body;
+            if self.controller_bodies.contains(&handle) {
+                continue;
+            }
             let mut level = None;
             if let Some(sv) = self.studio.as_mut() {
                 // RUSTUDIO_SOLVER=studio (Studio observations): the Humanoid's level

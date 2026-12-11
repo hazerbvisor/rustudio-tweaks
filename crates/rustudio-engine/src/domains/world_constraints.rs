@@ -199,15 +199,12 @@ fn set_rot(lua: &Lua, r: Ref, rot: Mat3) -> mlua::Result<()> {
 // ---------------------------------------------------------------- sensors
 
 fn wind_scale(y: f32) -> f32 {
-    if y < 0.0 {
-        return 0.0;
-    }
-    (y.max(7.68e-5) / 5.0).powf(0.20735).min(3.0)
+    mech::wind_scale_at(y)
 }
 
 fn air_density(d: &Document, y: f32) -> f32 {
-    let base = d.workspace().map(|ws| f32p(d, ws, "AirDensity", 0.0012)).unwrap_or(0.0012);
-    base * (-y.max(0.0) / 33381.0).exp()
+    let base = d.workspace().map(|ws| f32p(d, ws, "AirDensity", mech::AIR_DENSITY_DEFAULT)).unwrap_or(mech::AIR_DENSITY_DEFAULT);
+    mech::air_density_at(base, y)
 }
 
 fn sensor_part(d: &Document, r: Ref) -> Option<Ref> {
@@ -373,25 +370,7 @@ fn read_sensor(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Vec<(String, Sens
 fn fluid(d: &Document, part: Ref, x: &Xform, v: Vec3, w: Vec3) -> (Vec3, Vec3, Vec3) {
     let s = v3p(d, part, "Size").unwrap_or(Vec3::ONE);
     let rho = air_density(d, x.pos.y);
-    let h = s * 0.5;
-    let faces = [
-        (x.rot.x_axis, h.x, s.y * s.z),
-        (x.rot.y_axis, h.y, s.x * s.z),
-        (x.rot.z_axis, h.z, s.x * s.y),
-    ];
-    let mut f = Vec3::ZERO;
-    let mut t = Vec3::ZERO;
-    for (axis, half, area) in faces {
-        for n in [axis, -axis] {
-            let c = n * half;
-            let vn = (v + w.cross(c)).dot(n);
-            if vn > 0.0 {
-                let ff = -n * (1.2 * rho * vn * vn * area);
-                f += ff;
-                t += c.cross(ff);
-            }
-        }
-    }
+    let (f, t) = mech::fluid_box_force(s, x.rot, v, w, rho);
     let cop = if f.length_squared() > 1e-12 { x.pos + f.cross(t) / f.length_squared() } else { x.pos };
     (f, t, cop)
 }

@@ -75,8 +75,8 @@ print("GCTEST back=" .. tostring(workspace:FindFirstChild("KeptOut") ~= nil))
 pub(super) struct GcTest {
     t0: Option<std::time::Instant>,
     mark: usize,
-    /// DataModel instances, Lua slots and Lua KB at the baseline line.
-    base: Option<(usize, usize, f64)>,
+    /// DataModel instances, slots, watched roots, total frees and Lua KB.
+    base: Option<(usize, usize, usize, u64, f64)>,
     done: Option<(usize, usize, usize, u64, f64)>,
 }
 
@@ -124,8 +124,8 @@ impl SelfTest {
         let tree = ed.game.doc.dom.descendants().count();
         let counts = ed.game.play.as_ref().map(|s| s.gc_counts());
         if self.gc.base.is_none() {
-            if let (Some(l), Some((_, _, slots))) = (lines.iter().find(|l| l.contains("base")), counts) {
-                self.gc.base = Some((tree, slots, kb(l)));
+            if let (Some(l), Some((orphans, freed, slots))) = (lines.iter().find(|l| l.contains("base")), counts) {
+                self.gc.base = Some((tree, slots, orphans, freed, kb(l)));
             }
         }
         if self.gc.done.is_none() {
@@ -141,18 +141,19 @@ impl SelfTest {
         ed.stop_play();
         let made = PER_WAVE * WAVES * PER_PART;
         let (ok, detail) = match (self.gc.base, self.gc.done) {
-            (Some((t0, s0, k0)), Some((t1, s1, orphans, freed, k1))) => {
-                // The kept part is the one unparented instance left; the
+            (Some((t0, s0, o0, f0, k0)), Some((t1, s1, orphans, freed, k1))) => {
+                let freed = freed.saturating_sub(f0);
+                // The kept part is the one new unparented instance left; the
                 // script's own few values may hold a slot or two.
                 let ok = t1 == t0
                     && s1 <= s0 + 16
-                    && orphans <= 2
+                    && orphans <= o0 + 2
                     && freed as usize >= made
                     && back.as_deref().is_some_and(|b| b.contains("back=true"));
                 (
                     ok,
                     format!(
-                        "made {made} instances ({WAVES} waves of {PER_WAVE} parts with 2 Attachments, a Beam, a ParticleEmitter, a Sound, a Touched connection; Destroy / Debris / Parent = nil); DataModel {t0} → {t1} (want equal), Lua slots {s0} → {s1} (want ≤ +16), unparented still watched {orphans} (want ≤ 2: the kept part), freed {freed} (want ≥ {made}), Lua heap {k0:.0} → {k1:.0} KB; kept unparented part came back: {}",
+                        "made {made} instances ({WAVES} waves of {PER_WAVE} parts with 2 Attachments, a Beam, a ParticleEmitter, a Sound, a Touched connection; Destroy / Debris / Parent = nil); DataModel {t0} → {t1} (want equal), Lua slots {s0} → {s1} (want ≤ +16), unparented still watched {o0} → {orphans} (want ≤ +2: the kept part), freed {freed} (want ≥ {made}), Lua heap {k0:.0} → {k1:.0} KB; kept unparented part came back: {}",
                         back.as_deref().unwrap_or("no line")
                     ),
                 )

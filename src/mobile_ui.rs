@@ -3779,7 +3779,7 @@ impl Editor {
         let portrait = screen.height() > screen.width();
         let insets = crate::android_bridge::safe_insets_for(ctx);
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ctx);
-        let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
+        let ime_h = crate::android_bridge::ime_height_for(ctx);
 
         // Advance smooth Mobile UI animations (only requests repaint while moving).
         {
@@ -4352,6 +4352,100 @@ impl Editor {
                         if is_undo { "Nothing to undo" } else { "Nothing to redo" },
                         ActionToastTone::Warning,
                     );
+                }
+            }
+        }
+    }
+
+    /// Routes Studio `copy` / `cut` / `paste` / `delete` shortcuts to the active
+    /// Animation Editor (`BeeAnimate` or stock `Clip Editor`) so pressing `Delete`
+    /// or `Ctrl+X` deletes/cuts keyframes instead of deleting the rig from Workspace.
+    pub(crate) fn anim_editor_edit_action(&mut self, action: &str) {
+        let apply = |state: &mut crate::anim_editor::state::EditorState| -> bool {
+            let has_kf = !crate::anim_editor::state::is_selection_empty(&state.selected_keyframes);
+            let has_ev = !state.selected_events.is_empty();
+            match action {
+                "copy" => {
+                    if has_kf {
+                        crate::anim_editor::ops::copy_selected_keyframes(state);
+                    } else if has_ev {
+                        crate::anim_editor::events::copy_selected_events(state);
+                    }
+                    false
+                }
+                "cut" => {
+                    let mut stepped = false;
+                    if has_kf {
+                        crate::anim_editor::ops::copy_selected_keyframes(state);
+                        crate::anim_editor::ops::delete_selected_keyframes(state);
+                        stepped = true;
+                    } else if has_ev {
+                        crate::anim_editor::events::copy_selected_events(state);
+                        crate::anim_editor::events::delete_selected_events(state);
+                        stepped = true;
+                    }
+                    stepped
+                }
+                "paste" | "paste_into" => {
+                    let tick = state.playback.playhead;
+                    match state.clipboard {
+                        crate::anim_editor::state::Clipboard::Events(_) => {
+                            crate::anim_editor::events::paste_events(state, tick);
+                            true
+                        }
+                        crate::anim_editor::state::Clipboard::Empty => false,
+                        _ => {
+                            crate::anim_editor::ops::paste_keyframes(state, tick);
+                            true
+                        }
+                    }
+                }
+                "delete" => {
+                    let mut stepped = false;
+                    if has_kf {
+                        crate::anim_editor::ops::delete_selected_keyframes(state);
+                        stepped = true;
+                    }
+                    if has_ev {
+                        crate::anim_editor::events::delete_selected_events(state);
+                        stepped = true;
+                    }
+                    stepped
+                }
+                _ => false,
+            }
+        };
+
+        if self.bee_animate_active() {
+            if let Some(hosted) = self
+                .plugins
+                .native_mut()
+                .find_mut(crate::bee_animate::host::PLUGIN_ID)
+            {
+                if let Some(bee) = hosted
+                    .plugin
+                    .as_any_mut()
+                    .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
+                {
+                    if apply(&mut bee.inner.state) {
+                        bee.step_all(&mut self.game.doc, None);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(hosted) = self
+            .plugins
+            .native_mut()
+            .find_mut(crate::anim_editor::host::PLUGIN_ID)
+        {
+            if let Some(anim) = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<crate::anim_editor::host::AnimationEditorPlugin>()
+            {
+                if apply(&mut anim.state) {
+                    anim.step_rig(&mut self.game.doc);
                 }
             }
         }
@@ -7659,7 +7753,7 @@ impl Editor {
             {
                 let layer_at = ptr_pos.and_then(|p| ctx.layer_id_at(p));
                 let (modal, focused) = ctx.memory(|m| (m.top_modal_layer().is_some(), m.focused().is_some()));
-                let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
+                let ime_h = crate::android_bridge::ime_height_for(ctx);
                 let fmt_r = |r: Option<Rect>| {
                     r.map(|r| format!("[{:.0}..{:.0},{:.0}..{:.0}]", r.min.x, r.max.x, r.min.y, r.max.y))
                         .unwrap_or_else(|| "none".into())

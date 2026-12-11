@@ -869,3 +869,160 @@ fn editor_solid_modeling_union_negate_intersect_separate_and_undo() {
     rustudio_core::mesh::apply_smoothing_angle(&mut cube_mesh, 100.0);
     assert!((cube_mesh.normals[0] - sharp).length() > 0.3, "expected smoothed cube corner normal, got {:?}", cube_mesh.normals[0]);
 }
+
+#[test]
+fn geometry_service_async_options_physical_config_and_substitute() {
+    let before = super::ops::CSG_SOLVED_OFF_MAIN.load(std::sync::atomic::Ordering::Relaxed);
+    let mut d = Document::new_place();
+    let ws = d.workspace().unwrap();
+    // Seed a UnionOperation with SmoothingAngle=45 in the place (SmoothingAngle is
+    // PluginOrOpenCloud-writable in Luau, so games inherit it from studio-authored unions).
+    let seed_a = d.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("SeedA")
+            .with_property("Anchored", true)
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0))
+            .with_property("CFrame", rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(0.0, 10.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            )),
+    );
+    let seed_b = d.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("SeedB")
+            .with_property("Anchored", true)
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))
+            .with_property("CFrame", rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(1.0, 10.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            )),
+    );
+    let seed_u = super::ops::doc_union(&mut d, &[seed_a, seed_b]).expect("seed union");
+    if let Some(inst) = d.dom.get_by_ref_mut(seed_u) {
+        inst.name = "SeedUnion".into();
+        inst.properties.insert(rbx_dom_weak::ustr("SmoothingAngle"), rbx_dom_weak::types::Variant::Float32(45.0));
+    }
+
+    let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+    let s = d.dom.insert(
+        sss,
+        InstanceBuilder::new("Script").with_name("CsgParity").with_property(
+            "Source",
+            r#"
+local GS = game:GetService("GeometryService")
+local a = Instance.new("Part", workspace)
+a.Name = "A"; a.Anchored = true; a.Size = Vector3.new(4, 4, 4); a.CFrame = CFrame.new(0, 10, 0)
+local b = Instance.new("Part", workspace)
+b.Name = "B"; b.Anchored = true; b.Size = Vector3.new(2, 6, 2); b.CFrame = CFrame.new(0, 10, 0)
+
+-- 1. SubtractAsync off-thread with FluidFidelity + PhysicalConfigData + exact through-hole volume (4^3 - 2*4*2 = 48)
+local sub = GS:SubtractAsync(a, {b}, {
+    CollisionFidelity = Enum.CollisionFidelity.PreciseConvexDecomposition,
+    RenderFidelity = Enum.RenderFidelity.Precise,
+    FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry,
+})
+assert(#sub == 1, "expected 1 subtracted union, got " .. tostring(#sub))
+local u = sub[1]
+u.Name = "Carved"
+u.Parent = workspace
+assert(u.CollisionFidelity == Enum.CollisionFidelity.PreciseConvexDecomposition)
+assert(u.RenderFidelity == Enum.RenderFidelity.Precise)
+assert(u.FluidFidelity == Enum.FluidFidelity.UseCollisionGeometry)
+
+-- 2. Inherit SmoothingAngle on chained CSG and copy PhysicalConfigData + FluidFidelity + SmoothingAngle in SubstituteGeometry
+local seed = workspace:WaitForChild("SeedUnion")
+assert(math.abs(seed.SmoothingAngle - 45) < 1e-3, "seed SmoothingAngle should be 45")
+local c = Instance.new("Part", workspace)
+c.Anchored = true; c.Size = Vector3.new(2, 2, 2); c.CFrame = CFrame.new(3, 10, 0)
+local chained = GS:UnionAsync(seed, {c}, {
+    FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry,
+})[1]
+chained.Name = "Chained"
+chained.Parent = workspace
+assert(math.abs(chained.SmoothingAngle - 45) < 1e-3, "expected inherited SmoothingAngle=45, got " .. tostring(chained.SmoothingAngle))
+
+local target = GS:UnionAsync(a, {c})[1]
+target.Name = "Target"
+target.Parent = workspace
+target:SubstituteGeometry(chained)
+assert(math.abs(target.SmoothingAngle - 45) < 1e-3, "SubstituteGeometry must copy SmoothingAngle")
+assert(target.FluidFidelity == Enum.FluidFidelity.UseCollisionGeometry, "SubstituteGeometry must copy FluidFidelity")
+
+-- 3. FragmentAsync honors CollisionFidelity / RenderFidelity / FluidFidelity and emits InitialSize/MeshSize
+local frags = GS:FragmentAsync(a, {Vector3.new(-1, 10, 0), Vector3.new(1, 10, 0)}, {
+    CollisionFidelity = Enum.CollisionFidelity.Hull,
+    RenderFidelity = Enum.RenderFidelity.Performance,
+    FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry,
+})
+assert(#frags == 2, "expected 2 fragments, got " .. tostring(#frags))
+local f1 = frags[1].Instance
+f1.Name = "Frag1"
+f1.Parent = workspace
+assert(f1.CollisionFidelity == Enum.CollisionFidelity.Hull)
+assert(f1.RenderFidelity == Enum.RenderFidelity.Performance)
+assert(f1.FluidFidelity == Enum.FluidFidelity.UseCollisionGeometry)
+
+-- 4. SweepPartAsync honors options and emits PhysicalConfigData
+local sw = GS:SweepPartAsync(b, {CFrame.new(0, 10, 0), CFrame.new(4, 10, 0)}, {
+    CollisionFidelity = Enum.CollisionFidelity.Hull,
+    RenderFidelity = Enum.RenderFidelity.Precise,
+    FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry,
+})
+sw.Name = "Swept"
+sw.Parent = workspace
+assert(sw.CollisionFidelity == Enum.CollisionFidelity.Hull)
+assert(sw.RenderFidelity == Enum.RenderFidelity.Precise)
+assert(sw.FluidFidelity == Enum.FluidFidelity.UseCollisionGeometry)
+print("csg-parity-pass")
+"#,
+        ),
+    );
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(d, RunMode::Run));
+    rt.bind_globals().unwrap();
+    rt.run_script(s);
+    for _ in 0..40 {
+        rt.step(1.0 / 60.0);
+    }
+    let w = rt.leave();
+    let out: String = w.output.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(out.contains("csg-parity-pass"), "output:\n{out}");
+    let after = super::ops::CSG_SOLVED_OFF_MAIN.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(after > before, "expected CSG work to run off main thread");
+
+    let doc = w.d();
+    let ws = doc.workspace().unwrap();
+    let find = |n: &str| {
+        doc.dom
+            .get_by_ref(ws)
+            .unwrap()
+            .children()
+            .iter()
+            .copied()
+            .find(|&r| doc.dom.get_by_ref(r).is_some_and(|i| i.name == n))
+            .unwrap_or_else(|| panic!("missing {n}"))
+    };
+
+    for name in ["Carved", "Target", "Frag1", "Swept"] {
+        let r = find(name);
+        let phys = doc.prop(r, "PhysicalConfigData").expect("PhysicalConfigData present");
+        let bytes: Vec<u8> = match phys {
+            rbx_dom_weak::types::Variant::BinaryString(b) => AsRef::<[u8]>::as_ref(&b).to_vec(),
+            rbx_dom_weak::types::Variant::SharedString(s) => s.data().to_vec(),
+            other => panic!("{name}: unexpected PhysicalConfigData variant {other:?}"),
+        };
+        assert!(!bytes.is_empty(), "{name}: empty PhysicalConfigData");
+        assert!(rustudio_physics::physics_mesh::decode(&bytes).is_ok(), "{name}: invalid CSGPHS");
+        assert!(doc.prop(r, "UnscaledVolume").is_some(), "{name}: missing UnscaledVolume");
+        assert!(doc.prop(r, "UnscaledCofm").is_some(), "{name}: missing UnscaledCofm");
+        assert!(doc.prop(r, "InitialSize").is_some(), "{name}: missing InitialSize");
+    }
+
+    let carved = find("Carved");
+    let Some(rbx_dom_weak::types::Variant::Float32(vol)) = doc.prop(carved, "UnscaledVolume") else {
+        panic!("Carved UnscaledVolume missing");
+    };
+    assert!((vol - 48.0).abs() < 0.5, "Carved 4^3 - 2*4*2 exact volume should be ~48, got {vol}");
+}

@@ -2,13 +2,11 @@
 //!
 //! R15 in Play: the character is Studio's characterR15DynamicHeadV2.rbxm
 //! (Roblox's body-part meshes, WrapTarget cages, RigAttachments, Motor6Ds)
-//! with defaultDynamicHead.rbxm's head; two layered garments made from
-//! Roblox's real UpperTorso cage (asset 7430071117) are added by a server
-//! Script: "Shirt" (Order 1, Puffiness 1) and "Coat" (Order 2, Puffiness 0.5; Studio clamps Puffiness to [-1, 1]).
-//! Each garment's inner cage is the template shrunk to 0.9, its outer cage
-//! 0.97 and its surface 0.95, so fitted the Shirt sits at about 1.05 × the
-//! body cage and the Coat, on the Shirt's fitted outer cage (1.07), at about
-//! 1.07 + 0.5 × 0.05 = 1.095. R6 after it: character.rbxm with Roblox's six
+//! with defaultDynamicHead.rbxm's head. Three garments use the UpperTorso
+//! template (asset 7430071117). Their inner, render and outer scales are
+//! 0.90, 0.95 and 0.97. Puffiness changes the surface for the NEXT garment,
+//! leaving the current mesh unchanged.
+//! R6 after it: character.rbxm with Roblox's six
 //! classic joints and Studio's head mesh.
 
 use glam::Vec3;
@@ -137,6 +135,7 @@ impl SelfTest {
                             .insert(ss, InstanceBuilder::new("Folder").with_name("Layers"));
                         doc.insert(layers, garment("Shirt", 1, 1.0, extent));
                         doc.insert(layers, garment("Coat", 2, 0.5, extent));
+                        doc.insert(layers, garment("Outer", 3, 1.0, extent));
                         let sss =
                             doc.find_child(root, "ServerScriptService")
                                 .unwrap_or_else(|| {
@@ -307,11 +306,11 @@ impl SelfTest {
                                 / c.positions.len().max(1) as f32
                         })
                         .unwrap_or(1.0);
-                    let ratio = |order: i32| -> Option<f32> {
+                    let ratio = |name: &str| -> Option<f32> {
                         let h = doc.dom.descendants_of(m).find(|i| {
                             i.name == "Handle"
                                 && doc.dom.get_by_ref(i.parent()).is_some_and(|a| {
-                                    a.name == if order == 1 { "Shirt" } else { "Coat" }
+                                    a.name == name
                                 })
                         })?;
                         let pts: Vec<Vec3> = fit
@@ -324,19 +323,17 @@ impl SelfTest {
                             pts.iter().map(|p| p.length()).sum::<f32>() / pts.len() as f32 / cage_r
                         })
                     };
-                    let (a, b) = (ratio(1), ratio(2));
-                    let matched_all = fit.matched.iter().all(|(h, n)| *n > 0 && h == n);
-                    let good = matched_all
-                        && a.is_some_and(|a| (a - 1.05).abs() < 0.03)
-                        && b.is_some_and(|b| (b - 1.095).abs() < 0.03);
-                    ok &= good;
-                    notes.push(format!(
-                        "layered: inner cage points paired by UV {:?}; on UpperTorso the Shirt (Order 1, Puffiness 1) sits at {:.3} × the body cage (want 1.05), the Coat (Order 2, Puffiness 0.5) at {:.3} (want 1.095), {} pieces",
-                        fit.matched,
-                        a.unwrap_or(0.0),
-                        b.unwrap_or(0.0),
-                        fit.pieces.len()
-                    ));
+                    let surface = 0.95 / 0.90;
+                    let expansion = 0.97 / 0.90;
+                    let coat = surface * expansion;
+                    let outer = coat * (1.0 + 0.5 * (expansion - 1.0));
+                    ok &= fit.matched.len() == 3 && fit.matched.iter().all(|(h, n)| *n > 0 && h == n);
+                    notes.push(format!("inner cage points paired by UV {:?}", fit.matched));
+                    for (name, expected) in [("Shirt", surface), ("Coat", coat), ("Outer", outer)] {
+                        let actual = ratio(name).unwrap_or_default();
+                        ok &= (actual - expected).abs() < 0.03;
+                        notes.push(format!("{name} radius {actual:.3} × body cage (want {expected:.3})"));
+                    }
                 }
                 Some(rustudio_render::wrap::Lookup::Failed(e)) => {
                     ok = false;

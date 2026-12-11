@@ -738,12 +738,32 @@ fn fx_local(l: Light, p: vec3<f32>) -> vec3<f32> {
 
 // The light at p (SceneLight::at): min(ambient + sky + local, cap) per
 // channel (ParticleLightingFS), then the sun × the voxel sun.
+// Shadowed local lights (`extra.z > 0.5`) are occluded against opaque walls
+// using the 3D voxel `local_grid` when `p` is inside its bounds.
 fn fx_scene(p: vec3<f32>, g: vec2<f32>) -> vec3<f32> {
     var c = tone.amb.rgb + tone.outdoor.rgb * g.x + tone.env.rgb * g.x;
     let n = u32(tone.amb.w);
+    var unshadowed = vec3<f32>(0.0);
+    var shadowed = vec3<f32>(0.0);
     for (var i = 0u; i < n; i++) {
-        c += fx_local(lights[i], p);
+        let l = lights[i];
+        let contrib = fx_local(l, p);
+        if (l.extra.z > 0.5) {
+            shadowed += contrib;
+        } else {
+            unshadowed += contrib;
+        }
     }
+    if (any(shadowed > vec3<f32>(0.0)) && tone.grid.w > 0.0) {
+        let q = (p * 0.25 - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(local_grid));
+        if (all(abs(q - vec3<f32>(0.5)) < vec3<f32>(FX_GRID_BORDER))) {
+            let lm = textureSampleLevel(local_grid, sun_sampler, q, 0.0);
+            let grid_local = lm.rgb * (lm.a * 120.0);
+            // Gate shadowed lights by voxel wall-occluded radiance so lights behind walls don't leak.
+            shadowed = min(shadowed, grid_local * 1.25);
+        }
+    }
+    c += unshadowed + shadowed;
     return min(c, vec3<f32>(FX_LIGHT_CAP)) + tone.lamp.rgb * g.y;
 }
 
@@ -2020,7 +2040,7 @@ impl WorldGuiPass {
                 },
                 // Studio LightMapTexture (s6): 3D voxel local light radiance.
                 wgpu::BindGroupLayoutEntry {
-                    binding: 9, visibility: wgpu::ShaderStages::FRAGMENT,
+                    binding: 9, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
                 },
             ],

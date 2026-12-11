@@ -1497,6 +1497,10 @@ struct QPart {
     r: Ref,
     xf: Xform,
     size: Vec3,
+    /// Offset of the part's bounding box centre from `xf.pos` in part-local
+    /// space (non-zero for off-centre `PartOperation`s with `PhysicalConfigData`
+    /// where `xf` stays at `CFrame` for `physics_mesh` evaluation).
+    box_offset: Vec3,
     collide: bool,
     query: bool,
     touch: bool,
@@ -1511,6 +1515,33 @@ struct QPart {
     cvx: u32,
     /// InitialSize, the space the pieces are stored in.
     initial: Vec3,
+}
+
+impl QPart {
+    #[inline]
+    fn box_xf(&self) -> Xform {
+        if self.box_offset == Vec3::ZERO {
+            self.xf
+        } else {
+            Xform { pos: self.xf.pos + self.xf.rot * self.box_offset, rot: self.xf.rot }
+        }
+    }
+}
+
+fn cvx_box_offset(cvx: u32, initial: Vec3, size: Vec3) -> Vec3 {
+    let Some(pieces) = rustudio_physics::physics_mesh::pieces(cvx) else {
+        return Vec3::ZERO;
+    };
+    let Some((lo, hi)) = pieces.bounds() else {
+        return Vec3::ZERO;
+    };
+    let scale = rustudio_physics::physics_mesh::scale(initial, size);
+    let offset = (lo + hi) * 0.5 * scale;
+    if offset.length_squared() < 1e-10 || !offset.is_finite() {
+        Vec3::ZERO
+    } else {
+        offset
+    }
 }
 
 /// CollectionService's tag → instances, kept up to date from the change
@@ -1932,11 +1963,12 @@ impl QueryGrid {
 
     #[inline]
     fn filed_box(p: &QPart) -> Option<(Vec3, Vec3)> {
+        let xf = p.box_xf();
         let own = p.size.abs() * 0.5 + Vec3::splat(QGRID_MARGIN);
-        let m = p.xf.rot;
+        let m = xf.rot;
         let half = m.x_axis.abs() * own.x + m.y_axis.abs() * own.y + m.z_axis.abs() * own.z;
-        let lo = p.xf.pos - half;
-        let hi = p.xf.pos + half;
+        let lo = xf.pos - half;
+        let hi = xf.pos + half;
         (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
     }
 
@@ -2310,10 +2342,31 @@ fn geometry_box(d: &Document, r: Ref, class: &str, xf: Xform, size: Vec3) -> Xfo
 
 fn qpart(d: &Document, r: Ref) -> Option<QPart> {
     let class = d.class_of(r)?;
-    if class == "Terrain" || !doc::is_a(&class, "BasePart") || !d.is_ancestor(d.workspace()?, r) {
+    if class == "Terrain" || !doc::is_a(&class, "BasePart") || query_root(d, r) != d.workspace() {
         return None;
     }
     world_root_part(d, r, &class)
+}
+
+/// Collects all queryable `BasePart`s owned directly by `root` (skipping Terrain
+/// and any nested `WorldModel` subtrees).
+fn world_model_parts(d: &Document, root: Ref) -> Vec<QPart> {
+    let mut out = Vec::new();
+    let Some(root_inst) = d.dom.get_by_ref(root) else { return out };
+    let mut stack: Vec<Ref> = root_inst.children().to_vec();
+    while let Some(r) = stack.pop() {
+        let Some(inst) = d.dom.get_by_ref(r) else { continue };
+        if inst.class == "WorldModel" || inst.class == "Terrain" {
+            continue;
+        }
+        if doc::is_a(inst.class.as_str(), "BasePart") {
+            if let Some(q) = world_root_part(d, r, inst.class.as_str()) {
+                out.push(q);
+            }
+        }
+        stack.extend_from_slice(inst.children());
+    }
+    out
 }
 
 fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
@@ -2345,7 +2398,11 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
         .filter(|v| v.max_element() > 0.0)
         .unwrap_or(size);
     // The pieces sit around the part's CFrame; otherwise the drawn mesh's box.
-    let xf = if cvx != 0 { xf } else { geometry_box(d, r, class, xf, size) };
+    let (xf, box_offset) = if cvx != 0 {
+        (xf, cvx_box_offset(cvx, initial, size))
+    } else {
+        (geometry_box(d, r, class, xf, size), Vec3::ZERO)
+    };
     // CollisionFidelity: Default 0, Hull 1, Box 2, PreciseConvexDecomposition 3.
     let mesh = mesh_class && cvx == 0 && fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX);
     let shape = rustudio_physics::query_shapes::kind_of(d, r, class);
@@ -2353,6 +2410,7 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
         r,
         xf,
         size,
+        box_offset,
         collide,
         query,
         touch,
@@ -2577,22 +2635,30 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
     let d = w.d();
     if !incremental {
         let _scope = rustudio_core::bench::scope("ray_query_rebuild");
-        let parts: Vec<QPart> = match d.workspace() {
-            Some(ws) => d
-                .dom
-                .descendants_of(ws)
-                .skip(1)
-                .filter_map(|i| {
-                    // This traversal already established Workspace ancestry.
+        let mut parts: Vec<QPart> = Vec::new();
+        if let Some(ws) = d.workspace() {
+            if let Some(ws_inst) = d.dom.get_by_ref(ws) {
+                let mut stack: Vec<Ref> = ws_inst.children().iter().rev().copied().collect();
+                while let Some(r) = stack.pop() {
+                    let Some(i) = d.dom.get_by_ref(r) else { continue };
+                    if i.class == "WorldModel" || i.class == "Terrain" {
+                        continue;
+                    }
                     let class = i.class;
                     let part = *c.part_classes.entry(class).or_insert_with(|| {
                         class != "Terrain" && doc::is_a(class.as_str(), "BasePart")
                     });
-                    part.then(|| world_root_part(d, i.referent(), class.as_str())).flatten()
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+                    if part {
+                        if let Some(q) = world_root_part(d, r, class.as_str()) {
+                            parts.push(q);
+                        }
+                    }
+                    for &ch in i.children().iter().rev() {
+                        stack.push(ch);
+                    }
+                }
+            }
+        }
         c.index = parts.iter().enumerate().map(|(i, p)| (p.r, i)).collect();
         c.grid.rebuild(&parts);
         c.parts = std::rc::Rc::new(parts);
@@ -2668,7 +2734,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                             // the query cache (off-tree probes like NavGrid's
                             // unparented box mutate CFrame/Size millions of
                             // times without ever entering Workspace).
-                            if ws.is_some_and(|ws| d.is_ancestor(ws, r)) {
+                            if query_root(d, r) == ws {
                                 push_touched(r);
                             }
                         }
@@ -2753,6 +2819,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                 }
                 if bits & 2 != 0 {
                     p.size = rustudio_render::scene::vec3_of(get(k_size)).unwrap_or(Vec3::ONE);
+                    if p.cvx != 0 {
+                        p.box_offset = cvx_box_offset(p.cvx, p.initial, p.size);
+                    }
                 }
                 if bits & 4 != 0 {
                     p.collide = !matches!(get(k_collide), Some(Variant::Bool(false)));
@@ -2915,6 +2984,14 @@ struct Filter {
     extra_exclude: Option<FilterRefs>,
     extra_include: Option<FilterRefs>,
     respect_collide: bool,
+    /// RaycastParams / OverlapParams `BruteForceAllSlow`: bypasses both
+    /// `CanQuery == false` and `RespectCanCollide`, while still enforcing
+    /// `CollisionGroup`, filter lists, `MaxParts`, and `IgnoreWater`.
+    brute_force: bool,
+    /// OverlapParams `Tolerance` (outward expansion margin in `[0.0, 0.05]`).
+    tolerance: f32,
+    /// OverlapParams `MaxParts` (0 in Lua = unlimited = `usize::MAX`).
+    max_parts: usize,
     /// Collision groups that don't collide with the query's CollisionGroup
     /// (PhysicsService:CollisionGroupSetCollidable): their parts are passed.
     skip_groups: Option<std::rc::Rc<Vec<String>>>,
@@ -2931,9 +3008,17 @@ impl Filter {
             extra_exclude: None,
             extra_include: None,
             respect_collide: false,
+            brute_force: false,
+            tolerance: 0.0,
+            max_parts: usize::MAX,
             skip_groups: None,
             ignore_water: false,
         }
+    }
+
+    #[inline]
+    fn can_hit_part(&self, p: &QPart) -> bool {
+        self.brute_force || ((p.query || p.collide) && (!self.respect_collide || p.collide))
     }
 
     #[inline]
@@ -2997,6 +3082,72 @@ impl Filter {
     }
 }
 
+/// Direct backing-table lookup for Lua proxy `RaycastParams` / `OverlapParams`
+/// created by `library.luau::__rs_install_params` (zero `__index` metamethod calls
+/// and zero `list_copy` clones per query).
+fn params_proxy_table(lua: &Lua, v: &Value) -> Option<Table> {
+    if !matches!(v, Value::UserData(_)) {
+        return None;
+    }
+    let all = lua.named_registry_value::<Table>("rs_params_data").ok()?;
+    for kind in ["RaycastParams", "OverlapParams"] {
+        if let Ok(map) = all.raw_get::<Table>(kind) {
+            if let Ok(Value::Table(data)) = map.raw_get::<Value>(v.clone()) {
+                return Some(data);
+            }
+        }
+    }
+    None
+}
+
+/// Reads a `Filter` + optional non-Default `CollisionGroup` directly from a
+/// proxy backing table using `raw_get`.
+fn params_filter_from_table(data: &Table) -> (Filter, Option<String>) {
+    let raw = |k: &str| data.raw_get::<Value>(k).unwrap_or(Value::Nil);
+    let list = FilterRefs::from_iter_refs(refs_in(&raw("FilterDescendantsInstances")));
+    let include = opt_ud::<LEnumItem>(&raw("FilterType"))
+        .is_some_and(|e| matches!(e.name.as_str(), "Include" | "Whitelist"));
+    let extra_exclude = match raw("ExcludeInstances") {
+        Value::Table(t) => Some(FilterRefs::from_iter_refs(refs_in(&Value::Table(t)))),
+        _ => None,
+    };
+    let extra_include = match raw("IncludeInstances") {
+        Value::Table(t) => Some(FilterRefs::from_iter_refs(refs_in(&Value::Table(t)))),
+        _ => None,
+    };
+    let respect_collide = matches!(raw("RespectCanCollide"), Value::Boolean(true));
+    let brute_force = matches!(raw("BruteForceAllSlow"), Value::Boolean(true));
+    let ignore_water = matches!(raw("IgnoreWater"), Value::Boolean(true));
+    let tolerance = num(&raw("Tolerance")).map(|n| (n as f32).max(0.0)).unwrap_or(0.0);
+    let max_parts = num(&raw("MaxParts"))
+        .filter(|n| *n > 0.0)
+        .map(|n| n as usize)
+        .unwrap_or(usize::MAX);
+    let group_owned = match raw("CollisionGroup") {
+        Value::String(s) => s
+            .to_str()
+            .ok()
+            .filter(|st| !st.is_empty() && &**st != "Default")
+            .map(|st| st.to_string()),
+        _ => None,
+    };
+    (
+        Filter {
+            list,
+            include,
+            extra_exclude,
+            extra_include,
+            respect_collide,
+            brute_force,
+            tolerance,
+            max_parts,
+            skip_groups: None,
+            ignore_water,
+        },
+        group_owned,
+    )
+}
+
 /// A query's filter with its RaycastParams / OverlapParams CollisionGroup
 /// applied (groups set not to collide with it are skipped).
 fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
@@ -3015,6 +3166,10 @@ fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
                     group_owned = Some(p.0.collision_group.clone());
                 }
                 params_filter_of(&p.0)
+            } else if let Some(data) = params_proxy_table(lua, v) {
+                let (f, g) = params_filter_from_table(&data);
+                group_owned = g;
+                f
             } else {
                 // library.luau's params: their field table, read in place
                 // (no __index per field, no copy of the filter list).
@@ -3084,6 +3239,9 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
         extra_exclude: None,
         extra_include: None,
         respect_collide: q.respect_can_collide,
+        brute_force: q.brute_force_all_slow,
+        tolerance: q.tolerance.max(0.0),
+        max_parts: if q.max_parts > 0 { q.max_parts as usize } else { usize::MAX },
         skip_groups: None,
         ignore_water: q.ignore_water,
     }
@@ -3144,26 +3302,48 @@ fn params_filter_with(v: &Value, list: FilterRefs) -> Filter {
         _ => None,
     };
     let respect_collide = matches!(ud_value(v, "RespectCanCollide"), Value::Boolean(true));
+    let brute_force = matches!(ud_value(v, "BruteForceAllSlow"), Value::Boolean(true));
     let ignore_water = matches!(ud_value(v, "IgnoreWater"), Value::Boolean(true));
+    let tolerance = num(&ud_value(v, "Tolerance")).map(|n| (n as f32).max(0.0)).unwrap_or(0.0);
+    let max_parts = num(&ud_value(v, "MaxParts"))
+        .filter(|n| *n > 0.0)
+        .map(|n| n as usize)
+        .unwrap_or(usize::MAX);
     Filter {
         list,
         include,
         extra_exclude,
         extra_include,
         respect_collide,
+        brute_force,
+        tolerance,
+        max_parts,
         skip_groups: None,
         ignore_water,
     }
 }
 
-/// Closest hit along origin + dir (dir's length is the range): (part, point, normal, distance).
+/// Closest hit along origin + dir in `Workspace`.
 fn cast(
     lua: &Lua,
     origin: Vec3,
     dir: Vec3,
     filter: &Filter,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
-    cast_swept(lua, origin, dir, filter, Vec3::ZERO, None)
+    let Some(ws) = world(lua)?.d().workspace() else { return Ok(None) };
+    cast_in(lua, ws, origin, dir, filter)
+}
+
+/// Closest hit along origin + dir (dir's length is the range) within `root`
+/// (Workspace or WorldModel): (part, point, normal, distance).
+fn cast_in(
+    lua: &Lua,
+    root: Ref,
+    origin: Vec3,
+    dir: Vec3,
+    filter: &Filter,
+) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
+    cast_swept_in(lua, root, origin, dir, filter, Vec3::ZERO, None)
 }
 
 /// A ray, or with `grow` > 0 a swept shape: each part's box grown by the
@@ -3173,24 +3353,24 @@ fn cast(
 /// The grown box only narrows the parts down: `probe` (the swept shape's
 /// query_shapes kind, size and turn) is then swept against each part's true
 /// shape, and rays test balls / cylinders / wedges exactly too.
-fn cast_swept(
+fn cast_swept_in(
     lua: &Lua,
+    root: Ref,
     origin: Vec3,
     dir: Vec3,
     filter: &Filter,
     grow: Vec3,
     probe: Option<(u8, Vec3, glam::Mat3)>,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
-    let hit = cast_swept_once(lua, origin, dir, filter, grow, probe)?;
+    let hit = cast_swept_once(lua, root, origin, dir, filter, grow, probe)?;
     match hit {
-        Some(h) if !queryable(lua, h.0)? => {
-            // The cache held a part that is destroyed or out of the
-            // Workspace: rebuilt from the tree, then cast again (a query
-            // never returns one, as in Studio).
+        Some(h) if !queryable(lua, root, h.0)? => {
+            // The cache held a part that is destroyed or moved out of this
+            // WorldRoot: rebuilt from the tree, then cast again.
             stale_query_part(lua, h.0, "cast");
-            let again = cast_swept_once(lua, origin, dir, filter, grow, probe)?;
+            let again = cast_swept_once(lua, root, origin, dir, filter, grow, probe)?;
             Ok(match again {
-                Some(h) if !queryable(lua, h.0)? => None,
+                Some(h) if !queryable(lua, root, h.0)? => None,
                 other => other,
             })
         }
@@ -3198,12 +3378,12 @@ fn cast_swept(
     }
 }
 
-/// Whether `r` may come back from a world query: in the tree, under the
-/// Workspace (Terrain included).
-fn queryable(lua: &Lua, r: Ref) -> mlua::Result<bool> {
+/// Whether `r` may come back from a world query against `root` (Workspace or
+/// WorldModel): in the tree, owned directly by `root` (Terrain included under Workspace).
+fn queryable(lua: &Lua, root: Ref, r: Ref) -> mlua::Result<bool> {
     let w = world(lua)?;
     let d = w.d();
-    Ok(d.workspace().is_some_and(|ws| d.dom.get_by_ref(r).is_some() && d.is_ancestor(ws, r)))
+    Ok(d.dom.get_by_ref(r).is_some() && query_root(d, r) == Some(root))
 }
 
 /// The nearest WorldRoot owns the part's spatial queries, including a
@@ -3241,6 +3421,7 @@ fn stale_query_part(lua: &Lua, r: Ref, query: &str) {
 
 fn cast_swept_once(
     lua: &Lua,
+    root: Ref,
     origin: Vec3,
     dir: Vec3,
     filter: &Filter,
@@ -3264,10 +3445,7 @@ fn cast_swept_once(
     type Best = Option<(f32, QPart, Option<Vec3>, Option<Vec3>)>;
     let mut best: Best = None;
     let test = |p: &QPart, d: &Document, best: &mut Best| {
-        // CanQuery only counts once CanCollide is off: Studio still hits a
-        // CanCollide part whose CanQuery is false (Laser Tag's containment
-        // walls and spawn forcefields).
-        if (!p.query && !p.collide) || (filter.respect_collide && !p.collide) {
+        if !filter.can_hit_part(p) {
             return;
         }
         // Boxes: entered from outside (a ray starting inside a part doesn't
@@ -3282,7 +3460,8 @@ fn cast_swept_once(
         let t = if p.cvx != 0 {
             // Studio's collision pieces: the grown box only narrows down (a
             // probe may start inside the box yet outside every piece).
-            if ray.hit_obb(&p.xf, p.size + grow * 2.0).is_none_or(|t| best.is_some_and(|(bt, ..)| t >= bt)) {
+            let bxf = p.box_xf();
+            if ray.hit_obb(&bxf, p.size + grow * 2.0).is_none_or(|t| best.is_some_and(|(bt, ..)| t >= bt)) {
                 return;
             }
             if filtered(p.r) {
@@ -3445,12 +3624,20 @@ fn cast_swept_once(
     if filter.include && filter.list.is_empty() {
         return Ok(None);
     }
-    {
-        let _q = rustudio_core::bench::scope("ray_query_sync");
-        query_parts(lua)?;
-    }
-    let mut skip_terrain = false;
-    {
+    let is_workspace = world(lua)?.d().workspace() == Some(root);
+    let mut skip_terrain = !is_workspace;
+    if !is_workspace {
+        let w = world(lua)?;
+        let d = w.d();
+        let wm_parts = world_model_parts(d, root);
+        for p in &wm_parts {
+            test(p, d, &mut best);
+        }
+    } else {
+        {
+            let _q = rustudio_core::bench::scope("ray_query_sync");
+            query_parts(lua)?;
+        }
         let w = world(lua)?;
         let d = w.d();
         // Fast path: Include filter naming 1..=4 leaf BaseParts (e.g. NavGrid's
@@ -3802,10 +3989,11 @@ fn candidates(lua: &Lua, filter: &Filter) -> mlua::Result<std::rc::Rc<Vec<QPart>
 }
 
 fn part_aabb(p: &QPart) -> (Vec3, Vec3) {
+    let xf = p.box_xf();
     let h = p.size * 0.5;
-    let r = p.xf.rot;
+    let r = xf.rot;
     let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
-    (p.xf.pos - ext, p.xf.pos + ext)
+    (xf.pos - ext, xf.pos + ext)
 }
 
 /// PathfindingService's view of the world near a box (geometry_nav.rs):
@@ -3851,29 +4039,180 @@ pub(crate) fn nav_world(lua: &Lua, lo: Vec3, hi: Vec3) -> mlua::Result<crate::ru
     Ok(crate::runtime::domains::geometry::nav::NavWorld { parts, voxels })
 }
 
-/// Parts whose bounds overlap an oriented box (as an AABB) or a sphere.
-fn overlap(
+#[derive(Clone, Copy)]
+enum OverlapShape {
+    /// Axis-aligned box `[lo, hi]` (legacy `FindPartsInRegion3*` & broadphase).
+    Aabb(Vec3, Vec3),
+    /// Oriented box `(cframe, clamped_size)` (`GetPartBoundsInBox`).
+    Obb(Xform, Vec3),
+    /// Sphere `(center, radius)` (`GetPartBoundsInRadius`).
+    Sphere(Vec3, f32),
+}
+
+impl OverlapShape {
+    #[inline]
+    fn broadphase_aabb(&self, tol: f32) -> (Vec3, Vec3) {
+        let tol = tol.max(0.0);
+        match *self {
+            OverlapShape::Aabb(lo, hi) => (lo - Vec3::splat(tol), hi + Vec3::splat(tol)),
+            OverlapShape::Obb(cf, size) => {
+                let h = size * 0.5;
+                let r = cf.rot;
+                let ext = r.x_axis.abs() * h.x
+                    + r.y_axis.abs() * h.y
+                    + r.z_axis.abs() * h.z
+                    + Vec3::splat(tol);
+                (cf.pos - ext, cf.pos + ext)
+            }
+            OverlapShape::Sphere(c, r) => {
+                let rr = r + tol;
+                (c - Vec3::splat(rr), c + Vec3::splat(rr))
+            }
+        }
+    }
+
+    #[inline]
+    fn hits_part(&self, p: &QPart, tol: f32) -> bool {
+        let tol = tol.max(0.0);
+        match *self {
+            OverlapShape::Aabb(lo, hi) => {
+                let (plo, phi) = part_aabb(p);
+                plo.cmple(hi + Vec3::splat(tol)).all() && phi.cmpge(lo - Vec3::splat(tol)).all()
+            }
+            OverlapShape::Obb(cf, size) => {
+                let bxf = p.box_xf();
+                if tol == 0.0 {
+                    rustudio_physics::query_shapes::obb_obb(&cf, size, &bxf, p.size)
+                } else {
+                    rustudio_physics::query_shapes::part_part_tol(
+                        &cf,
+                        size,
+                        rustudio_physics::query_shapes::BOX,
+                        &bxf,
+                        p.size,
+                        rustudio_physics::query_shapes::BOX,
+                        tol,
+                    )
+                }
+            }
+            OverlapShape::Sphere(c, r) => {
+                rustudio_physics::query_shapes::sphere_obb(c, r + tol, &p.box_xf(), p.size)
+            }
+        }
+    }
+}
+
+/// Zero-copy read of the live Workspace.Terrain voxels (preferring an unflushed
+/// same-frame `World::terrain_edit` over cached `terrain_state`), used by
+/// spatial overlap queries so same-frame terrain edits are immediately visible
+/// while preserving deferred raycast visibility.
+fn with_live_terrain<T>(
     lua: &Lua,
-    lo: Vec3,
-    hi: Vec3,
-    sphere: Option<(Vec3, f32)>,
+    f: impl FnOnce(&Document, Ref, &rustudio_core::terrain::Voxels, (Vec3, Vec3)) -> T,
+) -> mlua::Result<Option<T>> {
+    {
+        let w = world(lua)?;
+        if let Some((r, ref v)) = w.terrain_edit {
+            if v.count() == 0 {
+                return Ok(None);
+            }
+            let Some((lo, hi)) = v.world_bounds() else { return Ok(None) };
+            return Ok(Some(f(w.d(), r, v, (Vec3::from(lo), Vec3::from(hi)))));
+        }
+    }
+    let Some((r, v, bounds)) = terrain_state(lua)? else { return Ok(None) };
+    let w = world(lua)?;
+    Ok(Some(f(w.d(), r, &v, bounds)))
+}
+
+fn terrain_can_overlap(d: &Document, r: Ref, filter: &Filter) -> bool {
+    let can_collide = !matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
+    let can_query = !matches!(d.prop(r, "CanQuery"), Some(Variant::Bool(false)));
+    (filter.brute_force || ((can_query || can_collide) && (!filter.respect_collide || can_collide)))
+        && filter.passes(d, r)
+}
+
+fn terrain_hits_shape(
+    lua: &Lua,
+    shape: OverlapShape,
+    filter: &Filter,
+) -> mlua::Result<Option<Ref>> {
+    let tol = filter.tolerance.max(0.0);
+    let (qlo, qhi) = shape.broadphase_aabb(tol);
+    let hit = with_live_terrain(lua, |d, tr, v, (tlo, thi)| {
+        if !terrain_can_overlap(d, tr, filter) {
+            return None;
+        }
+        if tlo.x > qhi.x || thi.x < qlo.x
+            || tlo.y > qhi.y || thi.y < qlo.y
+            || tlo.z > qhi.z || thi.z < qlo.z
+        {
+            return None;
+        }
+        let overlapped = match shape {
+            OverlapShape::Aabb(lo, hi) => {
+                let c = (lo + hi) * 0.5;
+                let cf = Xform { pos: c, rot: glam::Mat3::IDENTITY };
+                let sz = (hi - lo).max(Vec3::ZERO);
+                v.is_point_inside_solid(c.to_array())
+                    || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), |tri| {
+                        rustudio_physics::query_shapes::part_overlaps_triangle(
+                            &cf,
+                            sz,
+                            rustudio_physics::query_shapes::BOX,
+                            tri.map(Vec3::from),
+                            tol,
+                        )
+                    })
+            }
+            OverlapShape::Obb(cf, size) => {
+                v.is_point_inside_solid(cf.pos.to_array())
+                    || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), |tri| {
+                        rustudio_physics::query_shapes::part_overlaps_triangle(
+                            &cf,
+                            size,
+                            rustudio_physics::query_shapes::BOX,
+                            tri.map(Vec3::from),
+                            tol,
+                        )
+                    })
+            }
+            OverlapShape::Sphere(c, r) => {
+                v.is_point_inside_solid(c.to_array())
+                    || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), |tri| {
+                        rustudio_physics::query_shapes::sphere_triangle(c, r + tol, tri.map(Vec3::from))
+                    })
+            }
+        };
+        overlapped.then_some(tr)
+    })?;
+    Ok(hit.flatten())
+}
+
+/// Parts (and optionally Terrain) within `root` (Workspace or WorldModel) whose
+/// bounds overlap `shape` (with `filter.tolerance` outward expansion).
+fn overlap_in(
+    lua: &Lua,
+    root: Ref,
+    shape: OverlapShape,
     filter: &Filter,
     max: usize,
+    include_terrain: bool,
 ) -> mlua::Result<Vec<Ref>> {
-    let out = overlap_once(lua, lo, hi, sphere, filter, max)?;
+    let out = overlap_once(lua, root, shape, filter, max, include_terrain)?;
     let mut stale = None;
     for r in &out {
-        if !queryable(lua, *r)? {
+        if !queryable(lua, root, *r)? {
             stale = Some(*r);
             break;
         }
     }
     let Some(r) = stale else { return Ok(out) };
     stale_query_part(lua, r, "overlap");
-    let out = overlap_once(lua, lo, hi, sphere, filter, max)?;
+    let out = overlap_once(lua, root, shape, filter, max, include_terrain)?;
     let mut keep = Vec::with_capacity(out.len());
     for r in out {
-        if queryable(lua, r)? {
+        if queryable(lua, root, r)? {
             keep.push(r);
         }
     }
@@ -3882,91 +4221,107 @@ fn overlap(
 
 fn overlap_once(
     lua: &Lua,
-    lo: Vec3,
-    hi: Vec3,
-    sphere: Option<(Vec3, f32)>,
+    root: Ref,
+    shape: OverlapShape,
     filter: &Filter,
     max: usize,
+    include_terrain: bool,
 ) -> mlua::Result<Vec<Ref>> {
-    if filter.include && filter.list.is_empty() {
+    if max == 0 || (filter.include && filter.list.is_empty()) {
         return Ok(Vec::new());
     }
-    query_parts(lua)?;
-    let w = world(lua)?;
-    let d = w.d();
-    let mut out = Vec::new();
-    let mut gridded = false;
-    if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-        let mut refs = std::mem::take(&mut c.scratch_refs);
-        refs.clear();
-        if c.grid.in_box_into(lo, hi, &mut refs) {
-            gridded = true;
-            for (r, (plo, phi)) in &c.grid.big {
-                if !(plo.is_finite() && phi.is_finite())
-                    || (plo.x <= hi.x
-                        && phi.x >= lo.x
-                        && plo.y <= hi.y
-                        && phi.y >= lo.y
-                        && plo.z <= hi.z
-                        && phi.z >= lo.z)
-                {
-                    refs.push((*r, u32::MAX));
+    let tol = filter.tolerance.max(0.0);
+    let (lo, hi) = shape.broadphase_aabb(tol);
+    let is_workspace = world(lua)?.d().workspace() == Some(root);
+    if !is_workspace {
+        let w = world(lua)?;
+        let d = w.d();
+        let mut out = Vec::new();
+        for p in world_model_parts(d, root) {
+            if !filter.can_hit_part(&p) {
+                continue;
+            }
+            if shape.hits_part(&p, tol) && filter.passes(d, p.r) {
+                out.push(p.r);
+                if out.len() >= max {
+                    break;
                 }
             }
-            let stamp = c.next_seen_stamp();
-            for &(r, hint) in &refs {
-                let idx = match c.parts.get(hint as usize) {
-                    Some(p) if p.r == r => hint as usize,
-                    _ => match c.index.get(&r) {
-                        Some(&i) => i,
-                        None => continue,
-                    },
-                };
-                if c.seen_at[idx] == stamp {
-                    continue;
+        }
+        return Ok(out);
+    }
+
+    query_parts(lua)?;
+    let mut out = Vec::new();
+    let mut gridded = false;
+    {
+        let w = world(lua)?;
+        let d = w.d();
+        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+            let mut refs = std::mem::take(&mut c.scratch_refs);
+            refs.clear();
+            if c.grid.in_box_into(lo, hi, &mut refs) {
+                gridded = true;
+                for (r, (plo, phi)) in &c.grid.big {
+                    if !(plo.is_finite() && phi.is_finite())
+                        || (plo.x <= hi.x
+                            && phi.x >= lo.x
+                            && plo.y <= hi.y
+                            && phi.y >= lo.y
+                            && plo.z <= hi.z
+                            && phi.z >= lo.z)
+                    {
+                        refs.push((*r, u32::MAX));
+                    }
                 }
-                c.seen_at[idx] = stamp;
-                let p = &c.parts[idx];
-                if (!p.query && !p.collide) || (filter.respect_collide && !p.collide) {
-                    continue;
-                }
-                let (plo, phi) = part_aabb(p);
-                let hit = match sphere {
-                    Some((center, radius)) => (center.clamp(plo, phi) - center).length() <= radius,
-                    None => plo.cmple(hi).all() && phi.cmpge(lo).all(),
-                };
-                if hit && filter.passes(d, p.r) {
-                    out.push(p.r);
-                    if out.len() >= max {
-                        break;
+                let stamp = c.next_seen_stamp();
+                for &(r, hint) in &refs {
+                    let idx = match c.parts.get(hint as usize) {
+                        Some(p) if p.r == r => hint as usize,
+                        _ => match c.index.get(&r) {
+                            Some(&i) => i,
+                            None => continue,
+                        },
+                    };
+                    if c.seen_at[idx] == stamp {
+                        continue;
+                    }
+                    c.seen_at[idx] = stamp;
+                    let p = &c.parts[idx];
+                    if !filter.can_hit_part(p) {
+                        continue;
+                    }
+                    if shape.hits_part(p, tol) && filter.passes(d, p.r) {
+                        out.push(p.r);
+                        if out.len() >= max {
+                            break;
+                        }
                     }
                 }
             }
+            refs.clear();
+            c.scratch_refs = refs;
         }
-        refs.clear();
-        c.scratch_refs = refs;
     }
-    if gridded {
-        return Ok(out);
-    }
-    drop(w);
-    let parts = candidates(lua, filter)?;
-    let w = world(lua)?;
-    let d = w.d();
-    for p in parts.iter() {
-        if (!p.query && !p.collide) || (filter.respect_collide && !p.collide) {
-            continue;
-        }
-        let (plo, phi) = part_aabb(p);
-        let hit = match sphere {
-            Some((c, r)) => (c.clamp(plo, phi) - c).length() <= r,
-            None => plo.cmple(hi).all() && phi.cmpge(lo).all(),
-        };
-        if hit && filter.passes(d, p.r) {
-            out.push(p.r);
-            if out.len() >= max {
-                break;
+    if !gridded {
+        let parts = candidates(lua, filter)?;
+        let w = world(lua)?;
+        let d = w.d();
+        for p in parts.iter() {
+            if !filter.can_hit_part(p) {
+                continue;
             }
+            if shape.hits_part(p, tol) && filter.passes(d, p.r) {
+                out.push(p.r);
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+    }
+    if include_terrain && out.len() < max {
+        if let Some(tr) = terrain_hits_shape(lua, shape, filter)? {
+            out.push(tr);
         }
     }
     Ok(out)
@@ -9530,10 +9885,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "GetScale" => one(Value::Number(1.0)),
         "GetTouchingParts" => {
-            let (in_ws, this_collide, has_ti, xf, size, kind) = {
+            let (root, this_collide, has_ti, xf, size, kind) = {
                 let w = world(lua)?;
                 let d = w.d();
-                let in_ws = d.workspace().is_some_and(|ws| d.is_ancestor(ws, this));
+                let root = query_root(d, this);
                 let this_collide = !matches!(d.prop(this, "CanCollide"), Some(Variant::Bool(false)));
                 let has_ti = d.dom.get_by_ref(this).is_some_and(|i| {
                     i.children().iter().any(|&c| d.class_of(c).as_deref() == Some("TouchTransmitter"))
@@ -9543,15 +9898,19 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let cf = rustudio_render::scene::xform_of(d, this)
                     .unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
                 let kind = rustudio_physics::query_shapes::kind_of(d, this, &cls);
-                (in_ws, this_collide, has_ti, cf, sz, kind)
+                (root, this_collide, has_ti, cf, sz, kind)
             };
-            if !in_ws || (!this_collide && !has_ti) {
+            let Some(root) = root else {
+                return one(Value::Table(list(lua, Vec::new())?));
+            };
+            if !this_collide && !has_ti {
                 return one(Value::Table(list(lua, Vec::new())?));
             }
             let probe_part = QPart {
                 r: this,
                 xf,
                 size,
+                box_offset: Vec3::ZERO,
                 collide: true,
                 query: true,
                 touch: true,
@@ -9562,26 +9921,46 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 initial: Vec3::ONE,
             };
             let (lo, hi) = part_aabb(&probe_part);
-            let refs = overlap(lua, lo - Vec3::splat(0.01), hi + Vec3::splat(0.01), None, &Filter::none(), usize::MAX)?;
+            let refs = overlap_in(
+                lua,
+                root,
+                OverlapShape::Aabb(lo - Vec3::splat(0.01), hi + Vec3::splat(0.01)),
+                &Filter::none(),
+                usize::MAX,
+                false,
+            )?;
             let parts: Vec<Ref> = {
                 let w = world(lua)?;
                 let d = w.d();
+                let is_ws = d.workspace() == Some(root);
                 let cache = lua.app_data_ref::<QueryCache>();
                 refs.into_iter()
                     .filter(|&r| {
                         if r == this {
                             return false;
                         }
-                        let Some(q) = cache
-                            .as_ref()
-                            .and_then(|c| c.index.get(&r).and_then(|&i| c.parts.get(i)).copied())
-                        else {
-                            return false;
+                        let q = if is_ws {
+                            cache
+                                .as_ref()
+                                .and_then(|c| c.index.get(&r).and_then(|&i| c.parts.get(i)).copied())
+                        } else {
+                            d.class_of(r).and_then(|cls| world_root_part(d, r, &cls))
                         };
+                        let Some(q) = q else { return false };
                         if !q.collide && !has_ti {
                             return false;
                         }
-                        let _ = d;
+                        if q.cvx != 0 {
+                            let scale = rustudio_physics::physics_mesh::scale(q.initial, q.size);
+                            if let (Some(q_pieces), Some(q_hulls)) = (
+                                rustudio_physics::physics_mesh::pieces(q.cvx),
+                                rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
+                            ) {
+                                return rustudio_physics::query_shapes::part_pieces(
+                                    &xf, size, kind, &q.xf, scale, &q_pieces, &q_hulls,
+                                );
+                            }
+                        }
                         rustudio_physics::query_shapes::part_part(&xf, size, kind, &q.xf, q.size, q.shape)
                     })
                     .collect()
@@ -9765,7 +10144,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 Some(ref p) => params_filter_groups(lua, p),
                 None => Filter::none(),
             };
-            match cast(lua, origin, dir, &filter)? {
+            match cast_in(lua, this, origin, dir, &filter)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
                 None => one(Value::Nil),
             }
@@ -10001,7 +10380,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     filter.list.insert(p);
                 }
             }
-            match cast_swept(lua, origin, dir, &filter, grow, probe)? {
+            match cast_swept_in(lua, this, origin, dir, &filter, grow, probe)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
                 None => one(Value::Nil),
             }
@@ -10244,7 +10623,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 ignore_water,
                 ..Filter::none()
             };
-            match cast(lua, origin, dir, &filter)? {
+            match cast_in(lua, this, origin, dir, &filter)? {
                 Some((r, p, n, _)) => {
                     let terrain = lua
                         .app_data_ref::<QueryCache>()
@@ -10290,7 +10669,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 ..Filter::none()
             };
             let max = num(&arg(args, 3)).map(|n| n as usize).unwrap_or(20);
-            let parts = overlap(lua, lo, hi, None, &filter, max)?;
+            let parts = overlap_in(lua, this, OverlapShape::Aabb(lo, hi), &filter, max, false)?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInBox" => {
@@ -10300,61 +10679,42 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if !xform_is_finite(&cf) {
                 return one(Value::Table(lua.create_table()?));
             }
-            let r = cf.rot;
-            let axis_aligned = (r.x_axis.abs() - Vec3::X).length_squared() < 1e-6
-                && (r.y_axis.abs() - Vec3::Y).length_squared() < 1e-6
-                && (r.z_axis.abs() - Vec3::Z).length_squared() < 1e-6;
-            let ext = if axis_aligned {
-                Vec3::new(
-                    (size.x * 0.5).max(0.0),
-                    (size.y * 0.5).max(0.0),
-                    (size.z * 0.5).max(0.0),
-                )
-            } else {
-                let h = size * 0.5;
-                let e = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
-                if !e.is_finite() || size.min_element() < 0.0 {
-                    return one(Value::Table(lua.create_table()?));
-                }
-                e
-            };
+            // Clamp negative, NaN, or oversized extents to [0, 10000] per axis.
+            let clamp_axis = |x: f32| if !x.is_finite() || x < 0.0 { 0.0 } else { x.min(10000.0) };
+            let clamped = Vec3::new(clamp_axis(size.x), clamp_axis(size.y), clamp_axis(size.z));
             let filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
                 None => Filter::none(),
             };
-            let max = params
-                .as_ref()
-                .and_then(|p| num(&ud_value(p, "MaxParts")))
-                .filter(|n| *n > 0.0)
-                .map(|n| n as usize)
-                .unwrap_or(usize::MAX);
-            let parts = overlap(lua, cf.pos - ext, cf.pos + ext, None, &filter, max)?;
+            let parts = overlap_in(
+                lua,
+                this,
+                OverlapShape::Obb(cf, clamped),
+                &filter,
+                filter.max_parts,
+                true,
+            )?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInRadius" => {
             let c = cast_vec3(&arg(args, 1), 1)?;
             let r = cast_f32_arg(&arg(args, 2), 2)?;
             let params = cast_opt_overlap_params(lua, &arg(args, 3))?;
-            if !c.is_finite() || r.is_nan() || r < 0.0 {
+            if !c.is_finite() {
                 return one(Value::Table(lua.create_table()?));
             }
+            let r = if r.is_nan() || r < 0.0 { 0.0 } else { r.min(5000.0) };
             let filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
                 None => Filter::none(),
             };
-            let max = params
-                .as_ref()
-                .and_then(|p| num(&ud_value(p, "MaxParts")))
-                .filter(|n| *n > 0.0)
-                .map(|n| n as usize)
-                .unwrap_or(usize::MAX);
-            let parts = overlap(
+            let parts = overlap_in(
                 lua,
-                c - Vec3::splat(r),
-                c + Vec3::splat(r),
-                Some((c, r)),
+                this,
+                OverlapShape::Sphere(c, r),
                 &filter,
-                max,
+                filter.max_parts,
+                true,
             )?;
             one(Value::Table(list(lua, parts)?))
         }
@@ -10377,6 +10737,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     .class_of(p)
                     .filter(|c| doc::is_a(c, "BasePart"))
                     .ok_or_else(|| rt_err("Part parameter must be BasePart"))?;
+                if class == "Terrain" {
+                    return Err(rt_err("GetPartsInPart does not support Terrain."));
+                }
                 let _ = cast_opt_overlap_params(lua, &arg(args, 2))?;
                 drop(w);
                 let xf = part_xform(lua, p)?;
@@ -10408,10 +10771,21 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 };
                 (rustudio_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this), xf, size)
             };
+            let probe_box_offset = match &probe_cvx {
+                Some((scale, pieces, _)) => pieces
+                    .bounds()
+                    .map(|(lo, hi)| {
+                        let off = (lo + hi) * 0.5 * *scale;
+                        if off.length_squared() < 1e-10 || !off.is_finite() { Vec3::ZERO } else { off }
+                    })
+                    .unwrap_or(Vec3::ZERO),
+                None => Vec3::ZERO,
+            };
             let probe_part = QPart {
                 r: p,
                 xf,
                 size,
+                box_offset: probe_box_offset,
                 collide: true,
                 query: true,
                 touch: true,
@@ -10427,12 +10801,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 Value::Nil => Filter::none(),
                 _ => params_filter_groups(lua, &params),
             };
-            let max = num(&ud_value(&params, "MaxParts"))
-                .filter(|n| *n > 0.0)
-                .map(|n| n as usize)
-                .unwrap_or(usize::MAX);
+            let max = filter.max_parts;
+            let tol = filter.tolerance.max(0.0);
             let near = if is_workspace {
-                let refs = overlap(lua, lo, hi, None, &filter, usize::MAX)?;
+                let refs = overlap_in(lua, this, OverlapShape::Aabb(lo, hi), &filter, usize::MAX, false)?;
                 let cache = lua.app_data_ref::<QueryCache>();
                 refs.into_iter().filter_map(|r| {
                     let c = cache.as_ref()?;
@@ -10441,23 +10813,26 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             } else {
                 let w = world(lua)?;
                 let d = w.d();
-                d.dom.descendants_of(this).filter_map(|i| {
-                    let r = i.referent();
-                    if r == p || !doc::is_a(&i.class, "BasePart") || !filter.passes(d, r) {
-                        return None;
-                    }
-                    let q = world_root_part(d, r, &i.class)?;
-                    let (qlo, qhi) = part_aabb(&q);
-                    ((q.query || q.collide) && qlo.cmple(hi).all() && qhi.cmpge(lo).all()).then_some(q)
-                }).collect()
+                let exp_lo = lo - Vec3::splat(tol);
+                let exp_hi = hi + Vec3::splat(tol);
+                world_model_parts(d, this)
+                    .into_iter()
+                    .filter(|q| {
+                        q.r != p
+                            && filter.can_hit_part(q)
+                            && filter.passes(d, q.r)
+                            && {
+                                let (qlo, qhi) = part_aabb(q);
+                                qlo.cmple(exp_hi).all() && qhi.cmpge(exp_lo).all()
+                            }
+                    })
+                    .collect()
             };
-            let parts = {
+            let mut parts = {
                 let w = world(lua)?;
                 let d = w.d();
                 near.into_iter().filter(|q| {
-                    if q.r == p || query_root(d, q.r) != Some(this)
-                        || (filter.respect_collide && !q.collide)
-                    {
+                    if q.r == p || query_root(d, q.r) != Some(this) || !filter.can_hit_part(q) {
                         return false;
                     }
                     if let Some((p_scale, p_pieces, p_hulls)) = &probe_cvx {
@@ -10467,13 +10842,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                                 rustudio_physics::physics_mesh::pieces(q.cvx),
                                 rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
                             ) {
-                                return rustudio_physics::query_shapes::pieces_pieces(
-                                    &xf, *p_scale, p_pieces, p_hulls, &q.xf, scale, &q_pieces, &q_hulls,
+                                return rustudio_physics::query_shapes::pieces_pieces_tol(
+                                    &xf, *p_scale, p_pieces, p_hulls, &q.xf, scale, &q_pieces, &q_hulls, tol,
                                 );
                             }
                         }
-                        return rustudio_physics::query_shapes::part_pieces(
-                            &q.xf, q.size, q.shape, &xf, *p_scale, p_pieces, p_hulls,
+                        return rustudio_physics::query_shapes::part_pieces_tol(
+                            &q.xf, q.size, q.shape, &xf, *p_scale, p_pieces, p_hulls, tol,
                         );
                     }
                     if q.cvx != 0 {
@@ -10482,8 +10857,8 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             rustudio_physics::physics_mesh::pieces(q.cvx),
                             rustudio_physics::physics_mesh::overlap_hull_shapes(q.cvx, scale),
                         ) {
-                            return rustudio_physics::query_shapes::part_pieces(
-                                &xf, size, probe_kind, &q.xf, scale, &q_pieces, &q_hulls,
+                            return rustudio_physics::query_shapes::part_pieces_tol(
+                                &xf, size, probe_kind, &q.xf, scale, &q_pieces, &q_hulls, tol,
                             );
                         }
                     }
@@ -10494,13 +10869,65 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             rustudio_render::scene::content_string(d.prop(q.r, "MeshId"))
                         };
                         return match id.and_then(|id| rustudio_core::mesh_bvh::for_mesh(&id)) {
-                            Some(bvh) => rustudio_physics::query_shapes::obb_mesh_bvh(&xf, size, &q.xf, q.size, &bvh),
-                            None => rustudio_physics::query_shapes::obb_obb(&xf, size, &q.xf, q.size),
+                            Some(bvh) => rustudio_physics::query_shapes::obb_mesh_bvh(
+                                &xf,
+                                size + Vec3::splat(tol * 2.0),
+                                &q.xf,
+                                q.size,
+                                &bvh,
+                            ),
+                            None => rustudio_physics::query_shapes::part_part_tol(
+                                &xf,
+                                size,
+                                probe_kind,
+                                &q.xf,
+                                q.size,
+                                rustudio_physics::query_shapes::BOX,
+                                tol,
+                            ),
                         };
                     }
-                    rustudio_physics::query_shapes::part_part(&xf, size, probe_kind, &q.xf, q.size, q.shape)
+                    rustudio_physics::query_shapes::part_part_tol(&xf, size, probe_kind, &q.xf, q.size, q.shape, tol)
                 }).take(max).map(|q| q.r).collect::<Vec<_>>()
             };
+            if is_workspace && parts.len() < max {
+                let (plo, phi) = part_aabb(&probe_part);
+                let qlo = plo - Vec3::splat(tol);
+                let qhi = phi + Vec3::splat(tol);
+                let hit_terrain = with_live_terrain(lua, |d, tr, v, (tlo, thi)| {
+                    if tr == p {
+                        return None;
+                    }
+                    if !terrain_can_overlap(d, tr, &filter) {
+                        return None;
+                    }
+                    if tlo.x > qhi.x || thi.x < qlo.x
+                        || tlo.y > qhi.y || thi.y < qlo.y
+                        || tlo.z > qhi.z || thi.z < qlo.z
+                    {
+                        return None;
+                    }
+                    let centre = probe_part.box_xf().pos;
+                    let inside = v.is_point_inside_solid(centre.to_array());
+                    let hit = inside
+                        || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), |tri| {
+                            let tri = tri.map(Vec3::from);
+                            if let Some((p_scale, p_pieces, p_hulls)) = &probe_cvx {
+                                rustudio_physics::query_shapes::pieces_overlaps_triangle(
+                                    &xf, *p_scale, p_pieces, p_hulls, tri, tol,
+                                )
+                            } else {
+                                rustudio_physics::query_shapes::part_overlaps_triangle(
+                                    &xf, size, probe_kind, tri, tol,
+                                )
+                            }
+                        });
+                    hit.then_some(tr)
+                })?;
+                if let Some(Some(tr)) = hit_terrain {
+                    parts.push(tr);
+                }
+            }
             one(Value::Table(list(lua, parts)?))
         }
         "GetServerTimeNow" => one(Value::Number(
@@ -14223,6 +14650,126 @@ end
             let (requests, humanoid, tool) = run(side);
             assert_eq!(requests, vec![(humanoid, Some(tool)), (humanoid, None)], "side={side:?}");
         }
+    }
+
+    #[test]
+    fn spatial_queries_full_parity() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            -- 1. Rotated GetPartBoundsInBox & GetPartBoundsInRadius (exact OBB, not AABB)
+            local bar = Instance.new("Part", workspace)
+            bar.Name = "RotBar"
+            bar.Anchored = true
+            bar.Size = Vector3.new(20, 2, 2)
+            bar.CFrame = CFrame.new(0, 50, 0) * CFrame.Angles(0, math.rad(45), 0)
+
+            -- (5, 50, 5) is inside bar's world AABB but far from the rotated bar (which lies along (1, 0, -1))
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(5, 50, 5), Vector3.new(1, 1, 1)) == 0, "rotated OBB box corner must miss")
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(5, 50, -5), Vector3.new(1, 1, 1)) == 1, "rotated OBB box body must hit")
+            -- Rotated query box hitting an axis-aligned part only along its diagonal
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(5, 50, 5) * CFrame.Angles(0, math.rad(45), 0), Vector3.new(1, 1, 1)) == 0)
+            -- Negative extents clamp to 0 cleanly even when rotated
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(0, 50, 0) * CFrame.Angles(0, math.rad(45), 0), Vector3.new(-2, 2, 2)) == 1, "negative extent must clamp to 0 and hit center")
+            -- Sphere vs OBB
+            assert(#workspace:GetPartBoundsInRadius(Vector3.new(5, 50, 5), 1.5) == 0, "sphere vs rotated OBB corner must miss")
+            assert(#workspace:GetPartBoundsInRadius(Vector3.new(5, 50, -5), 0.5) == 1, "sphere vs rotated OBB body must hit")
+
+            -- MaxParts on GetPartBoundsInRadius
+            local p1 = Instance.new("Part", workspace); p1.Anchored = true; p1.Size = Vector3.new(2,2,2); p1.CFrame = CFrame.new(100, 50, 0)
+            local p2 = Instance.new("Part", workspace); p2.Anchored = true; p2.Size = Vector3.new(2,2,2); p2.CFrame = CFrame.new(101, 50, 0)
+            local p3 = Instance.new("Part", workspace); p3.Anchored = true; p3.Size = Vector3.new(2,2,2); p3.CFrame = CFrame.new(102, 50, 0)
+            local mp = OverlapParams.new(); mp.MaxParts = 2
+            assert(#workspace:GetPartBoundsInRadius(Vector3.new(101, 50, 0), 5, mp) == 2, "MaxParts must cap radius results")
+
+            -- 2. OverlapParams.Tolerance expands query volume outward (0..=0.05)
+            local target = Instance.new("Part", workspace)
+            target.Name = "TolTarget"
+            target.Anchored = true
+            target.Size = Vector3.new(2, 2, 2)
+            target.CFrame = CFrame.new(200, 50, 0)
+            -- Box from x=201.03..203.03 leaves a 0.03 stud gap to target's +X face at 201.0
+            local ov0 = OverlapParams.new(); ov0.Tolerance = 0.02
+            local ov1 = OverlapParams.new(); ov1.Tolerance = 0.04
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(202.03, 50, 0), Vector3.new(2, 2, 2), ov0) == 0, "tol 0.02 must miss 0.03 gap")
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(202.03, 50, 0), Vector3.new(2, 2, 2), ov1) == 1, "tol 0.04 must hit 0.03 gap")
+            assert(#workspace:GetPartBoundsInRadius(Vector3.new(202.03, 50, 0), 1.0, ov0) == 0, "radius tol 0.02 must miss")
+            assert(#workspace:GetPartBoundsInRadius(Vector3.new(202.03, 50, 0), 1.0, ov1) == 1, "radius tol 0.04 must hit")
+            local probe = Instance.new("Part"); probe.Size = Vector3.new(2, 2, 2); probe.CFrame = CFrame.new(202.03, 50, 0)
+            assert(#workspace:GetPartsInPart(probe, ov0) == 0, "GetPartsInPart tol 0.02 must miss")
+            assert(#workspace:GetPartsInPart(probe, ov1) == 1, "GetPartsInPart tol 0.04 must hit")
+            assert(not pcall(function() ov0.Tolerance = 0.1 end), "Tolerance > 0.05 must error")
+            assert(not pcall(function() ov0.Tolerance = -0.01 end), "Tolerance < 0 must error")
+
+            -- 3. BruteForceAllSlow bypasses CanQuery=false AND RespectCanCollide, while keeping CollisionGroup & Filter
+            local PS = game:GetService("PhysicsService")
+            PS:RegisterCollisionGroup("Ghost")
+            PS:CollisionGroupSetCollidable("Default", "Ghost", false)
+            local hidden = Instance.new("Part", workspace)
+            hidden.Name = "Hidden"
+            hidden.Anchored = true
+            hidden.CanCollide = false
+            hidden.CanQuery = false
+            hidden.Size = Vector3.new(4, 4, 4)
+            hidden.CFrame = CFrame.new(300, 50, 0)
+            local rp = RaycastParams.new(); rp.RespectCanCollide = true
+            assert(workspace:Raycast(Vector3.new(300, 60, 0), Vector3.new(0, -20, 0), rp) == nil)
+            rp.BruteForceAllSlow = true
+            local rhit = workspace:Raycast(Vector3.new(300, 60, 0), Vector3.new(0, -20, 0), rp)
+            assert(rhit ~= nil and rhit.Instance == hidden, "BruteForceAllSlow raycast must hit CanQuery=false + CanCollide=false even with RespectCanCollide")
+            local op = OverlapParams.new(); op.RespectCanCollide = true; op.BruteForceAllSlow = true
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(300, 50, 0), Vector3.new(1, 1, 1), op) == 1, "BruteForceAllSlow overlap must hit")
+            -- CollisionGroup still filters under BruteForceAllSlow
+            hidden.CollisionGroup = "Ghost"
+            assert(workspace:Raycast(Vector3.new(300, 60, 0), Vector3.new(0, -20, 0), rp) == nil, "CollisionGroup must still filter under BruteForceAllSlow")
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(300, 50, 0), Vector3.new(1, 1, 1), op) == 0, "CollisionGroup must still filter overlap under BruteForceAllSlow")
+
+            -- 4. WorldModel isolation (even when WorldModel is parented under Workspace!)
+            local wm = Instance.new("WorldModel", workspace)
+            local wp = Instance.new("Part", wm)
+            wp.Name = "WorldModelPart"
+            wp.Anchored = true
+            wp.Size = Vector3.new(4, 4, 4)
+            wp.CFrame = CFrame.new(400, 50, 0)
+            local wp2 = Instance.new("Part", wm)
+            wp2.Anchored = true
+            wp2.Size = Vector3.new(4, 4, 4)
+            wp2.CFrame = CFrame.new(402, 50, 0)
+            -- Workspace queries must NOT see WorldModel descendants
+            assert(workspace:Raycast(Vector3.new(400, 60, 0), Vector3.new(0, -20, 0)) == nil, "workspace:Raycast must ignore WorldModel parts")
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(400, 50, 0), Vector3.new(2, 2, 2)) == 0, "workspace:GetPartBoundsInBox must ignore WorldModel parts")
+            assert(#workspace:GetPartBoundsInRadius(Vector3.new(400, 50, 0), 2) == 0, "workspace:GetPartBoundsInRadius must ignore WorldModel parts")
+            assert(workspace:IsRegion3Empty(Region3.new(Vector3.new(399, 49, -1), Vector3.new(401, 51, 1))), "workspace:IsRegion3Empty must ignore WorldModel")
+            -- WorldModel queries MUST see its own parts (cast at x=399 so only wp is under the ray, not wp2 at x=400..404)
+            local wh = wm:Raycast(Vector3.new(399, 60, 0), Vector3.new(0, -20, 0))
+            assert(wh ~= nil and wh.Instance == wp, "WorldModel:Raycast must hit its part")
+            local wsh = wm:Spherecast(Vector3.new(399, 60, 0), 0.5, Vector3.new(0, -20, 0))
+            assert(wsh ~= nil and wsh.Instance == wp, "WorldModel:Spherecast must hit its part")
+            local wbh = wm:Blockcast(CFrame.new(399, 60, 0), Vector3.new(1, 1, 1), Vector3.new(0, -20, 0))
+            assert(wbh ~= nil and wbh.Instance == wp, "WorldModel:Blockcast must hit its part")
+            local wfh = wm:FindPartOnRay(Ray.new(Vector3.new(399, 60, 0), Vector3.new(0, -20, 0)))
+            assert(wfh == wp, "WorldModel:FindPartOnRay must hit its part")
+            assert(#wm:GetPartBoundsInBox(CFrame.new(400, 50, 0), Vector3.new(1, 1, 1)) == 2, "WorldModel:GetPartBoundsInBox must hit both overlapping parts")
+            assert(#wm:GetPartBoundsInRadius(Vector3.new(399, 50, 0), 0.5) == 1, "WorldModel:GetPartBoundsInRadius must hit wp")
+            assert(not wm:IsRegion3Empty(Region3.new(Vector3.new(399, 49, -1), Vector3.new(401, 51, 1))), "WorldModel:IsRegion3Empty must see its part")
+            assert(wm:ArePartsTouchingOthers({wp}), "WorldModel:ArePartsTouchingOthers must see wp2")
+            assert(#wp:GetTouchingParts() == 1 and wp:GetTouchingParts()[1] == wp2, "BasePart:GetTouchingParts must work inside WorldModel")
+
+            -- 5. Same-frame Terrain overlap in GetPartBoundsInBox / GetPartBoundsInRadius / GetPartsInPart
+            local terrain = workspace.Terrain
+            terrain:FillBlock(CFrame.new(500, 50, 0), Vector3.new(12, 12, 12), Enum.Material.Grass)
+            local boxHits = workspace:GetPartBoundsInBox(CFrame.new(500, 50, 0), Vector3.new(2, 2, 2))
+            assert(#boxHits == 1 and boxHits[1] == terrain, "same-frame Terrain must hit GetPartBoundsInBox")
+            local radHits = workspace:GetPartBoundsInRadius(Vector3.new(500, 58, 0), 3)
+            assert(#radHits == 1 and radHits[1] == terrain, "same-frame Terrain surface must hit GetPartBoundsInRadius")
+            local missHits = workspace:GetPartBoundsInBox(CFrame.new(500, 75, 0), Vector3.new(2, 2, 2))
+            assert(#missHits == 0, "air above Terrain must miss GetPartBoundsInBox")
+            local tprobe = Instance.new("Part"); tprobe.Size = Vector3.new(2, 2, 2); tprobe.CFrame = CFrame.new(500, 50, 0)
+            local pipHits = workspace:GetPartsInPart(tprobe)
+            assert(#pipHits == 1 and pipHits[1] == terrain, "same-frame Terrain must hit GetPartsInPart")
+        "#).exec().unwrap();
+        let _ = rt.leave();
     }
 }
 

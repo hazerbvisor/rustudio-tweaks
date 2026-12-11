@@ -1414,6 +1414,70 @@ impl PhysicalProperties {
     }
 }
 
+/// Default `Workspace.AirDensity` (kg/m³ equivalent in Roblox units).
+pub const AIR_DENSITY_DEFAULT: f32 = 0.0012;
+
+/// Altitude-dependent wind multiplier fitted to Studio's AtmosphereSensor.
+#[inline]
+pub fn wind_scale_at(y: f32) -> f32 {
+    if y < 0.0 {
+        return 0.0;
+    }
+    (y.max(7.68e-5) / 5.0).powf(0.20735).min(3.0)
+}
+
+/// Altitude-dependent air density fitted to Studio's AtmosphereSensor.
+#[inline]
+pub fn air_density_at(base: f32, y: f32) -> f32 {
+    base.max(0.0) * (-y.max(0.0) / 33381.0).exp()
+}
+
+/// Aerodynamic 6-face pressure force & torque (world space, around the part's center)
+/// for a box of `size` and orientation `rot` moving at `v_rel = v_body - v_wind` with
+/// angular velocity `w` in a fluid of density `rho`.
+#[inline]
+pub fn fluid_box_force(size: glam::Vec3, rot: glam::Mat3, v_rel: glam::Vec3, w: glam::Vec3, rho: f32) -> (glam::Vec3, glam::Vec3) {
+    if rho <= 0.0 {
+        return (glam::Vec3::ZERO, glam::Vec3::ZERO);
+    }
+    let h = size * 0.5;
+    let faces = [
+        (rot.x_axis, h.x, size.y * size.z),
+        (rot.y_axis, h.y, size.x * size.z),
+        (rot.z_axis, h.z, size.x * size.y),
+    ];
+    let mut f = glam::Vec3::ZERO;
+    let mut t = glam::Vec3::ZERO;
+    for (axis, half, area) in faces {
+        for n in [axis, -axis] {
+            let c = n * half;
+            let vn = (v_rel + w.cross(c)).dot(n);
+            if vn > 0.0 {
+                let ff = -n * (1.2 * rho * vn * vn * area);
+                f += ff;
+                t += c.cross(ff);
+            }
+        }
+    }
+    (f, t)
+}
+
+/// Cached O(1) lookup of `(friction, elasticity, friction_weight, elasticity_weight)`
+/// for a Terrain voxel material ID (`0..32`, `crate::terrain::material_name`).
+#[inline]
+pub fn terrain_material_phys(mat: u8) -> (f32, f32, f32, f32) {
+    static TABLE: std::sync::OnceLock<[(f32, f32, f32, f32); 32]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut out = [(0.3, 0.5, 1.0, 1.0); 32];
+        for m in 0u8..32 {
+            let pp = PhysicalProperties::for_material(crate::terrain::material_name(m));
+            out[m as usize] = (pp.friction, pp.elasticity, pp.friction_weight, pp.elasticity_weight);
+        }
+        out
+    });
+    table[(mat as usize).min(31)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

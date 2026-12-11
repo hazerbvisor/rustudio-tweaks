@@ -386,6 +386,8 @@ impl Account {
                             "Signed in as {who} (session from {})",
                             match source {
                                 CookieSource::Keyring => "the login keyring".to_string(),
+                                CookieSource::LocalFile =>
+                                    "local file (no system keyring)".to_string(),
                                 CookieSource::File { imported: true } =>
                                     "the cookie file, now in the login keyring".to_string(),
                                 CookieSource::File { imported: false } =>

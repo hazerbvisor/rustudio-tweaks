@@ -1156,8 +1156,12 @@ fn write_prop_live(doc: &mut Document, r: Ref, key: &str, value: Variant) {
 }
 
 /// Solves forward kinematics down the rig's Motor6D / AnimationConstraint
-/// hierarchy AND updates rigidly welded / accessory parts so the Edit-mode
-/// 3D viewport animates in real time without touching the place undo stack.
+/// hierarchy AND updates rigidly welded / accessory parts using transient
+/// visual-only `Document::set_visual_part_cframe` overrides (matching Studio's
+/// `Animator::stepAnimations` + `BasePart::notifyVisuallyMoved`).
+///
+/// Serialized `BasePart.CFrame` in `doc.dom` is NEVER mutated, `place_revision`
+/// is NEVER bumped, and Team Create NEVER receives `CFrame` updates.
 fn solve_edit_mode_fk(
     doc: &mut Document,
     rig: &RigCache,
@@ -1168,7 +1172,7 @@ fn solve_edit_mode_fk(
 
     if let Some(rp) = rig.root_part_ref {
         world_cframes.insert(rp, root_world);
-        write_prop_live(doc, rp, "CFrame", Variant::CFrame(root_world.to_cframe()));
+        doc.set_visual_part_cframe(rp, root_world);
     }
 
     // 1. Solve Motor6D & AnimationConstraint chain top-down.
@@ -1197,7 +1201,7 @@ fn solve_edit_mode_fk(
             &cf_inv(&joint.c1),
         );
         world_cframes.insert(p1_ref, p1_cf);
-        write_prop_live(doc, p1_ref, "CFrame", Variant::CFrame(p1_cf.to_cframe()));
+        doc.set_visual_part_cframe(p1_ref, p1_cf);
     }
 
     // 2. Propagate rigidly welded / accessory parts attached to solved body parts.
@@ -1287,13 +1291,13 @@ fn solve_edit_mode_fk(
                         let cf0 = world_cframes[&p0];
                         let cf1 = cf_mul(&cf_mul(&cf0, &c0), &cf_inv(&c1));
                         world_cframes.insert(p1, cf1);
-                        write_prop_live(doc, p1, "CFrame", Variant::CFrame(cf1.to_cframe()));
+                        doc.set_visual_part_cframe(p1, cf1);
                         progress = true;
                     } else if has1 && !has0 {
                         let cf1 = world_cframes[&p1];
                         let cf0 = cf_mul(&cf_mul(&cf1, &c1), &cf_inv(&c0));
                         world_cframes.insert(p0, cf0);
-                        write_prop_live(doc, p0, "CFrame", Variant::CFrame(cf0.to_cframe()));
+                        doc.set_visual_part_cframe(p0, cf0);
                         progress = true;
                     }
                 }
@@ -1304,13 +1308,13 @@ fn solve_edit_mode_fk(
                         let cf0 = world_cframes[&p0];
                         let cf1 = cf_mul(&cf0, &rel);
                         world_cframes.insert(p1, cf1);
-                        write_prop_live(doc, p1, "CFrame", Variant::CFrame(cf1.to_cframe()));
+                        doc.set_visual_part_cframe(p1, cf1);
                         progress = true;
                     } else if has1 && !has0 {
                         let cf1 = world_cframes[&p1];
                         let cf0 = cf_mul(&cf1, &cf_inv(&rel));
                         world_cframes.insert(p0, cf0);
-                        write_prop_live(doc, p0, "CFrame", Variant::CFrame(cf0.to_cframe()));
+                        doc.set_visual_part_cframe(p0, cf0);
                         progress = true;
                     }
                 }
@@ -1373,7 +1377,7 @@ pub fn step_rig_animation(doc: &mut Document, rig: &RigCache, data: &AnimationDa
         evaluated_transforms.insert(part_name.clone(), xf);
     }
 
-    // Evaluate and write FaceControls FACS properties.
+    // Evaluate and apply transient FaceControls FACS preview weights (never mutating DOM).
     if let Some(fc_ref) = rig.face_controls_ref {
         for &(facs_name, _) in FACS_CONTROLS {
             let val = root_tracks
@@ -1383,7 +1387,7 @@ pub fn step_rig_animation(doc: &mut Document, rig: &RigCache, data: &AnimationDa
                 .and_then(|v| v.as_f32())
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
-            write_prop_live(doc, fc_ref, facs_name, Variant::Float32(val));
+            doc.set_visual_facs(fc_ref, ustr(facs_name), val);
         }
     }
 
@@ -1436,7 +1440,7 @@ pub fn apply_rig_pose_direct(
     if let Some(fc_ref) = rig.face_controls_ref {
         for &(facs_name, _) in FACS_CONTROLS {
             let val = facs.get(facs_name).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            write_prop_live(doc, fc_ref, facs_name, Variant::Float32(val));
+            doc.set_visual_facs(fc_ref, ustr(facs_name), val);
         }
     }
 
@@ -1507,27 +1511,30 @@ pub fn compute_rig_fk_world(
     by_name
 }
 
-/// Resets all joint/bone `Transform`s to identity, resets all `FaceControls`
-/// weights to `0.0`, restores `rig.root_cframe`, and recomputes rest part
-/// `CFrame`s.
+/// Resets all joint/bone `Transform`s to identity and clears all transient
+/// Edit-mode visual CFrame & `FaceControls` overrides so the viewport snaps
+/// straight back to the untouched serialized `doc.dom` rest pose.
 pub fn reset_rig_pose(doc: &mut Document, rig: &RigCache) {
     let id_cf = CFrame::identity();
     for joint in rig.joints_by_part.values() {
         write_prop_live(doc, joint.joint_ref, "Transform", Variant::CFrame(id_cf));
     }
     if let Some(fc_ref) = rig.face_controls_ref {
-        for &(facs_name, _) in FACS_CONTROLS {
-            write_prop_live(doc, fc_ref, facs_name, Variant::Float32(0.0));
+        doc.clear_visual_facs(fc_ref);
+    }
+    let mut to_clear: Vec<Ref> = rig.initial_part_cframes.keys().copied().collect();
+    if let Some(rp) = rig.root_part_ref {
+        to_clear.push(rp);
+    }
+    to_clear.extend(rig.part_refs.values().copied());
+    if let Some(root_model) = rig.root_ref {
+        for r in collect_rig_descendants(doc, root_model) {
+            if is_base_part(doc, r) {
+                to_clear.push(r);
+            }
         }
     }
-    let root_world = rig.root_cframe.unwrap_or(IDENTITY_XFORM);
-    let empty_transforms = HashMap::new();
-    solve_edit_mode_fk(doc, rig, root_world, &empty_transforms);
-    for (&part_ref, &orig_cf) in &rig.initial_part_cframes {
-        if is_base_part(doc, part_ref) {
-            write_prop_live(doc, part_ref, "CFrame", Variant::CFrame(orig_cf.to_cframe()));
-        }
-    }
+    doc.clear_visual_part_cframes(to_clear);
 }
 
 // ============================================================================

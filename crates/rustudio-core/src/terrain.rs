@@ -983,6 +983,262 @@ impl Voxels {
             .any(|k| self.chunks.get(k).is_some_and(Chunk::has_solid))
     }
 
+    /// Evaluates the solid surface-nets vertex `(world_pos, outward_normal)` and
+    /// dominant solid material for global dual cell `gc` (whose 8 voxel corners
+    /// are `gc + (dx, dy, dz)` for `dx, dy, dz in 0..=1`), matching `Grid::cell_vertex`.
+    fn eval_solid_cell(sampler: &Sampler<'_>, gc: [i32; 3]) -> ([f32; 3], [f32; 3], u8) {
+        let mut d = [0.0f32; 8];
+        let mut kinds = [0u8; 8];
+        let mut sums: [(u8, f32); 8] = [(0, 0.0); 8];
+        let mut nmat = 0usize;
+        for i in 0..8 {
+            let (m, occ) = sampler.get(
+                gc[0] + (i & 1) as i32,
+                gc[1] + ((i >> 1) & 1) as i32,
+                gc[2] + ((i >> 2) & 1) as i32,
+            );
+            if m != 0 && m != WATER {
+                let s = 0.5 + 0.5 * occ;
+                d[i] = s;
+                kinds[i] = 1;
+                match sums[..nmat].iter_mut().find(|e| e.0 == m) {
+                    Some(e) => e.1 += s,
+                    None => {
+                        sums[nmat] = (m, s);
+                        nmat += 1;
+                    }
+                }
+            }
+        }
+        let mut best_mat = (0u8, -1.0f32);
+        for &(m, o) in &sums[..nmat] {
+            if o > best_mat.1 + 1e-6 || ((o - best_mat.1).abs() <= 1e-6 && m < best_mat.0) {
+                best_mat = (m, o);
+            }
+        }
+        let mut sum = [0.0f32; 3];
+        let mut n = 0u32;
+        for &(a, b) in &CUBE_EDGES {
+            if kinds[a] != kinds[b] {
+                let t = if kinds[a] > kinds[b] {
+                    ((d[a] - 0.5) * 2.0).clamp(0.0, 1.0)
+                } else {
+                    1.0 - ((d[b] - 0.5) * 2.0).clamp(0.0, 1.0)
+                };
+                for (k, s) in sum.iter_mut().enumerate() {
+                    let ca = ((a >> k) & 1) as f32;
+                    let cb = ((b >> k) & 1) as f32;
+                    *s += ca + (cb - ca) * t;
+                }
+                n += 1;
+            }
+        }
+        let mut fp = if n > 0 { sum.map(|s| s / n as f32) } else { [0.5; 3] };
+        let nrm = gradient_normal(&d, fp)
+            .or_else(|| gradient_normal(&d, [0.5; 3]))
+            .unwrap_or([0.0, 1.0, 0.0]);
+        let shape = shape_of(best_mat.0);
+        if shape.cubify {
+            fp = [0.5; 3];
+        } else if shape.quantize > 0.0 {
+            fp = fp.map(|f| ((f - 0.5) / shape.quantize).round() * shape.quantize + 0.5);
+        } else if shape.shift > 0.0 {
+            let h = studio_cell_hash(gc);
+            for (k, f) in fp.iter_mut().enumerate() {
+                let b = ((h >> (8 * k)) & 0xff) as f32;
+                *f += (2.0 * b / 255.0 - 1.0) * shape.shift;
+            }
+        }
+        fp = fp.map(|f| f.clamp(0.0, 1.0));
+        let pos = [0, 1, 2].map(|k| ((gc[k] as f64 + fp[k] as f64 + 0.5) * VOXEL as f64) as f32);
+        (pos, nrm, best_mat.0)
+    }
+
+    /// Whether `world` (studs) lies inside the solid (non-water) terrain volume.
+    /// Fast-paths all-solid and all-air dual cells in O(1), and tests the local
+    /// surface-nets tangent plane for mixed boundary cells.
+    pub fn is_point_inside_solid(&self, world: [f32; 3]) -> bool {
+        if self.chunks.is_empty() || !world.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let gc = [0, 1, 2].map(|k| (world[k] / VOXEL - 0.5).floor() as i32);
+        let sampler = self.sampler();
+        let mut solid_count = 0u8;
+        for i in 0..8 {
+            let (m, _) = sampler.get(
+                gc[0] + (i & 1) as i32,
+                gc[1] + ((i >> 1) & 1) as i32,
+                gc[2] + ((i >> 2) & 1) as i32,
+            );
+            if m != 0 && m != WATER {
+                solid_count += 1;
+            }
+        }
+        if solid_count == 0 {
+            return false;
+        }
+        if solid_count == 8 {
+            return true;
+        }
+        let (pos, nrm, _) = Self::eval_solid_cell(&sampler, gc);
+        let d = (world[0] - pos[0]) * nrm[0]
+            + (world[1] - pos[1]) * nrm[1]
+            + (world[2] - pos[2]) * nrm[2];
+        d <= 0.0
+    }
+
+    /// Early-exit solid surface triangle query over world AABB `[lo, hi]`.
+    /// Calls `test_tri` on each solid surface-nets triangle whose edge lies near
+    /// `[lo, hi]` and returns `true` on the first hit with zero heap allocations
+    /// per cell. Skips empty chunks and uniform `Layer::Same` layers.
+    pub fn any_solid_surface_tri_in_box(
+        &self,
+        lo: [f32; 3],
+        hi: [f32; 3],
+        mut test_tri: impl FnMut([[f32; 3]; 3]) -> bool,
+    ) -> bool {
+        if self.chunks.is_empty()
+            || !lo.iter().all(|v| v.is_finite())
+            || !hi.iter().all(|v| v.is_finite())
+            || lo[0] > hi[0]
+            || lo[1] > hi[1]
+            || lo[2] > hi[2]
+        {
+            return false;
+        }
+        let p_min = [0, 1, 2].map(|k| (lo[k] / VOXEL - 1.5).floor() as i32);
+        let p_max = [0, 1, 2].map(|k| (hi[k] / VOXEL + 0.5).floor() as i32);
+        let ck_lo = p_min.map(|v| v >> CHUNK_SHIFT);
+        let ck_hi = p_max.map(|v| v >> CHUNK_SHIFT);
+
+        let span = [0, 1, 2].map(|k| (ck_hi[k] as i64 - ck_lo[k] as i64 + 1).max(0));
+        let box_chunks = span[0].saturating_mul(span[1]).saturating_mul(span[2]);
+        let sampler = self.sampler();
+
+        let mut visit_chunk = |ck: [i32; 3]| -> bool {
+            if !self.has_solid_near(ck) {
+                return false;
+            }
+            let base = ck.map(|v| v << CHUNK_SHIFT);
+            let x0 = (p_min[0] - base[0]).clamp(0, CS as i32 - 1) as usize;
+            let x1 = (p_max[0] - base[0]).clamp(0, CS as i32 - 1) as usize;
+            let y0 = (p_min[1] - base[1]).clamp(0, CS as i32 - 1) as usize;
+            let y1 = (p_max[1] - base[1]).clamp(0, CS as i32 - 1) as usize;
+            let z0 = (p_min[2] - base[2]).clamp(0, CS as i32 - 1) as usize;
+            let z1 = (p_max[2] - base[2]).clamp(0, CS as i32 - 1) as usize;
+            if p_min[0] > base[0] + CS as i32 - 1
+                || p_max[0] < base[0]
+                || p_min[1] > base[1] + CS as i32 - 1
+                || p_max[1] < base[1]
+                || p_min[2] > base[2] + CS as i32 - 1
+                || p_max[2] < base[2]
+            {
+                return false;
+            }
+            let ch = self.chunks.get(&ck);
+            for lz in z0..=z1 {
+                let gz = base[2] + lz as i32;
+                // Fast-skip interior uniform Layer::Same slabs when neither X/Y borders
+                // nor Z+1 differ in solidness.
+                if let Some(c) = ch {
+                    if x1 + 1 < CS && y1 + 1 < CS && lz + 1 < CS {
+                        if let (Layer::Same(m0, _, _), Layer::Same(m1, _, _)) =
+                            (&c.layers[lz], &c.layers[lz + 1])
+                        {
+                            let s0 = *m0 != 0 && *m0 != WATER;
+                            let s1 = *m1 != 0 && *m1 != WATER;
+                            if s0 == s1 {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                for ly in y0..=y1 {
+                    let gy = base[1] + ly as i32;
+                    for lx in x0..=x1 {
+                        let gx = base[0] + lx as i32;
+                        let (ma, _) = sampler.get(gx, gy, gz);
+                        let a_in = ma != 0 && ma != WATER;
+                        for axis in 0..3 {
+                            let mut q = [gx, gy, gz];
+                            q[axis] += 1;
+                            let (mb, _) = sampler.get(q[0], q[1], q[2]);
+                            let b_in = mb != 0 && mb != WATER;
+                            if a_in == b_in {
+                                continue;
+                            }
+                            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                            let c00 = [gx, gy, gz];
+                            let mut c10 = c00;
+                            c10[u] -= 1;
+                            let mut c01 = c00;
+                            c01[v] -= 1;
+                            let mut c11 = c10;
+                            c11[v] -= 1;
+                            let (p00, _, m00) = Self::eval_solid_cell(&sampler, c00);
+                            let (p10, _, m10) = Self::eval_solid_cell(&sampler, c10);
+                            let (p11, _, m11) = Self::eval_solid_cell(&sampler, c11);
+                            let (p01, _, m01) = Self::eval_solid_cell(&sampler, c01);
+                            let (q4, m4) = if a_in {
+                                ([p00, p10, p11, p01], [m00, m10, m11, m01])
+                            } else {
+                                ([p00, p01, p11, p10], [m00, m01, m11, m10])
+                            };
+                            let flip = m4[1] == m4[3] && (m4[1] == m4[2] || m4[1] == m4[0]);
+                            let (t0, t1) = if !flip {
+                                ([q4[0], q4[1], q4[2]], [q4[0], q4[2], q4[3]])
+                            } else {
+                                ([q4[0], q4[1], q4[3]], [q4[1], q4[2], q4[3]])
+                            };
+                            if test_tri(t0) || test_tri(t1) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        };
+
+        if box_chunks <= (self.chunks.len() as i64 * 4).max(64) {
+            for cz in ck_lo[2]..=ck_hi[2] {
+                for cy in ck_lo[1]..=ck_hi[1] {
+                    for cx in ck_lo[0]..=ck_hi[0] {
+                        if visit_chunk([cx, cy, cz]) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut visited: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
+            for (&k, c) in &self.chunks {
+                if !c.has_solid() {
+                    continue;
+                }
+                for cand in [
+                    k,
+                    [k[0] - 1, k[1], k[2]],
+                    [k[0], k[1] - 1, k[2]],
+                    [k[0], k[1], k[2] - 1],
+                ] {
+                    if cand[0] >= ck_lo[0]
+                        && cand[0] <= ck_hi[0]
+                        && cand[1] >= ck_lo[1]
+                        && cand[1] <= ck_hi[1]
+                        && cand[2] >= ck_lo[2]
+                        && cand[2] <= ck_hi[2]
+                        && visited.insert(cand)
+                        && visit_chunk(cand)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// All chunk keys that could emit solid (non-water) surface geometry.
     pub fn solid_surface_chunks(&self) -> Vec<[i32; 3]> {
         if self.chunks.is_empty() {
@@ -2339,14 +2595,43 @@ pub fn chunk_solid_collision_meshes_many(
     per_chunk(keys, |key| chunk_solid_collision_mesh(v, key))
 }
 
-fn chunk_solid_collision_mesh_with(
+/// Like [`chunk_solid_collision_mesh`], also returning one dominant material byte per
+/// emitted triangle (with degenerate triangles pre-filtered so the triangle index order
+/// matches a `TriMesh` built with `FIX_INTERNAL_EDGES` only).
+pub fn chunk_solid_collision_mesh_with_mats(
+    v: &Voxels,
+    key: [i32; 3],
+) -> (Vec<[f32; 3]>, Vec<u32>, Vec<u8>) {
+    if !v.has_solid_near(key) {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    SOLID_COL_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        chunk_solid_collision_mesh_with_mats_scratch(&mut sc, v, key)
+    })
+}
+
+/// Parallel version of [`chunk_solid_collision_mesh_with_mats`].
+pub fn chunk_solid_collision_meshes_with_mats_many(
+    v: &Voxels,
+    keys: &[[i32; 3]],
+) -> Vec<(Vec<[f32; 3]>, Vec<u32>, Vec<u8>)> {
+    per_chunk(keys, |key| chunk_solid_collision_mesh_with_mats(v, key))
+}
+
+#[inline]
+fn dominant_tri_mat(m0: u8, m1: u8, m2: u8) -> u8 {
+    if m1 == m2 { m1 } else { m0 }
+}
+
+fn chunk_solid_collision_mesh_with_mats_scratch(
     sc: &mut SingleFieldScratch,
     v: &Voxels,
     key: [i32; 3],
-) -> (Vec<[f32; 3]>, Vec<u32>) {
+) -> (Vec<[f32; 3]>, Vec<u32>, Vec<u8>) {
     let (any_s, all_s, _) = sc.grid.fill(v, key, false);
     if !any_s || all_s {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     sc.reset();
     let gen = sc.gen;
@@ -2355,8 +2640,9 @@ fn chunk_solid_collision_mesh_with(
     let cell_id = &mut sc.cell_id;
     let mut positions = Vec::new();
     let mut indices = Vec::new();
+    let mut tri_mats = Vec::new();
 
-    let mut vert = |c: [usize; 3]| -> u32 {
+    let mut vert = |positions: &mut Vec<[f32; 3]>, c: [usize; 3]| -> u32 {
         let ci = cidx(c);
         if cell_gen[ci] == gen {
             return cell_id[ci];
@@ -2367,6 +2653,20 @@ fn chunk_solid_collision_mesh_with(
         cell_gen[ci] = gen;
         cell_id[ci] = id;
         id
+    };
+
+    let mut emit_tri = |positions: &[[f32; 3]], i0: u32, i1: u32, i2: u32, m0: u8, m1: u8, m2: u8| {
+        if i0 == i1 || i1 == i2 || i2 == i0 {
+            return;
+        }
+        let a = glam::Vec3::from_array(positions[i0 as usize]);
+        let b = glam::Vec3::from_array(positions[i1 as usize]);
+        let c = glam::Vec3::from_array(positions[i2 as usize]);
+        if (b - a).cross(c - a).length_squared() <= 1e-12 {
+            return;
+        }
+        indices.extend_from_slice(&[i0, i1, i2]);
+        tri_mats.push(dominant_tri_mat(m0, m1, m2));
     };
 
     for z in 1..=CS {
@@ -2387,7 +2687,12 @@ fn chunk_solid_collision_mesh_with(
                     c01[w] -= 1;
                     let mut c11 = c10;
                     c11[w] -= 1;
-                    let ids = [vert(c00), vert(c10), vert(c11), vert(c01)];
+                    let ids = [
+                        vert(&mut positions, c00),
+                        vert(&mut positions, c10),
+                        vert(&mut positions, c11),
+                        vert(&mut positions, c01),
+                    ];
                     let q4 = if a_in {
                         ids
                     } else {
@@ -2401,15 +2706,26 @@ fn chunk_solid_collision_mesh_with(
                     };
                     let flip = m[1] == m[3] && (m[1] == m[2] || m[1] == m[0]);
                     if !flip {
-                        indices.extend_from_slice(&[q4[0], q4[1], q4[2], q4[0], q4[2], q4[3]]);
+                        emit_tri(&positions, q4[0], q4[1], q4[2], m[0], m[1], m[2]);
+                        emit_tri(&positions, q4[0], q4[2], q4[3], m[0], m[2], m[3]);
                     } else {
-                        indices.extend_from_slice(&[q4[0], q4[1], q4[3], q4[1], q4[2], q4[3]]);
+                        emit_tri(&positions, q4[0], q4[1], q4[3], m[0], m[1], m[3]);
+                        emit_tri(&positions, q4[1], q4[2], q4[3], m[1], m[2], m[3]);
                     }
                 }
             }
         }
     }
-    (positions, indices)
+    (positions, indices, tri_mats)
+}
+
+fn chunk_solid_collision_mesh_with(
+    sc: &mut SingleFieldScratch,
+    v: &Voxels,
+    key: [i32; 3],
+) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let (p, i, _) = chunk_solid_collision_mesh_with_mats_scratch(sc, v, key);
+    (p, i)
 }
 
 // ------------------------------------------------- render chunks (round 21)

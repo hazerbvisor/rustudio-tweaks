@@ -900,6 +900,13 @@ impl Physics {
                 sv.property_wake(body);
             }
         }
+        for art in self.hums.articulated.values() {
+            for (r, d) in &art.synth_studio_descs {
+                for body in sv.joints.upsert(*r, d, true).into_iter().flatten() {
+                    sv.property_wake(body);
+                }
+            }
+        }
         for (r, d) in &seat_welds {
             for body in sv.joints.upsert(*r, d, true).into_iter().flatten() {
                 sv.property_wake(body);
@@ -909,6 +916,9 @@ impl Physics {
             sv.property_wake(body);
         }
         sv.contacts.no_collide.extend(c.no_collide_pairs.iter().flatten().copied());
+        for art in self.hums.articulated.values() {
+            sv.contacts.no_collide.extend(art.synth_no_collide.iter().copied());
+        }
         c.sig = sig;
         self.sj_cache = Some(c);
     }
@@ -1503,12 +1513,17 @@ impl Physics {
         }
         let mut driven_chassis: HashMap<rp::RigidBodyHandle, Vec<rp::RigidBodyHandle>> = HashMap::default();
         for &r in refs {
-            if !doc.class_of(r).is_some_and(|c| c == "Rotate") {
+            if doc.class_of(r).as_deref() != Some("Rotate") {
                 continue;
             }
             let (Some(p0), Some(p1)) = (ref_prop(doc, r, "Part0"), ref_prop(doc, r, "Part1")) else {
                 continue;
             };
+            let c0_rot = match doc.prop(r, "C0") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
+                _ => Mat3::IDENTITY,
+            };
+            let axis_local_on_p0 = -c0_rot.z_axis;
             let p0 = self.hums.desc_remap.get(&p0).copied().unwrap_or(p0);
             let p1 = self.hums.desc_remap.get(&p1).copied().unwrap_or(p1);
             let (b0, b1) = (self.body_of(p0), self.body_of(p1));
@@ -1530,12 +1545,7 @@ impl Physics {
             }
             let Some(p0_xf) = self.part_xform(doc, p0) else { continue };
             let Some(wheel_xf) = self.part_xform(doc, wheel_part) else { continue };
-            let c0_rot = match doc.prop(r, "C0") {
-                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
-                _ => Mat3::IDENTITY,
-            };
-            // Hinge axis in world space matches `Class::Rotate` (`-a.z()`).
-            let axis_w = (p0_xf.rot * (-c0_rot.z_axis)).normalize_or_zero();
+            let axis_w = (p0_xf.rot * axis_local_on_p0).normalize_or_zero();
             if axis_w == Vec3::ZERO {
                 continue;
             }

@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn collaborator_status_request_matches_two_arg_signal_signature() {
-        let args = collaborator_status_request(111067068, 1);
-        assert_eq!(args, vec![PropValue::Int64(111067068), PropValue::Enum(1)]);
+        let args = collaborator_status_request(123456789, 1);
+        assert_eq!(args, vec![PropValue::Int64(123456789), PropValue::Enum(1)]);
     }
 }

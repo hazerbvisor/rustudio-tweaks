@@ -833,10 +833,15 @@ fn facs_offsets(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> HashMap<
     else {
         return out;
     };
-    let value = |c: &str| match doc.prop(fc, c) {
-        Some(Variant::Float32(v)) => v,
-        Some(Variant::Float64(v)) => v as f32,
-        _ => 0.0,
+    let value = |c: &str| {
+        if let Some(&v) = doc.visual_facs.get(&(fc, rbx_dom_weak::ustr(c))) {
+            return v;
+        }
+        match doc.prop(fc, c) {
+            Some(Variant::Float32(v)) => v,
+            Some(Variant::Float64(v)) => v as f32,
+            _ => 0.0,
+        }
     };
     for (name, p, r) in rustudio_core::mesh::pose(f, &value) {
         if p == [0.0; 3] && r == [0.0; 3] {
@@ -925,7 +930,11 @@ impl Frames<'_> {
                 break self.world_with_facs(up, facs);
             }
             if rustudio_core::doc::is_a(&p.class, "BasePart") {
-                break if p.class == "Terrain" { id } else { cf(doc, up, "CFrame") };
+                break if p.class == "Terrain" {
+                    id
+                } else {
+                    rustudio_core::doc::xform_of(doc, up).unwrap_or(id)
+                };
             }
             up = p.parent();
         };
@@ -964,8 +973,8 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
         .map(|b| Xform { pos: (b.pos - base.center) * scale, rot: b.rot })
         .collect();
     let bind_inv: Vec<Xform> = bind.iter().map(inv).collect();
-    let part_inv = inv(&cf(doc, part, "CFrame"));
     let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+    let part_inv = inv(&rustudio_core::doc::xform_of(doc, part).unwrap_or(ident));
     let mut mats: Vec<Option<Xform>> = vec![None; n];
     // Parents come before children in Roblox meshes; resolve in passes.
     for _ in 0..n.max(1) {
@@ -985,7 +994,8 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
                     let m = if p == part {
                         ident
                     } else if let Some(pr) = look.part_rest[i] {
-                        mul(&part_inv, &mul(&cf(doc, p, "CFrame"), &pr))
+                        let p_xf = rustudio_core::doc::xform_of(doc, p).unwrap_or(ident);
+                        mul(&part_inv, &mul(&p_xf, &pr))
                     } else {
                         ident
                     };
@@ -1084,7 +1094,9 @@ pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Ve
 
 /// The world origin in a part's space (studs).
 pub fn origin_of(doc: &Document, part: Ref) -> Vec3 {
-    inv(&cf(doc, part, "CFrame")).pos
+    let xf = rustudio_core::doc::xform_of(doc, part)
+        .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+    inv(&xf).pos
 }
 
 /// Explicit `InitialSize` or `MeshSize` stored on `part` (ignoring reflection

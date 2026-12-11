@@ -417,7 +417,7 @@ impl HumStore {
 fn joint_connects_neck(d: &rustudio_core::doc::Document, joint: Ref, torso: Ref, head: Ref) -> bool {
     let Some(desc) = d.dom.get_by_ref(joint) else { return false };
     let cls = desc.class.as_str();
-    if cls == "NoCollisionConstraint" {
+    if matches!(desc.properties.get(&rustudio_core::ukey!("Enabled")), Some(Variant::Bool(false))) {
         return false;
     }
     let (p0, p1) = if rustudio_core::doc::is_a(cls, "JointInstance") || cls == "WeldConstraint" {
@@ -430,7 +430,18 @@ fn joint_connects_neck(d: &rustudio_core::doc::Document, joint: Ref, torso: Ref,
             _ => None,
         };
         (p0, p1)
-    } else if rustudio_core::doc::is_a(cls, "Constraint") {
+    } else if matches!(
+        cls,
+        "RigidConstraint"
+            | "BallSocketConstraint"
+            | "HingeConstraint"
+            | "UniversalConstraint"
+            | "CylindricalConstraint"
+            | "PrismaticConstraint"
+            | "RodConstraint"
+            | "RopeConstraint"
+            | "AnimationConstraint"
+    ) {
         let ap = |k: rbx_dom_weak::Ustr| match desc.properties.get(&k) {
             Some(Variant::Ref(a)) if a.is_some() => rustudio_core::body::attachment_part(d, *a),
             _ => None,

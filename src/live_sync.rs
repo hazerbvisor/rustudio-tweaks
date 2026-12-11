@@ -530,6 +530,10 @@ pub fn server_owned(class: &str, name: &str) -> bool {
     if class == "StarterGui" && name == "ShowDevelopmentGui" {
         return true;
     }
+    // Runtime-only animation joint transforms (never serialized or replicated in Studio).
+    if name == "Transform" && matches!(class, "Motor6D" | "AnimationConstraint" | "Bone") {
+        return true;
+    }
     // Avatar/mesh asset properties not in Roblox's Team Create replication schema.
     if (matches!(class, "WrapTarget" | "WrapLayer" | "BaseWrap") && name == "HSRContent")
         || (class == "SpecialMesh" && matches!(name, "LODX" | "LODY"))

@@ -26,16 +26,11 @@ const STUDIO: [(f32, f32); 4] = [(125.0, 16.8), (122.0, 18.9), (104.0, 34.1), (1
 /// Mean grey level and its standard deviation over a 15 × 15 point patch.
 fn patch(ed: &Editor, frame: &(u32, u32, Vec<u8>), p: Vec3) -> Option<(f32, f32)> {
     let (w, h, px) = frame;
-    let rect = ed.game.viewport_rect;
-    let scale = *w as f32 / rect.width().max(1.0);
+    // Project into the capture, independent of the editor layout and DPI.
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(*w as f32, *h as f32));
     let sp = ed.game.cam.project(rect, p)?;
-    let (cx, cy) = (
-        ((sp.x - rect.min.x) * scale) as i64,
-        ((sp.y - rect.min.y) * scale) as i64,
-    );
-    // Studio's patch is 15 × 15 points; on a HiDPI screen (a Retina Mac)
-    // the frame has `scale` pixels per point, so the same area is wider.
-    let half = (7.0 * scale).round() as i64;
+    let (cx, cy) = (sp.x as i64, sp.y as i64);
+    let half = 7;
     let mut vals = Vec::new();
     for dy in -half..=half {
         for dx in -half..=half {
@@ -136,6 +131,7 @@ impl SelfTest {
             );
             ed.set_document(doc);
             ed.show_grid = false;
+            ed.game.view_render_size = Some([607, 522]);
             ed.game.cam.pos = Vec3::new(-3.0, 9.0, 18.0);
             ed.game.cam.yaw = 0.0;
             ed.game.cam.pitch = (-7.0f32).atan2(23.0);
@@ -228,6 +224,7 @@ impl SelfTest {
             .unwrap_or(0);
         ok &= quads == 6;
         notes.push(format!("MaterialVariant TestBrick (ColorMap, StudsPerTile 2) on a Brick part: {quads} tiled faces (want 6)"));
+        ed.game.view_render_size = None;
         ed.show_grid = true;
         self.steps.push(Step {
             step: "material-textures",

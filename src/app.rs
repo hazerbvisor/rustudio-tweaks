@@ -2148,7 +2148,7 @@ impl Editor {
             match self.with_restored_anim_pose(|ed| ed.game.doc.encode_all(xml)) {
                 Ok(bytes) => {
                     crate::file_dialog::download_bytes(&filename, &bytes);
-                    let rev = self.game.doc.revision;
+                    let rev = self.game.doc.place_revision;
                     self.game.doc.mark_saved_at(rev);
                     self.system(format!("Downloaded '{filename}' ({} bytes)", bytes.len()));
                 }
@@ -3473,7 +3473,8 @@ impl Editor {
         if triggered_editor.contains(&"focus_props_filter") {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(crate::properties::PROPS_FILTER_ID)));
         }
-        let copied = triggered_editor.iter().any(|a| matches!(*a, "copy" | "cut"));
+        let copied = !self.anim_editor_active()
+            && triggered_editor.iter().any(|a| matches!(*a, "copy" | "cut"));
         for a in triggered_editor {
             self.run_action(a);
         }
@@ -3587,6 +3588,9 @@ impl Editor {
                 }
             }
             a if (a.starts_with("device") || a == "device_simulator") && self.device_sim_action(a) => {}
+            "copy" | "cut" | "paste" | "paste_into" | "delete" if self.anim_editor_active() => {
+                self.anim_editor_edit_action(a);
+            }
             "copy" => {
                 self.copy();
             }
@@ -5825,6 +5829,8 @@ impl RustudioApp {
                     ed.game.trim_play_memory();
                     if tight {
                         ed.game.assets.trim_memory();
+                        rustudio_engine::bytecode_cache::clear_memory();
+                        rustudio_core::core_scripts::clear_cache();
                     }
                     ed.game.textures.evict_all_loose();
                     rustudio_core::assets::clear_mesh_triangles_cache();
@@ -7488,7 +7494,7 @@ mod insert_gui_tests {
         assert!(ed.game.doc.dirty());
 
         // Upload succeeded and marked clean: follow-up runs automatically.
-        let rev = ed.game.doc.revision;
+        let rev = ed.game.doc.place_revision;
         ed.game.doc.mark_saved_at(rev);
         ed.confirm_saving = Some(super::PendingAfterSave {
             doc_id: orig_doc_id,
@@ -7607,7 +7613,7 @@ mod insert_gui_tests {
 
         // Back on the place, after marking saved: no browser prompt.
         app.ed.start.visible = false;
-        let rev = app.ed.game.doc.revision;
+        let rev = app.ed.game.doc.place_revision;
         app.ed.game.doc.mark_saved_at(rev);
         assert!(!app.should_prompt_before_unload());
     }
@@ -8029,8 +8035,7 @@ fn dock_tab_bar_contains(dock: &egui_dock::DockState<Tab>, pos: egui::Pos2) -> b
 /// the top of the screen.
 #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 fn lift_for_keyboard(ctx: &egui::Context) {
-    let ppp = ctx.pixels_per_point();
-    let keyboard = crate::android_bridge::ime_height_dp(ppp);
+    let keyboard = crate::android_bridge::ime_height_for(ctx);
     let was_open_id = egui::Id::new("ios_keyboard_was_open");
     let was_open = ctx.data(|d| d.get_temp::<bool>(was_open_id)).unwrap_or(false);
     let is_open = keyboard > 40.0;

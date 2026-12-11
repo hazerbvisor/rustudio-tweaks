@@ -816,15 +816,19 @@ impl Editor {
                 }
             }
             "clip_editor" => {
-                // Close BeeAnimate if open so the two animators never fight over Motor6Ds.
+                // Immediately release BeeAnimate before opening Clip Editor so the two
+                // animators never overlap even for a single tick.
                 if self.capability_state("bee_animate").1 == Some(true) {
+                    self.release_anim_editor_for_play();
                     self.trigger_capability("bee_animate");
                 }
                 self.trigger_capability("clip_editor");
             }
             "bee_animate" => {
-                // Close Clip Editor if open so the two animators never fight over Motor6Ds.
+                // Immediately release Clip Editor before opening BeeAnimate so the two
+                // animators never overlap even for a single tick.
                 if self.capability_state("clip_editor").1 == Some(true) {
+                    self.release_anim_editor_for_play();
                     self.trigger_capability("clip_editor");
                 }
                 self.trigger_capability("bee_animate");

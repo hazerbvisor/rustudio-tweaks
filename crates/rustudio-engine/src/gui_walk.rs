@@ -1967,9 +1967,15 @@ impl Walk<'_, '_> {
     fn measure_text(&mut self, r: Ref, wrap: f32, scale: f32) -> egui::Vec2 {
         let d = self.input.doc;
         let mut text = text_prop(d, r, "Text");
-        let is_placeholder = text.is_empty() && d.class_of(r).is_some_and(|c| c == "TextBox");
+        let is_tb = d.class_of(r).is_some_and(|c| c == "TextBox");
+        let is_placeholder = text.is_empty() && is_tb;
         if is_placeholder {
             text = text_prop(d, r, "PlaceholderText");
+        }
+        if !is_tb || is_placeholder {
+            if let Some(loc) = crate::runtime::domains::players_chat::loc::auto_localize(d, r, &text) {
+                text = loc;
+            }
         }
         let rich = boolp(d, r, "RichText", false) && !(self.gui.focus == Some(r) && d.class_of(r).as_deref() == Some("TextBox"));
         let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
@@ -3896,14 +3902,31 @@ impl Walk<'_, '_> {
         let tt = num(d, r, "TextTransparency", 0.0);
         let focused = self.gui.focus == Some(r);
         let is_textbox = class == "TextBox";
-        let is_placeholder = is_textbox && raw_text.is_empty();
+        let has_preedit = focused && !self.gui.ime_preedit.is_empty();
+        let is_placeholder = is_textbox && raw_text.is_empty() && !has_preedit;
         // Roblox shows PlaceholderText whenever Text is empty, even while focused.
         let mut text = if is_placeholder {
             col = color(d, r, "PlaceholderColor3", [0.5, 0.5, 0.5]);
             text_prop(d, r, "PlaceholderText")
+        } else if has_preedit {
+            let cur_b = {
+                let sh = super::share();
+                let c = sh.tb_cursor.get(&r).copied().unwrap_or(self.gui.tb_cursor);
+                if c < 1 { raw_text.len() } else { textbox::clamp_byte_pos(&raw_text, (c - 1) as usize) }
+            };
+            let mut composed = String::with_capacity(raw_text.len() + self.gui.ime_preedit.len());
+            composed.push_str(&raw_text[..cur_b]);
+            composed.push_str(&self.gui.ime_preedit);
+            composed.push_str(&raw_text[cur_b..]);
+            composed
         } else {
             raw_text.clone()
         };
+        if !is_textbox || is_placeholder {
+            if let Some(loc) = crate::runtime::domains::players_chat::loc::auto_localize(d, r, &text) {
+                text = loc;
+            }
+        }
         let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
         let font = font_of(d, r);
         let family = self.gui.family(self.ctx, self.input.store, &font);
@@ -4151,6 +4174,7 @@ impl Walk<'_, '_> {
             Rect::NOTHING
         };
         let mut scroll_x = 0.0f32;
+        let mut scroll_y = 0.0f32;
         let mut text_down = *me;
         if (is_textbox || focused) && !wrapped && !scaled && rect.width() > 0.0 {
             let view_w = rect.width();
@@ -4175,7 +4199,31 @@ impl Walk<'_, '_> {
                 text_down.clip = me.clip.intersect(rect);
             }
         }
-        let pos = Pos2::new(x - scroll_x, y);
+        let multi_line = boolp(d, r, "MultiLine", false);
+        if (is_textbox || focused) && (multi_line || wrapped) && !scaled && rect.height() > 0.0 {
+            let view_h = rect.height();
+            let content_h = vis_h.max(galley.rect.height());
+            if focused && !is_placeholder && content_h > view_h {
+                let mut sy = self.gui.tb_scroll_y.get(&r).copied().unwrap_or(0.0);
+                let caret_top = (y + caret_local_rect.min.y) - rect.top();
+                let caret_bot = (y + caret_local_rect.max.y) - rect.top();
+                if caret_bot - sy > view_h {
+                    sy = caret_bot - view_h;
+                } else if caret_top - sy < 0.0 {
+                    sy = caret_top;
+                }
+                let max_sy = (content_h - view_h).max(0.0);
+                sy = sy.clamp(0.0, max_sy);
+                self.gui.tb_scroll_y.insert(r, sy);
+                scroll_y = sy;
+            } else {
+                self.gui.tb_scroll_y.remove(&r);
+            }
+            if me.aff.is_id() && (focused || scroll_y > 0.0 || content_h > view_h || boolp(d, r, "ClipsDescendants", false)) {
+                text_down.clip = me.clip.intersect(rect);
+            }
+        }
+        let pos = Pos2::new(x - scroll_x, y - scroll_y);
         if is_textbox || focused {
             self.gui.tb_layouts.insert(
                 r,

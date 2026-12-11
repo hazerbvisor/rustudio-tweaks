@@ -5438,7 +5438,7 @@ impl Game {
     /// the character respawns after Players.RespawnTime.
     fn kill_character(&mut self) {
         let auto = self.character_auto_loads();
-        let (model, parts) = {
+        let (model, humanoid, parts) = {
             let Some(s) = self.play.as_mut() else { return };
             let Some(ch) = s.character.as_mut() else {
                 return;
@@ -5456,26 +5456,35 @@ impl Game {
                 .filter(|i| doc::is_a(&i.class, "BasePart"))
                 .map(|i| i.referent())
                 .collect();
-            (ch.model, parts)
+            (ch.model, ch.humanoid, parts)
         };
-        let motors: Vec<Ref> = self
-            .doc
-            .dom
-            .descendants_of(model)
-            .filter(|i| rustudio_engine::rig::is_animated_joint(&i.class))
-            .map(|i| i.referent())
-            .collect();
-        for m in &motors {
-            self.doc.dom.transfer_within(*m, Ref::none());
-            self.doc.mark_tree(*m);
-        }
-        // An upgraded R15 body's ball sockets are disabled with it (Studio).
-        for b in rustudio_engine::rig::ball_sockets(&self.doc, model) {
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(b) {
-                inst.properties.insert(ustr("Enabled"), Variant::Bool(false));
+        let break_joints = !matches!(
+            self.doc.prop(humanoid, "BreakJointsOnDeath"),
+            Some(Variant::Bool(false))
+        );
+        let motors: Vec<Ref> = if break_joints {
+            self.doc
+                .dom
+                .descendants_of(model)
+                .filter(|i| rustudio_engine::rig::is_animated_joint(&i.class))
+                .map(|i| i.referent())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if break_joints {
+            for m in &motors {
+                self.doc.dom.transfer_within(*m, Ref::none());
+                self.doc.mark_tree(*m);
             }
-            self.doc.mark_prop(b, ustr("Enabled"));
-            self.record(RepOp::Prop(b, "Enabled".into()));
+            // An upgraded R15 body's ball sockets are disabled with it (Studio).
+            for b in rustudio_engine::rig::ball_sockets(&self.doc, model) {
+                if let Some(inst) = self.doc.dom.get_by_ref_mut(b) {
+                    inst.properties.insert(ustr("Enabled"), Variant::Bool(false));
+                }
+                self.doc.mark_prop(b, ustr("Enabled"));
+                self.record(RepOp::Prop(b, "Enabled".into()));
+            }
         }
         for r in &parts {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
@@ -7906,6 +7915,59 @@ impl Game {
         } else {
             Default::default()
         };
+        if !gamepads.inputs.is_empty() {
+            let mut nav_dir: Option<(f32, f32, &'static str)> = None;
+            let mut nav_activate = false;
+            let mut nav_back = false;
+            let mut nav_toggle = false;
+            for input in &gamepads.inputs {
+                if input.state == "Begin" {
+                    match input.key {
+                        "DPadUp" => nav_dir = Some((0.0, -1.0, "NextSelectionUp")),
+                        "DPadDown" => nav_dir = Some((0.0, 1.0, "NextSelectionDown")),
+                        "DPadLeft" => nav_dir = Some((-1.0, 0.0, "NextSelectionLeft")),
+                        "DPadRight" => nav_dir = Some((1.0, 0.0, "NextSelectionRight")),
+                        "ButtonA" => nav_activate = true,
+                        "ButtonB" => nav_back = true,
+                        "ButtonSelect" => nav_toggle = true,
+                        _ => {}
+                    }
+                } else if input.key == "Thumbstick1" {
+                    let sx: i8 = if input.position.x > 0.55 {
+                        1
+                    } else if input.position.x < -0.55 {
+                        -1
+                    } else {
+                        0
+                    };
+                    let sy: i8 = if input.position.y > 0.55 {
+                        -1
+                    } else if input.position.y < -0.55 {
+                        1
+                    } else {
+                        0
+                    };
+                    let prev = self.gui.pad_nav_stick;
+                    self.gui.pad_nav_stick = (sx, sy);
+                    if nav_dir.is_none() && (sx, sy) != prev {
+                        if sy < 0 && prev.1 >= 0 {
+                            nav_dir = Some((0.0, -1.0, "NextSelectionUp"));
+                        } else if sy > 0 && prev.1 <= 0 {
+                            nav_dir = Some((0.0, 1.0, "NextSelectionDown"));
+                        } else if sx < 0 && prev.0 >= 0 {
+                            nav_dir = Some((-1.0, 0.0, "NextSelectionLeft"));
+                        } else if sx > 0 && prev.0 <= 0 {
+                            nav_dir = Some((1.0, 0.0, "NextSelectionRight"));
+                        }
+                    }
+                }
+            }
+            if nav_dir.is_some() || nav_activate || nav_back || nav_toggle {
+                if let Some(cd) = self.play.as_ref().and_then(|s| s.other_doc.as_ref()) {
+                    self.gui.navigate_gamepad(cd, nav_dir, nav_activate, nav_back, nav_toggle);
+                }
+            }
+        }
         let client_own = self
             .play
             .as_ref()

@@ -22,7 +22,7 @@ use crate::anim_editor::constants::{
 use crate::anim_editor::history;
 use crate::anim_editor::ops as ace_ops;
 use crate::anim_editor::playback;
-use crate::anim_editor::state::{is_selection_empty, EditorState, IkMode, PlayState, RigTypeKind};
+use crate::anim_editor::state::{is_selection_empty, EditorState, PlayState, RigTypeKind};
 use crate::anim_editor::theme::AceTheme;
 use crate::bee_animate::extras::{
     add_selected_prop, sample_rig_world_at, AnimatedProp, CameraFxState, CameraKey, ImpactEvent,
@@ -50,6 +50,7 @@ pub enum ProToolTab {
 /// Extension UI state owned by `BeeAnimatePlugin` alongside its embedded `AnimationEditorPlugin`.
 pub struct BeeExtrasState {
     pub collapse_mode: CollapseMode,
+    pub show_precision_dial: bool,
     pub show_bodymap_window: bool,
     pub show_pro_tools_window: bool,
     pub pro_tab: ProToolTab,
@@ -72,6 +73,7 @@ impl Default for BeeExtrasState {
     fn default() -> Self {
         Self {
             collapse_mode: CollapseMode::Standard,
+            show_precision_dial: false,
             show_bodymap_window: false,
             show_pro_tools_window: false,
             pro_tab: ProToolTab::RetimePhysics,
@@ -137,7 +139,7 @@ fn ace_icon_btn(
     if tooltip.is_empty() {
         resp
     } else {
-        resp.on_hover_text(tooltip)
+        resp.on_hover_text_at_pointer(tooltip)
     }
 }
 
@@ -309,18 +311,18 @@ pub fn show_extension_bar(
     };
 
     let bar_w = bar_rect.width();
-    let tight = bar_w < 430.0 && full_rect.width() >= 600.0;
+    let tight = bar_w < 460.0 && full_rect.width() >= 600.0;
     let sz = if full_rect.width() < 600.0 {
         24.0
     } else if tight {
-        19.0
+        18.0
     } else {
         22.0
     };
     let sep_w = if tight { 3.0 } else { 6.0 };
-    let pad_x = if tight { 4.0 } else { 6.0 };
+    let pad_x = if tight { 3.0 } else { 6.0 };
     let gap_x = if tight { 1.0 } else { 2.0 };
-    let ease_w = if tight { 46.0 } else { 54.0 };
+    let ease_w = if tight { 44.0 } else { 54.0 };
 
     ui.painter().rect_filled(bar_rect, 0.0, st::menu_bar());
     ui.painter().line_segment(
@@ -467,7 +469,7 @@ pub fn show_extension_bar(
                                 .frame(false)
                                 .min_size(Vec2::new(ease_w, sz)),
                             )
-                            .on_hover_text("Apply Easing Preset to selected/current keyframes");
+                            .on_hover_text_at_pointer("Apply Easing Preset to selected/current keyframes");
                         egui::Popup::menu(&ease_resp).show(|ui| {
                             ui.set_min_width(155.0);
                             for &preset in EasingPreset::ALL {
@@ -527,14 +529,26 @@ pub fn show_extension_bar(
 
                         ace_vsep_w(ui, sep_w, sz);
 
-                        // Toggle native add-on tools: 2D Body-Map, Onion Skin, Motion Paths, Pro Tools, Mini-Timeline
+                        // Toggle native add-on tools: Precision Dial, 2D Body-Map, Onion Skin, Motion Paths, Pro Tools, Mini-Timeline
+                        if ace_icon_btn(
+                            ui,
+                            "compass",
+                            extras.show_precision_dial,
+                            has_clip,
+                            sz,
+                            "Precision Dial (Fine-Tune Joint)",
+                        )
+                        .clicked()
+                        {
+                            extras.show_precision_dial = !extras.show_precision_dial;
+                        }
                         if ace_icon_btn(
                             ui,
                             "user",
                             extras.show_bodymap_window,
                             has_clip,
                             sz,
-                            "2D Body-Map & Precision Dial",
+                            "2D Body-Map (Limb Picker)",
                         )
                         .clicked()
                         {
@@ -599,7 +613,7 @@ pub fn show_extension_bar(
 }
 
 /// Renders the optional native Studio-styled `Order::Foreground` windows for
-/// **2D Body-Map & Precision Dial** and **Pro Tools** (matching `ui_ik.rs` style).
+/// **Precision Dial**, **2D Body-Map**, and **Pro Tools** (matching `ui_ik.rs` style).
 pub fn show_extension_windows(
     ctx: &egui::Context,
     state: &mut EditorState,
@@ -610,22 +624,46 @@ pub fn show_extension_windows(
     let mut act = BeeExtrasAction::default();
     let safe = ctx.content_rect().shrink(8.0);
 
-    // 1. 2D Body-Map & Precision Dial Window
+    // 1. Standalone Precision Dial Window (compact, fast access for any selected joint)
+    if extras.show_precision_dial && state.animation_data.is_some() {
+        let mut open = true;
+        let dial_title = state
+            .selected_tracks
+            .last()
+            .and_then(|p| p.first())
+            .map(|p| format!("Precision Dial — {p}"))
+            .unwrap_or_else(|| "Precision Dial".to_string());
+        egui::Window::new(dial_title)
+            .id(egui::Id::new("bee_ace_precision_dial_window"))
+            .order(Order::Foreground)
+            .constrain_to(safe)
+            .open(&mut open)
+            .default_size([265.0, 215.0])
+            .min_size([235.0, 170.0])
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                act.needs_rig_step |= show_precision_dial_contents(ui, state, extras);
+            });
+        if !open {
+            extras.show_precision_dial = false;
+        }
+    }
+
+    // 2. Standalone 2D Body-Map Window (compact limb picker only)
     if extras.show_bodymap_window && state.animation_data.is_some() {
         let mut open = true;
-        egui::Window::new("Body-Map & Precision Dial")
+        egui::Window::new("2D Body-Map")
             .id(egui::Id::new("bee_ace_bodymap_window"))
             .order(Order::Foreground)
             .constrain_to(safe)
             .open(&mut open)
-            .default_size([250.0, 410.0])
-            .min_size([220.0, 260.0])
+            .default_size([215.0, 240.0])
+            .min_size([185.0, 200.0])
             .resizable(true)
             .collapsible(false)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    act.needs_rig_step |= show_bodymap_and_dial_contents(ui, state, extras);
-                });
+                act.needs_rig_step |= show_bodymap_contents(ui, state, extras);
             });
         if !open {
             extras.show_bodymap_window = false;
@@ -729,7 +767,7 @@ fn select_joint_in_ace(state: &mut EditorState, part: &str, additive: bool) {
     state.sync_selected_track_instances();
 }
 
-fn show_bodymap_and_dial_contents(
+fn show_bodymap_contents(
     ui: &mut Ui,
     state: &mut EditorState,
     extras: &mut BeeExtrasState,
@@ -749,8 +787,8 @@ fn show_bodymap_and_dial_contents(
         });
     });
 
-    let cw = ui.available_width().clamp(160.0, 220.0);
-    let ch = (cw * 0.92).clamp(150.0, 200.0);
+    let cw = ui.available_width().clamp(155.0, 220.0);
+    let ch = (cw * 0.92).clamp(145.0, 200.0);
     ui.vertical_centered(|ui| {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(cw, ch), Sense::click());
         let p = ui.painter_at(rect);
@@ -799,141 +837,154 @@ fn show_bodymap_and_dial_contents(
         }
     });
 
-    ui.separator();
+    changed
+}
 
-    // Precision Dial for the active selected joint
+fn show_precision_dial_contents(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    extras: &mut BeeExtrasState,
+) -> bool {
+    let mut changed = false;
     let active_part = state
         .selected_tracks
         .last()
         .and_then(|p| p.first())
         .cloned();
-    if let Some(part) = active_part {
-        ui.label(RichText::new(format!("Precision Dial — {part}")).strong().size(11.5));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Snap:").size(10.5).color(st::text_dim()));
-            for &(lbl, v) in &[("Free", 0.0f32), ("1°", 1.0), ("5°", 5.0), ("15°", 15.0)] {
-                if ui.selectable_label((extras.precision_snap_deg - v).abs() < 0.01, lbl).clicked() {
-                    extras.precision_snap_deg = v;
-                }
-            }
-        });
-
-        let tick = state.playback.playhead;
-        let xf = bee_ops::evaluate_joint_cframe(state, &part, tick);
-        let q = Quat::from_mat3(&xf.rot).normalize();
-        let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
-        let mut rot_deg = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
-        let mut pos = xf.pos.to_array();
-        let mut edited = false;
-
-        let step = if extras.precision_snap_deg > 0.01 {
-            extras.precision_snap_deg
-        } else {
-            5.0
-        };
-        for (ax, lbl) in ["Rot X", "Rot Y", "Rot Z"].iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(*lbl).size(10.5).color(st::text_dim()));
-                if ui.small_button("-").clicked() {
-                    rot_deg[ax] -= step;
-                    edited = true;
-                }
-                let mut v = rot_deg[ax];
-                if ui
-                    .add(egui::Slider::new(&mut v, -180.0..=180.0).suffix("°").fixed_decimals(1))
-                    .changed()
-                {
-                    if extras.precision_snap_deg > 0.01 {
-                        v = (v / extras.precision_snap_deg).round() * extras.precision_snap_deg;
-                    }
-                    rot_deg[ax] = v;
-                    edited = true;
-                }
-                if ui.small_button("+").clicked() {
-                    rot_deg[ax] += step;
-                    edited = true;
-                }
-            });
-        }
-        for (ax, lbl) in ["Pos X", "Pos Y", "Pos Z"].iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(*lbl).size(10.5).color(st::text_dim()));
-                if ui
-                    .add(egui::DragValue::new(&mut pos[ax]).speed(0.02).fixed_decimals(2))
-                    .changed()
-                {
-                    edited = true;
-                }
-            });
-        }
-        if ui.small_button("Reset Joint").clicked() {
-            rot_deg = [0.0; 3];
-            pos = [0.0; 3];
-            edited = true;
-        }
-        if edited {
-            history::add_waypoint(state);
-            let nq = Quat::from_euler(
-                EulerRot::XYZ,
-                rot_deg[0].to_radians(),
-                rot_deg[1].to_radians(),
-                rot_deg[2].to_radians(),
-            )
-            .normalize();
-            bee_ops::write_joint_cframe(
-                state,
-                &part,
-                tick,
-                Xform {
-                    pos: glam::Vec3::from_array(pos),
-                    rot: Mat3::from_quat(nq),
-                },
-            );
-            state.is_dirty = true;
-            changed = true;
-        }
-    } else {
+    let Some(part) = active_part else {
         ui.label(
-            RichText::new("Tap a body part above to fine-tune its transform.")
+            RichText::new("Select a joint in the 3D viewport, Track List, or Body-Map to fine-tune.")
                 .size(11.0)
                 .color(st::text_dim()),
         );
-    }
+        return false;
+    };
 
-    // Quick Per-Limb IK & Pinning
-    ui.separator();
     ui.horizontal(|ui| {
-        ui.checkbox(&mut state.ik.enabled, "Enable IK");
-        if state.ik.enabled {
-            if ui
-                .selectable_label(state.ik.mode == IkMode::BodyPart, "BodyPart")
-                .clicked()
-            {
-                state.ik.mode = IkMode::BodyPart;
+        ui.label(RichText::new("Snap:").size(10.5).color(st::text_dim()));
+        for &(lbl, v) in &[("Free", 0.0f32), ("1°", 1.0), ("5°", 5.0), ("15°", 15.0)] {
+            if ui.selectable_label((extras.precision_snap_deg - v).abs() < 0.01, lbl).clicked() {
+                extras.precision_snap_deg = v;
             }
-            if ui
-                .selectable_label(state.ik.mode == IkMode::FullBody, "FullBody")
-                .clicked()
-            {
-                state.ik.mode = IkMode::FullBody;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Reset").clicked() {
+                history::add_waypoint(state);
+                let tick = state.playback.playhead;
+                bee_ops::write_joint_cframe(
+                    state,
+                    &part,
+                    tick,
+                    Xform {
+                        pos: glam::Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    },
+                );
+                state.is_dirty = true;
+                changed = true;
+            }
+        });
+    });
+
+    let tick = state.playback.playhead;
+    let xf = bee_ops::evaluate_joint_cframe(state, &part, tick);
+    let q = Quat::from_mat3(&xf.rot).normalize();
+    let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
+    let mut rot_deg = [
+        rx.to_degrees().clamp(-180.0, 180.0),
+        ry.to_degrees().clamp(-180.0, 180.0),
+        rz.to_degrees().clamp(-180.0, 180.0),
+    ];
+    let mut pos = xf.pos.to_array();
+    let mut edited = false;
+
+    let step = if extras.precision_snap_deg > 0.01 {
+        extras.precision_snap_deg
+    } else {
+        5.0
+    };
+    for (ax, lbl) in ["Rot X", "Rot Y", "Rot Z"].iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(*lbl).size(10.5).color(st::text_dim()));
+            if ui.small_button("-").clicked() {
+                history::add_waypoint(state);
+                rot_deg[ax] = (rot_deg[ax] - step).clamp(-180.0, 180.0);
+                edited = true;
+            }
+            let orig = rot_deg[ax];
+            let mut v = orig;
+            let resp = ui.add(
+                egui::Slider::new(&mut v, -180.0..=180.0)
+                    .suffix("°")
+                    .max_decimals(1),
+            );
+            if resp.drag_started() {
+                history::add_waypoint(state);
+            }
+            let user_active = resp.dragged()
+                || resp.drag_started()
+                || resp.drag_stopped()
+                || resp.clicked()
+                || resp.has_focus()
+                || resp.lost_focus();
+            if resp.changed() && user_active && (v - orig).abs() > 1e-3 {
+                if extras.precision_snap_deg > 0.01 {
+                    v = (v / extras.precision_snap_deg).round() * extras.precision_snap_deg;
+                }
+                rot_deg[ax] = v.clamp(-180.0, 180.0);
+                edited = true;
+            }
+            if ui.small_button("+").clicked() {
+                history::add_waypoint(state);
+                rot_deg[ax] = (rot_deg[ax] + step).clamp(-180.0, 180.0);
+                edited = true;
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Pos").size(10.5).color(st::text_dim()));
+        for (ax, lbl) in ["X", "Y", "Z"].iter().enumerate() {
+            let orig = pos[ax];
+            let mut v = orig;
+            let resp = ui.add(
+                egui::DragValue::new(&mut v)
+                    .prefix(format!("{lbl}: "))
+                    .speed(0.02)
+                    .max_decimals(2),
+            );
+            if resp.drag_started() {
+                history::add_waypoint(state);
+            }
+            let user_active = resp.dragged()
+                || resp.drag_started()
+                || resp.drag_stopped()
+                || resp.has_focus()
+                || resp.lost_focus();
+            if resp.changed() && user_active && (v - orig).abs() > 1e-4 {
+                pos[ax] = v;
+                edited = true;
             }
         }
     });
-    if state.ik.enabled {
-        ui.horizontal_wrapped(|ui| {
-            for &eff in &["LeftHand", "RightHand", "LeftFoot", "RightFoot"] {
-                if state.rig_cache.joints_by_part.contains_key(eff) {
-                    let mut pinned = state.ik.pinned_parts.contains(eff);
-                    if ui.checkbox(&mut pinned, format!("Pin {eff}")).changed() {
-                        if pinned {
-                            state.ik.pinned_parts.insert(eff.to_string());
-                        } else {
-                            state.ik.pinned_parts.remove(eff);
-                        }
-                    }
-                }
-            }
-        });
+    if edited {
+        let nq = Quat::from_euler(
+            EulerRot::XYZ,
+            rot_deg[0].to_radians(),
+            rot_deg[1].to_radians(),
+            rot_deg[2].to_radians(),
+        )
+        .normalize();
+        bee_ops::write_joint_cframe(
+            state,
+            &part,
+            tick,
+            Xform {
+                pos: glam::Vec3::from_array(pos),
+                rot: Mat3::from_quat(nq),
+            },
+        );
+        state.is_dirty = true;
+        changed = true;
     }
 
     changed

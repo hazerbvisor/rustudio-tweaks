@@ -1418,6 +1418,110 @@ fn modify(
     Ok(())
 }
 
+/// Zero-Lua-overhead `AutoLocalize` lookup for GUI text rendering (`TextLabel` /
+/// `TextButton` / `TextBox` placeholder). Fast-returns `None` when `AutoLocalize`
+/// is disabled on `r` (or any ancestor) or when no `LocalizationTable` is present.
+pub fn auto_localize(d: &Document, r: Ref, source: &str) -> Option<String> {
+    if source.is_empty() {
+        return None;
+    }
+    let svc = d.find_child(d.dom.root_ref(), "LocalizationService")?;
+    let is_table = |x: Ref| d.dom.get_by_ref(x).is_some_and(|i| i.class == "LocalizationTable");
+    // Walk ancestors for `AutoLocalize == false` and optional `RootLocalizationTable`.
+    let mut root_table: Option<Ref> = None;
+    let mut cur = r;
+    for _ in 0..64 {
+        if cur.is_none() {
+            break;
+        }
+        if matches!(d.prop(cur, "AutoLocalize"), Some(Variant::Bool(false))) {
+            return None;
+        }
+        if root_table.is_none() {
+            if let Some(Variant::Ref(t)) = d.prop(cur, "RootLocalizationTable") {
+                if t.is_some() && is_table(t) {
+                    root_table = Some(t);
+                }
+            }
+        }
+        let Some(p) = d.dom.get_by_ref(cur).map(|i| i.parent()) else { break };
+        cur = p;
+    }
+    // Collect candidate tables (RootLocalizationTable chain or LocalizationService children).
+    let mut tables: Vec<Ref> = Vec::new();
+    if let Some(t) = root_table {
+        let mut c = Some(t);
+        while let Some(x) = c {
+            tables.push(x);
+            let p = d.dom.get_by_ref(x).map(|i| i.parent()).unwrap_or(Ref::none());
+            c = (p.is_some() && is_table(p)).then_some(p);
+        }
+    } else if let Some(si) = d.dom.get_by_ref(svc) {
+        let mut stack: Vec<Ref> = si.children().iter().rev().copied().filter(|&c| is_table(c)).collect();
+        while let Some(t) = stack.pop() {
+            tables.push(t);
+            if let Some(ti) = d.dom.get_by_ref(t) {
+                stack.extend(ti.children().iter().rev().copied().filter(|&c| is_table(c)));
+            }
+        }
+    }
+    if tables.is_empty() {
+        return None;
+    }
+    let locale_str = match d.prop(svc, "RobloxLocaleId") {
+        Some(Variant::String(s)) if !s.is_empty() => s,
+        _ => "en-us".to_string(),
+    };
+    let locale = locale_str.as_bytes();
+    let src_bytes = source.as_bytes();
+
+    static GUI_LOC_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(u64, Ref), (u64, CachedTable)>>> =
+        std::sync::OnceLock::new();
+    let mut cache = GUI_LOC_CACHE
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() > 256 {
+        cache.retain(|(id, _), _| *id == d.id);
+    }
+
+    for &tref in &tables {
+        let raw = match d.prop(tref, "Contents") {
+            Some(Variant::String(s)) if !s.is_empty() => s,
+            _ => continue,
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&raw, &mut h);
+        let sig = std::hash::Hasher::finish(&h);
+        let entry = cache.entry((d.id, tref));
+        let cached = match entry {
+            std::collections::hash_map::Entry::Occupied(o) if o.get().0 == sig => &o.into_mut().1,
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let entries = parse_bytes(raw.as_bytes()).unwrap_or_default();
+                *o.get_mut() = (sig, CachedTable::from_entries(0, String::new(), entries));
+                &o.into_mut().1
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let entries = parse_bytes(raw.as_bytes()).unwrap_or_default();
+                &v.insert((sig, CachedTable::from_entries(0, String::new(), entries))).1
+            }
+        };
+        if let Some(&g) = cached.by_source.get(src_bytes) {
+            for e in &cached.entries.groups[g].entries {
+                if let Some(val) = translation(e, locale) {
+                    if let Ok(s) = std::str::from_utf8(val) {
+                        if s != source {
+                            return Some(s.to_owned());
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub const METHODS: &[(&str, &str)] = &[
     ("GetContents", "LocalizationTable"),
     ("SetContents", "LocalizationTable"),

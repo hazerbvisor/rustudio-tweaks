@@ -184,6 +184,36 @@ pub fn android_vram_budgets_for(total_ram_bytes: Option<u64>, low_memory: bool) 
         None => (96 * MIB, 48 * MIB),
     }
 }
+
+/// True on iOS devices with <= 3 GB total RAM (iPhone 7/8/8 Plus/X/XR/SE 2,
+/// iPad 6–9th gen) or under OS low-memory pressure. Always false on 4 GB+ iOS
+/// devices (when not under OS memory pressure) and non-iOS platforms.
+pub fn ios_is_low_ram() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        rustudio_core::platform::ios_is_low_ram() || rustudio_core::ios_ffi::low_memory()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        false
+    }
+}
+
+/// Returns `(part_texture_vram_budget, gui_vram_budget)` in bytes for an iOS
+/// device given its total physical RAM and OS low-memory flag:
+/// - `<= 2.5 GB` (2 GB iPhone 7/8/iPad 6) or low-memory: `(64 MiB, 32 MiB)`
+/// - `<= 3.5 GB` (3 GB iPhone 8 Plus/X/XR/SE 2/iPad 7–9): `(96 MiB, 48 MiB)`
+/// - `> 3.5 GB` (4 GB+ iPhones/iPads) or unknown RAM: `(160 MiB, 96 MiB)` (unchanged)
+pub fn ios_vram_budgets_for(total_ram_bytes: Option<u64>, low_memory: bool) -> (usize, usize) {
+    const MIB: usize = 1024 * 1024;
+    if low_memory || rustudio_core::platform::ios_is_ultra_low_ram_for(total_ram_bytes) {
+        return (64 * MIB, 32 * MIB);
+    }
+    if rustudio_core::platform::ios_is_low_ram_for(total_ram_bytes) {
+        return (96 * MIB, 48 * MIB);
+    }
+    (160 * MIB, 96 * MIB)
+}
 /// Set on web boots whose probed WebGL renderer identifies a constrained
 /// mobile/console GPU (e.g. Adreno/Mali/PowerVR on Android tablets sending a
 /// desktop Linux UA, or Xbox Edge `SraKmd`). Keeps `weak_reason()` and texture
@@ -477,7 +507,11 @@ impl GpuCaps {
         }
         #[cfg(target_os = "ios")]
         {
-            return 160 * 1024 * 1024;
+            return ios_vram_budgets_for(
+                rustudio_core::platform::ios_total_ram_bytes(),
+                rustudio_core::ios_ffi::low_memory(),
+            )
+            .0;
         }
         #[cfg(target_arch = "wasm32")]
         if rustudio_core::rustudio_settings::mobile_ui() {
@@ -496,7 +530,7 @@ impl GpuCaps {
         }
         #[cfg(target_os = "ios")]
         {
-            return 512;
+            return if ios_is_low_ram() { 256 } else { 512 };
         }
         #[cfg(target_arch = "wasm32")]
         if rustudio_core::rustudio_settings::mobile_ui() {
@@ -658,7 +692,11 @@ pub fn gui_vram_budget() -> usize {
     }
     #[cfg(target_os = "ios")]
     {
-        return 96 * 1024 * 1024;
+        return ios_vram_budgets_for(
+            rustudio_core::platform::ios_total_ram_bytes(),
+            rustudio_core::ios_ffi::low_memory(),
+        )
+        .1;
     }
     #[cfg(target_arch = "wasm32")]
     if rustudio_core::rustudio_settings::mobile_ui() {
@@ -1404,6 +1442,26 @@ mod tests {
         assert_eq!(android_vram_budgets_for(Some(ram_12gb), true), (64 * MIB, 32 * MIB));
         // Unknown total RAM -> conservative middle ground (96 MiB, 48 MiB)
         assert_eq!(android_vram_budgets_for(None, false), (96 * MIB, 48 * MIB));
+    }
+
+    #[test]
+    fn ios_vram_budgets_scale_for_2gb_3gb_and_leave_4gb_plus_unchanged() {
+        const MIB: usize = 1024 * 1024;
+        const MIB64: u64 = 1024 * 1024;
+
+        // 2 GB iPhone 8 / iPad 6 (~1.95–2.0 GiB) -> (64 MiB, 32 MiB)
+        assert_eq!(ios_vram_budgets_for(Some(1950 * MIB64), false), (64 * MIB, 32 * MIB));
+        assert_eq!(ios_vram_budgets_for(Some(2048 * MIB64), false), (64 * MIB, 32 * MIB));
+        // 3 GB iPhone 8 Plus / X / XR (~2.9–3.0 GiB) -> (96 MiB, 48 MiB)
+        assert_eq!(ios_vram_budgets_for(Some(2900 * MIB64), false), (96 * MIB, 48 * MIB));
+        assert_eq!(ios_vram_budgets_for(Some(3072 * MIB64), false), (96 * MIB, 48 * MIB));
+        // 4 GB+ iPhone 11–17 (~3.8–8.0 GiB) -> unchanged (160 MiB, 96 MiB)
+        assert_eq!(ios_vram_budgets_for(Some(3800 * MIB64), false), (160 * MIB, 96 * MIB));
+        assert_eq!(ios_vram_budgets_for(Some(6144 * MIB64), false), (160 * MIB, 96 * MIB));
+        // OS low_memory override forces budget tier even on 6 GB iPhone
+        assert_eq!(ios_vram_budgets_for(Some(6144 * MIB64), true), (64 * MIB, 32 * MIB));
+        // Unknown RAM -> unchanged standard iOS tier
+        assert_eq!(ios_vram_budgets_for(None, false), (160 * MIB, 96 * MIB));
     }
 
     #[test]

@@ -4101,7 +4101,7 @@ impl Editor {
             // falsely pause auto-reconnect or trip the leave-without-edits prompt.
             self.game.doc.place_revision = place_rev_before;
             self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate); // Do not echo server changes.
-            if !was_dirty { self.game.doc.mark_saved_at(self.game.doc.revision); }
+            if !was_dirty { self.game.doc.mark_saved_at(self.game.doc.place_revision); }
         }
         if ctx.input(|i| !i.raw.events.is_empty()) {live.last_activity=std::time::Instant::now();}
         if live.document_id.is_some()
@@ -4715,7 +4715,7 @@ impl Editor {
                 .unwrap_or_else(|| {
                     self.game.doc.title.strip_suffix(" (Live)").unwrap_or(&self.game.doc.title).to_string()
                 });
-            live.save_pending = Some(LiveSave { revision: self.game.doc.revision, vt, from_dialog, sent: None });
+            live.save_pending = Some(LiveSave { revision: self.game.doc.place_revision, vt, from_dialog, sent: None });
             if from_dialog {
                 self.cloud.upload_result = None;
             }
@@ -4770,7 +4770,7 @@ impl Editor {
             .to_string();
         let job = SaveJob {
             document: self.game.doc.id,
-            revision: self.game.doc.revision,
+            revision: self.game.doc.place_revision,
             universe,
             place,
             vt,
