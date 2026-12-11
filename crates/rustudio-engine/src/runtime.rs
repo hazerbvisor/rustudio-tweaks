@@ -14867,9 +14867,9 @@ pub(crate) unsafe fn connect_signal_fast(
             if once {
                 w.has_once.insert((r, uname));
             }
-            if matches!(name, "Touched" | "TouchEnded") {
-                w.note_touch_interest(r, name);
-            }
+            // (Every touch event, and FlagStand.FlagCaptured: the check is
+            // note_touch_interest's.)
+            w.note_touch_interest(r, name);
             w.note_listener(r, true);
             w.note_actor_listener(r, name, id);
         });
