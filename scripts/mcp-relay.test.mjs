@@ -606,3 +606,162 @@ test("State persistence across restarts preserves OAuth tokens, DCR clients, and
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("OAuth discovery compatibility: HEAD probes, path-scoped well-knowns, /mcp PRM, confidential DCR, RFC 9207 iss", async () => {
+  const srv = await startServer();
+  try {
+    const session = "geminisess12345";
+    const token = "gemini-secret-token-0123456789";
+
+    const tab = await connectTab(srv.wsUrl, {
+      session,
+      token,
+      onRequest(req) {
+        return {
+          response: {
+            jsonrpc: "2.0",
+            id: req.message.id,
+            result: { content: [{ type: "text", text: `ok by ${req.client}` }], isError: false },
+          },
+        };
+      },
+      onAuthRequest: () => true,
+    });
+
+    // 1. HEAD probes on metadata & health endpoints return 200 with empty body
+    for (const p of [
+      `/.well-known/oauth-protected-resource/__mcp/${session}`,
+      `/.well-known/oauth-protected-resource`,
+      `/__mcp/${session}/.well-known/oauth-protected-resource`,
+      `/.well-known/oauth-authorization-server`,
+      `/.well-known/openid-configuration`,
+      `/__mcp_health`,
+    ]) {
+      const r = await fetch(`${srv.base}${p}`, { method: "HEAD" });
+      assert.equal(r.status, 200, `HEAD ${p} should return 200`);
+      assert.equal(await r.text(), "", `HEAD ${p} should have empty body`);
+    }
+
+    // 2. Path-scoped AS metadata probes return 404 immediately with CORS headers (never hang)
+    for (const p of [
+      `/.well-known/oauth-authorization-server/__mcp/${session}`,
+      `/.well-known/openid-configuration/__mcp/${session}`,
+      `/__mcp/${session}/.well-known/oauth-authorization-server`,
+      `/__mcp/${session}/.well-known/openid-configuration`,
+    ]) {
+      const r = await fetch(`${srv.base}${p}`);
+      assert.equal(r.status, 404, `GET ${p} should return 404`);
+      assert.ok(r.headers.get("access-control-allow-origin"), `GET ${p} should carry CORS header`);
+    }
+
+    // 3. Path-appended PRM and /mcp suffix preserve exact resource URL
+    const unauthMcp = await fetch(`${srv.base}/__mcp/${session}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    });
+    assert.equal(unauthMcp.status, 401);
+    const wwwAuth = unauthMcp.headers.get("www-authenticate") || "";
+    const metaMatch = /resource_metadata="([^"]+)"/.exec(wwwAuth);
+    assert.ok(metaMatch);
+    assert.equal(metaMatch[1], `${srv.base}/.well-known/oauth-protected-resource/__mcp/${session}/mcp`);
+    const prmMcp = await (await fetch(metaMatch[1])).json();
+    assert.equal(prmMcp.resource, `${srv.base}/__mcp/${session}/mcp`);
+
+    const appendedPrm = await (await fetch(`${srv.base}/__mcp/${session}/.well-known/oauth-protected-resource`)).json();
+    assert.equal(appendedPrm.resource, `${srv.base}/__mcp/${session}`);
+
+    // 4. AS metadata advertises client_secret_basic, client_secret_post, and RFC 9207 iss
+    const asMeta = await (await fetch(`${srv.base}/.well-known/oauth-authorization-server`)).json();
+    assert.deepEqual(asMeta.token_endpoint_auth_methods_supported, ["none", "client_secret_post", "client_secret_basic"]);
+    assert.equal(asMeta.authorization_response_iss_parameter_supported, true);
+
+    // 5. Confidential DCR with client_secret_basic + PKCE S256 + RFC 9207 iss + Basic token auth
+    const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-test";
+    const reg = await (
+      await fetch(asMeta.registration_endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Gemini Connected Apps",
+          redirect_uris: [redirectUri],
+          token_endpoint_auth_method: "client_secret_basic",
+        }),
+      })
+    ).json();
+    assert.equal(reg.token_endpoint_auth_method, "client_secret_basic");
+    assert.ok(reg.client_secret && reg.client_secret.startsWith("rsw_cs_"));
+    assert.equal(reg.client_secret_expires_at, 0);
+
+    const verifier = base64url(crypto.randomBytes(32));
+    const challenge = base64url(crypto.createHash("sha256").update(verifier).digest());
+    const authUrl = new URL(asMeta.authorization_endpoint);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", reg.client_id);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("state", "gem-state-123");
+    authUrl.searchParams.set("resource", `${srv.base}/__mcp/${session}`);
+
+    const html = await (await fetch(authUrl)).text();
+    const authId = /name="auth_id" value="([^"]+)"/.exec(html)[1];
+    await new Promise((r) => setTimeout(r, 50));
+    const status = await (await fetch(`${srv.base}/__mcp_oauth/status?auth_id=${authId}`)).json();
+    assert.equal(status.status, "approved");
+    const cb = new URL(status.redirect);
+    assert.equal(cb.searchParams.get("state"), "gem-state-123");
+    assert.equal(cb.searchParams.get("iss"), srv.base);
+    const code = cb.searchParams.get("code");
+    assert.ok(code);
+
+    // Wrong secret is rejected with 401 invalid_client
+    const basicHeader = `Basic ${Buffer.from(`${reg.client_id}:${reg.client_secret}`).toString("base64")}`;
+    const tokRes = await fetch(asMeta.token_endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: basicHeader,
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: verifier,
+        redirect_uri: redirectUri,
+      }),
+    });
+    assert.equal(tokRes.status, 200);
+    const tok = await tokRes.json();
+    assert.ok(tok.access_token.startsWith("rsw_at_"));
+
+    // Refresh with wrong secret fails 401; with right secret succeeds 200
+    const badRefresh = await fetch(asMeta.token_endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tok.refresh_token,
+        client_id: reg.client_id,
+        client_secret: "wrong",
+      }),
+    });
+    assert.equal(badRefresh.status, 401);
+
+    const goodRefresh = await fetch(asMeta.token_endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: basicHeader,
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tok.refresh_token,
+      }),
+    });
+    assert.equal(goodRefresh.status, 200);
+
+    tab.ws.close();
+  } finally {
+    await srv.close();
+  }
+});

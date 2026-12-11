@@ -716,18 +716,32 @@ function handle(req, res) {
   const rawUrl = req.url || "/";
   const urlPath = decodeURIComponent(rawUrl.split("?")[0]);
   if (
+    urlPath === "/__mcp" ||
     urlPath.startsWith("/__mcp/") ||
     urlPath === "/__mcp_health" ||
     urlPath.startsWith("/__mcp_oauth/") ||
     urlPath.startsWith("/.well-known/oauth-") ||
-    urlPath === "/.well-known/openid-configuration"
+    urlPath === "/.well-known/openid-configuration" ||
+    urlPath.startsWith("/.well-known/openid-configuration/")
   ) {
-    mcpRelay.handleHttp(req, res).catch((err) => {
-      if (!res.headersSent) {
-        res.writeHead(500, { "Content-Type": "text/plain" });
-        res.end(`MCP relay error: ${err?.message || err}`);
-      }
-    });
+    mcpRelay
+      .handleHttp(req, res)
+      .then((handled) => {
+        if (!handled && !res.headersSent) {
+          res.writeHead(404, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": req.headers.origin || "*",
+          });
+          res.end(req.method === "HEAD" ? undefined : "Not found");
+        }
+      })
+      .catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(`MCP relay error: ${err?.message || err}`);
+        }
+      });
     return;
   }
   if (urlPath === "/__health" || urlPath === "/__rbx_health") {

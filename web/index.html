@@ -1899,9 +1899,133 @@
       }
     })();
 
-    // Live download progress bar (eg. "12.4 MB / 48.2 MB") for engine WASM,
-    // Studio boot/background packs, and direct setup.rbxcdn.com CDN zips.
+    // Pre-flight WebAssembly feature probe + live download progress bar
+    // (eg. "12.4 MB / 48.2 MB") for engine WASM, Studio boot/background packs,
+    // and direct setup.rbxcdn.com CDN zips.
     (() => {
+      const probeWasmSupport = () => {
+        if (typeof WebAssembly === "undefined" || typeof WebAssembly.validate !== "function") {
+          return {
+            missing: ["WebAssembly"],
+            detail: "WebAssembly is unavailable in this browser.",
+          };
+        }
+        const ok = (bytes) => {
+          try {
+            return WebAssembly.validate(new Uint8Array(bytes));
+          } catch {
+            return false;
+          }
+        };
+        const missing = [];
+        // Standard Wasm Exception Handling (exnref 0x69 + try_table 0x1f; Safari/iOS 18.4+, Chrome 137+, Firefox 131+).
+        const hasExnref =
+          ok([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x69]) &&
+          ok([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x0a, 0x08, 0x01, 0x06, 0x00, 0x1f, 0x40, 0x00, 0x0b, 0x0b]);
+        if (!hasExnref) missing.push("Exception Handling (exnref / try_table)");
+        // Wasm SIMD128 (v128 0x7b + i8x16.splat; Safari/iOS 16.4+, Chrome 91+, Firefox 89+).
+        const hasSimd = ok([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b, 0x03, 0x02, 0x01, 0x00, 0x0a, 0x08, 0x01, 0x06, 0x00, 0x41, 0x00, 0xfd, 0x0f, 0x0b]);
+        if (!hasSimd) missing.push("SIMD (simd128)");
+        // Wasm Reference Types (externref 0x6f; Safari/iOS 15.0+, Chrome 96+, Firefox 79+).
+        const hasRefTypes = ok([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x6f]);
+        if (!hasRefTypes) missing.push("Reference Types (externref)");
+        if (!missing.length) return null;
+        return {
+          missing,
+          detail: `Missing required WebAssembly features: ${missing.join(", ")}`,
+        };
+      };
+
+      const isWasmCompileError = (err) => {
+        if (!err) return false;
+        if (typeof WebAssembly !== "undefined" && typeof WebAssembly.CompileError === "function" && err instanceof WebAssembly.CompileError) {
+          return true;
+        }
+        if (err && err.name === "CompileError") return true;
+        const msg = String((err && err.message) || err || "");
+        return /WebAssembly\.Module doesn't parse|CompileError|can't get \d+th Type|invalid (section|opcode|type|value type)|unknown opcode|unexpected end of section/i.test(msg);
+      };
+
+      const detectPlatformForWasmError = () => {
+        const ua = navigator.userAgent || "";
+        const isIos =
+          /iPhone|iPad|iPod/i.test(ua) ||
+          (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1);
+        const isAndroid = /Android/i.test(ua);
+        const iosMatch = /OS (\d+)_(\d+)(?:_(\d+))?/i.exec(ua);
+        const iosVer = iosMatch ? iosMatch.slice(1).filter(Boolean).join(".") : "";
+        return { isIos, isAndroid, iosVer };
+      };
+
+      const showUnsupportedWasmError = (errOrDetail) => {
+        const renderBox = () => {
+          const overlay = document.getElementById("loading_overlay");
+          if (!overlay || overlay.querySelector(".error-box")) return;
+          const { isIos, isAndroid, iosVer } = detectPlatformForWasmError();
+          const rawDetail =
+            typeof errOrDetail === "string"
+              ? errOrDetail
+              : (errOrDetail && (errOrDetail.message || String(errOrDetail))) ||
+                "Browser does not support required WebAssembly features.";
+          const diagLines = [rawDetail];
+          if (isIos && iosVer) diagLines.push(`Detected iOS/iPadOS ${iosVer}`);
+
+          let heading = "Browser update required";
+          let bodyHtml =
+            '<p>This browser does not support required WebAssembly features (<code>exnref</code> / <code>simd128</code>).</p>' +
+            '<p>Update to <strong>Chrome / Edge 137+</strong>, <strong>Firefox 131+</strong>, or <strong>Safari 18.4+</strong> — or use the native desktop app.</p>';
+          let actionsHtml =
+            '<a class="error-btn" href="https://rustudio.org" target="_blank" rel="noopener">Download Desktop App</a>' +
+            '<a class="error-btn secondary" href="#" id="rsw_reload_btn">Reload</a>';
+
+          if (isIos) {
+            heading = "Update iOS to use Rustudio Web";
+            bodyHtml =
+              '<p>Rustudio Web requires <strong>iOS / iPadOS 18.4 or newer</strong> (all browsers on iPhone &amp; iPad use the system Safari engine).</p>' +
+              '<p>Update in <strong>Settings → General → Software Update</strong>, or install the native Rustudio iOS app (supports <strong>iOS 16+</strong>).</p>';
+            actionsHtml =
+              '<a class="error-btn" href="/mobile">Download Native iOS App (iOS 16+)</a>' +
+              '<a class="error-btn secondary" href="#" id="rsw_reload_btn">Reload</a>';
+          } else if (isAndroid) {
+            bodyHtml =
+              '<p>This browser does not support required WebAssembly features (<code>exnref</code> / <code>simd128</code>).</p>' +
+              '<p>Update to <strong>Chrome 137+</strong>, <strong>Edge 137+</strong>, or <strong>Firefox 131+</strong> — or install the native Android app.</p>';
+            actionsHtml =
+              '<a class="error-btn" href="/mobile">Download Native Android App</a>' +
+              '<a class="error-btn secondary" href="#" id="rsw_reload_btn">Reload</a>';
+          }
+
+          overlay.innerHTML =
+            '<div class="error-box">' +
+              `<h2>${heading}</h2>` +
+              bodyHtml +
+              '<pre></pre>' +
+              `<div class="error-actions">${actionsHtml}</div>` +
+            '</div>';
+          const pre = overlay.querySelector("pre");
+          if (pre) pre.textContent = diagLines.join("\n");
+          const btn = overlay.querySelector("#rsw_reload_btn");
+          if (btn) {
+            btn.addEventListener("click", (e) => {
+              e.preventDefault();
+              location.reload();
+            });
+          }
+        };
+        if (document.getElementById("loading_overlay")) {
+          renderBox();
+        } else {
+          window.addEventListener("DOMContentLoaded", renderBox, { once: true });
+        }
+      };
+
+      const unsupportedWasm = probeWasmSupport();
+      window.__rswUnsupportedWasm = unsupportedWasm;
+      if (unsupportedWasm) {
+        console.error("Unsupported WebAssembly environment:", unsupportedWasm.detail);
+        showUnsupportedWasmError(unsupportedWasm.detail);
+      }
+
       const origFetch = window.fetch ? window.fetch.bind(window) : null;
       if (!origFetch || typeof ReadableStream === "undefined") return;
 
@@ -2033,6 +2157,10 @@
         const url = typeof input === "string" ? input : (input && input.url) || "";
         const method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
         const info = method === "GET" ? classify(url) : null;
+        if (window.__rswUnsupportedWasm && info && info.phase === "boot") {
+          showUnsupportedWasmError(window.__rswUnsupportedWasm.detail);
+          throw new Error(window.__rswUnsupportedWasm.detail);
+        }
         const resp = await origFetch(input, init);
         if (!info || !resp.ok || !resp.body) return resp;
 
@@ -2097,6 +2225,14 @@
       };
 
       const showBootLoadError = (err) => {
+        if (window.__rswUnsupportedWasm) {
+          showUnsupportedWasmError(window.__rswUnsupportedWasm.detail);
+          return;
+        }
+        if (isWasmCompileError(err)) {
+          showUnsupportedWasmError(err);
+          return;
+        }
         const overlay = document.getElementById("loading_overlay");
         if (!overlay || overlay.querySelector(".error-box")) return;
         const msg = err && (err.message || String(err)) || "Unknown error";
@@ -2134,11 +2270,20 @@
       if (typeof WebAssembly !== "undefined" && typeof WebAssembly.instantiateStreaming === "function") {
         const prevInstStream = WebAssembly.instantiateStreaming;
         WebAssembly.instantiateStreaming = async function (source, imports) {
+          if (window.__rswUnsupportedWasm) {
+            showUnsupportedWasmError(window.__rswUnsupportedWasm.detail);
+            throw new Error(window.__rswUnsupportedWasm.detail);
+          }
           try {
             const res = await prevInstStream.call(this, source, imports);
             window.__rswWasmReady = true;
             return res;
           } catch (err) {
+            if (isWasmCompileError(err)) {
+              console.error("WASM compile error (unsupported browser/OS):", err);
+              showUnsupportedWasmError(err);
+              throw err;
+            }
             let resolvedSource = null;
             try { resolvedSource = await source; } catch {}
             const wasmUrl = resolveWasmUrl(resolvedSource);
@@ -2176,9 +2321,18 @@
       }
 
       window.addEventListener("unhandledrejection", (e) => {
+        if (window.__rswUnsupportedWasm) {
+          showUnsupportedWasmError(window.__rswUnsupportedWasm.detail);
+          e.preventDefault();
+          return;
+        }
         if (!window.__rswWasmReady && document.getElementById("loading_overlay")) {
+          if (isWasmCompileError(e && e.reason)) {
+            showUnsupportedWasmError(e.reason);
+            return;
+          }
           const msg = String((e && e.reason && (e.reason.message || e.reason)) || "");
-          if (/WebAssembly|ReadableStream|Failed to fetch|NetworkError|module/i.test(msg)) {
+          if (/WebAssembly|ReadableStream|Failed to fetch|NetworkError|Load failed|module/i.test(msg)) {
             showBootLoadError(e.reason);
           }
         }
@@ -2221,9 +2375,11 @@
     // CoreScripts are ready before the user taps Play. Mobile skips the 17 MB
     // DataModelPatch.rbxm by default (decoding it synchronously on Play stalls
     // mobile CPUs and trips mobile GPU/OOM kills; pass ?core=1 to opt in).
-    window.__rswBootPack = fetch("./studio-boot.pack.gz")
-      .then((r) => (r.ok ? r.arrayBuffer() : null))
-      .catch(() => null);
+    window.__rswBootPack = window.__rswUnsupportedWasm
+      ? Promise.resolve(null)
+      : fetch("./studio-boot.pack.gz")
+          .then((r) => (r.ok ? r.arrayBuffer() : null))
+          .catch(() => null);
     const isConstrainedBoot = window.__rswIsMobile() || window.__rswIsXbox() || window.__rswIsMobileGpu();
     if ((!isConstrainedBoot || location.search.includes("core=1")) && !location.search.includes("nocore=1")) {
       window.__rswCorePatch = window.__rswBootPack.then((boot) =>
@@ -3158,7 +3314,8 @@
       background: rgba(255, 255, 255, 0.14);
     }
     .error-box {
-      max-width: 640px;
+      max-width: min(640px, calc(100vw - 32px));
+      box-sizing: border-box;
       padding: 20px 24px;
       border-radius: 8px;
       background: #281c1e;
