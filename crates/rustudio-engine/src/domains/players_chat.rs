@@ -18,7 +18,6 @@
 //!   and keeps nothing, as Studio.
 #![allow(unused_imports, unused_variables)]
 
-use std::sync::Mutex;
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::{Ref, Variant};
@@ -268,21 +267,14 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("UserMessageIntentSent", "TextChatService"),
 ];
 
-/// Player:Kick requests `(player_ref, message)`, for play_game.rs to disconnect the player.
-static KICKS: Mutex<Vec<(Option<Ref>, String)>> = Mutex::new(Vec::new());
-
-pub fn take_kick() -> Option<(Option<Ref>, String)> {
-    let mut g = KICKS.lock().ok()?;
-    if g.is_empty() {
+/// Pops the oldest pending `Player:Kick` request `(player_ref, message)` from
+/// this VM's `World`, for `play_game.rs` to disconnect the player.
+pub fn take_kick(lua: &Lua) -> Option<(Option<Ref>, String)> {
+    let mut world = lua.app_data_mut::<crate::runtime::World>()?;
+    if world.kicks.is_empty() {
         None
     } else {
-        Some(g.remove(0))
-    }
-}
-
-pub fn clear_kicks() {
-    if let Ok(mut g) = KICKS.lock() {
-        g.clear();
+        Some(world.kicks.remove(0))
     }
 }
 
@@ -1668,9 +1660,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok(());
                 }
             }
-            if let Ok(mut k) = KICKS.lock() {
-                k.push((pref, msg.clone()));
-            }
+            world(lua)?.kicks.push((pref, msg.clone()));
             world(lua)?.output.push((
                 rustudio_core::log::Level::Info,
                 if msg.is_empty() {
@@ -2697,6 +2687,54 @@ mod tests {
             .eval()
             .expect("set team");
         assert_eq!(res, "ok");
+    }
+
+    /// A kick belongs to the VM / World that made it: a stopping Play's kick
+    /// (e.g. PlayerRemoving -> session end -> Kick) or a parallel test VM must
+    /// not leak into another session.
+    #[test]
+    fn kicks_stay_in_their_own_world() {
+        let session = || {
+            let mut doc = Document::new_place();
+            doc.ensure_services();
+            let rt = Runtime::new().expect("runtime");
+            rt.enter(World::new(doc, RunMode::Play));
+            rt.bind_globals().expect("globals");
+            rt
+        };
+        let old = session();
+        let new = session();
+        // (command-bar identity: a game script can't create a Player)
+        crate::runtime::security::with_main_identity(&old.lua, crate::runtime::security::COMMAND, || {
+            old.lua
+                .load(
+                    r#"
+                    local players = game:GetService("Players")
+                    local p1 = Instance.new("Player")
+                    p1.Parent = players
+                    p1:Kick("from the old session")
+                    local p2 = Instance.new("Player")
+                    p2.Parent = players
+                    p2:Kick("second kick")
+                    "#,
+                )
+                .exec()
+        })
+        .expect("kick in old session");
+
+        assert_eq!(take_kick(&new.lua), None, "a separate World starts with no kick");
+
+        let first = take_kick(&old.lua).expect("first kick present in old World");
+        assert!(first.0.is_some(), "kicked Player Ref preserved");
+        assert_eq!(first.1, "from the old session");
+
+        let second = take_kick(&old.lua).expect("second kick preserved in FIFO order");
+        assert!(second.0.is_some(), "second Player Ref preserved");
+        assert_ne!(first.0, second.0, "distinct Player Refs");
+        assert_eq!(second.1, "second kick");
+
+        assert_eq!(take_kick(&old.lua), None, "queue drained");
+        assert_eq!(take_kick(&new.lua), None, "other World remains unaffected");
     }
 }
 

@@ -3426,7 +3426,6 @@ impl Game {
     /// Ends the session at once (a forced Stop, a finished close, teleports,
     /// self-tests): scripts' threads end with it.
     pub fn stop_play_now(&mut self, host: &mut dyn GameHost) {
-        rustudio_engine::runtime::domains::players_chat::clear_kicks();
         #[cfg(target_arch = "wasm32")]
         crate::game_view::web_release_any_pointer_lock();
         self.cancel_play_start();
