@@ -22,11 +22,16 @@ const MIN_DISK: usize = if cfg!(any(target_os = "android", target_os = "ios")) {
 /// Bytecode held in memory at most (later sources compile as before).
 const MEMORY_CAP: usize = if cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32")) { 128 * 1024 * 1024 } else { 768 * 1024 * 1024 };
 
+/// Luau optimization level: Studio on desktop compiles at `-O1` (no inlining)
+/// so Output stack traces and the Script Profiler preserve every frame; mobile
+/// builds use `-O2` for higher script throughput on ARM CPUs.
+const OPT_LEVEL: u8 = if cfg!(any(target_os = "android", target_os = "ios")) { 2 } else { 1 };
+
 /// The compiler every script runs through: Studio's options (runtime.rs
 /// Runtime::new explains each).
 pub fn compiler() -> mlua::chunk::Compiler {
     mlua::chunk::Compiler::new()
-        .set_optimization_level(1)
+        .set_optimization_level(OPT_LEVEL)
         .set_debug_level(1)
         .set_vector_ctor("Vector3.new")
         .set_vector_type("Vector3")
@@ -54,7 +59,11 @@ local function f(a, ...) local s = `{a}:{select("#", ...)}` for i, v in ipairs(t
 local v = Vector3.new(1, 2, 3) local g = game:GetService("Workspace") workspace.Name = script.Name
 return f(1, 2, 3), math.floor(v.X // 2) % 3, (if t[1] then 1 else 2) + bit32.band(7, 3), string.format("%d", 4)"##;
         let mut h = blake3::Hasher::new();
-        h.update(b"rustudio bytecode 2|O1 D1 Vector3.new Vector3 mutable globals _G|");
+        h.update(if OPT_LEVEL == 2 {
+            b"rustudio bytecode 3|O2 D1 Vector3.new Vector3 mutable globals _G|"
+        } else {
+            b"rustudio bytecode 2|O1 D1 Vector3.new Vector3 mutable globals _G|"
+        });
         h.update(&compiler().compile(PROBE).unwrap_or_default());
         h.finalize().as_bytes().to_vec()
     })
@@ -125,4 +134,69 @@ pub fn get(source: &str) -> Option<Arc<Vec<u8>>> {
         }
     }
     Some(b)
+}
+
+/// Drops the in-memory bytecode cache (disk cache entries remain intact).
+/// Used under mobile memory pressure / Android suspend.
+pub fn clear_memory() {
+    if let Ok(mut m) = memory().lock() {
+        m.map.clear();
+        m.map.shrink_to_fit();
+        m.bytes = 0;
+    }
+}
+
+/// Compiles all cache-eligible scripts in `doc` on a low-priority background
+/// thread so pressing Play hits warm bytecode instead of compiling on startup.
+pub fn prewarm_doc(doc: &rustudio_core::doc::Document) {
+    if cfg!(target_arch = "wasm32") || !enabled() {
+        return;
+    }
+    let mut sources: Vec<String> = Vec::new();
+    for inst in doc.dom.descendants() {
+        if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+            continue;
+        }
+        if let Some(rbx_dom_weak::types::Variant::String(src)) = doc.prop(inst.referent(), "Source") {
+            if src.len() >= MIN_MEMORY && src.as_bytes()[0] >= 0x09 {
+                sources.push(src.clone());
+            }
+        }
+    }
+    if sources.is_empty() {
+        return;
+    }
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let my_gen = GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let _ = std::thread::Builder::new()
+        .name("luau-prewarm".into())
+        .spawn(move || {
+            for src in sources {
+                if GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    break;
+                }
+                let _ = get(&src);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn o2_compiler_caches_and_clears_memory() {
+        let mut src = String::from("local sum = 0\n");
+        for i in 0..140 {
+            src.push_str(&format!("sum += {i}\n"));
+        }
+        src.push_str("return sum\n");
+        assert!(src.len() >= MIN_MEMORY);
+        let b1 = get(&src).expect("should compile and cache");
+        let b2 = get(&src).expect("should hit memory cache");
+        assert!(Arc::ptr_eq(&b1, &b2));
+        clear_memory();
+        let b3 = get(&src).expect("should recompile after clear_memory");
+        assert_eq!(&*b1, &*b3);
+    }
 }

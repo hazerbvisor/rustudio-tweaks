@@ -52,6 +52,35 @@ fn file_for(dir: &std::path::Path, info: &wgpu::AdapterInfo) -> Option<PathBuf> 
     Some(dir.join("pipelines").join(format!("{key}.bin")))
 }
 
+/// True if a previous launch crashed while creating/loading the Vulkan
+/// pipeline cache for `info` (detected via a leftover `.guard` sentinel or a
+/// `.disabled` marker).
+pub fn is_disabled_for(info: &wgpu::AdapterInfo) -> bool {
+    let dir = rustudio_core::assets::cache_dir();
+    let Some(path) = file_for(&dir, info) else {
+        return false;
+    };
+    let disabled = path.with_extension("disabled");
+    if disabled.is_file() {
+        return true;
+    }
+    let guard = path.with_extension("guard");
+    if guard.is_file() {
+        // Previous launch died inside `create_pipeline_cache`; delete the bad
+        // blob and disable pipeline caching for this adapter/driver key.
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&guard);
+        let _ = std::fs::write(&disabled, b"disabled after prior crash\n");
+        log::warn!(
+            target: "rustudio::gpu",
+            "pipeline cache disabled for {} after a previous driver crash",
+            info.name
+        );
+        return true;
+    }
+    false
+}
+
 /// Makes the process's cache for `device`, primed with the blob a previous
 /// run left under `dir` (the asset cache folder). Nothing happens without
 /// the device feature (the descriptor asks for it where the adapter has
@@ -66,6 +95,23 @@ pub fn init(device: &wgpu::Device, info: &wgpu::AdapterInfo, dir: PathBuf) {
             return None;
         }
         let path = file_for(&dir, info)?;
+        let disabled = path.with_extension("disabled");
+        let guard = path.with_extension("guard");
+        if disabled.is_file() {
+            log::info!("pipeline cache: skipped (disabled for this driver)");
+            return None;
+        }
+        if guard.is_file() {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&guard);
+            let _ = std::fs::write(&disabled, b"disabled after prior crash\n");
+            log::warn!("pipeline cache: disabled after previous crash during init");
+            return None;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&guard, b"init\n");
         let data = std::fs::read(&path).ok();
         let t0 = Instant::now();
         // SAFETY: the data is what `get_data` of a cache made here returned
@@ -79,6 +125,7 @@ pub fn init(device: &wgpu::Device, info: &wgpu::AdapterInfo, dir: PathBuf) {
                 fallback: true,
             })
         };
+        let _ = std::fs::remove_file(&guard);
         let primed = data.as_ref().map_or(0, |d| d.len());
         log::info!(
             "pipeline cache: {} ({}, {} ms)",

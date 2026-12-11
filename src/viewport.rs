@@ -2327,6 +2327,8 @@ impl Editor {
             || self.device_sim.manage.is_some()
             || self.ui.insert_popup.is_some()
             || self.ui.studio_settings.open
+            || (rustudio_core::rustudio_settings::mobile_ui()
+                && (self.props.number_seq_editor.is_some() || self.props.color_seq_editor.is_some()))
             || game_settings_open
             || self.game.account.open
             || self.cloud.settings_open
@@ -2451,7 +2453,12 @@ impl Editor {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
-                self.game.cam.zoom_toward(ray.dir, notches, shift, &crate::studio_settings::camera_prefs());
+                let prefs = crate::studio_settings::camera_prefs();
+                if self.game.cam.mode == rustudio_render::camera::CameraMode::Orbit {
+                    self.game.cam.orbit_wheel(notches, shift, &prefs);
+                } else {
+                    self.game.cam.zoom_toward(ray.dir, notches, shift, &prefs);
+                }
                 self.last_zoom = Some((ray.dir, hit));
             }
         }
@@ -2462,6 +2469,9 @@ impl Editor {
                 self.game.cam.rotate(d.x, d.y, &prefs);
             }
             if resp.dragged_by(PointerButton::Middle) {
+                if delta != egui::Vec2::ZERO {
+                    self.game.cam.mode = rustudio_render::camera::CameraMode::Fly;
+                }
                 self.game.cam.pan(delta.x, delta.y, &prefs);
             }
             if alt
@@ -2632,7 +2642,10 @@ impl Editor {
         };
         let has_touch = !over_ui_layer && ctx.input(|i| i.any_touches() || i.pointer.any_down());
         let plugin_owns_viewport = self.native_plugins_own_viewport();
-        let pre_handles_computed = !immersive && !plugin_owns_viewport && self.marquee.is_none()
+        let pre_handles_computed = !immersive
+            && !plugin_owns_viewport
+            && self.marquee.is_none()
+            && self.weld_place.is_none()
             && (pointer.is_some() || has_touch || resp.drag_started_by(PointerButton::Primary));
         let handles = if pre_handles_computed {
             self.handles(rect)
@@ -2667,7 +2680,8 @@ impl Editor {
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device();
         let roblox_dragger_idle = !self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID)
-            && self.tool == Tool::None;
+            && self.tool == Tool::None
+            && self.weld_place.is_none();
         self.hover = if hover_handle.is_none()
             && self.drag.is_none()
             && self.marquee.is_none()
@@ -2680,8 +2694,20 @@ impl Editor {
             && !inspecting_pixel
         {
             pointer
-                .filter(|p| self.tool == Tool::Lock || self.screen_gui_at(*p).is_none())
-                .and_then(|p| self.hover_pick(rect, p, alt))
+                .filter(|p| self.tool == Tool::Lock || self.weld_place.is_some() || self.screen_gui_at(*p).is_none())
+                .and_then(|p| {
+                    if self.weld_place.is_some() {
+                        self.hover_pick(rect, p, true).filter(|&r| {
+                            self.game
+                                .doc
+                                .class_of(r)
+                                .as_deref()
+                                .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+                        })
+                    } else {
+                        self.hover_pick(rect, p, alt)
+                    }
+                })
         } else {
             None
         };
@@ -2708,6 +2734,7 @@ impl Editor {
             }
         }
         let painter = ui.painter_at(rect);
+        self.game.show_wireframe = self.show_wireframe && !self.clean_view;
         if immersive {
             // Render at the real viewport's physical size (respecting user
             // Performance resolution, bypassing any device/test size override).
@@ -2822,8 +2849,21 @@ impl Editor {
         // Client Play view (including Alt+Scale), without sending a game click underneath them.
         let over_handle = self.drag.is_some()
             || (self.tool != Tool::None
+                && self.weld_place.is_none()
                 && pointer.is_some_and(|p| self.handle_at(rect, &handles, p).is_some()));
         let in_game = self.game.game_viewport(ui, rect, &resp, gui_took || over_handle) || plugin_took;
+        if let Some(Some(p0)) = self.weld_place {
+            let valid = self.game.doc.exists(p0)
+                && self
+                    .game
+                    .doc
+                    .class_of(p0)
+                    .as_deref()
+                    .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"));
+            if !valid {
+                self.weld_place = Some(None);
+            }
+        }
         let picking_ref = self.props.ref_pick.is_some();
         if picking_ref && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.props.ref_pick = None;
@@ -2840,10 +2880,19 @@ impl Editor {
             self.part_comments.cursor_mode = false;
             ctx.request_repaint();
         }
+        if self.weld_place.is_some()
+            && !ctx.egui_wants_keyboard_input()
+            && !self.plugin_ui.has_text_focus()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.weld_place = None;
+            ctx.request_repaint();
+        }
         let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
         let picking_ref = self.props.ref_pick.is_some();
         let comment_pick = self.part_comments.cursor_mode;
-        let modal_pick = picking_ref || inspecting_pixel || comment_pick;
+        let weld_pick = self.weld_place.is_some();
+        let modal_pick = picking_ref || inspecting_pixel || comment_pick || weld_pick;
         if !modal_pick
             && !in_game
             && self.tool == Tool::Lock
@@ -3808,6 +3857,54 @@ impl Editor {
             && !finished_gizmo_drag
             && !suppress_click_after_long_press
             && !customizing
+            && !in_game
+            && !press_taken
+            && !brushing
+            && weld_pick
+        {
+            if let Some(p) = click_pointer {
+                self.mobile_ui.context_popover = None;
+                self.mobile_ui.open_dropdown = None;
+                let hit = self.pick(rect, p, true).filter(|&r| {
+                    self.game
+                        .doc
+                        .class_of(r)
+                        .as_deref()
+                        .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+                });
+                if let Some(target) = hit {
+                    match self.weld_place {
+                        Some(None) => {
+                            self.weld_place = Some(Some(target));
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                            ctx.request_repaint();
+                        }
+                        Some(Some(p0)) if target != p0 => {
+                            if let Some(w) = rustudio_core::constraint::insert_between(
+                                &mut self.game.doc,
+                                "WeldConstraint",
+                                p0,
+                                target,
+                            ) {
+                                self.select(vec![w]);
+                                crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                                self.show_mobile_toast(
+                                    "link-plus",
+                                    "Welded",
+                                    crate::mobile_ui::ActionToastTone::Neutral,
+                                );
+                            }
+                            self.weld_place = None;
+                            ctx.request_repaint();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if primary_clicked
+            && !finished_gizmo_drag
+            && !suppress_click_after_long_press
+            && !customizing
             && self.tool == Tool::Lock
             && !in_game
             && !press_taken
@@ -3984,20 +4081,97 @@ impl Editor {
             painter.rect_stroke(pill, 6.0, egui::Stroke::new(1.0, Color32::from_rgb(90, 155, 255)), egui::StrokeKind::Inside);
             painter.galley(pill.center() - gal.size() * 0.5, gal, Color32::WHITE);
         }
+        let mut gpu_weld_p0: Option<([Ref; 1], [f32; 4], f32)> = None;
+        if let Some(weld_state) = self.weld_place {
+            let mobile_hint = cfg!(any(target_os = "android", target_os = "ios"))
+                || rustudio_core::rustudio_settings::mobile_ui();
+            let msg = match weld_state {
+                None => {
+                    if mobile_hint {
+                        "Weld: tap a part for Part0".to_string()
+                    } else {
+                        "Weld: click a part for Part0 (Esc to cancel)".to_string()
+                    }
+                }
+                Some(p0) => {
+                    let name = self
+                        .game
+                        .doc
+                        .dom
+                        .get_by_ref(p0)
+                        .map(|i| i.name.as_str())
+                        .unwrap_or("Part");
+                    if mobile_hint {
+                        format!("Weld: tap a second part to weld to \"{name}\"")
+                    } else {
+                        format!("Weld: click a second part to weld to \"{name}\" (Esc to cancel)")
+                    }
+                }
+            };
+            let font = egui::FontId::proportional(12.0);
+            let gal = painter.layout_no_wrap(msg, font, Color32::WHITE);
+            let pill = Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.min.y + 20.0),
+                gal.size() + egui::vec2(20.0, 10.0),
+            );
+            let p0_col = Color32::from_rgb(176, 118, 255);
+            painter.rect_filled(pill, 6.0, Color32::from_rgba_unmultiplied(46, 32, 86, 232));
+            painter.rect_stroke(pill, 6.0, egui::Stroke::new(1.0, p0_col), egui::StrokeKind::Inside);
+            painter.galley(pill.center() - gal.size() * 0.5, gal, Color32::WHITE);
+
+            if let Some(p0) = weld_state {
+                let p0_px = crate::studio_settings::hover_outline_px().max(2.5);
+                if let Some(px_per_pt) = gpu_px_per_pt {
+                    if self.game.scene.get(p0).is_some() {
+                        gpu_weld_p0 = Some(([p0], color_rgba(p0_col), (p0_px * px_per_pt).max(0.5)));
+                    }
+                } else {
+                    self.draw_outline_union(&painter, rect, &[p0], Stroke::new(p0_px, p0_col), false);
+                }
+                if let Some(xf0) = rustudio_core::doc::xform_of(&self.game.doc, p0) {
+                    if let Some(a) = self.game.cam.project(rect, xf0.pos) {
+                        let hovered_p1 = self.hover.filter(|&h| h != p0);
+                        let b = hovered_p1
+                            .and_then(|h| rustudio_core::doc::xform_of(&self.game.doc, h))
+                            .and_then(|xf1| self.game.cam.project(rect, xf1.pos))
+                            .or(pointer);
+                        if let Some(b) = b {
+                            let line_col = if hovered_p1.is_some() {
+                                p0_col
+                            } else {
+                                Color32::from_rgba_unmultiplied(176, 118, 255, 175)
+                            };
+                            painter.line_segment([a, b], Stroke::new(2.0, line_col));
+                            painter.circle_filled(a, 4.5, p0_col);
+                            painter.circle_stroke(a, 4.5, Stroke::new(1.0, Color32::WHITE));
+                            if hovered_p1.is_some() {
+                                let p1_col = Color32::from_rgb(80, 196, 255);
+                                painter.circle_filled(b, 4.5, p1_col);
+                                painter.circle_stroke(b, 4.5, Stroke::new(1.0, Color32::WHITE));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Studio's hover outline (DraggerService.HoverThickness); none while
         // dragging (only the Ready state renders hover).
         // Studio Settings > Selection: Show Hover Over, Hover Over Color,
         // Hover Line Thickness.
-        let show_hover = self.tool == Tool::Lock || crate::studio_settings::flag("Studio", "Show Hover Over", true);
+        let show_hover = self.tool == Tool::Lock
+            || weld_pick
+            || crate::studio_settings::flag("Studio", "Show Hover Over", true);
         if let Some(h) = self.hover.filter(|&h| {
             show_hover
                 && !self.clean_view
                 && !plugin_owns_viewport
                 && self.part_drag.is_none()
                 && self.drag.is_none()
+                && (!weld_pick || self.weld_place != Some(Some(h)))
                 // As in Roblox Studio, don't paint a second hover outline on top of an
-                // already-selected target (except in Lock tool, which color-codes lock state).
+                // already-selected target (except in Lock/Weld tool, which highlights candidates).
                 && (self.tool == Tool::Lock
+                    || weld_pick
                     || suppress_studio_selection
                     || !self.selection_contains(h))
         }) {
@@ -4009,10 +4183,12 @@ impl Editor {
                 } else {
                     Color32::from_rgb(66, 170, 255)
                 }
+            } else if weld_pick {
+                Color32::from_rgb(80, 196, 255)
             } else {
                 crate::studio_settings::color("Studio", "Hover Over Color", theme::hover_3d())
             };
-            let stroke_px = if self.tool == Tool::Lock {
+            let stroke_px = if self.tool == Tool::Lock || weld_pick {
                 crate::studio_settings::hover_outline_px().max(2.0)
             } else {
                 crate::studio_settings::hover_outline_px()
@@ -4047,9 +4223,19 @@ impl Editor {
                 }
             }
         }
-        if gpu_sel.is_some() || gpu_hover.is_some() {
-            let mut gpu_outlines: Vec<rustudio_render::highlight::HighlightDrawRef<'_>> = Vec::with_capacity(2);
+        if gpu_sel.is_some() || gpu_hover.is_some() || gpu_weld_p0.is_some() {
+            let mut gpu_outlines: Vec<rustudio_render::highlight::HighlightDrawRef<'_>> = Vec::with_capacity(3);
             if let Some((ref refs, outline, outline_px)) = gpu_sel {
+                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
+                    items: refs,
+                    fill: [0.0; 4],
+                    outline,
+                    on_top: true,
+                    outline_px,
+                    include_invisible: true,
+                });
+            }
+            if let Some((ref refs, outline, outline_px)) = gpu_weld_p0 {
                 gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
                     items: refs,
                     fill: [0.0; 4],
@@ -4076,7 +4262,7 @@ impl Editor {
         self.game.finish_pixel_inspect();
         self.game.poll_pixel_inspect(&ctx);
         // A free drag hides the handles (Studio draws only the pivot then).
-        let handles = if self.part_drag.is_some() || plugin_owns_viewport {
+        let handles = if self.part_drag.is_some() || plugin_owns_viewport || self.weld_place.is_some() {
             Vec::new()
         } else if pre_handles_state.is_some_and(|pre| {
             !self.game.is_playing()
@@ -4867,7 +5053,8 @@ impl Editor {
             };
 
             let enabled = !matches!(doc.prop(r, "Enabled"), Some(Variant::Bool(false)));
-            let range = f32_of(doc.prop(r, "Range")).unwrap_or(8.0).clamp(0.0, mech::LIGHT_MAX_RANGE);
+            let default_range = if cls == "PointLight" { 8.0 } else { 16.0 };
+            let range = f32_of(doc.prop(r, "Range")).unwrap_or(default_range).clamp(0.0, mech::LIGHT_MAX_RANGE);
             if range <= 1e-3 {
                 continue;
             }
@@ -4895,13 +5082,15 @@ impl Editor {
                 }
                 "SpotLight" => {
                     let fid = enum_u32(doc.prop(r, "Face")).unwrap_or(5);
-                    let (ln, lu, lv, n_ax, _, _) = face_basis(fid);
+                    let (ln, lu, lv, _, _, _) = face_basis(fid);
                     let dir = (rot * ln).normalize_or_zero();
                     let u = (rot * lu).normalize_or_zero();
                     let v = (rot * lv).normalize_or_zero();
-                    let apex = pos + dir * (size[n_ax] * 0.5);
-                    let angle_deg = f32_of(doc.prop(r, "Angle")).unwrap_or(90.0).clamp(1.0, mech::LIGHT_MAX_ANGLE);
-                    let half_rad = (angle_deg.to_radians() * 0.5).min(std::f32::consts::FRAC_PI_2 - 0.02);
+                    // SpotLight emits from the host part's center (or attachment
+                    // world position), matching lighting.rs and Studio's LightGuides.
+                    let apex = pos;
+                    let angle_deg = f32_of(doc.prop(r, "Angle")).unwrap_or(90.0).clamp(0.0, mech::LIGHT_MAX_ANGLE);
+                    let half_rad = angle_deg.to_radians() * 0.5;
                     let far_dist = range * half_rad.cos();
                     let far_r = range * half_rad.sin();
                     let far_center = apex + dir * far_dist;
@@ -4920,32 +5109,72 @@ impl Editor {
                     let u = (rot * lu).normalize_or_zero();
                     let v = (rot * lv).normalize_or_zero();
                     let face_center = pos + dir * (size[n_ax] * 0.5);
-                    let hu = (size[u_ax] * 0.5).max(0.25);
-                    let hv = (size[v_ax] * 0.5).max(0.25);
+                    let hu = size[u_ax] * 0.5;
+                    let hv = size[v_ax] * 0.5;
                     let angle_deg = f32_of(doc.prop(r, "Angle")).unwrap_or(90.0).clamp(0.0, mech::LIGHT_MAX_ANGLE);
-                    let half_rad = (angle_deg.to_radians() * 0.5).min(std::f32::consts::FRAC_PI_2 - 0.05);
-                    let spread = range * half_rad.tan();
-                    let far_center = face_center + dir * range;
-                    let fu = hu + spread;
-                    let fv = hv + spread;
+                    let half_rad = angle_deg.to_radians() * 0.5;
+                    // Radial range from the emitting face at half-angle θ/2 gives
+                    // axial height R·cos(θ/2) and lateral spread R·sin(θ/2).
+                    let far_dist = range * half_rad.cos();
+                    let spread = range * half_rad.sin();
+                    let far_center = face_center + dir * far_dist;
                     let near = [
-                        face_center - u * hu - v * hv,
-                        face_center + u * hu - v * hv,
                         face_center + u * hu + v * hv,
                         face_center - u * hu + v * hv,
+                        face_center - u * hu - v * hv,
+                        face_center + u * hu - v * hv,
                     ];
-                    let far = [
-                        far_center - u * fu - v * fv,
-                        far_center + u * fu - v * fv,
-                        far_center + u * fu + v * fv,
-                        far_center - u * fu + v * fv,
-                    ];
-                    for i in 0..4 {
-                        let j = (i + 1) % 4;
-                        push_seg(lines, near[i], near[j], col);
-                        push_seg(lines, far[i], far[j], col);
-                        push_seg(lines, near[i], far[i], dim_col);
+                    if hu > 1e-4 || hv > 1e-4 {
+                        for i in 0..4 {
+                            let j = (i + 1) % 4;
+                            push_seg(lines, near[i], near[j], col);
+                        }
                     }
+                    // Far perimeter: straight edges parallel to the emitting face
+                    // joined by quarter-circle arcs of radius `spread` at the four
+                    // corners, so every point on the rim lies at exact distance
+                    // `range` and angle `θ/2` from its closest point on the face.
+                    if hu > 1e-4 {
+                        let fu = u * hu;
+                        let fv = v * (hv + spread);
+                        push_seg(lines, far_center - fu + fv, far_center + fu + fv, col);
+                        push_seg(lines, far_center - fu - fv, far_center + fu - fv, col);
+                    }
+                    if hv > 1e-4 {
+                        let fu = u * (hu + spread);
+                        let fv = v * hv;
+                        push_seg(lines, far_center + fu - fv, far_center + fu + fv, col);
+                        push_seg(lines, far_center - fu - fv, far_center - fu + fv, col);
+                    }
+                    let corner_signs = [(1.0_f32, 1.0_f32), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+                    if spread > 1e-4 {
+                        const ARC_SEGS: usize = 8;
+                        for (idx, &(su, sv)) in corner_signs.iter().enumerate() {
+                            let corner_far = far_center + u * (su * hu) + v * (sv * hv);
+                            let a0 = (idx as f32) * std::f32::consts::FRAC_PI_2;
+                            let mut prev = corner_far + (u * a0.cos() + v * a0.sin()) * spread;
+                            for s in 1..=ARC_SEGS {
+                                let a = a0 + (s as f32 / ARC_SEGS as f32) * std::f32::consts::FRAC_PI_2;
+                                let next = corner_far + (u * a.cos() + v * a.sin()) * spread;
+                                push_seg(lines, prev, next, col);
+                                prev = next;
+                            }
+                            // Diagonal corner ray from emitting corner to arc midpoint (length = range).
+                            let mid_a = a0 + std::f32::consts::FRAC_PI_4;
+                            let mid_pt = corner_far + (u * mid_a.cos() + v * mid_a.sin()) * spread;
+                            push_seg(lines, near[idx], mid_pt, dim_col);
+                        }
+                    } else {
+                        for idx in 0..4 {
+                            push_seg(lines, near[idx], near[idx] + dir * far_dist, dim_col);
+                        }
+                    }
+                    // Edge-midpoint rays (each length = range) + center axial range line.
+                    push_seg(lines, face_center + u * hu, far_center + u * (hu + spread), dim_col);
+                    push_seg(lines, face_center - u * hu, far_center - u * (hu + spread), dim_col);
+                    push_seg(lines, face_center + v * hv, far_center + v * (hv + spread), dim_col);
+                    push_seg(lines, face_center - v * hv, far_center - v * (hv + spread), dim_col);
+                    push_seg(lines, face_center, face_center + dir * range, dim_col);
                 }
                 _ => {}
             }
@@ -7601,8 +7830,11 @@ pub(crate) mod gizmo_tests {
         assert!((360.0 / minor_2) <= 72.5);
     }
 
+    static LIGHT_GUIDE_SETTING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn light_guides_emit_lines_for_point_spot_and_surface_lights() {
+        let _guard = LIGHT_GUIDE_SETTING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, part, _rect) = scale_test_editor(Vec3::new(4.0, 2.0, 4.0), Vec3::new(0.0, 2.0, 0.0));
         let ed = &mut app.ed;
         let pl = ed.game.doc.insert(
@@ -7645,6 +7877,111 @@ pub(crate) mod gizmo_tests {
         ed.append_light_guide_lines(&mut lines);
         assert!(lines.is_empty(), "Show Light Guides = false should emit no lines");
         crate::studio_settings::set("Studio", "Show Light Guides", crate::studio_settings::Val::Bool(true));
+    }
+
+    #[test]
+    fn angular_light_guides_match_radial_range_and_angle() {
+        let _guard = LIGHT_GUIDE_SETTING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let part_pos = Vec3::new(0.0, 2.0, 0.0);
+        let part_size = Vec3::new(4.0, 2.0, 6.0);
+        let (mut app, part, _rect) = scale_test_editor(part_size, part_pos);
+        let ed = &mut app.ed;
+        crate::studio_settings::set("Studio", "Show Light Guides", crate::studio_settings::Val::Bool(true));
+
+        // SurfaceLight (default Face = Front = -Z): emitting face center is (0, 2, -3),
+        // half-extents hu = 2 (X), hv = 1 (Y).
+        let face_center = part_pos + Vec3::new(0.0, 0.0, -part_size.z * 0.5);
+        let hu = part_size.x * 0.5;
+        let hv = part_size.y * 0.5;
+        let range = 10.0_f32;
+        for angle_deg in [0.0_f32, 60.0, 90.0, 150.0, 180.0] {
+            let sfl = ed.game.doc.insert(
+                part,
+                rbx_dom_weak::InstanceBuilder::new("SurfaceLight")
+                    .with_name("SFL")
+                    .with_property("Range", Variant::Float32(range))
+                    .with_property("Angle", Variant::Float32(angle_deg)),
+            );
+            ed.game.doc.selection = vec![sfl];
+            let mut lines = Vec::new();
+            ed.append_light_guide_lines(&mut lines);
+            assert!(!lines.is_empty(), "SurfaceLight angle={angle_deg} should emit lines");
+
+            let half = angle_deg.to_radians() * 0.5;
+            let expected_far_dist = range * half.cos();
+            let expected_spread = range * half.sin();
+
+            let mut max_dist_from_face = 0.0_f32;
+            let mut max_lateral_x = 0.0_f32;
+            let mut max_lateral_y = 0.0_f32;
+            let mut saw_far_plane = false;
+            for v in &lines {
+                let p = Vec3::from_array(v.pos);
+                let rel = p - face_center;
+                let closest = face_center + Vec3::new(rel.x.clamp(-hu, hu), rel.y.clamp(-hv, hv), 0.0);
+                let d = p.distance(closest);
+                max_dist_from_face = max_dist_from_face.max(d);
+                assert!(
+                    d <= range + 1e-3,
+                    "SurfaceLight angle={angle_deg}: vertex {p:?} is {d} studs from emitting face (range={range})"
+                );
+                let axial = -rel.z;
+                if (axial - expected_far_dist).abs() < 1e-3 {
+                    saw_far_plane = true;
+                    max_lateral_x = max_lateral_x.max(rel.x.abs());
+                    max_lateral_y = max_lateral_y.max(rel.y.abs());
+                }
+            }
+            assert!(
+                (max_dist_from_face - range).abs() < 1e-3,
+                "SurfaceLight angle={angle_deg}: max distance {max_dist_from_face} != range {range}"
+            );
+            assert!(saw_far_plane, "SurfaceLight angle={angle_deg} missing far plane at {expected_far_dist}");
+            assert!(
+                (max_lateral_x - (hu + expected_spread)).abs() < 1e-2,
+                "SurfaceLight angle={angle_deg}: max X {max_lateral_x} != {}",
+                hu + expected_spread
+            );
+            assert!(
+                (max_lateral_y - (hv + expected_spread)).abs() < 1e-2,
+                "SurfaceLight angle={angle_deg}: max Y {max_lateral_y} != {}",
+                hv + expected_spread
+            );
+        }
+
+        // SpotLight emits from the part center (not the face) with far_dist = R*cos(θ/2), far_r = R*sin(θ/2).
+        for angle_deg in [60.0_f32, 180.0] {
+            let sl = ed.game.doc.insert(
+                part,
+                rbx_dom_weak::InstanceBuilder::new("SpotLight")
+                    .with_name("SL")
+                    .with_property("Range", Variant::Float32(range))
+                    .with_property("Angle", Variant::Float32(angle_deg)),
+            );
+            ed.game.doc.selection = vec![sl];
+            let mut lines = Vec::new();
+            ed.append_light_guide_lines(&mut lines);
+            let half = angle_deg.to_radians() * 0.5;
+            let expected_far_dist = range * half.cos();
+            let expected_r = range * half.sin();
+            let mut max_r_on_far = 0.0_f32;
+            for v in &lines {
+                let p = Vec3::from_array(v.pos);
+                let d = p.distance(part_pos);
+                assert!(
+                    d <= range + 1e-3,
+                    "SpotLight angle={angle_deg}: vertex {p:?} is {d} studs from part center (range={range})"
+                );
+                let rel = p - part_pos;
+                if (-rel.z - expected_far_dist).abs() < 1e-3 {
+                    max_r_on_far = max_r_on_far.max(Vec2::new(rel.x, rel.y).length());
+                }
+            }
+            assert!(
+                (max_r_on_far - expected_r).abs() < 1e-2,
+                "SpotLight angle={angle_deg}: rim radius {max_r_on_far} != {expected_r}"
+            );
+        }
     }
 
     #[test]

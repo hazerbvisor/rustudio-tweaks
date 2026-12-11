@@ -342,6 +342,7 @@ pub struct SunShadows {
     /// Group 1 of the depth pipelines: the cascade's SunPass.
     pub pass_layout: wgpu::BindGroupLayout,
     pass_bg: wgpu::BindGroup,
+    h_layout: wgpu::BindGroupLayout,
     h_bg: wgpu::BindGroup,
     v_bg: wgpu::BindGroup,
     h_pipe: wgpu::RenderPipeline,
@@ -538,6 +539,7 @@ impl SunShadows {
             pass_buf,
             pass_layout,
             pass_bg,
+            h_layout,
             h_bg,
             v_bg,
             h_pipe,
@@ -570,19 +572,24 @@ impl SunShadows {
         let f = self.frame;
         std::array::from_fn(|i| {
             let now = Drawn { cascade: cascades[i], scene };
+            let moved_or_edited = self.drawn[i] != Some(now);
             let due = if cfg!(target_arch = "wasm32") {
                 // Always redraw whenever a cascade's camera-relative projection
                 // or static scene changed so the shadow map never desyncs from
                 // the shader's cascade matrices when moving the camera (which
                 // caused shading flicker). Still stagger periodic moving-caster
                 // refreshes while stationary to save WebGL2 draw calls.
-                let prev = self.drawn[i];
-                let moved_or_edited = prev != Some(now);
                 let turn = moving && [f % 2 == 0, f % 4 == 1, f % 8 == 3, f % 16 == 7][i];
+                moved_or_edited || turn
+            } else if cfg!(any(target_os = "android", target_os = "ios")) {
+                // On mobile TBDR GPUs (Mali/Adreno/Apple), keep cascade 0 fresh
+                // whenever camera or casters move, stagger distant cascades for
+                // moving casters, and skip redundant redraws when fully static.
+                let turn = moving && [true, f % 4 == 1, f % 8 == 3, f % 16 == 7][i];
                 moved_or_edited || turn
             } else {
                 let turn = moving && [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i];
-                i == 0 || turn || self.drawn[i] != Some(now)
+                moved_or_edited || turn
             };
             if due {
                 self.drawn[i] = Some(now);
@@ -666,9 +673,44 @@ impl SunShadows {
         pass.set_bind_group(1, &self.pass_bg, &[(i as u64 * PASS_STRIDE) as u32]);
     }
 
+    /// Creates a horizontal-blur bind group reading an alternate depth map
+    /// (such as a `SunCache` slot's exact-sized `side x side` depth texture).
+    pub fn bind_depth(&self, device: &wgpu::Device, depth: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sun shadow blur across (cached)"),
+            layout: &self.h_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.pass_buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<PassRaw>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                },
+            ],
+        })
+    }
+
     /// Cascade `i`'s depth (in the depth map's corner) to blurred moments
     /// in its atlas tile.
     pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
+        self.blur_from(encoder, c, i, None);
+    }
+
+    /// Like [`Self::blur`], reading `depth_bg` (from [`Self::bind_depth`]) when
+    /// provided instead of the shared depth map.
+    pub fn blur_from(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        c: &Cascade,
+        i: usize,
+        depth_bg: Option<&wgpu::BindGroup>,
+    ) {
         let offset = [(i as u64 * PASS_STRIDE) as u32];
         let tile = self.tile_side(c.tile);
         let ox = c.origin[0] / self.scale;
@@ -694,7 +736,7 @@ impl SunShadows {
             pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, tile, tile);
             pass.set_pipeline(&self.h_pipe);
-            pass.set_bind_group(0, &self.h_bg, &offset);
+            pass.set_bind_group(0, depth_bg.unwrap_or(&self.h_bg), &offset);
             pass.draw(0..3, 0..1);
         }
         let mut pass = begin(encoder, &self.atlas_view);

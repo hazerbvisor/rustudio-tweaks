@@ -92,27 +92,9 @@ pub fn asset_number(id: &str) -> Option<u64> {
     d.parse().ok()
 }
 
-/// A mesh's vertex uvs in file order (versions 2–5; None for others).
+/// A mesh's vertex uvs in file order (versions 2–7, including Draco and gzip).
 pub fn raw_uvs(bytes: &[u8]) -> Option<Vec<Vec2>> {
-    let nl = bytes.iter().position(|b| *b == b'\n')?;
-    let ver = std::str::from_utf8(bytes.get(8..nl)?).ok()?.trim().to_string();
-    let b = &bytes[nl + 1..];
-    let (start, n, stride) = if ver.starts_with('2') {
-        (u16_at(b, 0)? as usize, u32_at(b, 4)? as usize, *b.get(2)? as usize)
-    } else if ver.starts_with('3') {
-        (u16_at(b, 0)? as usize, u32_at(b, 8)? as usize, *b.get(2)? as usize)
-    } else if ver.starts_with('4') || ver.starts_with('5') {
-        (u16_at(b, 0)? as usize, u32_at(b, 4)? as usize, 40)
-    } else {
-        return None;
-    };
-    (0..n)
-        .map(|i| {
-            let r = start + i * stride;
-            let f = |k: usize| u32_at(b, r + k).map(f32::from_bits);
-            Some(Vec2::new(f(24)?, f(28)?))
-        })
-        .collect()
+    rustudio_core::mesh::stored(bytes).map(|s| s.uv)
 }
 
 fn uv_key(uv: Vec2) -> (i64, i64) {
@@ -319,15 +301,25 @@ fn hidden_mesh(mesh_id: &str, body_hsr: u64, cage: &str, garments: &[Garment]) -
     }
     let bytes = rustudio_core::assets::content_blocking(mesh_id)?;
     let m = rustudio_core::mesh::parse(&bytes)?;
-    if m.skin.is_some() {
-        // (skinned body meshes keep every face: the skinning pass reads
-        // the mesh by its own id)
-        return Ok(None);
-    }
     let tris = m.positions.len() / 3;
     let keep: Vec<usize> = (0..tris).filter(|t| !hide.get(*t).copied().unwrap_or(false)).collect();
-    // A copy without the hidden faces, plus a zero-area triangle across the
-    // original bounds so it stretches to the part the same way.
+    let b = if let Some(sk) = &m.skin {
+        if sk.bones.len() > 255 {
+            return Ok(None);
+        }
+        encode_trimmed_skinned(&m, sk, &keep)
+    } else {
+        encode_trimmed_unskinned(&m, &keep)
+    };
+    let hash = blake3::hash(&b).to_hex().to_string();
+    let id = format!("rbxtemp://rustudio/hsr/{}", &hash[..32]);
+    rustudio_core::assets::register_generated(&id, b);
+    Ok(Some(id))
+}
+
+/// A version 2.00 copy without the hidden faces, plus a zero-area triangle
+/// across the original bounds so it stretches to the part the same way.
+fn encode_trimmed_unskinned(m: &rustudio_core::mesh::MeshData, keep: &[usize]) -> Vec<u8> {
     let n = keep.len() * 3 + 3;
     let mut b = Vec::with_capacity(32 + n * 36 + (n / 3) * 12);
     b.extend_from_slice(b"version 2.00\n");
@@ -341,7 +333,7 @@ fn hidden_mesh(mesh_id: &str, body_hsr: u64, cage: &str, garments: &[Garment]) -
             b.extend_from_slice(&f.to_le_bytes());
         }
     };
-    for t in &keep {
+    for t in keep {
         for k in 0..3 {
             let i = t * 3 + k;
             vert(m.positions[i], m.normals.get(i).copied().unwrap_or(Vec3::Y), m.uvs.get(i).copied().unwrap_or_default());
@@ -355,10 +347,102 @@ fn hidden_mesh(mesh_id: &str, body_hsr: u64, cage: &str, garments: &[Garment]) -
             b.extend_from_slice(&((t * 3 + k) as u32).to_le_bytes());
         }
     }
-    let hash = blake3::hash(&b).to_hex().to_string();
-    let id = format!("rbxtemp://rustudio/hsr/{}", &hash[..32]);
-    rustudio_core::assets::register_generated(&id, b);
-    Ok(Some(id))
+    b
+}
+
+/// A version 4.00 skinned copy without the hidden faces, preserving bones,
+/// bone names, vertex colors, and per-corner bone envelopes (direct bone
+/// indices with 0 subsets), plus the zero-area bounds-preserving triangle.
+fn encode_trimmed_skinned(
+    m: &rustudio_core::mesh::MeshData,
+    sk: &rustudio_core::mesh::Skin,
+    keep: &[usize],
+) -> Vec<u8> {
+    let n = keep.len() * 3 + 3;
+    let nf = n / 3;
+    let mut names = Vec::new();
+    let mut name_offs = Vec::with_capacity(sk.bones.len());
+    for bone in &sk.bones {
+        name_offs.push(names.len() as u32);
+        names.extend_from_slice(bone.name.as_bytes());
+        names.push(0);
+    }
+    let mut b = Vec::with_capacity(48 + n * 48 + nf * 12 + sk.bones.len() * 60 + names.len());
+    b.extend_from_slice(b"version 4.00\n");
+    b.extend_from_slice(&24u16.to_le_bytes()); // header_size
+    b.extend_from_slice(&0u16.to_le_bytes()); // lod_type
+    b.extend_from_slice(&(n as u32).to_le_bytes()); // num_verts
+    b.extend_from_slice(&(nf as u32).to_le_bytes()); // num_faces
+    b.extend_from_slice(&0u16.to_le_bytes()); // num_lods
+    b.extend_from_slice(&(sk.bones.len() as u16).to_le_bytes()); // num_bones
+    b.extend_from_slice(&(names.len() as u32).to_le_bytes()); // names_len
+    b.extend_from_slice(&0u16.to_le_bytes()); // num_subsets (direct u8 bone indices)
+    b.push(0); // hq_lod_count
+    b.push(0); // padding
+    // 40-byte vertices: pos(12) + nrm(12) + uv(8) + tangent(4) + rgba(4)
+    let mut vert = |p: Vec3, nn: Vec3, uv: Vec2, col: [u8; 4]| {
+        for f in [p.x, p.y, p.z, nn.x, nn.y, nn.z, uv.x, uv.y] {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+        b.extend_from_slice(&[127u8, 0, 0, 127]);
+        b.extend_from_slice(&col);
+    };
+    for &t in keep {
+        for k in 0..3 {
+            let i = t * 3 + k;
+            let col = m.colors.get(i).map_or([255, 255, 255, 255], |c| {
+                c.to_array().map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
+            });
+            vert(m.positions[i], m.normals.get(i).copied().unwrap_or(Vec3::Y), m.uvs.get(i).copied().unwrap_or_default(), col);
+        }
+    }
+    vert(m.min, Vec3::Y, Vec2::ZERO, [255; 4]);
+    vert(m.max, Vec3::Y, Vec2::ZERO, [255; 4]);
+    vert(m.max, Vec3::Y, Vec2::ZERO, [255; 4]);
+    // 8-byte per-vertex skinning envelopes: u8 bone[4], u8 weight[4]
+    for &t in keep {
+        for k in 0..3 {
+            let i = t * 3 + k;
+            let ids = sk.corner_bones.get(i).copied().unwrap_or([0; 4]);
+            let ws = sk.corner_weights.get(i).copied().unwrap_or([0.0; 4]);
+            for c in 0..4 {
+                b.push(ids[c].min(255) as u8);
+            }
+            for c in 0..4 {
+                b.push((ws[c] * 255.0).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+    }
+    // Degenerate bounds triangle: bound to bone 0 so it stays zero-area inside bounds.
+    for _ in 0..3 {
+        b.extend_from_slice(&[0u8, 0, 0, 0, 255, 0, 0, 0]);
+    }
+    // 12-byte faces
+    for t in 0..nf {
+        for k in 0..3 {
+            b.extend_from_slice(&((t * 3 + k) as u32).to_le_bytes());
+        }
+    }
+    // 60-byte bone records
+    for (bi, bone) in sk.bones.iter().enumerate() {
+        b.extend_from_slice(&name_offs[bi].to_le_bytes());
+        let parent = bone.parent.map_or(0xFFFFu16, |p| p as u16);
+        b.extend_from_slice(&parent.to_le_bytes());
+        b.extend_from_slice(&0xFFFFu16.to_le_bytes()); // lod_parent
+        b.extend_from_slice(&0.0f32.to_le_bytes()); // culling
+        let cols = bone.rot.to_cols_array_2d();
+        // Row-major R00 R01 R02 R10 R11 R12 R20 R21 R22
+        for row in 0..3 {
+            for col in 0..3 {
+                b.extend_from_slice(&cols[col][row].to_le_bytes());
+            }
+        }
+        for f in [bone.pos.x, bone.pos.y, bone.pos.z] {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    b.extend_from_slice(&names);
+    b
 }
 
 #[cfg(test)]
@@ -410,6 +494,74 @@ mod tests {
         assert_eq!(hidden_faces(&body, 5, &uvs, &covered), Some(vec![true, false, false]));
         // another mesh than the data was made for: no HSR
         assert_eq!(hidden_faces(&body, 6, &uvs, &covered), None);
+    }
+
+    #[test]
+    fn raw_uvs_reads_mesh_v6_and_skinned_hsr_roundtrips() {
+        // 1. Mesh v6.00 COREMESH v1 UV extraction
+        let mut core = Vec::new();
+        core.extend_from_slice(&3u32.to_le_bytes()); // 3 verts
+        for (i, uv) in [(0.1f32, 0.2f32), (0.3, 0.4), (0.5, 0.6)].into_iter().enumerate() {
+            for f in [i as f32, 0.0, 0.0, 0.0, 1.0, 0.0, uv.0, uv.1] {
+                core.extend_from_slice(&f.to_le_bytes());
+            }
+            core.extend_from_slice(&[127u8, 0, 0, 127, 255, 255, 255, 255]);
+        }
+        core.extend_from_slice(&1u32.to_le_bytes()); // 1 face
+        for idx in [0u32, 1, 2] {
+            core.extend_from_slice(&idx.to_le_bytes());
+        }
+        let mut v6 = Vec::from(&b"version 6.00\n"[..]);
+        v6.extend_from_slice(b"COREMESH");
+        v6.extend_from_slice(&1u32.to_le_bytes());
+        v6.extend_from_slice(&(core.len() as u32).to_le_bytes());
+        v6.extend_from_slice(&core);
+        let uvs = raw_uvs(&v6).expect("v6 COREMESH UVs");
+        assert_eq!(uvs.len(), 3);
+        assert!((uvs[1] - Vec2::new(0.3, 0.4)).length() < 1e-6);
+
+        // 2. encode_trimmed_skinned preserves bones, weights, bounds, and drops hidden triangles
+        let mesh = rustudio_core::mesh::MeshData {
+            positions: vec![
+                Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 2.0), Vec3::new(1.0, 0.0, 2.0), Vec3::new(0.0, 1.0, 2.0),
+            ],
+            normals: vec![Vec3::Z; 6],
+            uvs: vec![Vec2::new(0.25, 0.75); 6],
+            colors: vec![glam::Vec4::new(1.0, 0.5, 0.25, 1.0); 6],
+            colors_tint: false,
+            projection_tags: vec![],
+            min: Vec3::new(0.0, 0.0, 0.0),
+            max: Vec3::new(1.0, 1.0, 2.0),
+            skin: Some(rustudio_core::mesh::Skin {
+                bones: vec![
+                    rustudio_core::mesh::SkinBone { name: "Root".into(), parent: None, rot: glam::Mat3::IDENTITY, pos: Vec3::ZERO },
+                    rustudio_core::mesh::SkinBone { name: "Arm".into(), parent: Some(0), rot: glam::Mat3::from_rotation_z(0.5), pos: Vec3::new(1.0, 2.0, 0.0) },
+                ],
+                corner_bones: vec![[0, 1, 0, 0]; 6],
+                corner_weights: vec![[0.75, 0.25, 0.0, 0.0]; 6],
+                corner_vertex: (0..6).collect(),
+                vertex_bones: vec![],
+                vertex_weights: vec![],
+            }),
+        };
+        let bytes = encode_trimmed_skinned(&mesh, mesh.skin.as_ref().unwrap(), &[0]);
+        let parsed = rustudio_core::mesh::parse(&bytes).expect("trimmed skinned v4.00 must parse");
+        // 1 kept triangle + 1 degenerate bounds triangle = 6 corners
+        assert_eq!(parsed.positions.len(), 6);
+        assert!((parsed.min - mesh.min).length() < 1e-5);
+        assert!((parsed.max - mesh.max).length() < 1e-5);
+        let sk = parsed.skin.expect("trimmed mesh must stay skinned");
+        assert_eq!(sk.bones.len(), 2);
+        assert_eq!(sk.bones[0].name, "Root");
+        assert_eq!(sk.bones[1].name, "Arm");
+        assert_eq!(sk.bones[1].parent, Some(0));
+        assert!((sk.bones[1].pos - Vec3::new(1.0, 2.0, 0.0)).length() < 1e-5);
+        assert!(sk.bones[1].rot.abs_diff_eq(glam::Mat3::from_rotation_z(0.5), 1e-5));
+        assert_eq!(sk.corner_bones[0][0], 0);
+        assert_eq!(sk.corner_bones[0][1], 1);
+        assert!((sk.corner_weights[0][0] - 0.75).abs() < 0.01);
+        assert!((sk.corner_weights[0][1] - 0.25).abs() < 0.01);
     }
 }
 

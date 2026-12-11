@@ -1163,6 +1163,8 @@ struct CachedGalley {
 struct GalleyCache {
     /// Frame counter used to do garbage collection on the cache
     generation: u32,
+    /// Atlas generation that cached galley UVs belong to; cleared on overflow.
+    atlas_gen: u64,
     cache: nohash_hasher::IntMap<u64, CachedGalley>,
     /// rustudio: shaped text kept across wrap widths (`text_layout::ShapedCache`).
     shaped: super::text_layout::ShapedCache,
@@ -1200,7 +1202,11 @@ impl GalleyCache {
 
             job.wrap.max_width = job.wrap.max_width.round();
         }
-
+        let cur_atlas_gen = fonts.atlas.generation();
+        if self.atlas_gen != cur_atlas_gen {
+            self.cache.clear();
+            self.atlas_gen = cur_atlas_gen;
+        }
         let hash = crate::util::hash((&job, OrderedFloat(pixels_per_point))); // TODO(emilk): even faster hasher?
 
         let galley = match self.cache.entry(hash) {

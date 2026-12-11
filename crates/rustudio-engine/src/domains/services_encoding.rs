@@ -67,7 +67,7 @@ pub fn hash(alg: u32, data: &[u8]) -> Option<Vec<u8>> {
         0 => blake2::Blake2b::<U32>::digest(data).to_vec(),
         1 => blake3::hash(data).as_bytes().to_vec(),
         2 => md5::Md5::digest(data).to_vec(),
-        3 => sha1::Sha1::digest(data).to_vec(),
+        3 => <sha1::Sha1 as sha1::Digest>::digest(data).to_vec(),
         4 => sha2::Sha256::digest(data).to_vec(),
         _ => return None,
     })

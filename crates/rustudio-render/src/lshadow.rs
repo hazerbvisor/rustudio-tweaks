@@ -126,11 +126,12 @@ impl Planner {
         for l in lights {
             let st = self.slot(l.slot);
             // A different light in the slot (it was given to another, or
-            // this one jumped): nothing of it is drawn yet.
+            // this one teleported far away): nothing of it is drawn yet.
+            let max_range = l.range.max(st.range);
             let same = st.params.is_some()
                 && st.kind == l.kind
-                && (l.pos - st.pos).length() <= 0.25 * l.range.max(st.range)
-                && (l.range - st.range).abs() <= 0.25 * l.range.max(st.range);
+                && (l.pos - st.pos).length() <= max_range
+                && (l.range - st.range).abs() <= max_range;
             if !same {
                 st.drawn_at = None;
             }
@@ -178,6 +179,11 @@ impl Planner {
             out.push(u);
         }
         out
+    }
+
+    /// Whether `slot` has been drawn at least once for its current light.
+    pub fn is_drawn(&self, slot: usize) -> bool {
+        self.slots.get(slot).and_then(|s| s.drawn_at).is_some()
     }
 
     /// How much of the slot's shadow shows (0 while nothing of its light is

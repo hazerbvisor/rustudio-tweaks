@@ -105,6 +105,9 @@ local p = m.P1
 local RS = game:GetService("RunService")
 local v, w = Vector3.new(1, 2, 3), Vector3.new(0.5, -1, 2)
 local cf, cf2 = CFrame.new(1, 2, 3), CFrame.Angles(0.1, 0.2, 0.3)
+local v2a, v2b = Vector2.new(3, 4), Vector2.new(-1, 2)
+local c3a, c3b = Color3.new(1, 0.5, 0), Color3.new(0, 0.25, 1)
+local u2a, u2b = UDim2.new(0.5, 10, 0.25, 20), UDim2.new(0.25, -5, 0.5, 10)
 local keys = {}
 for i = 1, 16 do keys[i] = "k" .. i end
 local Class = {}
@@ -218,6 +221,35 @@ c.instance_new_part_destroy = function(n) for i = 1, n do Instance.new("Part"):D
 c.wait_for_child_gui = function(n) local x for i = 1, n do x = gui.F:WaitForChild("L") end sink = x end
 c.color3_from_rgb = function(n) local x for i = 1, n do x = Color3.fromRGB(i % 256, 128, 0) end sink = x end
 c.udim2_from_offset = function(n) local x for i = 1, n do x = UDim2.fromOffset(i, 20) end sink = x end
+c.vector2_new = function(n) local x for i = 1, n do x = Vector2.new(i, 2) end sink = x end
+c.vector2_math = function(n) local x = v2a for i = 1, n do x = x + v2b * 0.5 end sink = x end
+c.vector2_dot = function(n) local s = 0 for i = 1, n do s += v2a:Dot(v2b) end sink = s end
+c.vector2_magnitude = function(n) local s = 0 for i = 1, n do s += v2a.Magnitude end sink = s end
+c.color3_lerp = function(n) local x for i = 1, n do x = c3a:Lerp(c3b, 0.5) end sink = x end
+c.color3_to_hsv = function(n) local h, s, v for i = 1, n do h, s, v = c3a:ToHSV() end sink = h end
+c.color3_r = function(n) local s = 0 for i = 1, n do s += c3a.R end sink = s end
+c.udim2_add = function(n) local x for i = 1, n do x = u2a + u2b end sink = x end
+c.udim2_lerp = function(n) local x for i = 1, n do x = u2a:Lerp(u2b, 0.5) end sink = x end
+c.udim_new = function(n) local x for i = 1, n do x = UDim.new(0.5, i) end sink = x end
+c.rect_new = function(n) local x for i = 1, n do x = Rect.new(0, 0, i, 20) end sink = x end
+c.number_range_new = function(n) local x for i = 1, n do x = NumberRange.new(0, i) end sink = x end
+c.brickcolor_new = function(n) local x for i = 1, n do x = BrickColor.new(21) end sink = x end
+c.task_delay_cancel_1000 = function(n)
+    local ths = table.create(1000)
+    for _ = 1, n do
+        for j = 1, 1000 do ths[j] = task.delay(10, noop) end
+        for j = 1, 1000 do task.cancel(ths[j]) end
+    end
+end
+c.signal_connect_fire_disconnect_100 = function(n)
+    local e = Instance.new("BindableEvent")
+    local conns = table.create(100)
+    for _ = 1, n do
+        for j = 1, 100 do conns[j] = e.Event:Connect(noop) end
+        e:Fire()
+        for j = 1, 100 do conns[j]:Disconnect() end
+    end
+end
 return c
 "#;
 

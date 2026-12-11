@@ -51,6 +51,94 @@ pub fn current_thread_env(lua: &Lua) -> Option<Table> {
     }
 }
 
+thread_local! {
+    static MEM_CAT_NONEMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MEM_CATS: std::cell::RefCell<rustc_hash::FxHashMap<usize, String>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+#[inline]
+pub(crate) fn set_memory_category(thread_ptr: usize, tag: String) -> Option<String> {
+    MEM_CAT_NONEMPTY.with(|f| f.set(true));
+    MEM_CATS.with(|m| m.borrow_mut().insert(thread_ptr, tag))
+}
+
+#[inline]
+pub(crate) fn get_memory_category(thread_ptr: usize) -> Option<String> {
+    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+        return None;
+    }
+    MEM_CATS.with(|m| m.borrow().get(&thread_ptr).cloned())
+}
+
+#[inline]
+pub(crate) fn inherit_memory_category(parent_ptr: usize, child_ptr: usize) {
+    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+        return;
+    }
+    MEM_CATS.with(|m| {
+        let mut map = m.borrow_mut();
+        if let Some(tag) = map.get(&parent_ptr).cloned() {
+            map.insert(child_ptr, tag);
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn forget_memory_category(thread_ptr: usize) {
+    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+        return;
+    }
+    MEM_CATS.with(|m| {
+        let mut map = m.borrow_mut();
+        map.remove(&thread_ptr);
+        if map.is_empty() {
+            MEM_CAT_NONEMPTY.with(|f| f.set(false));
+        }
+    });
+}
+
+/// Zero-overhead raw-state version of `current_thread_env`: returns `None` when
+/// the thread has no custom `setfenv(0, ...)` table OR when that table is already
+/// `rawequal` to the handler function's own environment at `fn_idx` (in which case
+/// Luau's `threadenv()` naturally returns that exact env from the handler's frame
+/// without touching `rs_thread_envs` or holding a `Table` registry ref).
+#[inline]
+pub(crate) unsafe fn current_thread_env_at(
+    lua: &Lua,
+    l: *mut ffi::lua_State,
+    fn_idx: std::ffi::c_int,
+) -> Option<Table> {
+    unsafe {
+        if ffi::lua_checkstack(l, 2) == 0 || lua_rsthreadenv(l) == 0 {
+            return None;
+        }
+        ffi::lua_getfenv(l, fn_idx);
+        if ffi::lua_rawequal(l, -1, -2) != 0 {
+            ffi::lua_pop(l, 2);
+            return None;
+        }
+        ffi::lua_pop(l, 1);
+        let v = lua.exec_raw_lua(|raw| {
+            let cur = raw.state();
+            if cur == l {
+                let val = raw.rs_stack_value(-1).ok();
+                ffi::lua_pop(l, 1);
+                val
+            } else {
+                ffi::lua_xmove(l, cur, 1);
+                let val = raw.rs_stack_value(-1).ok();
+                ffi::lua_pop(cur, 1);
+                val
+            }
+        });
+        match v {
+            Some(Value::Table(t)) => Some(t),
+            _ => None,
+        }
+    }
+}
+
 /// Records (or clears) the Roblox-visible `getfenv(0)` environment for `th`
 /// in registry `"rs_thread_envs"` (checked by `lbaselib.cpp:threadenv`).
 pub fn set_thread_env(lua: &Lua, th: &Thread, env: Option<&Table>) {
@@ -196,13 +284,144 @@ unsafe extern "C-unwind" fn collectgarbage(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
-/// loadstring in game scripts (ServerScriptService.LoadStringEnabled isn't a
-/// property in this Studio build; both sides refuse, without a position).
+/// Roblox `loadstring(code, chunkname?)`: unavailable on clients and on servers
+/// unless `ServerScriptService.LoadStringEnabled` is true. Compiles text-mode
+/// Luau with C-string NUL termination and the caller's environment.
 unsafe extern "C-unwind" fn loadstring(l: *mut ffi::lua_State) -> c_int {
     unsafe {
-        ffi::lua_settop(l, 0);
-        ffi::lua_pushstring(l, c"loadstring() is not available".as_ptr());
-        ffi::lua_error(l)
+        let lua = Lua::get_or_init_from_ptr(l);
+        let enabled = lua
+            .with_app_data_ref::<crate::runtime::World, _>(|w| {
+                if w.side != crate::runtime::Side::Server {
+                    return false;
+                }
+                let Some(d) = w.doc.as_ref() else { return false };
+                let Some(sss) = d.find_child(d.dom.root_ref(), "ServerScriptService") else {
+                    return false;
+                };
+                matches!(
+                    d.prop(sss, "LoadStringEnabled"),
+                    Some(rbx_dom_weak::types::Variant::Bool(true))
+                )
+            })
+            .unwrap_or(false);
+        if !enabled {
+            ffi::lua_settop(l, 0);
+            ffi::lua_pushstring(l, c"loadstring() is not available".as_ptr());
+            ffi::lua_error(l);
+        }
+        let n = ffi::lua_gettop(l);
+        if n < 1 {
+            ffi::luaL_where(l, 1);
+            ffi::lua_pushstring(l, c"missing argument #1 to 'loadstring' (string expected)".as_ptr());
+            ffi::lua_concat(l, 2);
+            ffi::lua_error(l);
+        }
+        let ty1 = ffi::lua_type(l, 1);
+        if ty1 != ffi::LUA_TSTRING && ty1 != ffi::LUA_TNUMBER {
+            let got = crate::dtmeta::type_name_at_public(l, 1);
+            let msg = format!("invalid argument #1 to 'loadstring' (string expected, got {got})");
+            ffi::luaL_where(l, 1);
+            ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
+            drop(msg);
+            ffi::lua_concat(l, 2);
+            ffi::lua_error(l);
+        }
+        let mut src_len = 0usize;
+        let src_ptr = ffi::lua_tolstring(l, 1, &mut src_len);
+        let src_full = if src_ptr.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(src_ptr as *const u8, src_len)
+        };
+        // Roblox's loadstring uses luaL_checkstring (C-string truncated at first NUL).
+        let src_bytes = match src_full.iter().position(|&b| b == 0) {
+            Some(i) => &src_full[..i],
+            None => src_full,
+        };
+        let chunk_bytes: Vec<u8> = if n >= 2 && ffi::lua_type(l, 2) != ffi::LUA_TNIL {
+            let ty2 = ffi::lua_type(l, 2);
+            if ty2 != ffi::LUA_TSTRING && ty2 != ffi::LUA_TNUMBER {
+                let got = crate::dtmeta::type_name_at_public(l, 2);
+                let msg = format!("invalid argument #2 to 'loadstring' (string expected, got {got})");
+                ffi::luaL_where(l, 1);
+                ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
+                drop(msg);
+                ffi::lua_concat(l, 2);
+                ffi::lua_error(l);
+            }
+            let mut clen = 0usize;
+            let cptr = ffi::lua_tolstring(l, 2, &mut clen);
+            let cfull = if cptr.is_null() {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(cptr as *const u8, clen)
+            };
+            match cfull.iter().position(|&b| b == 0) {
+                Some(i) => cfull[..i].to_vec(),
+                None => cfull.to_vec(),
+            }
+        } else {
+            src_bytes.to_vec()
+        };
+        let chunk_name = String::from_utf8_lossy(&chunk_bytes).into_owned();
+        // Capture the caller's environment before compiling.
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        let mut level = 1;
+        let mut has_env = false;
+        while ffi::lua_getinfo(l, level, c"sf".as_ptr(), &mut ar) != 0 {
+            let lua_fn = !ar.what.is_null()
+                && CStr::from_ptr(ar.what).to_bytes() != b"C"
+                && !ar.source.is_null()
+                && !CStr::from_ptr(ar.source).to_bytes().starts_with(b"=rustudio.");
+            if lua_fn {
+                ffi::lua_getfenv(l, -1);
+                if ffi::lua_istable(l, -1) != 0 {
+                    ffi::lua_remove(l, -2);
+                    has_env = true;
+                    break;
+                }
+                ffi::lua_pop(l, 1);
+            }
+            ffi::lua_pop(l, 1);
+            level += 1;
+        }
+        if !has_env {
+            ffi::lua_pushvalue(l, ffi::LUA_GLOBALSINDEX);
+        }
+        let env_idx = ffi::lua_gettop(l);
+        let res = lua
+            .load(src_bytes)
+            .set_mode(mlua::chunk::ChunkMode::Text)
+            .set_name(chunk_name)
+            .into_function();
+        match res {
+            Ok(func) => {
+                lua.exec_raw_lua(|raw| {
+                    let cur = raw.state();
+                    let _ = raw.push(&func);
+                    if cur != l {
+                        ffi::lua_xmove(cur, l, 1);
+                    }
+                });
+                ffi::lua_pushvalue(l, env_idx);
+                ffi::lua_setfenv(l, -2);
+                ffi::lua_remove(l, env_idx);
+                1
+            }
+            Err(e) => {
+                ffi::lua_remove(l, env_idx);
+                let raw_msg = match &e {
+                    mlua::Error::SyntaxError { message, .. } => {
+                        message.strip_prefix("syntax error: ").unwrap_or(message).to_string()
+                    }
+                    other => other.to_string(),
+                };
+                ffi::lua_pushnil(l);
+                ffi::lua_pushlstring(l, raw_msg.as_ptr() as *const c_char, raw_msg.len());
+                2
+            }
+        }
     }
 }
 
@@ -216,12 +435,13 @@ unsafe extern "C-unwind" fn version(l: *mut ffi::lua_State) -> c_int {
 /// task.cancel(running thread) fails in Studio ("cannot cancel thread").
 unsafe extern "C-unwind" fn task_cancel(l: *mut ffi::lua_State) -> c_int {
     unsafe {
-        if ffi::lua_type(l, 1) == ffi::LUA_TTHREAD {
-            let co = ffi::lua_tothread(l, 1);
-            let st = ffi::lua_costatus(l, co);
-            if co == l || st == ffi::LUA_CORUN || st == ffi::LUA_CONOR {
-                raise_at_caller(l, c"cannot cancel thread");
-            }
+        if ffi::lua_type(l, 1) != ffi::LUA_TTHREAD {
+            ffi::luaL_typeerror(l, 1, c"thread".as_ptr());
+        }
+        let co = ffi::lua_tothread(l, 1);
+        let st = ffi::lua_costatus(l, co);
+        if co == l || st == ffi::LUA_CORUN || st == ffi::LUA_CONOR {
+            raise_at_caller(l, c"cannot cancel thread");
         }
         forward(l)
     }
@@ -375,61 +595,82 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
 
     // Studio's debug and utf8 extras.
     let debug: Table = g.raw_get("debug")?;
-    for n in ["dumpcodesize", "dumpheap", "dumprefs", "loadmodule", "tracerefs"] {
+    for n in ["dumpcodesize", "dumpheap", "dumprefs", "tracerefs"] {
         if debug.raw_get::<Value>(n)?.is_nil() {
             debug.raw_set(n, named_c(lua, n, noop)?)?;
         }
     }
-    let category = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-    let c1 = category.clone();
-    debug.raw_set(
-        "setmemorycategory",
-        lua.create_function(move |_, tag: String| Ok(std::mem::replace(&mut *c1.borrow_mut(), tag)))?,
-    )?;
-    let c2 = category.clone();
+    let loadmodule = lua.create_function(crate::runtime::load_module_for_debug)?;
+    debug.raw_set("loadmodule", crate::cmeta::wrap_named(lua, "loadmodule", loadmodule)?)?;
+    let default_cat = |lua: &Lua| -> String {
+        let st = lua.exec_raw_lua(|raw| raw.state());
+        let Some(owner) = (unsafe { crate::runtime::security::script_of_state(lua, st) }) else {
+            return String::new();
+        };
+        lua.app_data_ref::<crate::runtime::World>()
+            .and_then(|w| w.doc.as_ref().and_then(|d| d.dom.get_by_ref(owner)).map(|i| i.name.clone()))
+            .unwrap_or_default()
+    };
+    let setmem = lua.create_function(move |lua, tag: String| {
+        let k = lua.exec_raw_lua(|raw| raw.state() as usize);
+        let prev = set_memory_category(k, tag).unwrap_or_else(|| default_cat(lua));
+        Ok(prev)
+    })?;
+    debug.raw_set("setmemorycategory", crate::cmeta::wrap_named(lua, "setmemorycategory", setmem)?)?;
     debug.raw_set(
         "resetmemorycategory",
-        lua.create_function(move |_, ()| {
-            c2.borrow_mut().clear();
+        lua.create_function(|lua, ()| {
+            let k = lua.exec_raw_lua(|raw| raw.state() as usize);
+            forget_memory_category(k);
             Ok(())
         })?,
     )?;
     debug.raw_set(
         "getmemorycategory",
-        lua.create_function(move |_, ()| Ok(category.borrow().clone()))?,
+        lua.create_function(move |lua, ()| {
+            let k = lua.exec_raw_lua(|raw| raw.state() as usize);
+            Ok(get_memory_category(k).unwrap_or_else(|| default_cat(lua)))
+        })?,
     )?;
     let utf8: Table = g.raw_get("utf8")?;
-    utf8.raw_set(
-        "graphemes",
-        lua.create_function(|lua, (s, i, j): (mlua::LuaString, Option<i64>, Option<i64>)| {
-            let bytes = s.as_bytes().to_vec();
-            let len = bytes.len() as i64;
-            let norm = |v: i64| if v < 0 { (len + v + 1).max(1) } else { v };
-            let start = norm(i.unwrap_or(1)).max(1) as usize;
-            let end = (norm(j.unwrap_or(len)).min(len)) as usize;
-            let text = String::from_utf8_lossy(&bytes[(start - 1).min(bytes.len())..end.max(start - 1)]).into_owned();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
+    let graphemes = lua.create_function(|lua, (s, i, j): (mlua::LuaString, Option<i64>, Option<i64>)| {
+        let bytes = s.as_bytes();
+        let len = bytes.len() as i64;
+        let norm = |v: i64| if v < 0 { len + v + 1 } else { v };
+        let start = norm(i.unwrap_or(1));
+        // j = 0 clamps up to the first byte, as in Lua: Studio returns the
+        // first cluster for utf8.graphemes(s, 1, 0).
+        let end = norm(j.unwrap_or(len)).min(len).max(if len > 0 { 1 } else { 0 });
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        if start >= 0 && end >= 1 && start <= end {
+            // Studio returns whole clusters intersecting the byte range.
+            // Segment before applying it: a bound can cut a code point
+            // or fall inside a cluster without creating a new boundary.
+            let text = String::from_utf8_lossy(&bytes);
             for (off, c) in text.char_indices() {
-                let a = start + off;
-                let b = a + c.len_utf8() - 1;
+                let a = off + 1;
+                let b = off + c.len_utf8();
                 match spans.last_mut() {
                     Some(last) if extends(c) || text[..off].ends_with('\u{200D}') => last.1 = b,
+                    _ if a as i64 > end => break,
                     _ => spans.push((a, b)),
                 }
             }
-            let mut it = spans.into_iter();
-            lua.create_function_mut(move |_, ()| {
-                Ok(match it.next() {
-                    Some((a, b)) => (Some(a as i64), Some(b as i64)),
-                    None => (None, None),
-                })
+        }
+        let mut it = spans.into_iter().skip_while(move |&(_, b)| (b as i64) < start);
+        lua.create_function_mut(move |_, ()| {
+            Ok(match it.next() {
+                Some((a, b)) => (Some(a as i64), Some(b as i64)),
+                None => (None, None),
             })
-        })?,
-    )?;
+        })
+    })?;
+    utf8.raw_set("graphemes", crate::cmeta::wrap_named(lua, "graphemes", graphemes)?)?;
     // (No Unicode tables in rustudio: text passes through unchanged.)
-    utf8.raw_set("nfcnormalize", lua.create_function(|_, s: mlua::LuaString| Ok(s))?)?;
-    utf8.raw_set("nfdnormalize", lua.create_function(|_, s: mlua::LuaString| Ok(s))?)?;
-
+    let nfc = lua.create_function(|_, s: mlua::LuaString| Ok(s))?;
+    let nfd = lua.create_function(|_, s: mlua::LuaString| Ok(s))?;
+    utf8.raw_set("nfcnormalize", crate::cmeta::wrap_named(lua, "nfcnormalize", nfc)?)?;
+    utf8.raw_set("nfdnormalize", crate::cmeta::wrap_named(lua, "nfdnormalize", nfd)?)?;
     // task.cancel refuses the running thread.
     let task: Table = g.raw_get("task")?;
     if let Ok(inner) = task.raw_get::<Function>("cancel") {
@@ -451,7 +692,7 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     let public: Table = reg(lua, "rustudio_shared")?;
     // Aliases (ypcall = pcall, Spawn = spawn…) must not name the original.
-    for n in ["spawn", "delay", "elapsedTime", "pcall"] {
+    for n in ["spawn", "delay", "elapsedTime", "pcall", "typeof"] {
         if let Ok(f) = g.raw_get::<Function>(n) {
             name_function(lua, &f, n);
         }
@@ -497,7 +738,7 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
     let tick = lua.create_function(|_, ()| Ok(rustudio_core::sim_clock::epoch_secs() + local_offset()))?;
     name_function(lua, &tick, "tick");
     public.raw_set("tick", tick)?;
-    for (alias, of) in [("Spawn", "spawn"), ("Delay", "delay")] {
+    for (alias, of) in [("Spawn", "spawn"), ("Delay", "delay"), ("Wait", "wait"), ("Stats", "stats")] {
         if let Ok(f) = g.raw_get::<Function>(of) {
             public.raw_set(alias, forwarder(lua, alias, f)?)?;
         }
@@ -569,6 +810,27 @@ pub fn harness_env(lua: &Lua) -> mlua::Result<Table> {
     let env = lua.create_table()?;
     env.raw_set("_G", reg::<Table>(lua, "rs_script_G")?)?;
     env.raw_set("shared", lua.globals().raw_get::<Value>("shared")?)?;
+    if let Ok(public) = reg::<Table>(lua, "rustudio_shared") {
+        for name in [
+            "loadstring",
+            "collectgarbage",
+            "version",
+            "Version",
+            "ElapsedTime",
+            "elapsedTime",
+            "tick",
+            "Spawn",
+            "Delay",
+            "Wait",
+            "Stats",
+        ] {
+            if let Ok(v) = public.raw_get::<Value>(name) {
+                if !v.is_nil() {
+                    env.raw_set(name, v)?;
+                }
+            }
+        }
+    }
     let mt = lua.create_table()?;
     mt.raw_set("__index", lua.globals())?;
     env.set_metatable(Some(mt))?;
@@ -619,7 +881,7 @@ mod tests {
         for _ in 0..60 {
             rt.step(1.0 / 60.0);
         }
-        rt.leave().output.iter().map(|(_, t)| t.split("  —").next().unwrap_or("").to_string()).collect()
+        rt.leave().output.iter().map(|(_, t)| t.lines().next().unwrap_or("").split("  —").next().unwrap_or("").to_string()).collect()
     }
 
     fn expect(out: &[String], wants: &[&str]) {
@@ -1049,5 +1311,30 @@ mod tests {
             &[("Wrapper", wrapper), ("Inner", inner), ("Core", core)],
         );
         expect(&out, &["DONE true/Workspace/true/true"]);
+    }
+
+    #[test]
+    fn utf8_grapheme_region_keeps_clusters_at_both_boundaries() {
+        let src = r#"
+            local text = "a\u{0301}bc"
+            local function spans(i, j)
+                local out = {}
+                for a, b in utf8.graphemes(text, i, j) do
+                    table.insert(out, a .. ":" .. b)
+                end
+                return table.concat(out, ",")
+            end
+            print("end", spans(1, 2))
+            print("start", spans(3, 4))
+            print("negative", spans(-4, -3))
+            print("empty", spans(4, 3) == "", spans(6, 6) == "", spans(-99, 2) == "")
+            print("zero", spans(1, 0), spans(0, 0))
+        "#;
+        for side in [Side::Server, Side::Client] {
+            assert_eq!(
+                run(side, &[("T", src)], &[]),
+                ["end 1:3", "start 1:3,4:4", "negative 1:3", "empty true true true", "zero 1:3 1:3"]
+            );
+        }
     }
 }

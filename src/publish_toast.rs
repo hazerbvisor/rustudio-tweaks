@@ -113,6 +113,21 @@ pub fn format_publish_failed_toast(place_name: &str) -> String {
     format!("{} publish failed.", display_name(place_name))
 }
 
+/// Formats the save-success toast message.
+pub fn format_saved_toast(place_name: &str) -> String {
+    format!("\"{}\" was saved to Roblox.", display_name(place_name))
+}
+
+/// Formats the in-flight saving toast message.
+pub fn format_saving_toast(place_name: &str) -> String {
+    format!("Saving \"{}\"...", display_name(place_name))
+}
+
+/// Formats the save-failed toast message.
+pub fn format_save_failed_toast(place_name: &str) -> String {
+    format!("{} save failed.", display_name(place_name))
+}
+
 #[derive(Debug, Default)]
 pub struct PublishToasts {
     next_id: u64,
@@ -138,7 +153,17 @@ impl PublishToasts {
         );
     }
 
-    /// Dismisses any active in-flight publishing toast.
+    /// Shows (or replaces) the sticky in-flight saving toast.
+    pub fn show_saving(&mut self, place_name: &str) {
+        self.clear_publishing();
+        self.push(
+            PublishToastKind::Publishing,
+            format_saving_toast(place_name),
+            None,
+        );
+    }
+
+    /// Dismisses any active in-flight publishing or saving toast.
     pub fn clear_publishing(&mut self) {
         self.toasts.retain(|t| t.kind != PublishToastKind::Publishing);
     }
@@ -158,6 +183,17 @@ impl PublishToasts {
         );
     }
 
+    /// Shows the save-success toast.
+    pub fn show_saved(&mut self, place_name: &str) {
+        self.clear_publishing();
+        self.toasts.retain(|t| t.kind != PublishToastKind::Published);
+        self.push(
+            PublishToastKind::Published,
+            format_saved_toast(place_name),
+            None,
+        );
+    }
+
     /// Shows a publish-failed toast (used when no error modal is displayed).
     pub fn show_publish_failed(&mut self, place_name: &str) {
         self.clear_publishing();
@@ -165,6 +201,17 @@ impl PublishToasts {
         self.push(
             PublishToastKind::Failed,
             format_publish_failed_toast(place_name),
+            None,
+        );
+    }
+
+    /// Shows a save-failed toast (used when no error modal is displayed).
+    pub fn show_save_failed(&mut self, place_name: &str) {
+        self.clear_publishing();
+        self.toasts.retain(|t| t.kind != PublishToastKind::Failed);
+        self.push(
+            PublishToastKind::Failed,
+            format_save_failed_toast(place_name),
             None,
         );
     }
@@ -574,5 +621,25 @@ corner_radius_window = 0
             toasts.is_empty(),
             "published toast auto-dismisses after 5s"
         );
+    }
+
+    #[test]
+    fn saving_and_saved_toasts_replace_each_other_and_clear() {
+        let mut toasts = PublishToasts::default();
+        toasts.show_saving("MyPlace");
+        assert_eq!(toasts.active().len(), 1);
+        assert_eq!(toasts.active()[0].kind, PublishToastKind::Publishing);
+        assert_eq!(toasts.active()[0].message, "Saving \"MyPlace\"...");
+
+        toasts.show_saved("MyPlace");
+        assert_eq!(toasts.active().len(), 1);
+        assert_eq!(toasts.active()[0].kind, PublishToastKind::Published);
+        assert_eq!(toasts.active()[0].message, "\"MyPlace\" was saved to Roblox.");
+        assert!(toasts.active()[0].action.is_none());
+
+        toasts.show_saving("MyPlace");
+        toasts.show_save_failed("MyPlace");
+        assert!(toasts.active().iter().all(|t| t.kind != PublishToastKind::Publishing));
+        assert!(toasts.active().iter().any(|t| t.kind == PublishToastKind::Failed && t.message == "MyPlace save failed."));
     }
 }
