@@ -1005,10 +1005,26 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
-    fn row(&mut self, key: &str, h: f32) -> (Rect, egui::Response) {
-        let (r, resp) = self.ui.allocate_exact_size(Vec2::new(self.width, h), Sense::click());
-        let _ = key;
+    fn row_with_id(&mut self, id: egui::Id, h: f32) -> (Rect, egui::Response) {
+        // Key each row by a stable ID rather than egui's auto-incrementing ID,
+        // because conditional child UIs (such as `text_cell_on`'s `new_child`
+        // while editing) advance `next_auto_id_salt` and would otherwise shift
+        // every row below by one widget ID when closing on an outside click.
+        let size = Vec2::new(self.width, h);
+        let (_, r) = self.ui.allocate_space(size);
+        let mut resp = self.ui.interact(r, id, Sense::click());
+        resp.set_intrinsic_size(size);
         (r, resp)
+    }
+
+    fn row(&mut self, key: &str, h: f32) -> (Rect, egui::Response) {
+        let id = self.ui.id().with(("prop_row", key));
+        self.row_with_id(id, h)
+    }
+
+    fn band_row(&mut self, name: &str, h: f32) -> (Rect, egui::Response) {
+        let id = self.ui.id().with(("prop_band", name));
+        self.row_with_id(id, h)
     }
 }
 
@@ -1271,7 +1287,7 @@ impl Editor {
     /// `plus`: draw Studio's "+" at the right (Tags, Attributes) and report
     /// its click through the returned flag's second meaning via `plus_hit`.
     fn band(&mut self, p: &mut Painter, name: &str, folded: bool, plus_hit: Option<&mut bool>) -> bool {
-        let (r, resp) = p.row(name, CAT_H);
+        let (r, resp) = p.band_row(name, CAT_H);
         let painter = p.ui.painter();
         painter.rect_filled(r, 0.0, band());
         let tri = Rect::from_center_size(Pos2::new(r.min.x + 10.0, r.center().y), Vec2::splat(12.0));
@@ -4298,6 +4314,7 @@ fn text_cell_on(
     // by an extra row height and shift every row below down while editing!).
     let mut edit_ui = p.ui.new_child(
         egui::UiBuilder::new()
+            .id_salt(("prop_edit_ui", key))
             .max_rect(v)
             .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
     );
@@ -5425,6 +5442,87 @@ mod tests {
         assert_eq!(c0, c2, "Color row shifted while editing");
         assert_eq!(m0, m2, "Material row shifted down while Color was being edited");
         assert_eq!(v0, v2, "MaterialVariant row shifted down while Color was being edited");
+    }
+
+    /// Regression test: while `Color` is being edited (`text_cell_on` spawns a
+    /// child `Ui`), clicking `Material` below it must deliver the click to
+    /// `Material`, NOT shift widget IDs and click `MaterialVariant` instead.
+    #[test]
+    fn clicking_material_while_editing_color_clicks_material_not_material_variant() {
+        let mut props = super::PropertiesState::default();
+        let ctx = egui::Context::default();
+
+        let run_frame = |props: &mut super::PropertiesState, frame: u64, input: egui::RawInput| -> (egui::Rect, egui::Rect, bool, bool) {
+            let mut color_v = egui::Rect::NOTHING;
+            let mut mat_v = egui::Rect::NOTHING;
+            let mut mat_clicked = false;
+            let mut var_clicked = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+                let (_, v_color, resp_color) = crate::app::Editor::cells(&mut p, "Color");
+                color_v = v_color;
+                let clicked_color = resp_color.clicked()
+                    && resp_color.interact_pointer_pos().is_some_and(|q| q.x >= v_color.min.x);
+                let _ = super::text_cell_on(
+                    props,
+                    frame,
+                    &mut p,
+                    "Color",
+                    v_color,
+                    "163, 162, 165",
+                    false,
+                    clicked_color,
+                );
+                let (_, v_mat, resp_mat) = crate::app::Editor::cells(&mut p, "Material");
+                mat_v = v_mat;
+                mat_clicked = resp_mat.clicked();
+                let (_, _, resp_var) = crate::app::Editor::cells(&mut p, "MaterialVariant");
+                var_clicked = resp_var.clicked();
+            });
+            out.textures_delta.clear();
+            (color_v, mat_v, mat_clicked, var_clicked)
+        };
+
+        let pointer_event = |pos: egui::Pos2, pressed: bool| {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        };
+
+        // Frame 1: initial layout.
+        let (color_v, mat_v, _, _) = run_frame(&mut props, 1, egui::RawInput::default());
+
+        // Frames 2-3: click Color value cell to enter editing.
+        run_frame(&mut props, 2, pointer_event(color_v.center(), true));
+        run_frame(&mut props, 3, pointer_event(color_v.center(), false));
+        assert!(props.editing_active(), "clicking Color should open text editing");
+
+        // Frame 4: render active Color TextEdit (which spawns edit_ui child).
+        run_frame(&mut props, 4, egui::RawInput::default());
+        assert!(props.editing_active());
+
+        // Frames 5-6: click Material value cell while Color is being edited.
+        let (_, _, mat_down, var_down) = run_frame(&mut props, 5, pointer_event(mat_v.center(), true));
+        let (_, _, mat_up, var_up) = run_frame(&mut props, 6, pointer_event(mat_v.center(), false));
+
+        assert!(!props.editing_active(), "clicking Material should close Color text editing");
+        assert!(
+            mat_down || mat_up,
+            "clicking Material while Color was edited should click Material (got mat={}, var={})",
+            mat_down || mat_up,
+            var_down || var_up
+        );
+        assert!(
+            !(var_down || var_up),
+            "clicking Material while Color was edited must NOT click MaterialVariant"
+        );
     }
 
     #[test]
