@@ -4203,9 +4203,9 @@ impl UserData for LAxes {
 /// Shared state of RaycastParams and OverlapParams, readable by the runtime
 /// through [`raycast_params`] / [`overlap_params`].
 #[derive(Debug, Clone)]
-pub struct QueryParams {
+pub struct QueryParams<V = Value> {
     /// Whatever the script assigned (normally Instance userdata).
-    pub filter: Vec<Value>,
+    pub filter: Vec<V>,
     /// Enum.RaycastFilterType item.
     pub filter_type: LEnumItem,
     pub ignore_water: bool,
@@ -4214,6 +4214,17 @@ pub struct QueryParams {
     pub brute_force_all_slow: bool,
     /// OverlapParams only; 0 = unlimited.
     pub max_parts: i32,
+}
+
+impl<V> QueryParams<V> {
+    pub(crate) fn map_filter<U>(&self, convert: impl FnMut(&V) -> LResult<U>) -> LResult<QueryParams<U>> {
+        let Self { filter, filter_type, ignore_water, collision_group, respect_can_collide, brute_force_all_slow, max_parts } = self;
+        Ok(QueryParams {
+            filter: filter.iter().map(convert).collect::<LResult<_>>()?, filter_type: filter_type.clone(),
+            ignore_water: *ignore_water, collision_group: collision_group.clone(),
+            respect_can_collide: *respect_can_collide, brute_force_all_slow: *brute_force_all_slow, max_parts: *max_parts,
+        })
+    }
 }
 
 impl Default for QueryParams {
@@ -6019,6 +6030,10 @@ impl LSignal {
     #[inline]
     pub fn inst_signal(inst: rbx_dom_weak::types::Ref, name: rbx_dom_weak::Ustr) -> LSignal {
         LSignal { inst, name, custom: None }
+    }
+    /// The Instance signal this is (None: a custom Lua signal).
+    pub(crate) fn instance_signal(&self) -> Option<(rbx_dom_weak::types::Ref, rbx_dom_weak::Ustr)> {
+        self.custom.is_none().then_some((self.inst, self.name))
     }
     pub fn new(data: Table, methods: Table) -> LSignal {
         LSignal {

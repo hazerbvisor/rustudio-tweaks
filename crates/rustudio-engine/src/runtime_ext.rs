@@ -1521,6 +1521,7 @@ struct QPart {
 #[derive(Default)]
 struct TagCache {
     doc_id: u64,
+    cursor: Option<u64>,
     valid: bool,
     /// tag → (instances in tag-add order, membership). Removals only drop
     /// from the set; the order list is compacted when read.
@@ -1577,28 +1578,35 @@ fn ensure_tag_cache(lua: &Lua) {
 
 fn sync_tag_cache<'a>(
     lua: &'a Lua,
-    d: &mut Document,
+    w: &mut World,
     skip_core_modules: bool,
 ) -> mlua::Result<mlua::AppDataRefMut<'a, TagCache>> {
     let mut c = lua
         .app_data_mut::<TagCache>()
         .ok_or_else(|| rt_err("tag cache missing"))?;
     let key = ustr("Tags");
-    let root = d.dom.root_ref();
+    let root = w.d().dom.root_ref();
     let in_dm = |d: &Document, x: Ref| x == root || d.is_ancestor(root, x);
-    let need_all = c.doc_id != d.id || !c.valid;
+    let need_all = c.doc_id != w.d().id || !c.valid;
     let mut tree_marks: Vec<Ref> = Vec::new();
     let mut prop_marks: Vec<Ref> = Vec::new();
-    let incremental = if need_all {
-        d.discard_marks_for(doc::Reader::Tags);
+    let mut visit = |mk: &doc::Mark| match *mk {
+        doc::Mark::Tree(r) => tree_marks.push(r),
+        doc::Mark::Prop(r, n) if n == key => prop_marks.push(r),
+        _ => {}
+    };
+    let incremental = if w.actor_owner.is_some() {
+        match w.vm_marks(doc::Reader::Tags, &mut c.cursor) {
+            doc::Marks::Some(m) if !need_all => { m.iter().for_each(visit); true }
+            _ => false,
+        }
+    } else if need_all {
+        w.dm().discard_marks_for(doc::Reader::Tags);
         false
     } else {
-        d.visit_marks_for(doc::Reader::Tags, |mk| match *mk {
-            doc::Mark::Tree(r) => tree_marks.push(r),
-            doc::Mark::Prop(r, n) if n == key => prop_marks.push(r),
-            _ => {}
-        })
+        w.dm().visit_marks_for(doc::Reader::Tags, &mut visit)
     };
+    let d = w.d();
     if !incremental {
         c.by_tag.clear();
         c.of.clear();
@@ -1664,9 +1672,9 @@ pub(crate) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
     ensure_tag_cache(lua);
     let mut w = world(lua)?;
     let skip_core = !w.core_scripts_tagged && !w.core_scripts.modules.is_empty();
-    let d = w.dm();
+    let mut c = sync_tag_cache(lua, &mut w, skip_core)?;
+    let d = w.d();
     let root = d.dom.root_ref();
-    let mut c = sync_tag_cache(lua, d, skip_core)?;
     let c = &mut *c;
     Ok(match c.by_tag.get_mut(tag) {
         Some(e) => {
@@ -1691,9 +1699,9 @@ pub(super) fn all_tags(lua: &Lua) -> mlua::Result<Vec<String>> {
     ensure_tag_cache(lua);
     let mut w = world(lua)?;
     let skip_core = !w.core_scripts_tagged && !w.core_scripts.modules.is_empty();
-    let d = w.dm();
+    let mut c = sync_tag_cache(lua, &mut w, skip_core)?;
+    let d = w.d();
     let root = d.dom.root_ref();
-    let mut c = sync_tag_cache(lua, d, skip_core)?;
     let c = &mut *c;
     let of = &mut c.of;
     let mut out: Vec<String> = Vec::new();
@@ -1733,6 +1741,7 @@ struct CachedTerrain {
 #[derive(Default)]
 struct QueryCache {
     doc_id: u64,
+    cursor: Option<u64>,
     parts: std::rc::Rc<Vec<QPart>>,
     // (Fx hashing: Ref keys are hashed thousands of times a frame here.)
     index: rustc_hash::FxHashMap<Ref, usize>,
@@ -2476,13 +2485,24 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         lua.set_app_data(QueryCache::default());
     }
     let mut w = world(lua)?;
-    let d = w.dm();
     let mut c = lua
         .app_data_mut::<QueryCache>()
         .ok_or_else(|| rt_err("query cache missing"))?;
     let mut m = std::mem::take(&mut c.scratch_marks);
     m.clear();
-    let incremental = d.visit_marks_for(doc::Reader::Query, |&mark| m.push(mark)) && c.doc_id == d.id;
+    let incremental = if w.actor_owner.is_some() {
+        match w.vm_marks(doc::Reader::Query, &mut c.cursor) {
+            doc::Marks::Some(marks) if c.doc_id == w.d().id => {
+                m.extend_from_slice(&marks);
+                true
+            }
+            _ => false,
+        }
+    } else {
+        let id = w.d().id;
+        w.dm().visit_marks_for(doc::Reader::Query, |&mark| m.push(mark)) && c.doc_id == id
+    };
+    let d = w.d();
     if !incremental {
         let _scope = rustudio_core::bench::scope("ray_query_rebuild");
         let parts: Vec<QPart> = match d.workspace() {
