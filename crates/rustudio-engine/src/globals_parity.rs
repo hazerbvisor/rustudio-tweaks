@@ -759,6 +759,33 @@ pub fn new_env(lua: &Lua, script: Option<Value>) -> mlua::Result<Table> {
     new_env_in(lua, script, None)
 }
 
+/// Gives a privileged environment (a CoreScript's, a plugin's) its own `_G`
+/// and `shared`, apart from the game scripts' ones, so a game script can't
+/// leave a value there for privileged code to call at its identity.
+pub fn use_privileged_globals(lua: &Lua, env: &Table) -> mlua::Result<()> {
+    let table = |key: &str| -> mlua::Result<Table> {
+        match lua.named_registry_value::<Option<Table>>(key)? {
+            Some(t) => Ok(t),
+            None => {
+                let t = lua.create_table()?;
+                lua.set_named_registry_value(key, t.clone())?;
+                Ok(t)
+            }
+        }
+    };
+    env.raw_set("_G", table("rs_privileged_G")?)?;
+    env.raw_set("shared", table("rs_privileged_shared")?)?;
+    Ok(())
+}
+
+/// A privileged environment (CoreScripts, plugins): as `new_env`, with its
+/// own `_G` and `shared`.
+pub fn new_privileged_env(lua: &Lua, script: Option<Value>) -> mlua::Result<Table> {
+    let env = new_env(lua, script)?;
+    use_privileged_globals(lua, &env)?;
+    Ok(env)
+}
+
 /// `new_env` in a given Luau VM: `vm` (`actor_vm`) for a script under an
 /// Actor or a module it requires, None for the main one.
 pub fn new_env_in(lua: &Lua, script: Option<Value>, vm: Option<&Table>) -> mlua::Result<Table> {
@@ -1398,5 +1425,50 @@ mod tests {
                 ["end 1:3", "start 1:3,4:4", "negative 1:3", "empty true true true", "zero 1:3 1:3"]
             );
         }
+    }
+
+    /// CoreScripts and plugins get their own `_G` and `shared`: a value a
+    /// game script leaves there never reaches privileged code.
+    #[test]
+    fn privileged_globals_are_separate() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        let game = super::new_env(lua, None).unwrap();
+        lua.load("_G.planted = print; shared.planted = print").set_environment(game.clone()).exec().unwrap();
+        let core = super::new_privileged_env(lua, None).unwrap();
+        let seen: (bool, bool) = lua
+            .load("return _G.planted == nil, shared.planted == nil")
+            .set_environment(core)
+            .eval()
+            .unwrap();
+        assert_eq!(seen, (true, true));
+        let other_game = super::new_env(lua, None).unwrap();
+        let same: bool = lua.load("return _G.planted == print").set_environment(other_game).eval().unwrap();
+        assert!(same, "game scripts still share _G with each other");
+    }
+
+    #[test]
+    fn libraries_are_read_only() {
+        let a = r#"
+            local orig = string.sub
+            for _, lib in {"string", "table", "math", "task", "coroutine", "os", "debug", "utf8", "buffer", "bit32"} do
+                local t = getfenv()[lib]
+                local ok, e = pcall(function() t.sub = print end)
+                print(lib, ok, e, table.isfrozen(t))
+            end
+            print("same", rawequal(string.sub, orig), ("abc"):sub(2) == "bc")
+        "#;
+        let out = run(Side::Server, &[("A", a)], &[]);
+        for lib in ["string", "table", "math", "task", "coroutine", "os", "debug", "utf8", "buffer", "bit32"] {
+            let ok = out.iter().any(|l| {
+                l.starts_with(&format!("{lib} false "))
+                    && l.contains("attempt to modify a readonly table")
+                    && l.ends_with(" true")
+            });
+            assert!(ok, "{lib}: {out:#?}");
+        }
+        expect(&out, &["same true true"]);
     }
 }

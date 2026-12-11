@@ -1892,4 +1892,41 @@ mod tests {
         .unwrap();
     }
 
+    /// SetCore hands its handler a copy of the value, as Bindable arguments
+    /// cross: no metatables, no functions, so a game script's code never
+    /// runs inside the CoreScript's handler at its identity.
+    #[test]
+    fn set_core_copies_values_and_runs_at_registrant_identity() {
+        let (rt, _) = client("");
+        with_main_identity(&rt.lua, CORE, || {
+            rt.lua
+                .load(
+                    r#"game:GetService("StarterGui"):RegisterSetCore("ProbeCore", function(v)
+                        _G.probe = {
+                            privileged = pcall(settings),
+                            mt = getmetatable(v),
+                            fn = v.f,
+                            x = v.x,
+                            nested = v.t and getmetatable(v.t),
+                        }
+                    end)"#,
+                )
+                .exec()
+        })
+        .unwrap();
+        let out: String = with_main_identity(&rt.lua, GAME, || {
+            rt.lua
+                .load(
+                    r#"local hits = 0
+                    local evil = setmetatable({}, {__index = function() hits += 1 end})
+                    local v = setmetatable({x = 1, f = print, t = evil}, {__index = function() hits += 1 end})
+                    game:GetService("StarterGui"):SetCore("ProbeCore", v)
+                    local p = _G.probe
+                    return string.format("%s %s %s %s %s %d", tostring(p.privileged), tostring(p.mt), tostring(p.fn), tostring(p.x), tostring(p.nested), hits)"#,
+                )
+                .eval()
+        })
+        .unwrap();
+        assert_eq!(out, "true nil nil 1 nil 0");
+    }
 }

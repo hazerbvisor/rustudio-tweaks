@@ -1324,6 +1324,9 @@ pub struct Cache {
 
 struct Budget {
     start: Option<Instant>,
+    /// Once a resume times out, every later interrupt edge of it errors
+    /// too, so a `pcall` loop can't catch the timeout and keep spinning.
+    timed_out: bool,
 }
 
 /// Runs blocking work (a download a Roblox call would yield for, e.g.
@@ -1439,6 +1442,18 @@ mod interrupt_watchdog {
         if cb != 0 {
             let cb = cb as *mut ffi::lua_Callbacks;
             unsafe { std::ptr::write_volatile(&mut (*cb).interrupt, None) };
+        }
+    }
+
+    /// Arms `cb`'s interrupt now (a timed-out resume: every edge checks).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn rearm(cb: usize) {
+        let vms = VMS.lock().unwrap();
+        if let Some(&(c, proc)) = vms.iter().find(|e| e.0 == cb) {
+            let c = c as *mut ffi::lua_Callbacks;
+            // SAFETY: registered VMs are alive until unregister, which
+            // takes this lock first.
+            unsafe { std::ptr::write_volatile(&mut (*c).interrupt, Some(std::mem::transmute::<usize, Proc>(proc))) };
         }
     }
 
@@ -10549,7 +10564,7 @@ impl Runtime {
             sig_mt: Some(sig_mt),
             ..Default::default()
         });
-        lua.set_app_data(Budget { start: None });
+        lua.set_app_data(Budget { start: None, timed_out: false });
         lua.set_app_data(ChildIndex::default());
         lua.set_app_data(ProfileDepth::default());
         security::install_thread_hook(&lua).map_err(|e| e.to_string())?;
@@ -10561,57 +10576,66 @@ impl Runtime {
         }
         .map_err(|e| e.to_string())?;
         lua.set_interrupt(move |lua| {
+            // A resume that timed out stays interrupted at every edge (the
+            // interrupt stays armed: see Budget::timed_out).
+            if lua.app_data_ref::<Budget>().is_some_and(|b| b.timed_out && b.start.is_some()) {
+                return Err(rt_err("Script timeout: exhausted allowed execution time"));
+            }
             // On native, armed periodically by interrupt_watchdog: one check, then off.
             // On wasm32, interrupt_watchdog::wasm_trampoline only forwards every
             // 65,536 edges so we reach here rarely without per-edge callback overhead.
             #[cfg(not(target_arch = "wasm32"))]
             interrupt_watchdog::disarm(callbacks);
-            if let Some(b) = lua.app_data_ref::<Budget>() {
-                if let Some(s) = b.start {
-                    // Studio Settings > Debugger > Script Timeout Length
-                    // (0 or less: no limit; the default without the store).
-                    // Edit-mode plugins (e.g. Rojo initial sync decoding msgpack
-                    // and diffing large places on mobile CPUs) need more headroom
-                    // than Play's 10 s default while still catching runaway loops.
-                    let base_limit = domains::settings_host::num(
-                        "Studio",
-                        "ScriptTimeoutLength",
-                        mech::SCRIPT_TIMEOUT_S as f64,
-                    );
-                    let limit = if base_limit > 0.0
-                        && world(lua).is_ok_and(|w| w.mode == RunMode::Edit)
-                    {
-                        base_limit.max(60.0)
-                    } else {
-                        base_limit
-                    };
-                    if limit > 0.0 && s.elapsed() > Duration::from_secs_f64(limit.min(1e9)) {
-                        // Name the script and line that ran too long.
-                        let at = (0..32)
-                            .map_while(|level| {
-                                lua.inspect_stack(level, |d| {
-                                    let src = d
-                                        .source()
-                                        .short_src
-                                        .map(|s| s.trim_start_matches(['=', '@']).to_string())
-                                        .unwrap_or_default();
-                                    (src, d.current_line())
-                                })
-                            })
-                            .find(|(s, _)| {
-                                !s.is_empty() && !s.starts_with("rustudio.") && s != "[C]"
-                            });
-                        return Err(rt_err(match at {
-                            Some((s, Some(l))) => {
-                                format!("{s}:{l}: Script timeout: exhausted allowed execution time")
-                            }
-                            Some((s, None)) => {
-                                format!("{s}: Script timeout: exhausted allowed execution time")
-                            }
-                            None => "Script timeout: exhausted allowed execution time".to_string(),
-                        }));
-                    }
+            let Some(s) = lua.app_data_ref::<Budget>().and_then(|b| b.start) else {
+                return Ok(mlua::VmState::Continue);
+            };
+            // Studio Settings > Debugger > Script Timeout Length
+            // (0 or less: no limit; the default without the store).
+            // Edit-mode plugins (e.g. Rojo initial sync decoding msgpack
+            // and diffing large places on mobile CPUs) need more headroom
+            // than Play's 10 s default while still catching runaway loops.
+            let base_limit = domains::settings_host::num(
+                "Studio",
+                "ScriptTimeoutLength",
+                mech::SCRIPT_TIMEOUT_S as f64,
+            );
+            let limit = if base_limit > 0.0
+                && world(lua).is_ok_and(|w| w.mode == RunMode::Edit)
+            {
+                base_limit.max(60.0)
+            } else {
+                base_limit
+            };
+            if limit > 0.0 && s.elapsed() > Duration::from_secs_f64(limit.min(1e9)) {
+                // Name the script and line that ran too long.
+                let at = (0..32)
+                    .map_while(|level| {
+                        lua.inspect_stack(level, |d| {
+                            let src = d
+                                .source()
+                                .short_src
+                                .map(|s| s.trim_start_matches(['=', '@']).to_string())
+                                .unwrap_or_default();
+                            (src, d.current_line())
+                        })
+                    })
+                    .find(|(s, _)| {
+                        !s.is_empty() && !s.starts_with("rustudio.") && s != "[C]"
+                    });
+                if let Some(mut b) = lua.app_data_mut::<Budget>() {
+                    b.timed_out = true;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                interrupt_watchdog::rearm(callbacks);
+                return Err(rt_err(match at {
+                    Some((s, Some(l))) => {
+                        format!("{s}:{l}: Script timeout: exhausted allowed execution time")
+                    }
+                    Some((s, None)) => {
+                        format!("{s}: Script timeout: exhausted allowed execution time")
+                    }
+                    None => "Script timeout: exhausted allowed execution time".to_string(),
+                }));
             }
             Ok(mlua::VmState::Continue)
         });
@@ -14437,6 +14461,7 @@ pub(crate) fn end_budget(lua: &Lua) {
     unsafe {
         lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
             b.start = None;
+            b.timed_out = false;
         });
     }
 }
@@ -14459,6 +14484,7 @@ pub(crate) unsafe fn begin_budget_raw(l: *mut mlua::ffi::lua_State) -> bool {
 pub(crate) unsafe fn end_budget_raw(l: *mut mlua::ffi::lua_State) {
     Lua::rs_fast_app_mut::<SLOT_BUDGET, Budget, _>(l, |b| {
         b.start = None;
+        b.timed_out = false;
     });
 }
 
@@ -14804,6 +14830,11 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
     let env = crate::globals_parity::new_env_in(lua, Some(inst_value(lua, r)?), vm)?;
     // A Script inside a loaded plugin's tree also gets `plugin`.
     domains::script_env(lua, r, &env)?;
+    // CoreScript modules and plugin scripts don't share game scripts' _G
+    // and shared.
+    if core.is_some() || !matches!(env.raw_get::<Value>("plugin")?, Value::Nil) {
+        crate::globals_parity::use_privileged_globals(lua, &env)?;
+    }
     // A module from Studio's data model patch (CorePackages, RobloxGui's
     // Modules): Roblox's own bytecode.
     if let Some(b) = core {
@@ -14973,7 +15004,7 @@ pub(crate) fn start_core_script(lua: &Lua, name: &str, parent: Ref) -> mlua::Res
         let full = w.full_name(r);
         (r, code, full)
     };
-    let env = crate::globals_parity::new_env(lua, Some(inst_value(lua, r)?))?;
+    let env = crate::globals_parity::new_privileged_env(lua, Some(inst_value(lua, r)?))?;
     let f = lua.load(&code[..]).set_mode(mlua::chunk::ChunkMode::Binary).set_name(format!("={full}")).set_environment(env).into_function()?;
     let th = domains::assets_cloud::scene::create_thread(lua, f)?;
     security::set(&th, security::CORE);

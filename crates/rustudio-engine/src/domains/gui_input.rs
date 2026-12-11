@@ -2389,7 +2389,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok(Value::Nil);
                 }
             };
-            let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/ProximityPrompt").set_environment(crate::globals_parity::new_env(lua, None)?).into_function()?;
+            let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/ProximityPrompt").set_environment(crate::globals_parity::new_privileged_env(lua, None)?).into_function()?;
             Ok(Value::Function(f))
         })?,
     )?;
@@ -2434,7 +2434,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 .replace("SelectedCoreObject", "SelectedObject")
                 .replace("game:GetEngineFeature(\"ClosestVisibleDialogAPI\")", "false");
             let src = format!("local __D = ...\n{src}");
-            let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/MainBotChatScript2").set_environment(crate::globals_parity::new_env(lua, None)?).into_function()?;
+            let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/MainBotChatScript2").set_environment(crate::globals_parity::new_privileged_env(lua, None)?).into_function()?;
             Ok(Value::Function(f))
         })?,
     )?;
