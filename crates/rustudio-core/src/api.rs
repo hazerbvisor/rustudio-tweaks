@@ -441,13 +441,15 @@ mod tests {
         use super::Kind::*;
         // Studio 0.744.0.7441077's own `-API` dump, plus Studio 0.750.0.7502041
         // spawn effects (+1 class AvatarEffectDescription, +3 properties, +2 functions,
-        // +1 enum AvatarEffectType, +SpawnEffect on AssetType/AvatarAssetType).
-        assert_eq!(api.classes.len(), 943);
-        // (+1: DataModel.ServerRegion; +3: AvatarEffectDescription.{AssetId,EffectType}, AvatarAccessoryRules.EnableSpawnEffects; +1: Player.User.)
-        assert_eq!(api.count(Property, false), 3801);
-        // (+2: Humanoid.PlayAvatarEffectAsync, Player.HasSpawnEffectPlayed.)
-        assert_eq!(api.count(Function, false), 3376);
-        assert_eq!(api.count(Event, false), 849);
+        // +1 enum AvatarEffectType, +SpawnEffect on AssetType/AvatarAssetType),
+        // plus Studio 0.748+ AudioStreamReader/AudioStreamWriter (+2 classes,
+        // +8 properties, +10 functions, +2 events).
+        assert_eq!(api.classes.len(), 945);
+        // (+1: DataModel.ServerRegion; +3: AvatarEffectDescription.{AssetId,EffectType}, AvatarAccessoryRules.EnableSpawnEffects; +1: Player.User; +8: AudioStreamReader/Writer.)
+        assert_eq!(api.count(Property, false), 3809);
+        // (+2: Humanoid.PlayAvatarEffectAsync, Player.HasSpawnEffectPlayed; +10: AudioStreamReader/Writer.)
+        assert_eq!(api.count(Function, false), 3386);
+        assert_eq!(api.count(Event, false), 851);
         let (decl, m) = api.lookup("Part", "Anchored").unwrap();
         assert_eq!(decl, "BasePart");
         assert_eq!(m.kind, Property);

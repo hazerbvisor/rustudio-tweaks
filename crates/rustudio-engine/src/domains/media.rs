@@ -30,7 +30,7 @@
 //! see media_misc.rs.
 #![allow(unused_imports, unused_variables)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use mlua::{Lua, MultiValue, Table, Value};
@@ -55,6 +55,9 @@ use dsp::Buf;
 // ------------------------------------------------------------------ tables
 
 /// Classes with pins.
+///
+/// AudioStreamReader / AudioStreamWriter carry samples through their wires:
+/// see "stream pair" below.
 pub const WIRABLE: [&str; 29] = [
     "AudioPlayer", "AudioEmitter", "AudioListener", "AudioAnalyzer", "AudioRecorder",
     "AudioFader", "AudioDeviceInput", "AudioDeviceOutput", "AudioChannelMixer",
@@ -81,9 +84,9 @@ pub fn pins(class: &str) -> (&'static [&'static str], &'static [&'static str]) {
     const NONE: &[&str] = &[];
     match class {
         "AudioPlayer" | "AudioListener" | "AudioDeviceInput" | "AudioWindSynthesizer"
-        | "AudioTextToSpeech" | "VideoPlayer" | "AudioStreamReader" => (NONE, OUT),
+        | "AudioTextToSpeech" | "VideoPlayer" | "AudioStreamWriter" => (NONE, OUT),
         "AudioEmitter" | "AudioAnalyzer" | "AudioRecorder" | "AudioDeviceOutput"
-        | "AudioSpeechToText" | "VideoDisplay" | "AudioStreamWriter" => (IN, NONE),
+        | "AudioSpeechToText" | "VideoDisplay" | "AudioStreamReader" => (IN, NONE),
         "AudioChannelMixer" => (&MIXER_IN, OUT),
         "AudioChannelSplitter" => (IN, &SPLITTER_OUT),
         "AudioCompressor" => (&["Input", "Sidechain"], OUT),
@@ -316,15 +319,26 @@ struct WireRec {
 /// (target, pin) → [(source, source pin)] over connected wires.
 type Inputs = HashMap<(Ref, String), Vec<(Ref, String)>>;
 
+/// A stream node's sample queue, one per channel: written at the back,
+/// consumed from the front.
+type Ring = Vec<VecDeque<f32>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SinkKind {
+    DeviceOutput,
+    Analyzer,
+    StreamReader,
+}
+
 /// The frame's walks over `Media::nodes`, made once per change of it: each
 /// node's place in it, and in its order the AudioPlayers, AudioEmitters and
-/// sinks (AudioDeviceOutput, or AudioAnalyzer: true).
+/// sinks (AudioDeviceOutput, AudioAnalyzer, AudioStreamReader).
 #[derive(Default)]
 struct NodeLists {
     at: rustc_hash::FxHashMap<Ref, usize>,
     players: Vec<Ref>,
     emitters: Vec<Ref>,
-    sinks: Vec<(Ref, bool)>,
+    sinks: Vec<(Ref, SinkKind)>,
 }
 
 impl NodeLists {
@@ -335,8 +349,9 @@ impl NodeLists {
             match c.as_str() {
                 "AudioPlayer" => l.players.push(*r),
                 "AudioEmitter" => l.emitters.push(*r),
-                "AudioDeviceOutput" => l.sinks.push((*r, false)),
-                "AudioAnalyzer" => l.sinks.push((*r, true)),
+                "AudioDeviceOutput" => l.sinks.push((*r, SinkKind::DeviceOutput)),
+                "AudioAnalyzer" => l.sinks.push((*r, SinkKind::Analyzer)),
+                "AudioStreamReader" => l.sinks.push((*r, SinkKind::StreamReader)),
                 _ => {}
             }
         }
@@ -344,7 +359,7 @@ impl NodeLists {
     }
 
     fn has_output(&self) -> bool {
-        self.sinks.iter().any(|(_, analyzer)| !analyzer)
+        self.sinks.iter().any(|(_, kind)| *kind == SinkKind::DeviceOutput)
     }
 }
 
@@ -421,6 +436,10 @@ pub struct Media {
     fx: HashMap<Ref, dsp::Fx>,
     wind: HashMap<Ref, dsp::Wind>,
     analyzers: HashMap<Ref, AnalyzerState>,
+    /// AudioStreamWriter -> frames written and not yet consumed by the graph.
+    writers: HashMap<Ref, Ring>,
+    /// AudioStreamReader -> frames received from its Input and not yet Read.
+    readers: HashMap<Ref, Ring>,
     /// (emitter, listener) → the L/R gains the last block ended on.
     pans: HashMap<(Ref, Ref), (f32, f32)>,
     access: HashMap<Ref, Vec<i64>>,
@@ -455,6 +474,8 @@ impl Default for Media {
             fx: HashMap::new(),
             wind: HashMap::new(),
             analyzers: HashMap::new(),
+            writers: HashMap::new(),
+            readers: HashMap::new(),
             pans: HashMap::new(),
             access: HashMap::new(),
             mixer_time: 0.0,
@@ -1022,6 +1043,10 @@ const OWN_FNS: &[(&str, &str)] = &[
     ("GetInteractingEmitters", "AudioListener"),
     ("GetSpectrum", "AudioAnalyzer"),
     ("GetGainAt", "AudioFilter"),
+    ("Write", "AudioStreamWriter"),
+    ("Space", "AudioStreamWriter"),
+    ("Read", "AudioStreamReader"),
+    ("Peek", "AudioStreamReader"),
     ("GetUserIdAccessList", "AudioDeviceInput"),
     ("SetUserIdAccessList", "AudioDeviceInput"),
     ("GetMixerTime", "SoundService"),
@@ -1067,6 +1092,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         "GetInteractingEmitters" if class == "AudioListener" => interacting(lua, this, false),
         "GetSpectrum" if class == "AudioAnalyzer" => get_spectrum(lua, this),
         "GetGainAt" if class == "AudioFilter" => gain_at(lua, this, args),
+        "Write" if class == "AudioStreamWriter" => stream_write(lua, this, args),
+        "Space" if class == "AudioStreamWriter" => stream_space(lua, this),
+        "Read" | "Peek" if class == "AudioStreamReader" => stream_read(lua, this, args, name == "Read"),
         "GetUserIdAccessList" if class == "AudioDeviceInput" => get_access(lua, this),
         "SetUserIdAccessList" if class == "AudioDeviceInput" => set_access(lua, this, args),
         "GetMixerTime" if class == "SoundService" => {
@@ -1111,6 +1139,13 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             let m = media(lua)?;
             let a = m.analyzers.get(&r);
             Some(Value::Number(a.map_or(0.0, |a| if key == "RmsLevel" { a.rms } else { a.peak }) as f64))
+        }
+        ("AudioStreamReader" | "AudioStreamWriter", "SampleRate") => Some(crate::lua_int(dsp::RATE as i64)),
+        ("AudioStreamReader" | "AudioStreamWriter", "SampleFormat") => {
+            match crate::ltypes::LEnumItem::from_name("AudioSampleFormat", "Float32") {
+                Some(i) => Some(crate::ltypes::enum_value(lua, i)?),
+                None => None,
+            }
         }
         ("Sound", "MaxDistance") => {
             let w = world(lua)?;
@@ -2490,6 +2525,116 @@ fn get_spectrum(lua: &Lua, r: Ref) -> mlua::Result<MultiValue> {
     Ok(one(Value::Table(t)))
 }
 
+// ------------------------------------------------------------- stream pair
+//
+// AudioStreamWriter / AudioStreamReader:
+// - Write(audioBuffer) / Read(into) / Peek(into) take an array of Luau
+//   buffers, one per channel of Layout, and return the frames moved. Samples
+//   are little-endian f32 at 48 kHz (the graph's native rate).
+// - The writer's ring buffer is bounded by WindowSize and Write refuses what
+//   does not fit; Space() returns the remaining frame capacity. Each rendered
+//   block drains up to the block length from every writer in the DataModel,
+//   wired or not.
+// - The reader accumulates what reaches its Input (dropping oldest frames when
+//   full); Read removes frames, Peek observes them non-destructively.
+
+/// Channels of a stream node's Layout (Mono by default).
+fn stream_chans(d: &Document, r: Ref) -> usize {
+    dsp::layout(pe(d, r, "Layout", 0)).len()
+}
+
+/// Frames a stream node's ring buffer holds.
+fn stream_capacity(d: &Document, r: Ref) -> usize {
+    dsp::window_samples(pe(d, r, "WindowSize", 0))
+}
+
+/// Argument 1: an array of buffers, exactly one per channel of Layout.
+fn stream_buffers(args: &MultiValue, who: &str, chans: usize) -> mlua::Result<Vec<mlua::Buffer>> {
+    let Value::Table(t) = arg(args, 1) else { return Err(rt_err("Argument 1 missing or nil")) };
+    let mut out = Vec::new();
+    for v in t.sequence_values::<Value>() {
+        match v? {
+            Value::Buffer(b) => out.push(b),
+            v => return Err(rt_err(format!("{who}: buffer expected, got {}", v.type_name()))),
+        }
+    }
+    if out.len() != chans {
+        return Err(rt_err(format!("{who}: expected {chans} buffer(s), one per channel of Layout, got {}", out.len())));
+    }
+    Ok(out)
+}
+
+fn stream_write(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    let (chans, cap) = {
+        let w = world(lua)?;
+        (stream_chans(w.d(), r), stream_capacity(w.d(), r))
+    };
+    let bufs = stream_buffers(args, "AudioStreamWriter:Write", chans)?;
+    let data: Vec<Vec<u8>> = bufs.iter().map(|b| b.to_vec()).collect();
+    let frames = data.iter().map(|b| b.len() / 4).min().unwrap_or(0);
+    let mut m = media(lua)?;
+    let q = m.writers.entry(r).or_default();
+    if q.len() != chans {
+        *q = vec![VecDeque::new(); chans];
+    }
+    let k = frames.min(cap.saturating_sub(q[0].len()));
+    for (c, b) in q.iter_mut().zip(&data) {
+        c.extend(b[..k * 4].chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])));
+    }
+    Ok(one(crate::lua_int(k as i64)))
+}
+
+fn stream_space(lua: &Lua, r: Ref) -> mlua::Result<MultiValue> {
+    let cap = stream_capacity(world(lua)?.d(), r);
+    let used = media(lua)?.writers.get(&r).and_then(|q| q.first()).map_or(0, |c| c.len());
+    Ok(one(crate::lua_int(cap.saturating_sub(used) as i64)))
+}
+
+fn stream_read(lua: &Lua, r: Ref, args: &MultiValue, consume: bool) -> mlua::Result<MultiValue> {
+    let chans = stream_chans(world(lua)?.d(), r);
+    let who = if consume { "AudioStreamReader:Read" } else { "AudioStreamReader:Peek" };
+    let bufs = stream_buffers(args, who, chans)?;
+    let frames = bufs.iter().map(|b| b.len() / 4).min().unwrap_or(0);
+    let block: Buf = {
+        let mut m = media(lua)?;
+        match m.readers.get_mut(&r) {
+            Some(q) if q.len() == chans => {
+                let k = frames.min(q[0].len());
+                if consume {
+                    q.iter_mut().map(|c| c.drain(..k).collect()).collect()
+                } else {
+                    q.iter().map(|c| c.iter().take(k).copied().collect()).collect()
+                }
+            }
+            _ => Vec::new(),
+        }
+    };
+    for (b, c) in bufs.iter().zip(&block) {
+        let bytes: Vec<u8> = c.iter().flat_map(|x| x.to_le_bytes()).collect();
+        b.write_bytes(0, &bytes);
+    }
+    Ok(one(crate::lua_int(block.first().map_or(0, |c| c.len()) as i64)))
+}
+
+/// This block's frames from every writer in the DataModel (up to `n` each),
+/// taken out of their rings: the engine consumes them whether or not
+/// anything is wired to the writer.
+fn take_writer_blocks(lua: &Lua, n: usize) -> mlua::Result<HashMap<Ref, Buf>> {
+    let w = world(lua)?;
+    let d = w.d();
+    let mut m = media(lua)?;
+    m.writers.retain(|r, _| d.exists(*r));
+    m.readers.retain(|r, _| d.exists(*r));
+    let mut out = HashMap::new();
+    for (r, q) in m.writers.iter_mut() {
+        let k = q.first().map_or(0, |c| c.len()).min(n);
+        if k > 0 && in_dm(d, *r) {
+            out.insert(*r, q.iter_mut().map(|c| c.drain(..k).collect()).collect());
+        }
+    }
+    Ok(out)
+}
+
 fn gain_at(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     let f = crate::ltypes::num(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
     let w = world(lua)?;
@@ -2935,6 +3080,8 @@ struct Ctx<'a> {
     visiting: HashSet<Ref>,
     emitters: &'a [Ref],
     frames: HashMap<Ref, Option<Xform>>,
+    /// This block's frames from each AudioStreamWriter (take_writer_blocks).
+    streams: HashMap<Ref, Buf>,
 }
 
 /// Renders `n` frames of the graph. With `device`, the AudioDeviceOutputs'
@@ -2942,11 +3089,13 @@ struct Ctx<'a> {
 /// frames (time it already played as silence, see audio::graph_demand).
 fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n: usize, drop: usize, device: bool) -> mlua::Result<()> {
     let client = world(lua)?.side == Side::Client;
-    let sinks: Vec<(Ref, &str)> = lists
+    // Writers drain at the graph's rate whether or not anything listens.
+    let streams = take_writer_blocks(lua, n)?;
+    let sinks: Vec<(Ref, SinkKind)> = lists
         .sinks
         .iter()
-        .filter(|(_, analyzer)| !analyzer || client)
-        .map(|&(r, analyzer)| (r, if analyzer { "AudioAnalyzer" } else { "AudioDeviceOutput" }))
+        .copied()
+        .filter(|(_, kind)| *kind != SinkKind::Analyzer || client)
         .collect();
     if sinks.is_empty() {
         return Ok(());
@@ -2993,6 +3142,7 @@ fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n:
         visiting: HashSet::new(),
         emitters: &lists.emitters,
         frames: HashMap::new(),
+        streams,
     };
     let (side_out, me) = {
         let w = world(lua)?;
@@ -3001,51 +3151,78 @@ fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n:
     };
     // Every AudioDeviceOutput heard here, summed into one block.
     let mut speakers: Option<Buf> = None;
-    for (r, c) in sinks {
+    for (r, kind) in sinks {
         let input = in_mix(&mut ctx, r, "Input")?;
-        if c == "AudioAnalyzer" {
-            let win = dsp::window_samples(pe(world(lua)?.d(), r, "WindowSize", 1));
-            let mut m = media(lua)?;
-            let a = m.analyzers.entry(r).or_default();
-            match input {
-                Some(b) => {
-                    if a.ring.len() != b.len() {
-                        a.ring = vec![Vec::new(); b.len()];
-                    }
-                    for (ring, ch) in a.ring.iter_mut().zip(&b) {
-                        ring.extend_from_slice(ch);
-                        let extra = ring.len().saturating_sub(4096);
-                        if extra > 0 {
-                            ring.drain(..extra);
-                        }
-                    }
-                    let (rms, peak) = dsp::levels(&a.ring, win);
-                    a.rms = rms;
-                    a.peak = peak;
-                    a.active = true;
+        match kind {
+            SinkKind::StreamReader => {
+                let Some(b) = input else { continue };
+                let (chans, cap) = {
+                    let w = world(lua)?;
+                    (stream_chans(w.d(), r), stream_capacity(w.d(), r))
+                };
+                let b = dsp::convert(&b, chans);
+                let mut m = media(lua)?;
+                let q = m.readers.entry(r).or_default();
+                if q.len() != chans {
+                    *q = vec![VecDeque::new(); chans];
                 }
-                None => {
-                    a.ring.clear();
-                    a.rms = 0.0;
-                    a.peak = 0.0;
-                    a.active = false;
+                for (ring, ch) in q.iter_mut().zip(&b) {
+                    ring.extend(ch.iter().copied());
+                    let extra = ring.len().saturating_sub(cap);
+                    ring.drain(..extra);
                 }
             }
-        } else if let Some(b) = input {
-            // AudioDeviceOutput: on this machine's speakers when its Player is
-            // unset or the local player.
-            let player = pref(world(lua)?.d(), r, "Player");
-            if side_out && (player.is_none() || player == me) {
-                let st = dsp::convert(&b, 2);
-                match &mut speakers {
-                    Some(sum) => {
-                        for (o, i) in sum.iter_mut().zip(&st) {
-                            for (a, b) in o.iter_mut().zip(i) {
-                                *a += b;
+            SinkKind::Analyzer => {
+                let win = dsp::window_samples(pe(world(lua)?.d(), r, "WindowSize", 1));
+                let mut m = media(lua)?;
+                let a = m.analyzers.entry(r).or_default();
+                match input {
+                    Some(b) => {
+                        if a.ring.len() != b.len() {
+                            a.ring = vec![Vec::new(); b.len()];
+                        }
+                        for (ring, ch) in a.ring.iter_mut().zip(&b) {
+                            ring.extend_from_slice(ch);
+                            let extra = ring.len().saturating_sub(4096);
+                            if extra > 0 {
+                                ring.drain(..extra);
                             }
                         }
+                        let (rms, peak) = dsp::levels(&a.ring, win);
+                        a.rms = rms;
+                        a.peak = peak;
+                        a.active = true;
                     }
-                    None => speakers = Some(st),
+                    None => {
+                        a.ring.clear();
+                        a.rms = 0.0;
+                        a.peak = 0.0;
+                        a.active = false;
+                    }
+                }
+            }
+            SinkKind::DeviceOutput => {
+                if let Some(b) = input {
+                    // AudioDeviceOutput: on this machine's speakers when its Player is
+                    // unset or the local player.
+                    let player = pref(world(lua)?.d(), r, "Player");
+                    if side_out && (player.is_none() || player == me) {
+                        let mut st = dsp::convert(&b, 2);
+                        // (A stream writer's block may be shorter than the frame.)
+                        for c in st.iter_mut() {
+                            c.resize(n, 0.0);
+                        }
+                        match &mut speakers {
+                            Some(sum) => {
+                                for (o, i) in sum.iter_mut().zip(&st) {
+                                    for (a, b) in o.iter_mut().zip(i) {
+                                        *a += b;
+                                    }
+                                }
+                            }
+                            None => speakers = Some(st),
+                        }
+                    }
                 }
             }
         }
@@ -3169,6 +3346,8 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
         }
         // No device / backend here (as Studio offline): nothing comes out.
         "AudioDeviceInput" | "AudioTextToSpeech" => None,
+        // What Write() buffered, this block's share (see "stream pair").
+        "AudioStreamWriter" => ctx.streams.get(&node).cloned(),
         // A VideoPlayer's soundtrack (Opus, media_video.rs) at its TimePosition.
         "VideoPlayer" => {
             let got = { let m = media(lua)?; misc::video_audio(&m, node) };
@@ -3377,6 +3556,159 @@ mod asset_tests {
             rt.step(1.0 / 60.0);
         }
         rt.leave().output.iter().map(|(_, t)| t.split("  —").next().unwrap_or("").to_string()).collect()
+    }
+
+    /// AudioStreamWriter -> Wire -> AudioStreamReader: pins, GetConnectedWires
+    /// (empty without a wire and containing the wire from both ends with one),
+    /// and WiringChanged(connected, pin, wire, other) on connect and destroy.
+    #[test]
+    fn stream_reader_writer_pins_wires_and_wiring_changed() {
+        let out = run_for(
+            r#"
+            local wr = Instance.new("AudioStreamWriter")
+            wr.Name = "W"
+            wr.Parent = workspace
+            local rd = Instance.new("AudioStreamReader")
+            rd.Name = "R"
+            rd.Parent = workspace
+            print("pins", #wr:GetInputPins(), wr:GetOutputPins()[1], #wr:GetOutputPins(),
+                rd:GetInputPins()[1], #rd:GetInputPins(), #rd:GetOutputPins())
+            print("unwired", #wr:GetConnectedWires("Output"), #rd:GetConnectedWires("Input"))
+            local function log(who)
+                return function(connected, pin, wire, other)
+                    print("wiring", who, connected, pin, wire.Name, other.Name)
+                end
+            end
+            wr.WiringChanged:Connect(log("W"))
+            rd.WiringChanged:Connect(log("R"))
+            local w = Instance.new("Wire")
+            w.Name = "Link"
+            w.SourceInstance, w.TargetInstance = wr, rd
+            w.Parent = workspace
+            task.defer(function()
+                print("connected", w.Connected, w.SourceName, w.TargetName)
+                local a, b = wr:GetConnectedWires("Output"), rd:GetConnectedWires("Input")
+                print("wired", #a, a[1] == w, #b, b[1] == w)
+                print("wrong pin", #wr:GetConnectedWires("Input"), #rd:GetConnectedWires("Output"))
+                -- A reader has no output pin, so it cannot be a source.
+                local back = Instance.new("Wire")
+                back.Parent = workspace
+                back.SourceInstance, back.TargetInstance = rd, wr
+                print("reversed", back.Connected)
+                w:Destroy()
+            end)
+        "#,
+            6,
+        );
+        for want in [
+            "pins 0 Output 1 Input 1 0",
+            "unwired 0 0",
+            "wiring W true Output Link R",
+            "wiring R true Input Link W",
+            "connected true Output Input",
+            "wired 1 true 1 true",
+            "wrong pin 0 0",
+            "reversed false",
+            "wiring W false Output Link R",
+            "wiring R false Input Link W",
+        ] {
+            assert!(out.iter().any(|l| l == want), "{want:?} not in {out:?}");
+        }
+        let at = |s: &str| out.iter().position(|l| l == s).unwrap();
+        assert!(at("wiring W true Output Link R") < at("wiring R true Input Link W"), "{out:?}");
+        assert!(at("wired 1 true 1 true") < at("wiring W false Output Link R"), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("has no \"Output\" output pin")), "{out:?}");
+    }
+
+    /// A writer wired into a rendered graph carries what was written: an
+    /// AudioAnalyzer fed by it measures the samples (a constant 0.5 -> RMS
+    /// and peak 0.5), and a reader on the same writer receives them.
+    #[test]
+    fn stream_writer_wired_into_a_rendered_graph_carries_its_samples() {
+        let out = run_for(
+            r#"
+            local wr = Instance.new("AudioStreamWriter")
+            wr.Parent = workspace
+            local an = Instance.new("AudioAnalyzer")
+            an.Parent = workspace
+            local rd = Instance.new("AudioStreamReader")
+            rd.Parent = workspace
+            local a = Instance.new("Wire")
+            a.SourceInstance, a.TargetInstance, a.Parent = wr, an, workspace
+            local b = Instance.new("Wire")
+            b.SourceInstance, b.TargetInstance, b.Parent = wr, rd, workspace
+            local src = buffer.create(256 * 4)
+            for i = 0, 255 do buffer.writef32(src, i * 4, 0.5) end
+            task.spawn(function()
+                for _ = 1, 4 do
+                    wr:Write({ src })
+                    task.wait()
+                end
+                local into = buffer.create(256 * 4)
+                local got = rd:Read({ into })
+                print("graph", a.Connected, b.Connected, an.RmsLevel, an.PeakLevel,
+                    got, buffer.readf32(into, 0), buffer.readf32(into, 255 * 4))
+            end)
+        "#,
+            10,
+        );
+        assert!(out.iter().any(|l| l == "graph true true 0.5 0.5 256 0.5 0.5"), "{out:?}");
+    }
+
+    /// Write -> Wire -> Read through the per-frame render: the writer's ring
+    /// is bounded (Write returns the frames that fit, Space shrinks and
+    /// recovers once the graph consumes them), the reader gets the exact
+    /// samples, Peek leaves them and Read removes them. SampleRate and
+    /// SampleFormat are fixed at 48000 / Float32.
+    #[test]
+    fn stream_writer_samples_reach_a_wired_reader() {
+        let out = run_for(
+            r#"
+            local wr = Instance.new("AudioStreamWriter")
+            wr.Parent = workspace
+            local rd = Instance.new("AudioStreamReader")
+            rd.Parent = workspace
+            local w = Instance.new("Wire")
+            w.SourceInstance, w.TargetInstance, w.Parent = wr, rd, workspace
+            print("format", wr.SampleRate, rd.SampleRate, wr.SampleFormat, rd.SampleFormat)
+            print("space", wr:Space())
+            local src = buffer.create(200 * 4)
+            for i = 0, 199 do buffer.writef32(src, i * 4, (i + 1) / 256) end
+            print("wrote", wr:Write({ src }), wr:Space())
+            local more = buffer.create(300 * 4)
+            for i = 0, 299 do buffer.writef32(more, i * 4, -1) end
+            print("full", wr:Write({ more }), wr:Space())
+            print("arity", pcall(wr.Write, wr, {}), pcall(rd.Read, rd, { src, src }) == false)
+            task.spawn(function()
+                task.wait(0.05)
+                print("recovered", wr:Space())
+                local a, b = buffer.create(100 * 4), buffer.create(100 * 4)
+                local n1, n2 = rd:Peek({ a }), rd:Peek({ b })
+                print("peek", n1, n2, buffer.readf32(a, 0) * 256, buffer.readf32(b, 99 * 4) * 256)
+                local r1 = buffer.create(100 * 4)
+                print("read", rd:Read({ r1 }), buffer.readf32(r1, 0) * 256, buffer.readf32(r1, 99 * 4) * 256)
+                local r2 = buffer.create(400 * 4)
+                print("rest", rd:Read({ r2 }), buffer.readf32(r2, 0) * 256, buffer.readf32(r2, 99 * 4) * 256,
+                    buffer.readf32(r2, 100 * 4), buffer.readf32(r2, 155 * 4))
+                print("empty", rd:Read({ r2 }), rd:Peek({ r2 }))
+            end)
+        "#,
+            8,
+        );
+        for want in [
+            "format 48000 48000 Enum.AudioSampleFormat.Float32 Enum.AudioSampleFormat.Float32",
+            "space 256",
+            "wrote 200 56",
+            "full 56 0",
+            "recovered 256",
+            "peek 100 100 1 100",
+            "read 100 1 100",
+            "rest 156 101 200 -1 -1",
+            "empty 0 0",
+        ] {
+            assert!(out.iter().any(|l| l == want), "{want:?} not in {out:?}");
+        }
+        assert!(out.iter().any(|l| l.starts_with("arity false") && l.ends_with(" true")), "{out:?}");
     }
 
     #[test]

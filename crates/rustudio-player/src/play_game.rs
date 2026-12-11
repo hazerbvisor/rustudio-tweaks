@@ -758,10 +758,27 @@ impl Game {
                 }
             }
         }
-        // While the session closes the players have already left (Studio's
-        // client closed first): a kick then (e.g. a save library ending the
-        // session in PlayerRemoving) has nobody to disconnect.
-        let kick = pc::take_kick().filter(|_| self.play.as_ref().is_some_and(|s| s.closing.is_none()));
+        let kick = self
+            .with_side(Side::Server, |rt, _, _| pc::take_kick(&rt.lua))
+            .flatten()
+            .or_else(|| self.with_side(Side::Client, |rt, _, _| pc::take_kick(&rt.lua)).flatten())
+            .or_else(|| {
+                let s = self.play.as_mut()?;
+                for slot in &mut s.client_slots {
+                    let Some(st) = slot.as_mut() else { continue };
+                    let Some(w) = st.side.as_mut().and_then(|side| side.world.as_mut()) else {
+                        continue;
+                    };
+                    if !w.kicks.is_empty() {
+                        return Some(w.kicks.remove(0));
+                    }
+                }
+                None
+            })
+            // While the session closes the players have already left (Studio's
+            // client closed first): a kick then (e.g. a save library ending the
+            // session in PlayerRemoving) has nobody to disconnect.
+            .filter(|_| self.play.as_ref().is_some_and(|s| s.closing.is_none()));
         if let Some((kicked_ref, msg)) = kick {
             // Match the kicked player's slot (supporting both server and client Refs).
             let target_slot: Option<usize> = self.play.as_ref().and_then(|s| {

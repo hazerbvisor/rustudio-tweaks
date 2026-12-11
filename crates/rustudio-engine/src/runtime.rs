@@ -231,6 +231,11 @@ pub struct World {
     pub died: Vec<Ref>,
     /// Players that asked for a new character (Player:LoadCharacter).
     pub load_character: Vec<Ref>,
+    /// `Player:Kick` requests `(player_ref, message)` from this VM's scripts.
+    /// Per VM, so a kick from a stopping session (e.g. `PlayerRemoving` ->
+    /// session end -> `Kick`) or a parallel test VM can never leak into
+    /// another session.
+    pub kicks: Vec<(Option<Ref>, String)>,
     /// game:BindToClose callbacks (server), with their registrant's identity.
     pub close_callbacks: Vec<(Function, u8)>,
     /// The DataModel is closing (Stop): BindToClose callbacks are running.
@@ -1542,6 +1547,7 @@ impl World {
             velocity_requests: Vec::new(),
             died: Vec::new(),
             load_character: Vec::new(),
+            kicks: Vec::new(),
             close_callbacks: Vec::new(),
             closing: false,
             close_threads: Vec::new(),
