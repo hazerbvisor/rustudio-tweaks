@@ -483,7 +483,7 @@ pub mod cloud_ui {
             self.save_error = None;
             self.conflict = None;
             self.save_pending = true;
-            let (dom, roots) = doc.save_snapshot();
+            let snapshot = doc.save_snapshot_async();
             let avatar_type = (job.vt == VersionType::Published)
                 .then(|| doc.explicit_avatar_type())
                 .flatten();
@@ -496,9 +496,8 @@ pub mod cloud_ui {
                     let api = factory()
                         .ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                     let mut bytes = Vec::new();
-                    rustudio_core::doc::binary_serializer()
-                        .compression_type(rbx_binary::CompressionType::Zstd)
-                        .serialize(&mut bytes, &dom, &roots)
+                    snapshot
+                        .encode_binary_zstd(&mut bytes)
                         .map_err(|err| format!("Could not encode the place: {err}"))?;
                     let (mut origin, outcome) = if let Some(origin) = job.origin.take() {
                         let outcome = api
@@ -565,6 +564,9 @@ pub mod file_sync {
 
     impl FileSync {
         pub fn connected(&self) -> bool {
+            false
+        }
+        pub fn is_attached(&self) -> bool {
             false
         }
     }
@@ -4007,21 +4009,42 @@ impl Editor {
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
         let screen = ctx.content_rect();
         let compact = mobile && screen.height() > screen.width();
+        let stack_offset = if self.game.is_play_starting() { 42.0 } else { 0.0 };
         let area = egui::Area::new(egui::Id::new("tc_connection_banner"))
             .order(egui::Order::Foreground);
         let area = if mobile {
-            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let insets = crate::android_bridge::safe_insets_for(ctx);
             let base_y = if compact { 90.0 } else { 52.0 };
-            let top_y = screen.min.y + insets[1].max(6.0) + base_y;
+            let top_y = screen.min.y + insets[1].max(6.0) + base_y + stack_offset;
             area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
         } else if self.game.viewport_rect.is_positive() && self.game.viewport_rect.width() > 240.0 {
             let vp = self.game.viewport_rect;
-            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 10.0))
+            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 12.0 + stack_offset))
+                .pivot(egui::Align2::CENTER_TOP)
+        } else if let Some(ribbon) = self.hud.ribbon_rect {
+            area.fixed_pos(egui::pos2(screen.center().x, ribbon.max.y + 12.0 + stack_offset))
                 .pivot(egui::Align2::CENTER_TOP)
         } else {
-            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, screen.top() + 56.0 + stack_offset))
         };
-        let max_w = if mobile { (screen.width() - 24.0).clamp(220.0, 460.0) } else { 540.0 };
+        let pill_frame = |fill: egui::Color32, border: egui::Color32| {
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.25, border))
+                .corner_radius(egui::CornerRadius::same(16))
+                .inner_margin(egui::Margin::symmetric(14, 7))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(140),
+                })
+        };
+        let max_w = if mobile {
+            (screen.width() - 24.0).clamp(220.0, 460.0)
+        } else {
+            (screen.width() - 32.0).max(260.0)
+        };
 
         if let Some(rec) = self.cloud.live_reconnect.as_ref().filter(|r| r.doc_id == doc_id) {
             let attempt = rec.attempt;
@@ -4036,23 +4059,54 @@ impl Editor {
             let mut cancel = false;
             area.show(ctx, |ui| {
                 ui.set_max_width(max_w);
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(42, 33, 18, 242))
-                    .stroke(egui::Stroke::new(1.0, theme::warn()))
-                    .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                    .inner_margin(egui::Margin::symmetric(12, 7))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("●").color(theme::warn()).size(11.0));
-                            ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(252, 232, 194)).size(12.5).strong());
-                            if !in_flight && ui.small_button("Retry now").clicked() {
-                                retry_now = true;
-                            }
-                            if ui.small_button("Cancel").clicked() {
-                                cancel = true;
-                            }
-                        });
-                    });
+                pill_frame(
+                    egui::Color32::from_rgba_unmultiplied(54, 39, 16, 248),
+                    theme::warn(),
+                )
+                .show(ui, |ui| {
+                    let content = |ui: &mut egui::Ui| {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(label)
+                                .color(egui::Color32::from_rgb(255, 240, 208))
+                                .strong(),
+                        );
+                        if !in_flight
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Retry now")
+                                            .size(11.5)
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(theme::accent())
+                                    .corner_radius(10.0),
+                                )
+                                .clicked()
+                        {
+                            retry_now = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Cancel")
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(235, 215, 185)),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    };
+                    if compact {
+                        ui.horizontal_wrapped(content);
+                    } else {
+                        ui.horizontal(content);
+                    }
+                });
             });
             if retry_now {
                 if let Some(r) = self.cloud.live_reconnect.as_mut() {
@@ -4077,24 +4131,57 @@ impl Editor {
                 };
                 area.show(ctx, |ui| {
                     ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(48, 22, 24, 245))
-                        .stroke(egui::Stroke::new(1.0, theme::error()))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
-                                ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(252, 218, 220)).size(12.5).strong())
-                                    .on_hover_text(reason);
-                                if u > 0 && p > 0 && ui.small_button("Reconnect").clicked() {
-                                    reconnect = true;
-                                }
-                                if ui.small_button("×").clicked() {
-                                    dismiss = true;
-                                }
-                            });
-                        });
+                    pill_frame(
+                        egui::Color32::from_rgba_unmultiplied(56, 20, 26, 248),
+                        theme::error(),
+                    )
+                    .show(ui, |ui| {
+                        let content = |ui: &mut egui::Ui| {
+                            ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(255, 232, 234))
+                                    .strong(),
+                            )
+                            .on_hover_text(reason);
+                            if u > 0
+                                && p > 0
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Reconnect")
+                                                .size(11.5)
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .fill(theme::error())
+                                        .corner_radius(10.0),
+                                    )
+                                    .clicked()
+                            {
+                                reconnect = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("×")
+                                            .size(14.0)
+                                            .color(egui::Color32::from_rgb(236, 192, 196)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Dismiss")
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        };
+                        if compact {
+                            ui.horizontal_wrapped(content);
+                        } else {
+                            ui.horizontal(content);
+                        }
+                    });
                 });
                 if reconnect {
                     self.request(crate::app::PendingAction::ReconnectTeamCreate(u, p));
@@ -4127,17 +4214,20 @@ impl Editor {
                 area.interactable(false).show(ctx, |ui| {
                     ui.multiply_opacity(opacity);
                     ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(20, 44, 28, 242))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 195, 114)))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("●").color(egui::Color32::from_rgb(90, 215, 128)).size(11.0));
-                                ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(214, 248, 224)).size(12.5).strong());
-                            });
+                    pill_frame(
+                        egui::Color32::from_rgba_unmultiplied(18, 48, 28, 246),
+                        egui::Color32::from_rgb(76, 195, 114),
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("●").color(egui::Color32::from_rgb(90, 215, 128)).size(11.0));
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(220, 252, 228))
+                                    .strong(),
+                            );
                         });
+                    });
                 });
             }
         }
@@ -5294,11 +5384,9 @@ impl Editor {
             ui.label("File Sync is available in the desktop app.");
         });
     }
-    pub fn file_sync_popover_ui(&mut self, _ctx: &egui::Context) {}
     pub fn file_sync_tick(&mut self) {}
     pub fn file_sync_open_external(&mut self) {}
 
-    pub fn project_windows(&mut self, _ctx: &egui::Context) {}
     pub fn open_export_dialog(&mut self) {}
     pub fn open_settings_dialog(&mut self) {}
 

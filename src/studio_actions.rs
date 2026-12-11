@@ -70,7 +70,7 @@ fn menu_metrics(
 }
 
 /// A submenu title, indented like the items beside it (their check column).
-fn sub_label(label: &str) -> egui::RichText {
+pub(crate) fn sub_label(label: &str) -> egui::RichText {
     RichText::new(format!("\u{2007}\u{2007}\u{2007}{label}")).size(13.0)
 }
 
@@ -131,7 +131,7 @@ impl Editor {
                 (edit && self.game.doc.kind == rustudio_core::doc::DocKind::Place, None)
             }
             "export_project" => (edit, None),
-            "project_settings" => (edit && self.project.is_some(), None),
+            "project_settings" => (edit && (self.project.is_some() || self.file_sync.is_attached()), None),
             "experience_settings" | "account" | "add_account" => (true, None),
             a if a.starts_with("experience_settings:") => (true, None),
             "live_collaborators" | "invite_collaborators" => (true,None),
@@ -284,6 +284,7 @@ impl Editor {
             "collision_groups" => self.capability_state("collision_groups"),
             "material_manager" => self.capability_state("material_manager"),
             "clip_editor" => self.capability_state("clip_editor"),
+            "bee_animate" => self.capability_state("bee_animate"),
             "avatar_setup" => {
                 if self.builtin_tools.plugins_enabled {
                     self.builtin_button_state("AvatarCompatibilityPreviewer", Some("AvatarPreviewer"), Some("previewAvatar"))
@@ -815,7 +816,18 @@ impl Editor {
                 }
             }
             "clip_editor" => {
+                // Close BeeAnimate if open so the two animators never fight over Motor6Ds.
+                if self.capability_state("bee_animate").1 == Some(true) {
+                    self.trigger_capability("bee_animate");
+                }
                 self.trigger_capability("clip_editor");
+            }
+            "bee_animate" => {
+                // Close Clip Editor if open so the two animators never fight over Motor6Ds.
+                if self.capability_state("clip_editor").1 == Some(true) {
+                    self.trigger_capability("clip_editor");
+                }
+                self.trigger_capability("bee_animate");
             }
             "avatar_setup" => {
                 self.trigger_builtin_plugin_button("AvatarCompatibilityPreviewer", Some("AvatarPreviewer"), Some("previewAvatar"));
@@ -1462,8 +1474,9 @@ impl Editor {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 // Keep "File" clear of rounded phone corners and display cutouts
                 // with a compact, corner-safe Rustudio emblem badge on the left.
-                let safe_left = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point())[0];
-                let corner_pad = safe_left.max(10.0);
+                // Note: `Panel::top("menu")` already applies the left cutout margin.
+                let safe_left = crate::android_bridge::safe_insets_for(&ctx)[0];
+                let corner_pad = if safe_left > 0.0 { 4.0 } else { 10.0 };
                 ui.add_space(corner_pad);
                 let (badge_r, badge_resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
                 if crate::christmas::is_active() {

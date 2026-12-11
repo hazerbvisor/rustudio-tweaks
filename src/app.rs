@@ -2654,7 +2654,31 @@ impl Editor {
         self.last_selection = self.game.doc.selection.clone();
     }
 
+    pub(crate) fn bee_animate_active(&self) -> bool {
+        if self.game.play.is_some() {
+            return false;
+        }
+        let Some(hosted) = self
+            .plugins
+            .native()
+            .find(crate::bee_animate::host::PLUGIN_ID)
+        else {
+            return false;
+        };
+        if !hosted.widget_open {
+            return false;
+        }
+        hosted
+            .plugin
+            .as_any()
+            .downcast_ref::<crate::bee_animate::host::BeeAnimatePlugin>()
+            .is_some_and(|b| b.inner.state.active && b.inner.state.animation_data.is_some())
+    }
+
     pub(crate) fn anim_editor_active(&self) -> bool {
+        if self.bee_animate_active() {
+            return true;
+        }
         if self.game.play.is_some() {
             return false;
         }
@@ -2676,6 +2700,19 @@ impl Editor {
     }
 
     pub(crate) fn anim_editor_history_state(&self) -> (bool, bool) {
+        if self.bee_animate_active() {
+            return self
+                .plugins
+                .native()
+                .find(crate::bee_animate::host::PLUGIN_ID)
+                .and_then(|h| {
+                    h.plugin
+                        .as_any()
+                        .downcast_ref::<crate::bee_animate::host::BeeAnimatePlugin>()
+                })
+                .map(|b| (b.inner.state.history.can_undo(), b.inner.state.history.can_redo()))
+                .unwrap_or((false, false));
+        }
         if !self.anim_editor_active() {
             return (false, false);
         }
@@ -4871,7 +4908,12 @@ fn flush_mobile_clipboard_commands(ctx: &egui::Context) {
 /// mirroring running on every frame — including early-return screens like the
 /// Start Page and Setup Screen.
 fn finish_mobile_ime_and_clipboard(ctx: &egui::Context) {
-    let _ = ctx;
+    let custom_accessory = ctx.data(|d| {
+        d.get_temp::<u64>(egui::Id::new(
+            crate::script_editor::SCRIPT_CUSTOM_ACCESSORY_FRAME_KEY,
+        ))
+    }) == Some(ctx.cumulative_frame_nr());
+    crate::android_bridge::set_native_keyboard_accessory_hidden(custom_accessory);
     #[cfg(target_os = "android")]
     crate::android_bridge::sync_android_keyboard(ctx);
     #[cfg(target_os = "ios")]
@@ -5976,7 +6018,6 @@ impl RustudioApp {
                 ed.project_choice = None;
             }
         }
-        ed.project_windows(&ctx);
         ed.sync_explorer_to_selection();
         {
             let _p = rustudio_core::bench::scope("scene_sync");
@@ -6057,7 +6098,6 @@ impl RustudioApp {
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
             ed.mcp_windows(&ctx);
-            ed.file_sync_popover_ui(&ctx);
             ed.mcp_tick(&ctx);
             #[cfg(not(target_arch = "wasm32"))]
             ed.export_jobs.modal(&ctx, true);
@@ -6111,7 +6151,6 @@ impl RustudioApp {
             }
             ed.cloud_windows(&ctx);
             ed.mcp_windows(&ctx);
-            ed.file_sync_popover_ui(&ctx);
             if let Some(s) = self.layout.as_mut() {
                 if std::mem::take(&mut self.ed.ui.layout_dirty)
                     || ctx.input(|i| i.pointer.any_released())
@@ -6130,14 +6169,13 @@ impl RustudioApp {
 
         ed.game.cam.ndc_offset = glam::Vec2::ZERO;
 
-        {
+        let (dock_side_l, dock_side_r, dock_bot_pad) = {
             let _p = rustudio_core::bench::scope("editor_chrome");
             let touch_dev = rustudio_core::rustudio_settings::touch_device();
             let screen = ctx.content_rect();
             let portrait = screen.height() > screen.width();
-            let zoom = ctx.zoom_factor().max(0.5);
             let insets = if touch_dev {
-                crate::android_bridge::safe_insets_dp(ctx.pixels_per_point()).map(|v| v / zoom)
+                crate::android_bridge::safe_insets_for(&ctx)
             } else {
                 [0.0; 4]
             };
@@ -6236,7 +6274,12 @@ impl RustudioApp {
                 bar.show(ui, |ui| ed.status_bar(ui));
             }
             ed.native_plugins_bottom_bars(ui);
-        }
+            (
+                side_l,
+                side_r,
+                if !ed.ui.show_status_bar { bot_pad } else { 0.0 },
+            )
+        };
 
         // Editor::start_run requests this when a playtest begins.
         if std::mem::take(&mut self.ed.switch_to_viewport) {
@@ -6255,8 +6298,18 @@ impl RustudioApp {
         let _dock_scope = rustudio_core::bench::scope("dock_panels");
         let windows: Vec<(String, String)> = self.panels.popped.iter().map(|w| (w.key.clone(), w.title())).collect();
         let mut dock_rect = egui::Rect::NOTHING;
+        let mut central_frame = egui::Frame::new().fill(theme::bg());
+        if dock_side_l > 0.0 || dock_side_r > 0.0 || dock_bot_pad > 0.0 {
+            let to_i8 = |v: f32| v.round().clamp(0.0, 120.0) as i8;
+            central_frame = central_frame.inner_margin(egui::Margin {
+                left: to_i8(dock_side_l),
+                right: to_i8(dock_side_r),
+                top: 0,
+                bottom: to_i8(dock_bot_pad),
+            });
+        }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::bg()))
+            .frame(central_frame)
             .show(ui, |ui| {
                 dock_rect = ui.max_rect();
                 self.ed.ui.floating_tabs = self
@@ -6493,7 +6546,6 @@ impl RustudioApp {
         }
         ed.cloud_windows(&ctx);
         ed.mcp_windows(&ctx);
-        ed.file_sync_popover_ui(&ctx);
         ed.desktop_virtual_keyboard_ui(&ctx);
         self.watchdog.stage("dock UI", "harness and screenshot readback");
         self.finish_frame(&ctx, frame_start, dt);
@@ -6790,26 +6842,46 @@ impl RustudioApp {
         finish_mobile_ime_and_clipboard(&ctx);
         if ed.game.is_play_starting() {
             let screen = ctx.content_rect();
-            let top = screen.top() + if rustudio_core::rustudio_settings::mobile_ui() { 54.0 } else { 44.0 };
-            egui::Area::new(egui::Id::new("play_starting_pill"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top))
-                .show(&ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(theme::panel_dark().gamma_multiply(0.94))
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .corner_radius(egui::CornerRadius::same(16))
-                        .inner_margin(egui::Margin::symmetric(14, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(egui::RichText::new("Starting Play…").strong());
-                                if ui.small_button("Cancel").clicked() {
-                                    ed.game.cancel_play_start();
-                                }
-                            });
+            let mobile = rustudio_core::rustudio_settings::mobile_ui();
+            let compact = mobile && screen.height() > screen.width();
+            let area = egui::Area::new(egui::Id::new("play_starting_pill"))
+                .order(egui::Order::Foreground);
+            let area = if mobile {
+                let insets = crate::android_bridge::safe_insets_for(&ctx);
+                let base_y = if compact { 90.0 } else { 52.0 };
+                area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, screen.min.y + insets[1].max(6.0) + base_y))
+            } else if ed.game.viewport_rect.is_positive() && ed.game.viewport_rect.width() > 240.0 {
+                let vp = ed.game.viewport_rect;
+                area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 12.0))
+                    .pivot(egui::Align2::CENTER_TOP)
+            } else if let Some(ribbon) = ed.hud.ribbon_rect {
+                area.fixed_pos(egui::pos2(screen.center().x, ribbon.max.y + 12.0))
+                    .pivot(egui::Align2::CENTER_TOP)
+            } else {
+                area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, screen.top() + 56.0))
+            };
+            area.show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::panel_dark().gamma_multiply(0.94))
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .corner_radius(egui::CornerRadius::same(16))
+                    .inner_margin(egui::Margin::symmetric(14, 7))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 14,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(140),
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Starting Play…").strong());
+                            if ui.small_button("Cancel").clicked() {
+                                ed.game.cancel_play_start();
+                            }
                         });
-                });
+                    });
+            });
         }
         crate::christmas::paint_overlay(&ctx);
         ed.harness_tick(&ctx);
@@ -7998,7 +8070,7 @@ fn lift_for_keyboard(ctx: &egui::Context) {
             });
         if let Some(rect) = field {
             let safe_top = ctx.content_rect().min.y
-                + crate::android_bridge::safe_insets_dp(ppp)[1]
+                + crate::android_bridge::safe_insets_for(ctx)[1]
                 + 8.0;
             let visible = ctx.content_rect().max.y - keyboard - 16.0;
             let max_lift = (rect.min.y - safe_top).max(0.0).min(keyboard);

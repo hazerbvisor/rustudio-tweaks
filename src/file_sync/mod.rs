@@ -53,7 +53,7 @@ use crate::cloud_ui::DraftState;
 use crate::project::{FileKind, Origin, Snap};
 use crate::project_sync::ProjectState;
 use plan::{Opts, Scope};
-use settings::{FileSyncSettings, Initial, LogLevel, Prompts};
+use settings::{FileSyncSettings, Initial, LogLevel};
 
 /// Log entries kept.
 const LOG_KEEP: usize = 500;
@@ -120,9 +120,6 @@ pub enum Reason {
     Threshold,
     /// The batch deletes instances (Safety > Ask Before Deletes).
     Deletes,
-    /// "Never" in a live place, not confirmed yet for this project: the one
-    /// confirmation, then never again.
-    LiveNever,
 }
 
 impl Reason {
@@ -132,7 +129,6 @@ impl Reason {
             Reason::Always => format!("{n} change(s) from the files (Display prompts: Always)."),
             Reason::Threshold => format!("{n} change(s) from the files, more than the threshold of {threshold}."),
             Reason::Deletes => format!("{n} change(s) from the files, some of them deletes (Ask Before Deletes)."),
-            Reason::LiveNever => format!("{n} change(s) for a live place, where Display Prompts is Never: confirm once to send without asking."),
         }
     }
 }
@@ -162,12 +158,17 @@ pub struct FileSync {
     pub settings: FileSyncSettings,
     settings_file: Option<PathBuf>,
     started: bool,
-    /// The dock panel should open (the popover's Open panel, test runs).
+    /// Request to open and focus the dock panel on the next tick.
     pub open_panel: bool,
-    /// The top-bar popover is open.
-    pub popover: bool,
-    /// Settings groups folded in the panel.
-    pub folded: std::collections::HashSet<&'static str>,
+    /// Last egui frame number the dock panel was actually drawn (for smart
+    /// focus-or-toggle behavior from the top-bar button).
+    pub last_panel_frame: u64,
+    /// Settings sub-tab: global Sync Settings vs active project's Project Config.
+    pub settings_subtab: ui::SettingsSubtab,
+    /// Filter query in the Mapping tab.
+    pub mapping_filter: String,
+    /// Collapsed service groups in the Mapping tab.
+    pub folded_services: HashSet<String>,
     /// Scripts whose diff is unfolded in the change list (by place path).
     pub unfolded: std::collections::HashSet<String>,
     pub tab: ui::Tab,
@@ -191,8 +192,6 @@ pub struct FileSync {
     env_attach: Option<(PathBuf, Initial)>,
     /// Team Create unsynced edits scoped to instances File Sync touched.
     live_watch: Option<LiveWatch>,
-    /// The one confirmation for "Never" in a live place, while it shows.
-    pub never_confirm: Option<NeverConfirm>,
     /// A live apply going out in batches.
     pub queue: Option<plan::LiveQueue>,
 }
@@ -230,13 +229,6 @@ fn unsynced_belongs_to_file_sync(
     false
 }
 
-/// "Live place: changes will be sent to the server without asking."
-pub struct NeverConfirm {
-    /// Prompts before Never was picked (Cancel goes back to it); None when
-    /// it was already Never and a batch is what asked.
-    pub previous: Option<Prompts>,
-}
-
 impl Default for FileSync {
     fn default() -> Self {
         FileSync {
@@ -244,8 +236,10 @@ impl Default for FileSync {
             settings_file: None,
             started: false,
             open_panel: false,
-            popover: false,
-            folded: ["log"].into_iter().collect(),
+            last_panel_frame: 0,
+            settings_subtab: ui::SettingsSubtab::Sync,
+            mapping_filter: String::new(),
+            folded_services: HashSet::new(),
             unfolded: Default::default(),
             tab: ui::Tab::Sync,
             att: None,
@@ -260,13 +254,16 @@ impl Default for FileSync {
             auto_done: None,
             env_attach: None,
             live_watch: None,
-            never_confirm: None,
             queue: None,
         }
     }
 }
 
 impl FileSync {
+    pub fn is_attached(&self) -> bool {
+        self.att.is_some()
+    }
+
     fn init(&mut self, keep: bool) {
         if self.started {
             return;
@@ -275,19 +272,24 @@ impl FileSync {
         let file = if keep || std::env::var_os("RUSTUDIO_FILE_SYNC_SETTINGS").is_some() { settings::path() } else { None };
         self.settings = FileSyncSettings::load(file.as_deref());
         self.settings_file = file;
-        // RUSTUDIO_FILE_SYNC_PANEL=sync | settings | log: the panel open from
-        // the start on that page (screenshots).
+        // RUSTUDIO_FILE_SYNC_PANEL=sync | settings | project | log | mapping:
+        // opens the dock panel from the start on that page (screenshots).
         if let Ok(v) = std::env::var("RUSTUDIO_FILE_SYNC_PANEL") {
             self.open_panel = !v.is_empty() && v != "0";
-            self.tab = match v.as_str() {
-                "settings" => ui::Tab::Settings,
-                "log" => ui::Tab::Log,
-                "mapping" => ui::Tab::Mapping,
-                _ => ui::Tab::Sync,
-            };
+            match v.as_str() {
+                "settings" => {
+                    self.tab = ui::Tab::Settings;
+                    self.settings_subtab = ui::SettingsSubtab::Sync;
+                }
+                "project" => {
+                    self.tab = ui::Tab::Settings;
+                    self.settings_subtab = ui::SettingsSubtab::Project;
+                }
+                "log" => self.tab = ui::Tab::Log,
+                "mapping" => self.tab = ui::Tab::Mapping,
+                _ => self.tab = ui::Tab::Sync,
+            }
         }
-        // RUSTUDIO_FILE_SYNC_POPOVER=1: the top-bar popover open (screenshots).
-        self.popover = std::env::var("RUSTUDIO_FILE_SYNC_POPOVER").is_ok_and(|v| v == "1");
         if let Ok(v) = std::env::var("RUSTUDIO_FILE_SYNC_ATTACH") {
             let (p, mode) = v.rsplit_once('#').map(|(p, m)| (p.to_string(), Initial::parse(m))).unwrap_or((v.clone(), None));
             if !p.is_empty() {
@@ -473,7 +475,6 @@ impl Editor {
     pub fn file_sync_detach(&mut self, forget: bool) {
         let Some(a) = self.file_sync.att.take() else { return };
         self.file_sync.pending = None;
-        self.file_sync.never_confirm = None;
         if let Some(q) = self.file_sync.queue.take() {
             self.file_sync_log(LogLevel::Warn, format!("detached while sending: {} of {} instance(s) were not sent", q.total - q.sent, q.total), None);
         }
@@ -540,13 +541,8 @@ impl Editor {
         let (_, _, deletes) = p.counts();
         let live = self.file_sync_live();
         // The person's settings decide (Display Prompts, Ask Before Deletes),
-        // live places included. "Never" in a live place is confirmed once per
-        // project, the first time it would matter.
-        let mut reason = force_prompt.or(self.file_sync.settings.asks(n, deletes, live));
-        if reason.is_none() && live && self.file_sync.settings.prompts == Prompts::Never && !self.file_sync_never_ok() {
-            reason = Some(Reason::LiveNever);
-            self.file_sync.never_confirm = Some(NeverConfirm { previous: None });
-        }
+        // live places included.
+        let reason = force_prompt.or(self.file_sync.settings.asks(n, deletes, live));
         match reason {
             Some(reason) => {
                 let lines = plan::lines(&self.game.doc, &p);
@@ -559,11 +555,6 @@ impl Editor {
             }
             None => self.file_sync_apply(p),
         }
-    }
-
-    /// Whether the person confirmed Never in a live place for this project.
-    pub(crate) fn file_sync_never_ok(&self) -> bool {
-        self.file_sync.att.as_ref().is_some_and(|a| self.file_sync.settings.live_never_ok.contains(&a.st.file))
     }
 
     /// Applies a plan and logs each change. In a live place a big one goes
@@ -726,7 +717,6 @@ impl Editor {
                 let label = a.place_label.clone();
                 self.file_sync.att = None;
                 self.file_sync.queue = None;
-                self.file_sync.never_confirm = None;
                 self.file_sync.pending = None;
                 self.file_sync.commits.clear();
                 self.file_sync.live_watch = None;

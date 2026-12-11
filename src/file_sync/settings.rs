@@ -153,8 +153,6 @@ pub struct FileSyncSettings {
     pub threshold: usize,
     /// Batches that delete ask first (its own switch: not part of prompts).
     pub ask_deletes: AskDeletes,
-    /// Projects whose person confirmed "Never" in a live place (asked once).
-    pub live_never_ok: Vec<PathBuf>,
     /// Live places: instances sent per batch, a quarter second apart (0: all
     /// at once). Big single-frame applies dropped the Team Create session
     /// (disconnect 0x104).
@@ -179,7 +177,6 @@ impl Default for FileSyncSettings {
             prompts: Prompts::Threshold,
             threshold: 5,
             ask_deletes: AskDeletes::Live,
-            live_never_ok: Vec::new(),
             live_batch: 40,
             diff_lines: 3000,
             log_level: LogLevel::Info,

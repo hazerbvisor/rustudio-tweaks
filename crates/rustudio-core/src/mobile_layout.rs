@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub const SHARE_PREFIX: &str = "RSTUI1:";
 
 /// Current schema version.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// Safety caps enforced during import & sanitization.
 pub const MAX_SHARE_INPUT_BYTES: usize = 64 * 1024;
@@ -105,6 +105,7 @@ pub enum MobileAction {
     DrawerTerrain,
     DrawerScripts,
     DrawerAnim,
+    DrawerBeeAnimate,
     DrawerPlugins,
     DrawerAssets,
     DrawerAssistant,
@@ -169,6 +170,7 @@ impl MobileAction {
         Self::DrawerTerrain,
         Self::DrawerScripts,
         Self::DrawerAnim,
+        Self::DrawerBeeAnimate,
         Self::DrawerPlugins,
         Self::DrawerAssets,
         Self::DrawerAssistant,
@@ -232,6 +234,7 @@ impl MobileAction {
             Self::DrawerTerrain => "Terrain",
             Self::DrawerScripts => "Scripts",
             Self::DrawerAnim => "Animation Editor",
+            Self::DrawerBeeAnimate => "BeeAnimate",
             Self::DrawerPlugins => "Plugins",
             Self::DrawerAssets => "Asset Manager",
             Self::DrawerAssistant => "AI Assistant",
@@ -277,6 +280,7 @@ impl MobileAction {
             Self::DrawerTerrain => "Terrain",
             Self::DrawerScripts => "Scripts",
             Self::DrawerAnim => "Anim",
+            Self::DrawerBeeAnimate => "BeeAnim",
             Self::DrawerPlugins => "Plugins",
             Self::DrawerAssets => "Assets",
             Self::DrawerAssistant => "AI",
@@ -341,6 +345,7 @@ impl MobileAction {
             Self::DrawerTerrain => "mountain",
             Self::DrawerScripts => "file-code",
             Self::DrawerAnim => "movie",
+            Self::DrawerBeeAnimate => "rs-bee-animate",
             Self::DrawerPlugins => "puzzle",
             Self::DrawerAssets => "folders",
             Self::DrawerAssistant => "sparkles",
@@ -401,6 +406,7 @@ impl MobileAction {
             | Self::DrawerTerrain
             | Self::DrawerScripts
             | Self::DrawerAnim
+            | Self::DrawerBeeAnimate
             | Self::DrawerPlugins
             | Self::DrawerAssets
             | Self::DrawerAssistant
@@ -906,6 +912,7 @@ impl MobileLayoutConfig {
                             MenuItem::Action { action: MobileAction::DrawerTerrain },
                             MenuItem::Action { action: MobileAction::DrawerScripts },
                             MenuItem::Action { action: MobileAction::DrawerAnim },
+                            MenuItem::Action { action: MobileAction::DrawerBeeAnimate },
                             MenuItem::Action { action: MobileAction::DrawerPlugins },
                             MenuItem::Action { action: MobileAction::DrawerAssets },
                             MenuItem::Action { action: MobileAction::DrawerAssistant },
@@ -1042,6 +1049,7 @@ impl MobileLayoutConfig {
                             MobileAction::DrawerTerrain,
                             MobileAction::DrawerScripts,
                             MobileAction::DrawerAnim,
+                            MobileAction::DrawerBeeAnimate,
                             MobileAction::DrawerPlugins,
                             MobileAction::DrawerAssets,
                             MobileAction::DrawerAssistant,
@@ -1554,6 +1562,54 @@ impl MobileLayoutConfig {
                 }
             }
         }
+        // v8 -> v9 upgrade: place BeeAnimate right next to Animation Editor on mobile Panels Dock & dropdowns.
+        if saved_version < 9
+            && !self
+                .widgets
+                .iter()
+                .any(|w| any_bar_contains_action(w, MobileAction::DrawerBeeAnimate))
+        {
+            if let Some(drawers) = self.widget_mut("drawers") {
+                if let WidgetKind::Bar { items, .. } = &mut drawers.kind {
+                    if items.len() < MAX_ITEMS_PER_BAR {
+                        let insert_at = items
+                            .iter()
+                            .position(|it| {
+                                matches!(it, MenuItem::Action { action: MobileAction::DrawerAnim })
+                            })
+                            .map(|i| i + 1)
+                            .unwrap_or(items.len());
+                        items.insert(
+                            insert_at,
+                            MenuItem::Action {
+                                action: MobileAction::DrawerBeeAnimate,
+                            },
+                        );
+                        changed = true;
+                    }
+                }
+            }
+            for w in &mut self.widgets {
+                if let WidgetKind::Bar { items, .. } = &mut w.kind {
+                    for it in items.iter_mut() {
+                        if let MenuItem::Dropdown { items: ditems, .. } = it {
+                            if ditems.contains(&MobileAction::DrawerAnim)
+                                && !ditems.contains(&MobileAction::DrawerBeeAnimate)
+                                && ditems.len() < MAX_ITEMS_PER_DROPDOWN
+                            {
+                                let insert_at = ditems
+                                    .iter()
+                                    .position(|a| *a == MobileAction::DrawerAnim)
+                                    .map(|i| i + 1)
+                                    .unwrap_or(ditems.len());
+                                ditems.insert(insert_at, MobileAction::DrawerBeeAnimate);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         changed
     }
 
@@ -1875,13 +1931,18 @@ mod tests {
             .iter()
             .position(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerAnim }))
             .expect("anim");
+        let bee_i = items
+            .iter()
+            .position(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerBeeAnimate }))
+            .expect("bee_animate");
         let plugins_i = items
             .iter()
             .position(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerPlugins }))
             .expect("plugins");
         assert_eq!(anim_i, scripts_i + 1);
-        assert_eq!(plugins_i, scripts_i + 2);
-        assert_eq!(items.len(), 12);
+        assert_eq!(bee_i, anim_i + 1);
+        assert_eq!(plugins_i, bee_i + 1);
+        assert_eq!(items.len(), 13);
 
         let min = MobileLayoutConfig::preset_minimal_dropdowns();
         for act in [
