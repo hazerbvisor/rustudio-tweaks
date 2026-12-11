@@ -44,39 +44,52 @@ mod http;
 mod web_http;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_purchase.rs"]
-mod purchase;
+pub(crate) mod purchase;
 #[cfg(not(target_arch = "wasm32"))]
 pub use purchase::{engine_message, is_engine_msg};
 #[cfg(target_arch = "wasm32")]
-mod purchase {
+pub(crate) mod purchase {
     use mlua::{AnyUserData, Function, Lua};
-    struct HandlerConnection {
-        connected: bool,
-        disconnect: Option<Function>,
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    #[derive(Clone)]
+    pub(crate) struct HandlerConnection(Arc<AtomicBool>);
+    #[derive(Default)]
+    struct Disconnects(Vec<(Arc<AtomicBool>, Function)>);
+    pub(crate) fn drain_disconnects(lua: &Lua) -> mlua::Result<()> {
+        let callbacks: Vec<_> = match lua.app_data_mut::<Disconnects>() {
+            Some(mut d) => {
+                let mut callbacks = Vec::new();
+                d.0.retain(|(live, f)| {
+                    if !live.load(Ordering::Acquire) { callbacks.push(f.clone()); false }
+                    else { Arc::strong_count(live) > 1 }
+                });
+                callbacks
+            }
+            None => return Ok(()),
+        };
+        for f in callbacks { f.call::<()>(())?; }
+        Ok(())
     }
     impl mlua::UserData for HandlerConnection {
         fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
             fields.add_meta_field("__type", "RBXScriptConnection");
-            fields.add_field_method_get("Connected", |_, this| Ok(this.connected));
+            fields.add_field_method_get("Connected", |_, this| Ok(this.0.load(Ordering::Acquire)));
         }
         fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
             methods.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok("Connection"));
             for name in ["Disconnect", "disconnect"] {
-                methods.add_method_mut(name, |_, this, ()| {
-                    this.connected = false;
-                    if let Some(f) = this.disconnect.take() {
-                        f.call::<()>(())?;
-                    }
-                    Ok(())
+                methods.add_method(name, |lua, this, ()| {
+                    this.0.store(false, Ordering::Release);
+                    drain_disconnects(lua)
                 });
             }
         }
     }
     pub(super) fn connection(lua: &Lua, disconnect: Function) -> mlua::Result<AnyUserData> {
-        lua.create_userdata(HandlerConnection {
-            connected: true,
-            disconnect: Some(disconnect),
-        })
+        if lua.app_data_ref::<Disconnects>().is_none() { lua.set_app_data(Disconnects::default()); }
+        let live = Arc::new(AtomicBool::new(true));
+        lua.app_data_mut::<Disconnects>().expect("disconnect queue installed").0.push((live.clone(), disconnect));
+        lua.create_userdata(HandlerConnection(live))
     }
 }
 #[cfg(target_arch = "wasm32")]
@@ -84,7 +97,7 @@ pub fn is_engine_msg(_args: &[Xfer]) -> bool { false }
 #[cfg(target_arch = "wasm32")]
 pub fn engine_message(_rt: &Runtime, _inst: Ref, _player: Ref, _args: &[Xfer], _map: &dyn Fn(Ref) -> Option<Ref>) {}
 #[path = "web_social_studio.rs"]
-mod studio;
+pub(crate) mod studio;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_prompts.rs"]
 mod prompts;

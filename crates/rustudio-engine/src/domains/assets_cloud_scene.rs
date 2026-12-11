@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::BTreeMap;
 #[derive(Default)]
-struct Memory { scripts:rustc_hash::FxHashMap<Ref,u8>, active:rustc_hash::FxHashMap<usize,u8>, vm:usize, instances:HashMap<Ref,Option<Ref>>, creations:u64, blocked:std::collections::HashSet<Ref>,
+struct Memory { scripts:rustc_hash::FxHashMap<Ref,u8>, active:rustc_hash::FxHashMap<usize,u8>, vm:usize, instances:HashMap<Ref,Option<Ref>>, creations:u64,
     /// Script by category id (id - 1): `scripts` the other way round.
     by_id:Vec<Ref>,
     /// `instances` after the last prune: the next one waits until it doubles.
@@ -156,6 +156,10 @@ pub fn memory_by_script(lua:&Lua)->Option<ScriptHeap>{
 /// Set once any VM's blocked list gets an entry (lists only grow).
 static ANY_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Class-level access is shared throughout a side, including all Actor VMs.
+#[derive(Clone, Default)]
+pub(crate) struct Blocked(std::sync::Arc<std::sync::RwLock<HashSet<Ref>>>);
+
 pub fn access_blocked(lua:&Lua,r:Ref)->bool{
     any_access_blocked(lua, std::slice::from_ref(&r))
 }
@@ -164,16 +168,17 @@ pub fn access_blocked(lua:&Lua,r:Ref)->bool{
 pub fn any_access_blocked(lua: &Lua, refs: &[Ref]) -> bool {
     // No VM has blocked anything yet (most sessions): nothing to look up
     // for every Instance handed to Lua.
-    if !ANY_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+    if !ANY_BLOCKED.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    lua.try_app_data_ref::<Memory>().ok().flatten().is_some_and(|memory| {
-        !memory.blocked.is_empty() && refs.iter().any(|r| memory.blocked.contains(r))
+    lua.app_data_ref::<Blocked>().is_some_and(|b| {
+        let blocked = b.0.read().expect("class access index poisoned");
+        refs.iter().any(|r| blocked.contains(r))
     })
 }
 pub fn scan_access(lua:&Lua,root:Ref)->mlua::Result<()>{
     let blocked={let w=world(lua)?;w.d().dom.descendants_of(root).filter(|i|i.class=="RealtimeMedia").map(|i|i.referent()).collect::<Vec<_>>()};
-    if !blocked.is_empty(){if let Some(mut memory)=lua.app_data_mut::<Memory>(){ANY_BLOCKED.store(true,std::sync::atomic::Ordering::Relaxed);memory.blocked.extend(blocked);}}
+    if !blocked.is_empty(){if let Some(b)=lua.app_data_ref::<Blocked>(){b.0.write().expect("class access index poisoned").extend(blocked);ANY_BLOCKED.store(true,std::sync::atomic::Ordering::Release);}}
     Ok(())
 }
 /// Record only the allocation's creator; never retain an Instance userdata.
@@ -380,8 +385,12 @@ fn composition(lua:&Lua)->mlua::Result<mlua::Table>{
 }
 pub fn install(lua:&Lua)->mlua::Result<()>{
     let blocked:std::collections::HashSet<Ref>=lua.try_app_data_ref::<World>().ok().flatten().and_then(|w|w.doc.as_ref().map(|d|d.dom.descendants().filter(|i|i.class=="RealtimeMedia").map(|i|i.referent()).collect())).unwrap_or_default();
-    if !blocked.is_empty(){ANY_BLOCKED.store(true,std::sync::atomic::Ordering::Relaxed);}
-    lua.set_app_data(Memory{blocked,..Memory::default()});
+    if lua.app_data_ref::<Blocked>().is_none() { lua.set_app_data(Blocked::default()); }
+    if !blocked.is_empty(){
+        lua.app_data_ref::<Blocked>().expect("class access index").0.write().expect("class access index poisoned").extend(blocked);
+        ANY_BLOCKED.store(true,std::sync::atomic::Ordering::Release);
+    }
+    lua.set_app_data(Memory::default());
     lua.globals().set("__ac_scene_mem_begin",lua.create_function(|lua,value:Value|begin(lua,opt_inst(&value).ok_or_else(||rt_err("Instance expected"))?))?)?;
     lua.globals().set("__ac_scene_mem_restore",lua.create_function(restore)?)?;
     lua.globals().set("__ac_unparented",lua.create_function(|lua,()|unparented(lua))?)?;

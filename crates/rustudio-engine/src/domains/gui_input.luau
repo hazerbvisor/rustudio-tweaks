@@ -718,6 +718,7 @@ end
 -- VirtualInput: Studio's scriptable input source (typeof "Object"). Its
 -- sends go through the same path as the player's input.
 local function send(state, uit, key, x, y, z, dx, dy)
+    G.require_serial_input()
     if __rs_input_event then
         task.spawn(__rs_input_event, state, uit, key, x or 0, y or 0, z or 0, dx or 0, dy or 0, false)
     end
@@ -743,12 +744,14 @@ function vi_methods:SendMousePosition(pos)
     send("Change", "MouseMovement", "Unknown", pos.X, pos.Y)
 end
 function vi_methods:SendPointerAction(pos, action)
+    G.require_serial_input()
     action = type(action) == "table" and action or {}
     fire(svc("UserInputService"), "PointerAction", tonumber(action.Wheel) or 0,
         typeof(action.Pan) == "Vector2" and action.Pan or Vector2.zero, tonumber(action.Pinch) or 0, false)
 end
 local focused -- the TextBox with the keyboard (forward)
 function vi_methods:SendTextInput(text)
+    G.require_serial_input()
     if focused and focused.Parent then
         focused.Text = focused.Text .. tostring(text)
     end

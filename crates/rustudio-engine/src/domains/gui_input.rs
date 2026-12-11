@@ -23,7 +23,7 @@ use crate::ltypes::*;
 use crate::runtime::*;
 
 #[path = "gui_input_path2d.rs"]
-mod path2d;
+pub(crate) mod path2d;
 #[path = "gui_style_match.rs"]
 mod style_match;
 
@@ -450,9 +450,18 @@ fn lua_write(class: &str, key: &str) -> Option<&'static str> {
 
 /// A non-Instance engine Object (typeof "Object": VirtualInput), its
 /// methods from a Lua table.
-struct LObject {
+pub(crate) struct LObject {
     class: String,
     methods: Table,
+}
+
+impl LObject {
+    /// This domain's only non-Instance object has VM-local methods, not
+    /// transferable references to the Lua closures of its creator.
+    pub(crate) fn import(lua: &Lua) -> mlua::Result<Value> {
+        let methods: Table = module(lua)?.raw_get("methods")?;
+        methods.raw_get::<Function>("UserInputService.CreateVirtualInput")?.call(())
+    }
 }
 
 impl mlua::UserData for LObject {
@@ -744,6 +753,7 @@ fn input_object(lua: &Lua, fields: Table) -> mlua::Result<Value> {
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     path2d::install(lua)?;
     let g = lua.create_table()?;
+    g.set("require_serial_input", lua.create_function(|lua, ()| crate::runtime::actor_vm::require_serial(lua))?)?;
     // fire(inst, name, ...): queue an event the way the engine does.
     g.set(
         "fire",
