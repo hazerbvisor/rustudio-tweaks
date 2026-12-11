@@ -392,7 +392,7 @@ pub struct CloudUi {
     pub(crate) toasts: crate::publish_toast::PublishToasts,
 }
 
-const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
+const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 5;
 /// Fallback suspend duration when the transport hasn't recorded a server RX
 /// timestamp yet (e.g. still connecting). Past ~55 s exceeds both the iOS
 /// ~25–30 s background keepalive window and the 30 s QUIC idle timeout.
@@ -432,9 +432,11 @@ pub(super) struct LiveReconnect {
 
 fn auto_reconnect_backoff(attempt: u8) -> std::time::Duration {
     let ms = match attempt {
-        0 => 1_200,
-        1 => 3_000,
-        _ => 6_000,
+        0 => 1_000,
+        1 => 2_000,
+        2 => 4_000,
+        3 => 8_000,
+        _ => 16_000,
     };
     std::time::Duration::from_millis(ms)
 }
@@ -935,7 +937,8 @@ impl CloudUi {
             .flatten();
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |api, tx| {
-            let result = (|| {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let result = (|| {
                 let mut api = api.ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
                 // Studio compresses uploaded place chunks with zstd
@@ -1001,8 +1004,33 @@ impl CloudUi {
                     job.origin = Some(origin);
                 }
                 Ok(outcome)
-            })();
-            let _ = tx.send(Msg::SaveFinished(job, result));
+                })();
+                (job, result)
+            }));
+            match outcome {
+                Ok((job, result)) => {
+                    let _ = tx.send(Msg::SaveFinished(job, result));
+                }
+                Err(_) => {
+                    // Never leave `save_pending` stuck true if encoding/upload panicked.
+                    let fallback = SaveJob {
+                        document: 0,
+                        revision: 0,
+                        universe: 0,
+                        place: 0,
+                        vt: VersionType::Saved,
+                        from_dialog: false,
+                        is_save_as: false,
+                        relink: false,
+                        source_place_name: String::new(),
+                        origin: None,
+                    };
+                    let _ = tx.send(Msg::SaveFinished(
+                        fallback,
+                        Err("Unexpected internal error while saving to Roblox".into()),
+                    ));
+                }
+            }
         });
     }
 
@@ -3522,6 +3550,8 @@ impl Editor {
                                                 }
                                             });
                                         }
+                                    } else {
+                                        self.cloud.toasts.show_saved(&place_name);
                                     }
                                     if save.from_dialog && self.cloud_upload_mode().is_some() {
                                         self.cloud.upload_result = Some(Ok(version));
@@ -4580,20 +4610,23 @@ impl Editor {
                 .unwrap_or_else(|| format!("Place {}", live.place));
             self.system(format_cloud_save_failed(save.vt, &place_name));
             self.error(error.clone());
-            if save.vt == VersionType::Published {
-                self.cloud.toasts.clear_publishing();
-            }
+            self.cloud.toasts.clear_publishing();
             if save.from_dialog && self.cloud_upload_mode().is_some() {
                 self.cloud.upload_result = Some(Err(error));
             } else if save.vt == VersionType::Published {
                 self.cloud.toasts.show_publish_failed(&place_name);
+                self.cloud.save_error = Some(error);
+            } else {
+                self.cloud.toasts.show_save_failed(&place_name);
+                self.cloud.save_error = Some(error);
             }
         }
     }
 
     pub fn open_roblox_destination(&mut self, vt: VersionType) {
         if let Err(error) = self.check_cloud_submission() {
-            self.warn(error);
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
             return;
         }
         self.cloud.upload_mode = Some((self.game.doc.id, vt));
@@ -4653,7 +4686,8 @@ impl Editor {
     /// Ctrl+S / Save to Roblox / Publish for a document opened from Roblox.
     pub fn save_cloud(&mut self, vt: VersionType, overwrite: bool) {
         if let Err(error) = self.save_linked_cloud(vt, overwrite, false) {
-            self.warn(error);
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
         }
     }
 
@@ -4676,8 +4710,12 @@ impl Editor {
             if from_dialog {
                 self.cloud.upload_result = None;
             }
-            if vt == VersionType::Published && !from_dialog {
-                self.cloud.toasts.show_publishing(&live_place_name);
+            if !from_dialog {
+                if vt == VersionType::Published {
+                    self.cloud.toasts.show_publishing(&live_place_name);
+                } else {
+                    self.cloud.toasts.show_saving(&live_place_name);
+                }
             }
             // MESSAGE_SYSTEM purple status line.
             self.system(if vt == VersionType::Published {
@@ -4699,6 +4737,9 @@ impl Editor {
         &mut self, universe: u64, place: u64, vt: VersionType, overwrite: bool, from_dialog: bool,
         origin: Option<CloudOrigin>,
     ) {
+        if self.refuse_during_play("save to Roblox") {
+            return;
+        }
         let is_save_as = origin.is_none();
         let relink = is_save_as && self.live_team_create_ids().is_none();
         let source_place_name = self.cloud.live.as_ref()
@@ -4733,8 +4774,12 @@ impl Editor {
         if from_dialog {
             self.cloud.upload_result = None;
         }
-        if vt == VersionType::Published && !from_dialog {
-            self.cloud.toasts.show_publishing(&toast_place_name);
+        if !from_dialog {
+            if vt == VersionType::Published {
+                self.cloud.toasts.show_publishing(&toast_place_name);
+            } else {
+                self.cloud.toasts.show_saving(&toast_place_name);
+            }
         }
         // MESSAGE_SYSTEM purple status line.
         self.system("Saving to Roblox...");
@@ -4770,6 +4815,8 @@ impl Editor {
                 ));
                 if job.vt == VersionType::Published {
                     self.cloud.toasts.show_published(&place_name, job.universe);
+                } else {
+                    self.cloud.toasts.show_saved(&place_name);
                 }
                 if current {
                     if job.relink && self.live_team_create_ids().is_none() {
@@ -4792,9 +4839,7 @@ impl Editor {
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
-                if job.vt == VersionType::Published {
-                    self.cloud.toasts.clear_publishing();
-                }
+                self.cloud.toasts.clear_publishing();
                 let error = format!("Roblox has a newer version of place {} (opened {opened}, server {server})", job.place);
                 self.warn(error.clone());
                 if current {
@@ -4806,9 +4851,7 @@ impl Editor {
                 }
             }
             Err(error) => {
-                if job.vt == VersionType::Published {
-                    self.cloud.toasts.clear_publishing();
-                }
+                self.cloud.toasts.clear_publishing();
                 // MESSAGE_SYSTEM purple failure line, followed by the detailed error reason.
                 self.system(format_cloud_save_failed(job.vt, &place_name));
                 if job.vt == VersionType::Published {

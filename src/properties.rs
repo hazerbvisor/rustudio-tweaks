@@ -2094,19 +2094,21 @@ impl Editor {
                     let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), v.max);
                     Self::value_label(p, tv, &text, color);
                 } else {
-                    let has_btn = v.width() > 56.0;
+                    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+                    let btn_w = if mobile { 32.0 } else { 20.0 };
+                    let has_btn = v.width() > if mobile { 68.0 } else { 56.0 };
                     let (text_max_x, btn_clicked) = if has_btn {
                         let btn_r = Rect::from_min_max(
-                            Pos2::new(v.max.x - 20.0, v.min.y + 1.0),
+                            Pos2::new(v.max.x - btn_w, v.min.y + 1.0),
                             Pos2::new(v.max.x - 1.0, v.max.y - 1.0),
                         );
                         let btn_resp = p.ui.interact(btn_r, egui::Id::new(("color_seq_editor_btn", name)), Sense::click());
-                        let bg = if btn_resp.hovered() {
+                        let bg = if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
                             dropdown_bg(true)
                         } else {
                             dropdown_bg(false)
                         };
-                        p.ui.painter().rect_filled(btn_r, 2.0, bg);
+                        p.ui.painter().rect_filled(btn_r, if mobile { 4.0 } else { 2.0 }, bg);
                         p.ui.painter().text(
                             btn_r.center(),
                             egui::Align2::CENTER_CENTER,
@@ -2122,7 +2124,8 @@ impl Editor {
                     let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), Pos2::new(text_max_x.max(sw.max.x + 6.0), v.max.y));
                     let on_swatch = resp.interact_pointer_pos().is_some_and(|q| q.x < tv.min.x);
                     let on_btn = has_btn && resp.interact_pointer_pos().is_some_and(|q| q.x >= tv.max.x);
-                    if btn_clicked || (clicked_value && on_swatch) {
+                    if btn_clicked || (clicked_value && (on_swatch || on_btn)) {
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                         self.open_color_sequence_editor(sel, name);
                     }
                     let plain = if mixed {
@@ -2481,19 +2484,21 @@ impl Editor {
             // right-aligned `...` button opening the curve editor.
             Variant::NumberSequence(_) => {
                 let shown = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
-                let has_btn = !ro && v.width() > 36.0;
+                let mobile = rustudio_core::rustudio_settings::mobile_ui();
+                let btn_w = if mobile { 32.0 } else { 20.0 };
+                let has_btn = !ro && v.width() > if mobile { 48.0 } else { 36.0 };
                 let (text_v, btn_clicked) = if has_btn {
                     let btn_r = Rect::from_min_max(
-                        Pos2::new(v.max.x - 20.0, v.min.y + 1.0),
+                        Pos2::new(v.max.x - btn_w, v.min.y + 1.0),
                         Pos2::new(v.max.x - 1.0, v.max.y - 1.0),
                     );
                     let btn_resp = p.ui.interact(btn_r, egui::Id::new(("number_seq_editor_btn", name)), Sense::click());
-                    let bg = if btn_resp.hovered() {
+                    let bg = if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
                         dropdown_bg(true)
                     } else {
                         dropdown_bg(false)
                     };
-                    p.ui.painter().rect_filled(btn_r, 2.0, bg);
+                    p.ui.painter().rect_filled(btn_r, if mobile { 4.0 } else { 2.0 }, bg);
                     p.ui.painter().text(
                         btn_r.center(),
                         egui::Align2::CENTER_CENTER,
@@ -2506,10 +2511,11 @@ impl Editor {
                 } else {
                     (v, false)
                 };
-                if btn_clicked {
+                let on_btn = has_btn && resp.interact_pointer_pos().is_some_and(|q| q.x >= text_v.max.x);
+                if btn_clicked || (clicked_value && on_btn) {
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                     self.open_number_sequence_editor(sel, name);
                 }
-                let on_btn = has_btn && resp.interact_pointer_pos().is_some_and(|q| q.x >= text_v.max.x);
                 if let Some(t) = self.text_cell(p, name, text_v, &shown, ro, clicked_value && !btn_clicked && !on_btn && !ro) {
                     if let Some(Variant::NumberSequence(mut ns)) = parse_like(&value, &t) {
                         let bounds = crate::number_sequence_editor::NumberSequenceBounds::for_property(class, name);

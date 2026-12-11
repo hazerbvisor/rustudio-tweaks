@@ -1159,6 +1159,9 @@ pub fn is_a(class: &str, base: &str) -> bool {
 }
 
 pub fn is_service(class: &str) -> bool {
+    if class == "FeatureMatchingService" {
+        return true;
+    }
     match db().classes.get(class) {
         Some(c) => c.tags.contains(&ClassTag::Service),
         // Newer than the reflection database: as the API dump says.
@@ -1174,6 +1177,77 @@ pub fn is_singleton(class: &str) -> bool {
     class == "Terrain"
 }
 
+/// Whether `class` may be instantiated when deserializing a model (`.rbxm` /
+/// `.rbxmx` paste, drag-drop, or `InsertService:LoadAsset`).
+///
+/// Matches Roblox Studio's serializer: root/runtime-only classes without a
+/// model-serialization creator (`DataModel`, `Player`, `Terrain`, `CoreGui`,
+/// `CorePackages`, settings/plugin/replicator singletons) are skipped, while
+/// serializable geometry classes such as `UnionOperation`, `NegateOperation`,
+/// `IntersectOperation`, and `MeshPart` are preserved.
+pub fn is_model_deserializable(class: &str) -> bool {
+    !is_singleton(class)
+        && !matches!(
+            class,
+            "DataModel"
+                | "Player"
+                | "CoreGui"
+                | "CorePackages"
+                | "GlobalSettings"
+                | "UserSettings"
+                | "Studio"
+                | "Plugin"
+                | "PluginManager"
+                | "PluginToolbar"
+                | "PluginToolbarButton"
+                | "PluginMenu"
+                | "PluginAction"
+                | "ClientReplicator"
+                | "ServerReplicator"
+                | "NetworkClient"
+                | "NetworkServer"
+                | "Mouse"
+                | "PluginMouse"
+                | "PlayerMouse"
+        )
+}
+
+/// Prunes classes that cannot be deserialized into a model or parented under
+/// a non-`DataModel` container (services such as `ServerScriptService` and
+/// `ServerStorage`), both at top-level and inside nested subtrees, returning
+/// the remaining top-level refs.
+pub fn prune_model_dom(tmp: &mut WeakDom, allow_root_services: bool) -> Vec<Ref> {
+    let roots: Vec<Ref> = tmp
+        .root()
+        .children()
+        .iter()
+        .copied()
+        .filter(|r| {
+            tmp.get_by_ref(*r).is_some_and(|i| {
+                is_model_deserializable(&i.class) && (allow_root_services || !is_service(&i.class))
+            })
+        })
+        .collect();
+    let mut drop_descendants = Vec::new();
+    for &root in &roots {
+        for inst in tmp.descendants_of(root) {
+            let r = inst.referent();
+            if r == root {
+                continue;
+            }
+            if !is_model_deserializable(&inst.class) || is_service(&inst.class) {
+                drop_descendants.push(r);
+            }
+        }
+    }
+    for r in drop_descendants {
+        if tmp.get_by_ref(r).is_some() {
+            tmp.destroy(r);
+        }
+    }
+    roots
+}
+
 pub fn is_creatable(class: &str) -> bool {
     is_script_creatable(class) && db().classes.get(class).is_some_and(|c| !c.tags.contains(&ClassTag::Deprecated))
 }
@@ -1181,6 +1255,18 @@ pub fn is_creatable(class: &str) -> bool {
 /// What `Instance.new` accepts: Studio creates deprecated classes too
 /// (FunctionalTest, Hint, Message); only the Insert Object list hides them.
 pub fn is_script_creatable(class: &str) -> bool {
+    if matches!(
+        class,
+        "AudioStreamReader"
+            | "AudioStreamWriter"
+            | "HeightmapImporterService"
+            | "MemoryStoreService"
+            | "ProximityPromptService"
+            | "TestService"
+            | "VirtualInputManager"
+    ) {
+        return true;
+    }
     match db().classes.get(class) {
         Some(c) => !c.tags.contains(&ClassTag::NotCreatable) && !c.tags.contains(&ClassTag::Service),
         // Newer than the reflection database: as the API dump says.
@@ -1254,11 +1340,15 @@ pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u
             return Some((*n, *v));
         }
     }
-    crate::api::get()?
-        .enums
-        .get(enum_type)?
+    let api = crate::api::get()?;
+    let items = api.enums.get(enum_type)?;
+    items
         .iter()
         .find(|(n, _)| n == name)
+        .or_else(|| {
+            let now = api.legacy_enum_items.get(&(enum_type.to_string(), name.to_string()))?;
+            items.iter().find(|(n, _)| n == now)
+        })
         .map(|(n, v)| (n.as_str(), *v))
 }
 
@@ -1266,8 +1356,8 @@ pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u
 /// else the API dump).
 pub fn enum_item_name(enum_type: &str, value: u32) -> Option<String> {
     if let Some(e) = db().enums.get(enum_type) {
-        if let Some(name) = e.items.iter().find(|(_, v)| **v == value).map(|(k, _)| k.to_string()) {
-            return Some(name);
+        if let Some((k, _)) = e.items.iter().find(|(_, v)| **v == value) {
+            return Some(k.to_string());
         }
     }
     crate::api::get()?
@@ -1406,6 +1496,7 @@ impl Document {
 
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
+        self.revision += 1;
         self.journal.filtered = [const { None }; FILTERED_READERS];
         self.journal.styles = None;
         self.style_revision += 1;
@@ -4036,16 +4127,18 @@ impl Document {
         } else {
             self.default_parent()
         };
-        let roots: Vec<Ref> = tmp
-            .root()
-            .children()
-            .iter()
-            .copied()
+        let allow_root_services = self.kind != DocKind::Place || parent == self.dom.root_ref();
+        let roots: Vec<Ref> = prune_model_dom(&mut tmp, allow_root_services)
+            .into_iter()
             .filter(|r| {
-                self.kind != DocKind::Place
-                    || tmp
-                        .get_by_ref(*r)
-                        .is_none_or(|i| !is_singleton(&i.class))
+                if self.kind == DocKind::Place && parent == self.dom.root_ref() {
+                    tmp.get_by_ref(*r).is_some_and(|i| {
+                        !is_service(&i.class)
+                            || self.find_child(self.dom.root_ref(), &i.class).is_none()
+                    })
+                } else {
+                    true
+                }
             })
             .collect();
         if roots.is_empty() {
@@ -4083,16 +4176,18 @@ impl Document {
         for (bytes, parent) in groups {
             let Ok(mut tmp) = Self::decode(&bytes) else { continue };
             let parent = if self.exists(parent) { parent } else { self.default_parent() };
-            let roots: Vec<Ref> = tmp
-                .root()
-                .children()
-                .iter()
-                .copied()
+            let allow_root_services = self.kind != DocKind::Place || parent == self.dom.root_ref();
+            let roots: Vec<Ref> = prune_model_dom(&mut tmp, allow_root_services)
+                .into_iter()
                 .filter(|r| {
-                    self.kind != DocKind::Place
-                        || tmp
-                            .get_by_ref(*r)
-                            .is_none_or(|i| !is_singleton(&i.class))
+                    if self.kind == DocKind::Place && parent == self.dom.root_ref() {
+                        tmp.get_by_ref(*r).is_some_and(|i| {
+                            !is_service(&i.class)
+                                || self.find_child(self.dom.root_ref(), &i.class).is_none()
+                        })
+                    } else {
+                        true
+                    }
                 })
                 .collect();
             if roots.is_empty() {
@@ -8255,6 +8350,47 @@ mod spill_tests {
         let mut bytes = Vec::new();
         binary_to_writer(&mut bytes, &tmp, &[tr]).unwrap();
         assert!(doc.paste(&bytes, ws, "Paste").is_empty());
+    }
+
+    #[test]
+    fn model_paste_skips_non_deserializable_and_service_classes() {
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+
+        // Dropping a model XML with Player, ServerScriptService, ServerStorage,
+        // and DataModel into Workspace must insert none of them.
+        let bad_xml = br#"<roblox version="4">
+            <Item class="Player"><Properties><string name="Name">Player</string></Properties></Item>
+            <Item class="ServerScriptService"><Properties><string name="Name">ServerScriptService</string></Properties></Item>
+            <Item class="ServerStorage"><Properties><string name="Name">ServerStorage</string></Properties></Item>
+            <Item class="DataModel"><Properties><string name="Name">DataModel</string></Properties></Item>
+        </roblox>"#;
+        let inserted = doc.try_paste(bad_xml, ws, "Insert from file").unwrap();
+        assert!(inserted.is_empty(), "expected no illegal classes in Workspace, got {inserted:?}");
+
+        // Valid models still paste cleanly, while nested illegal descendants are pruned.
+        let mixed_xml = br#"<roblox version="4">
+            <Item class="Model">
+                <Properties><string name="Name">ValidModel</string></Properties>
+                <Item class="Part"><Properties><string name="Name">KeepPart</string></Properties></Item>
+                <Item class="UnionOperation"><Properties><string name="Name">KeepUnion</string></Properties></Item>
+                <Item class="Player"><Properties><string name="Name">DropPlayer</string></Properties></Item>
+                <Item class="ServerScriptService"><Properties><string name="Name">DropSSS</string></Properties></Item>
+                <Item class="DataModel"><Properties><string name="Name">DropDM</string></Properties></Item>
+            </Item>
+        </roblox>"#;
+        let inserted = doc.try_paste(mixed_xml, ws, "Insert from file").unwrap();
+        assert_eq!(inserted.len(), 1);
+        let model = inserted[0];
+        let child_names: Vec<&str> = doc
+            .dom
+            .get_by_ref(model)
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|c| doc.dom.get_by_ref(*c).map(|i| i.name.as_str()))
+            .collect();
+        assert_eq!(child_names, vec!["KeepPart", "KeepUnion"]);
     }
 
     #[test]

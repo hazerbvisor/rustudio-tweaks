@@ -457,8 +457,142 @@ mod tests {
 
         game.stop_play(&mut ());
     }
-}
 
+    #[test]
+    fn async_play_start_finishes_via_poll_without_blocking() {
+        let mut game = Game::new(None);
+        game.start_play_threaded_async(RunMode::Run, &mut (), false, None);
+        assert!(game.is_play_starting());
+        assert!(!game.is_playing());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while game.poll_play_start(&mut ()) {
+            assert!(std::time::Instant::now() < deadline, "async play startup timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!game.is_play_starting());
+        assert!(game.is_playing());
+        assert!(game.has_play_worker());
+        // Worker's throwaway saved_doc DOM was discarded to avoid holding a duplicate copy.
+        let worker_saved_len = game.on_play_worker(|g| g.play_saved_doc().map_or(0, |d| d.dom.len())).unwrap();
+        assert!(worker_saved_len <= 1, "worker saved_doc should be a placeholder, got {worker_saved_len}");
+        game.stop_play(&mut ());
+        assert!(!game.is_playing());
+    }
+
+    #[test]
+    fn async_play_start_can_be_cancelled_mid_boot() {
+        let mut game = Game::new(None);
+        game.start_play_threaded_async(RunMode::Run, &mut (), false, None);
+        assert!(game.is_play_starting());
+        game.cancel_play_start();
+        assert!(!game.is_play_starting());
+        assert!(!game.is_playing());
+    }
+
+    /// ThreadedPlay mirrors the client document into a new `Document` with a
+    /// distinct `doc.id`. StyleSheet properties written on the worker thread
+    /// must still be visible when `Gui::draw` lays out the mirrored `game.doc`
+    /// on the main thread (CoreGui Escape Menu, Chat, PlayerList).
+    #[test]
+    fn styled_properties_render_on_mirrored_play_document() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let mut game = Game::new(None);
+        let sg_parent = game.doc.find_child(game.doc.dom.root_ref(), "StarterGui").unwrap();
+        let sg = game.doc.dom.insert(sg_parent, InstanceBuilder::new("ScreenGui").with_name("StyledTestGui"));
+        let sheet = game.doc.dom.insert(sg, InstanceBuilder::new("StyleSheet").with_name("Sheet"));
+        let _rule = game.doc.dom.insert(
+            sheet,
+            InstanceBuilder::new("StyleRule").with_name("Rule").with_property("Selector", ".StyledBtn"),
+        );
+        let _link = game.doc.dom.insert(
+            sg,
+            InstanceBuilder::new("StyleLink").with_property("StyleSheet", sheet),
+        );
+        let _frame = game.doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_name("Btn")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
+        );
+        let _script = game.doc.dom.insert(
+            sg,
+            InstanceBuilder::new("LocalScript").with_name("Apply").with_property(
+                "Source",
+                r#"
+local sg = script.Parent
+sg:WaitForChild("Sheet"):WaitForChild("Rule"):SetProperties({ Size = UDim2.fromOffset(180, 44) })
+sg:WaitForChild("Btn"):AddTag("StyledBtn")
+"#,
+            ),
+        );
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        let mut found = None;
+        let ctx = egui::Context::default();
+        let mut gui = rustudio_engine::gui::Gui::default();
+        let mut store = rustudio_core::assets::AssetStore::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        for _ in 0..40 {
+            game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter();
+                gui.draw(
+                    ui.ctx(),
+                    painter,
+                    rustudio_engine::gui::DrawIn {
+                        render_state: None,
+                        doc: &game.doc,
+                        cam: &game.cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: rustudio_engine::gui::Roots::View,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            for inst in game.doc.dom.descendants_of(game.doc.dom.root_ref()) {
+                if inst.name == "Btn" && inst.class == "Frame" {
+                    if let Some(b) = gui.layout.get(&inst.referent()) {
+                        if (b.size[0] - 180.0).abs() < 1.0 && (b.size[1] - 44.0).abs() < 1.0 {
+                            found = Some(b.size);
+                            break;
+                        }
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let diag = {
+            let sh = rustudio_engine::gui::share();
+            let btns: Vec<_> = game
+                .doc
+                .dom
+                .descendants_of(game.doc.dom.root_ref())
+                .into_iter()
+                .filter(|i| i.name == "Btn" && i.class == "Frame")
+                .map(|i| (i.referent(), gui.layout.get(&i.referent()).map(|b| b.size)))
+                .collect();
+            format!(
+                "mirror_doc_id={} aliases={:?} styled_docs={:?} btns={:?} log={:?}",
+                game.doc.id,
+                sh.styled_doc_alias,
+                sh.styled_by_doc.iter().map(|(&k, v)| (k, v.len())).collect::<Vec<_>>(),
+                btns,
+                game.log.iter().map(|l| &l.text).collect::<Vec<_>>(),
+            )
+        };
+        game.stop_play(&mut ());
+        assert!(
+            found.is_some(),
+            "ThreadedPlay mirror must inherit StyleSheet properties from the live client doc ({diag})"
+        );
+    }
+}
 use egui::Rect;
 use rbx_dom_weak::{Instance, InstanceBuilder, Ustr, types::{Ref, Variant}};
 use rustudio_core::{doc::{Document, Mark, Marks, Reader}, log::LogLine};
@@ -536,6 +670,8 @@ struct Presentation {
     cursor_image: Option<String>,
     clickable: bool,
     kicked: Option<String>,
+    /// The session's close (Stop) finished.
+    close_done: bool,
     flashes: Vec<Flash>,
     /// Roblox's CoreScripts started on the worker's client (Escape and the
     /// Play chrome then belong to them, not rustudio's own menu).
@@ -568,6 +704,30 @@ pub(crate) struct ThreadedPlay {
     follow_local_input: bool,
     deferred_dt: f32,
     queued_edits: Option<EditorEdits>,
+}
+
+/// Non-blocking two-phase Play startup state machine so `android_main` (and
+/// desktop UI) never stalls on avatar HTTP checks, `DataModelPatch.rbxm`,
+/// DataModel replication, Physics init, or Luau compilation.
+pub(crate) struct PendingPlayStart(PendingPlayStartInner);
+
+enum PendingPlayStartInner {
+    WaitAccount {
+        mode: RunMode,
+        multi_clients: Option<usize>,
+        clear: bool,
+        live_ids: Option<(u64, u64)>,
+        started: rustudio_core::time::Instant,
+        max: std::time::Duration,
+        default_hq: bool,
+    },
+    WaitWorker {
+        mode: RunMode,
+        clear: bool,
+        default_hq: bool,
+        worker: PlayWorker,
+        startup_rx: Receiver<(Publication, SnapshotSources)>,
+    },
 }
 
 struct WorkerHost {
@@ -1119,6 +1279,7 @@ impl Publication {
                 cursor_image,
                 clickable,
                 kicked,
+                close_done,
                 core_scripts_active,
                 flashes,
                 view,
@@ -1161,6 +1322,7 @@ impl Publication {
                     s.cursor_image.clone(),
                     s.game.clickable,
                     s.game.kicked.clone(),
+                    s.close_done,
                     s.game.core_scripts_active,
                     s.game.flashes.clone(),
                     view,
@@ -1253,6 +1415,7 @@ impl Publication {
                 cursor_image,
                 clickable,
                 kicked,
+                close_done,
                 core_scripts_active,
                 flashes,
             })
@@ -1286,9 +1449,11 @@ impl Publication {
             }
         };
         let replaced = frame.snapshot.replaces_document();
+        let src_doc_id = frame.snapshot.source_document_id();
         let editor_camera = (frame.showing == Side::Server).then(|| game.cam.clone());
         frame.snapshot.apply(receiver, &mut game.doc, &mut game.cam)
             .expect("Play publications arrive in order");
+        rustudio_engine::gui::alias_styled_doc(game.doc.id, src_doc_id);
         if let Some(camera) = editor_camera {
             game.cam = camera;
         }
@@ -1329,8 +1494,10 @@ impl Publication {
                     }
                     win.name = cf.name;
                     if let Some(snap) = cf.snapshot {
+                        let src_doc_id = snap.source_document_id();
                         let _ = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam);
                         let _ = win.doc.marks_for(Reader::RenderSnapshot);
+                        rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
                     }
                     win.mouse_behavior = cf.mouse_behavior;
                     win.mouse_icon = cf.mouse_icon;
@@ -1364,6 +1531,7 @@ impl Publication {
             s.cursor_image = frame.cursor_image;
             s.game.clickable = frame.clickable;
             s.game.kicked = frame.kicked;
+            s.close_done = frame.close_done;
             s.game.core_scripts_active = frame.core_scripts_active;
             s.game.flashes = frame.flashes;
             s.presentation = Some(frame.view);
@@ -1391,9 +1559,29 @@ impl Game {
         match std::env::var("RUSTUDIO_PLAY_WORKER").as_deref() {
             Ok("0") => false,
             Ok("1") => true,
-            // On iOS/Android, running Play in-process avoids duplicating the full place
-            // DataModel and presentation mirror across threads under mobile RAM caps.
-            _ => !cfg!(any(target_os = "ios", target_os = "android")) && self.fixed_dt.is_none(),
+            // Enabled on Desktop and Android (COW PropMap sharing, stripped
+            // CorePackages in the presentation mirror, and discarded worker
+            // `saved_doc` keep mobile RAM tight while pipelining gameplay +
+            // rendering and keeping `android_main` ANR-free).
+            _ => !cfg!(target_os = "ios") && self.fixed_dt.is_none(),
+        }
+    }
+
+    /// True while a non-blocking background Play startup is in flight.
+    pub fn is_play_starting(&self) -> bool {
+        self.play_starting.is_some()
+    }
+
+    /// Cancels an in-flight non-blocking Play startup without blocking the UI thread.
+    pub fn cancel_play_start(&mut self) {
+        if let Some(PendingPlayStart(pending)) = self.play_starting.take() {
+            if let PendingPlayStartInner::WaitWorker { worker, .. } = pending {
+                // Join/drop the booting worker off the UI thread so cancelling
+                // mid-startup never stalls input handling.
+                let _ = thread::Builder::new()
+                    .name("play-cancel-drop".into())
+                    .spawn(move || drop(worker));
+            }
         }
     }
 
@@ -1408,23 +1596,146 @@ impl Game {
         self.start_play_threaded_inner(RunMode::Play, Some(client_count.min(8)), host, clear, live_ids);
     }
 
-    fn start_play_threaded_inner(
+    /// Non-blocking Play start for interactive Studio sessions (avoids Android ANR
+    /// and desktop UI freezes during avatar check, CoreScripts decode, Physics init,
+    /// and initial script compilation). Call [`poll_play_start`] each frame.
+    pub fn start_play_threaded_async(
+        &mut self,
+        mode: RunMode,
+        host: &mut dyn GameHost,
+        clear: bool,
+        live_ids: Option<(u64, u64)>,
+    ) {
+        self.begin_play_threaded_async(mode, None, host, clear, live_ids, false);
+    }
+
+    /// Non-blocking multi-client (`Server & Clients`) Play start.
+    pub fn start_play_multi_threaded_async(
+        &mut self,
+        client_count: usize,
+        host: &mut dyn GameHost,
+        clear: bool,
+        live_ids: Option<(u64, u64)>,
+        default_hq: bool,
+    ) {
+        self.begin_play_threaded_async(RunMode::Play, Some(client_count.min(8)), host, clear, live_ids, default_hq);
+    }
+
+    fn begin_play_threaded_async(
         &mut self,
         mode: RunMode,
         multi_clients: Option<usize>,
         host: &mut dyn GameHost,
         clear: bool,
         live_ids: Option<(u64, u64)>,
+        default_hq: bool,
     ) {
-        if self.play.is_some() {
+        if self.play.is_some() || self.play_starting.is_some() {
             return;
         }
         self.edit_audio.stop_playback();
-        if mode == RunMode::Play && multi_clients.is_none() {
-            for (level, text) in self.account.settle_for_play(std::time::Duration::from_secs(20), true) {
+        let wait_account = mode == RunMode::Play && multi_clients.is_none();
+        if wait_account {
+            let max = if cfg!(any(target_os = "android", target_os = "ios")) {
+                std::time::Duration::from_secs(6)
+            } else {
+                std::time::Duration::from_secs(20)
+            };
+            let started = rustudio_core::time::Instant::now();
+            let (logs, ready) = self.account.poll_settle_for_play(started, max, true);
+            for (level, text) in logs {
                 self.push_log(level, text);
             }
+            if !ready {
+                self.play_starting = Some(PendingPlayStart(PendingPlayStartInner::WaitAccount {
+                    mode,
+                    multi_clients,
+                    clear,
+                    live_ids,
+                    started,
+                    max,
+                    default_hq,
+                }));
+                return;
+            }
         }
+        self.spawn_play_worker_async(mode, multi_clients, host, clear, live_ids, default_hq);
+    }
+
+    /// Advances an in-flight async Play startup without blocking. Returns `true`
+    /// while startup is still in progress (caller should keep repainting).
+    pub fn poll_play_start(&mut self, host: &mut dyn GameHost) -> bool {
+        let Some(PendingPlayStart(pending)) = self.play_starting.take() else {
+            return false;
+        };
+        match pending {
+            PendingPlayStartInner::WaitAccount {
+                mode,
+                multi_clients,
+                clear,
+                live_ids,
+                started,
+                max,
+                default_hq,
+            } => {
+                let (logs, ready) = self.account.poll_settle_for_play(started, max, true);
+                for (level, text) in logs {
+                    self.push_log(level, text);
+                }
+                if !ready {
+                    self.play_starting = Some(PendingPlayStart(PendingPlayStartInner::WaitAccount {
+                        mode,
+                        multi_clients,
+                        clear,
+                        live_ids,
+                        started,
+                        max,
+                        default_hq,
+                    }));
+                    return true;
+                }
+                self.spawn_play_worker_async(mode, multi_clients, host, clear, live_ids, default_hq);
+                self.play_starting.is_some()
+            }
+            PendingPlayStartInner::WaitWorker {
+                mode,
+                clear,
+                default_hq,
+                worker,
+                startup_rx,
+            } => match startup_rx.try_recv() {
+                Ok((startup, source)) => {
+                    self.finish_play_worker_startup(mode, clear, default_hq, worker, startup, source, host);
+                    false
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.play_starting = Some(PendingPlayStart(PendingPlayStartInner::WaitWorker {
+                        mode,
+                        clear,
+                        default_hq,
+                        worker,
+                        startup_rx,
+                    }));
+                    true
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error("Play worker stopped during startup");
+                    false
+                }
+            },
+        }
+    }
+
+    fn spawn_play_worker_common(
+        &mut self,
+        mode: RunMode,
+        multi_clients: Option<usize>,
+        host: &mut dyn GameHost,
+        live_ids: Option<(u64, u64)>,
+    ) -> Result<(PlayWorker, Receiver<(Publication, SnapshotSources)>), String> {
+        // Share immutable property maps via COW before cloning so the edit
+        // document, worker DataModels, and mirror do not duplicate payloads.
+        self.doc.dom.share_properties();
         let mut doc = Document::from_play_dom(self.doc.dom.clone(), self.doc.title.clone());
         doc.kind = self.doc.kind;
         doc.path.clone_from(&self.doc.path);
@@ -1452,7 +1763,8 @@ impl Game {
         }
 
         let multi_window = multi_clients.is_some() && self.render_state.is_some() && self.allow_multi_window;
-        let worker = match PlayWorker::spawn(host.play_worker_host(), move |game, worker_host| {
+        let worker = PlayWorker::spawn(host.play_worker_host(), move |game, worker_host| {
+            game.is_play_worker_game = true;
             game.doc = doc;
             game.teleport_to = teleport;
             game.cam = cam;
@@ -1484,25 +1796,63 @@ impl Game {
             } else {
                 game.start_play(mode, worker_host, false, live_ids);
             }
-        }) {
-            Ok(worker) => worker,
+            // Free the worker's throwaway copy of the edit DOM immediately;
+            // the main thread holds the real `saved_doc` restored on Stop.
+            if let Some(s) = game.play.as_mut() {
+                s.discard_worker_saved_dom();
+            }
+        })
+        .map_err(|err| err.to_string())?;
+        let startup_rx = worker
+            .submit(|game, host| {
+                let mut source = SnapshotSources::default();
+                let ui = host.hooks.capture_play_ui(game);
+                (Publication::capture(game, &mut source, None, true, ui), source)
+            })
+            .map_err(|_| "Play worker stopped during startup".to_string())?;
+        Ok((worker, startup_rx))
+    }
+
+    fn spawn_play_worker_async(
+        &mut self,
+        mode: RunMode,
+        multi_clients: Option<usize>,
+        host: &mut dyn GameHost,
+        clear: bool,
+        live_ids: Option<(u64, u64)>,
+        default_hq: bool,
+    ) {
+        match self.spawn_play_worker_common(mode, multi_clients, host, live_ids) {
+            Ok((worker, startup_rx)) => {
+                self.play_starting = Some(PendingPlayStart(PendingPlayStartInner::WaitWorker {
+                    mode,
+                    clear,
+                    default_hq,
+                    worker,
+                    startup_rx,
+                }));
+            }
             Err(err) => {
                 self.warn(format!("Play worker could not start ({err})"));
-                return if let Some(n) = multi_clients {
-                    self.start_play_multi(n, host, clear, live_ids)
+                if let Some(n) = multi_clients {
+                    self.start_play_multi(n, host, clear, live_ids);
                 } else {
-                    self.start_play(mode, host, clear, live_ids)
-                };
+                    self.start_play(mode, host, clear, live_ids);
+                }
             }
-        };
-        let Ok((startup, source)) = worker.submit(|game, host| {
-            let mut source = SnapshotSources::default();
-            let ui = host.hooks.capture_play_ui(game);
-            (Publication::capture(game, &mut source, None, true, ui), source)
-        }).and_then(|reply| reply.recv()) else {
-            self.error("Play worker stopped during startup");
-            return;
-        };
+        }
+    }
+
+    fn finish_play_worker_startup(
+        &mut self,
+        mode: RunMode,
+        clear: bool,
+        default_hq: bool,
+        worker: PlayWorker,
+        startup: Publication,
+        source: SnapshotSources,
+        host: &mut dyn GameHost,
+    ) {
         if clear {
             self.log.clear();
             self.log_cleared = true;
@@ -1514,14 +1864,95 @@ impl Game {
         }
         self.play_here = None;
         let saved_sel = self.doc.selection.clone();
-        let saved_doc = std::mem::replace(&mut self.doc, Document::placeholder());
-        self.play = Some(PlaySession::new(mode, saved_doc, self.cam.clone(), saved_sel));
+        #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(unused_mut))]
+        let mut saved_doc = std::mem::replace(&mut self.doc, Document::placeholder());
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let spilled_saved_blobs = if saved_doc.dom.len() > 2000 {
+            static SPILL_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+            let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let spill_path = rustudio_core::paths::state()
+                .join(format!("play-threaded-saved-doc-{}-{seq}.spill", std::process::id()));
+            match saved_doc.spill_heavy_blobs(&spill_path) {
+                Ok(s) => {
+                    rustudio_core::platform::log_memory(&format!(
+                        "play(threaded): spilled {} MiB of saved_doc blobs ({} props, kept {})",
+                        s.total_bytes >> 20,
+                        s.spilled_props,
+                        s.kept_props,
+                    ));
+                    Some(s)
+                }
+                Err(e) => {
+                    rustudio_core::platform::log_memory(&format!(
+                        "play(threaded): failed to spill saved_doc blobs: {e}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let spilled_saved_blobs: Option<rustudio_core::doc::SpilledBlobs> = None;
+
+        let mut session = PlaySession::new(mode, saved_doc, self.cam.clone(), saved_sel);
+        session.spilled_saved_blobs = spilled_saved_blobs;
+        self.play = Some(session);
         let mut receiver = SnapshotReceiver::default();
         startup.apply(self, &mut receiver, host);
+        if default_hq {
+            if let Some(s) = self.play.as_mut() {
+                s.default_full_quality = true;
+                s.server_full_quality = true;
+                for w in &mut s.client_windows {
+                    w.full_quality = true;
+                }
+            }
+        }
         self.play_thread = Some(ThreadedPlay {
-            worker, pending: None, source: Some(source), receiver, follow_local_input: false,
-            deferred_dt: 0.0, queued_edits: None,
+            worker,
+            pending: None,
+            source: Some(source),
+            receiver,
+            follow_local_input: false,
+            deferred_dt: 0.0,
+            queued_edits: None,
         });
+    }
+
+    fn start_play_threaded_inner(
+        &mut self,
+        mode: RunMode,
+        multi_clients: Option<usize>,
+        host: &mut dyn GameHost,
+        clear: bool,
+        live_ids: Option<(u64, u64)>,
+    ) {
+        if self.play.is_some() || self.play_starting.is_some() {
+            return;
+        }
+        self.edit_audio.stop_playback();
+        if mode == RunMode::Play && multi_clients.is_none() {
+            for (level, text) in self.account.settle_for_play(std::time::Duration::from_secs(20), true) {
+                self.push_log(level, text);
+            }
+        }
+        let (worker, startup_rx) = match self.spawn_play_worker_common(mode, multi_clients, host, live_ids) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.warn(format!("Play worker could not start ({err})"));
+                return if let Some(n) = multi_clients {
+                    self.start_play_multi(n, host, clear, live_ids)
+                } else {
+                    self.start_play(mode, host, clear, live_ids)
+                };
+            }
+        };
+        let Ok((startup, source)) = startup_rx.recv() else {
+            self.error("Play worker stopped during startup");
+            return;
+        };
+        self.finish_play_worker_startup(mode, clear, false, worker, startup, source, host);
     }
 
     /// Joins the preceding publication only at the display boundary. The
@@ -1572,7 +2003,9 @@ impl Game {
                 let _tick = rustudio_core::bench::scope("gameplay_step");
                 game.poll_assets();
                 let keyboard = input.apply(game);
-                game.step_play(dt, worker_host, &keyboard, true)
+                let updated = game.step_play(dt, worker_host, &keyboard, true);
+                game.update_close_state();
+                updated
             };
             let _capture = rustudio_core::bench::scope("gameplay_capture");
             let ui = updated.then(|| worker_host.hooks.capture_play_ui(game)).flatten();
@@ -1836,6 +2269,21 @@ impl Game {
 }
 
 impl Game {
+    /// Begins the close (Stop) on the gameplay worker, where the runtimes are.
+    pub(crate) fn begin_close_worker(&mut self) {
+        let Some(t) = self.play_thread.as_mut() else { return };
+        if let Ok(Ok(logs)) = t
+            .worker
+            .submit(|game, worker_host| {
+                game.begin_close(worker_host);
+                std::mem::take(&mut game.log)
+            })
+            .map(|reply| reply.recv())
+        {
+            self.append_play_output(logs);
+        }
+    }
+
     pub(super) fn stop_play_worker(&mut self) {
         let Some(worker) = self.play_thread.take() else { return };
         if let Some(Ok((publication, _))) = worker.pending.map(|reply| reply.recv()) {
@@ -1844,7 +2292,7 @@ impl Game {
         let quiet = self.quiet_stop;
         if let Ok(Ok(logs)) = worker.worker.submit(move |game, worker_host| {
             game.quiet_stop = quiet;
-            game.stop_play(worker_host);
+            game.stop_play_now(worker_host);
             std::mem::take(&mut game.log)
         }).map(|reply| reply.recv()) {
             self.append_play_output(logs);

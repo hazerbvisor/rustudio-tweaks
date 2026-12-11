@@ -184,6 +184,8 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             rustudio_account::quick_login::set_app_suspended(false);
             rustudio_core::android_telemetry::reset_perf_window();
             rustudio_core::android_telemetry::push("lifecycle", "resumed");
+            #[cfg(target_os = "android")]
+            rustudio_core::android_ffi::refresh_window_metrics();
         }
         self.eframe.resumed(event_loop);
         if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
@@ -228,6 +230,8 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             rustudio_core::mesh_bvh::clear_cache();
             rustudio_physics::physics::clear_caches();
             rustudio_engine::gui::clear_measured_cache();
+            rustudio_engine::bytecode_cache::clear_memory();
+            rustudio_core::core_scripts::clear_cache();
             rustudio_engine::runtime::domains::media::clear_pcm_cache();
             rustudio_core::heap::trim();
         }

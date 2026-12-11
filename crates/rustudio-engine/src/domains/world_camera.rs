@@ -27,17 +27,17 @@
 //!   (projection, rays), render.rs (no sky), library.luau (rays / points).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::PI;
 
-use glam::{Mat3, Quat, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 use mlua::{Lua, MultiValue, Value};
 use rbx_dom_weak::types::{Ref, Variant};
 
 use super::util::*;
-use rustudio_core::doc;
 use crate::ltypes::*;
-use rustudio_core::math::Xform;
 use crate::runtime::*;
+use rustudio_core::math::Xform;
 
 struct Interp {
     from: Xform,
@@ -48,36 +48,332 @@ struct Interp {
     dur: f64,
 }
 
+/// Per-document camera runtime state (adapted from roblox-engine-emulator
+/// world/camera.rs, world/camera_fov.rs, world/camera_moves.rs).
+#[derive(Default)]
+struct CamState {
+    doc_id: u64,
+    start_cam: Option<Ref>,
+    screened: HashSet<Ref>,
+    near_01: HashSet<Ref>,
+    /// (FieldOfView float32 bits, exact radians in float32)
+    radians: HashMap<Ref, (u32, f32)>,
+    rolls: HashMap<Ref, f32>,
+    interp: HashMap<Ref, Interp>,
+}
+
 thread_local! {
-    static INTERP: RefCell<HashMap<(u64, Ref), Interp>> = RefCell::new(HashMap::new());
+    static CAMS: RefCell<CamState> = RefCell::new(CamState::default());
 }
 
-fn aspect(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
-    let w = world(lua)?;
-    let d = w.d();
-    let current = d.workspace().and_then(|ws| refp(d, ws, "CurrentCamera")) == Some(cam);
-    if !current {
-        return Ok(1.0);
+fn with_cams<R>(lua: &Lua, f: impl FnOnce(&mut CamState) -> R) -> mlua::Result<R> {
+    let (doc_id, cur_cam) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let cur = d.workspace().and_then(|ws| refp(d, ws, "CurrentCamera"));
+        (d.id, cur)
+    };
+    Ok(CAMS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.doc_id != doc_id {
+            *st = CamState {
+                doc_id,
+                start_cam: cur_cam,
+                ..Default::default()
+            };
+        } else if st.start_cam.is_none() && cur_cam.is_some() {
+            st.start_cam = cur_cam;
+        }
+        f(&mut st)
+    }))
+}
+
+fn has_screen(lua: &Lua, cam: Ref) -> mlua::Result<bool> {
+    if world(lua)?.side == Side::Server {
+        return Ok(false);
     }
-    let v = w.input.view_size;
-    let v = if v[0] > 0.0 { v } else { [1265.0, 836.0] };
-    Ok(v[0] / v[1].max(1.0))
+    with_cams(lua, |st| st.start_cam == Some(cam) || st.screened.contains(&cam))
 }
 
-fn fov(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
-    Ok(f32p(world(lua)?.d(), cam, "FieldOfView", 70.0))
+fn near_plane(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
+    if world(lua)?.side == Side::Server {
+        return Ok(0.5);
+    }
+    let is_01 = with_cams(lua, |st| st.start_cam == Some(cam) || st.near_01.contains(&cam))?;
+    Ok(if is_01 { 0.1 } else { 0.5 })
 }
 
-fn set_fov(lua: &Lua, cam: Ref, deg: f32) -> mlua::Result<()> {
-    store_prop(lua, cam, "FieldOfView", Variant::Float32(deg.clamp(1.0, 120.0)))
+fn viewport_raw(lua: &Lua, cam: Ref) -> mlua::Result<(f32, f32)> {
+    if !has_screen(lua, cam)? {
+        return Ok((1.0, 1.0));
+    }
+    let v = world(lua)?.input.view_size;
+    if v[0] > 0.0 && v[1] > 0.0 {
+        Ok((v[0], v[1]))
+    } else {
+        Ok((1265.0, 836.0))
+    }
 }
 
-fn half_tan(deg: f32) -> f32 {
-    (deg.to_radians() * 0.5).tan()
+fn viewport_whole(lua: &Lua, cam: Ref) -> mlua::Result<(f32, f32)> {
+    let (w, h) = viewport_raw(lua, cam)?;
+    Ok((w.round().max(1.0), h.round().max(1.0)))
 }
 
-fn from_half_tan(t: f32) -> f32 {
-    (t.atan() * 2.0).to_degrees()
+fn fov_radians(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
+    let degrees = f32p(world(lua)?.d(), cam, "FieldOfView", 70.0);
+    let bits = degrees.to_bits();
+    with_cams(lua, |st| match st.radians.get(&cam) {
+        Some(&(b, r)) if b == bits => r,
+        _ => degrees * PI / 180.0,
+    })
+}
+
+fn diagonal_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
+    let a = width / height;
+    let t = (radians * 0.5).tan();
+    (t * t * (1.0 + a * a)).atan() * 2.0 * 180.0 / PI
+}
+
+fn max_axis_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
+    let t = (radians * 0.5).tan();
+    (t * (width / height).max(1.0)).atan() * 2.0 * 180.0 / PI
+}
+
+fn write_fov_radians(lua: &Lua, cam: Ref, first_prop: Option<&str>, radians: f32) -> mlua::Result<()> {
+    let radians = if radians.is_nan() {
+        radians
+    } else {
+        radians.clamp(PI / 180.0, 120.0 * PI / 180.0)
+    };
+    if fov_radians(lua, cam)?.to_bits() == radians.to_bits() {
+        return Ok(());
+    }
+    let degrees = radians * 180.0 / PI;
+    with_cams(lua, |st| {
+        st.radians.insert(cam, (degrees.to_bits(), radians));
+    })?;
+    if let Some(view) = first_prop {
+        notify_prop_in(lua, cam, view);
+    }
+    store_prop(lua, cam, "FieldOfView", Variant::Float32(degrees))?;
+    for view in ["DiagonalFieldOfView", "MaxAxisFieldOfView"] {
+        if first_prop != Some(view) {
+            notify_prop_in(lua, cam, view);
+        }
+    }
+    Ok(())
+}
+
+/// Whether Camera accepts a CFrame write: every position and rotation entry
+/// must be finite, and every rotation entry must have |r| < 1.2
+/// (adapted from roblox-engine-emulator world/camera.rs).
+fn camera_takes(xf: &Xform) -> bool {
+    if !(xf.pos.x.is_finite() && xf.pos.y.is_finite() && xf.pos.z.is_finite()) {
+        return false;
+    }
+    let cols = [xf.rot.x_axis, xf.rot.y_axis, xf.rot.z_axis];
+    for c in cols {
+        for v in [c.x, c.y, c.z] {
+            if !v.is_finite() || v.abs() >= 1.2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn write_camera_cframe(lua: &Lua, cam: Ref, xf: Xform) -> mlua::Result<bool> {
+    if !camera_takes(&xf) {
+        return Ok(false);
+    }
+    let new_cf = xf.to_cframe();
+    let unchanged = {
+        let w = world(lua)?;
+        matches!(w.d().prop(cam, "CFrame"), Some(Variant::CFrame(old)) if old == new_cf)
+    };
+    if unchanged {
+        return Ok(false);
+    }
+    store_prop(lua, cam, "CFrame", Variant::CFrame(new_cf))?;
+    notify_prop_in(lua, cam, "CoordinateFrame");
+    Ok(true)
+}
+
+/// Float32 helpers matching Roblox / G3D lookAt (adapted from
+/// roblox-engine-emulator vendor/lune-roblox float32).
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn unit3(v: [f32; 3]) -> [f32; 3] {
+    let inv = 1.0 / dot3(v, v).sqrt();
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+fn look_g3d(direction: [f32; 3]) -> Mat3 {
+    let look = unit3(direction);
+    let mut up = [0.0f32, 1.0, 0.0];
+    let mut d = dot3(look, up);
+    if d.abs() > 0.99 {
+        up = [1.0, 0.0, 0.0];
+        d = dot3(look, up);
+    }
+    let u = unit3([up[0] - look[0] * d, up[1] - look[1] * d, up[2] - look[2] * d]);
+    let z = [-look[0], -look[1], -look[2]];
+    let c = cross3(z, u);
+    let x = unit3([-c[0], -c[1], -c[2]]);
+    let y = cross3(z, x);
+    Mat3::from_cols(Vec3::from_array(x), Vec3::from_array(y), Vec3::from_array(z))
+}
+
+fn int_argument(lua: &Lua, args: &MultiValue, at: usize) -> mlua::Result<i32> {
+    let v = arg(args, at);
+    let number = match &v {
+        Value::Nil => return Err(missing(at)),
+        Value::Number(n) => *n,
+        Value::Integer(n) => *n as f64,
+        Value::Boolean(b) => f64::from(u8::from(*b)),
+        Value::String(_) => match lua.coerce_number(v.clone())? {
+            Some(n) => n,
+            None => return Err(rt_err("Unable to cast string to int")),
+        },
+        other => {
+            return Err(rt_err(format!(
+                "Unable to cast {} to int",
+                crate::runtime::ext::cast_type_name(other)
+            )))
+        }
+    };
+    let rounded = number.round();
+    Ok(if (-2147483648.0..=2147483647.0).contains(&rounded) {
+        rounded as i32
+    } else {
+        i32::MIN
+    })
+}
+
+fn float_argument(lua: &Lua, args: &MultiValue, at: usize) -> mlua::Result<f32> {
+    let v = arg(args, at);
+    match &v {
+        Value::Nil => Err(missing(at)),
+        Value::Number(n) => Ok(*n as f32),
+        Value::Integer(n) => Ok(*n as f32),
+        Value::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        Value::String(_) => match lua.coerce_number(v.clone())? {
+            Some(n) => Ok(n as f32),
+            None => Err(rt_err("Unable to cast string to float")),
+        },
+        other => Err(rt_err(format!(
+            "Unable to cast {} to float",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+fn cframe_argument(args: &MultiValue, at: usize) -> mlua::Result<Xform> {
+    let v = arg(args, at);
+    if matches!(v, Value::Nil) {
+        return Err(missing(at));
+    }
+    opt_ud::<LCFrame>(&v).map(|c| c.0).ok_or_else(|| {
+        rt_err(format!(
+            "Unable to cast {} to CoordinateFrame",
+            crate::runtime::ext::cast_type_name(&v)
+        ))
+    })
+}
+
+fn vector3_argument(args: &MultiValue, at: usize) -> mlua::Result<Vec3> {
+    let v = arg(args, at);
+    if matches!(v, Value::Nil) {
+        return Err(missing(at));
+    }
+    match &v {
+        Value::Vector(vec) => Ok(Vec3::new(vec.x(), vec.y(), vec.z())),
+        _ => opt_ud::<LVector3>(&v).map(|lv| lv.0).ok_or_else(|| {
+            rt_err(format!(
+                "Unable to cast {} to Vector3",
+                crate::runtime::ext::cast_type_name(&v)
+            ))
+        }),
+    }
+}
+
+fn rows_of(rot: &Mat3) -> [[f32; 3]; 3] {
+    [
+        [rot.x_axis.x, rot.y_axis.x, rot.z_axis.x],
+        [rot.x_axis.y, rot.y_axis.y, rot.z_axis.y],
+        [rot.x_axis.z, rot.y_axis.z, rot.z_axis.z],
+    ]
+}
+
+fn mat_vec(rows: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [dot3(rows[0], v), dot3(rows[1], v), dot3(rows[2], v)]
+}
+
+fn orbit(
+    lua: &Lua,
+    cam: Ref,
+    tilting: bool,
+    turn: impl Fn(f32, f32) -> (f32, f32),
+) -> mlua::Result<bool> {
+    let (cf, focus) = {
+        let w = world(lua)?;
+        let d = w.d();
+        (
+            xf(d, cam, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }),
+            xf(d, cam, "Focus").map(|f| f.pos).unwrap_or(Vec3::ZERO),
+        )
+    };
+    let rows = rows_of(&cf.rot);
+    let pos = cf.pos.to_array();
+    let foc = focus.to_array();
+    // Look as R * (0, 0, -1): 0.0 - x turns -0.0 into +0.0.
+    let look = [0.0 - rows[0][2], 0.0 - rows[1][2], 0.0 - rows[2][2]];
+    let offset = [pos[0] - foc[0], pos[1] - foc[1], pos[2] - foc[2]];
+    let mut distance = dot3(offset, offset).sqrt();
+    if distance == 0.0 {
+        distance = 1.0;
+    }
+    let pitch_before = look[1].clamp(-1.0, 1.0).asin();
+    let (yaw, pitch) = turn((-look[0]).atan2(-look[2]), pitch_before);
+    if tilting && pitch == pitch_before {
+        return Ok(false);
+    }
+    let aimed = look_g3d([-yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()]);
+    let col2 = aimed.z_axis.to_array();
+    let new_pos = Vec3::new(
+        foc[0] + col2[0] * distance,
+        foc[1] + col2[1] * distance,
+        foc[2] + col2[2] * distance,
+    );
+    write_camera_cframe(lua, cam, Xform { pos: new_pos, rot: aimed })?;
+    Ok(pitch != pitch_before)
+}
+
+fn lua_raw_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "boolean",
+        Value::Integer(_) | Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Table(_) => "table",
+        Value::Function(_) => "function",
+        Value::Thread(_) => "thread",
+        Value::Vector(_) => "vector",
+        Value::Buffer(_) => "buffer",
+        Value::UserData(_) | Value::LightUserData(_) => "userdata",
+        _ => "userdata",
+    }
 }
 
 pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
@@ -86,10 +382,119 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
     }
     Some(match name {
         "GetPanSpeed" | "GetTiltSpeed" => one(Value::Number(0.0)),
-        "SetCameraPanMode" => none(),
-        "PanUnits" | "TiltUnits" => (|| {
-            // `units` is an int: Studio rounds (PanUnits(0.5) pans one step).
-            let n = (num_arg(args, 1).ok_or_else(|| missing(1))? as f32).round();
+        "GetRoll" => (|| {
+            let r = with_cams(lua, |st| st.rolls.get(&this).copied().unwrap_or(0.0))?;
+            one(Value::Number(f64::from(r)))
+        })(),
+        "SetRoll" => (|| {
+            let roll = float_argument(lua, args, 1)?;
+            let scriptable = {
+                let w = world(lua)?;
+                rustudio_render::scene::enum_u32(w.d().prop(this, "CameraType")) == Some(6)
+            };
+            if scriptable {
+                with_cams(lua, |st| {
+                    st.rolls.insert(this, roll);
+                })?;
+            }
+            none()
+        })(),
+        "SetCameraPanMode" => (|| {
+            let v = arg(args, 1);
+            if matches!(v, Value::Nil) {
+                return none();
+            }
+            let ok = match &v {
+                Value::UserData(_) => opt_ud::<LEnumItem>(&v).is_some_and(|e| e.enum_type == "CameraPanMode"),
+                Value::String(s) => s.to_str().ok().and_then(|t| LEnumItem::from_name("CameraPanMode", &t)).is_some(),
+                Value::Integer(n) => u32::try_from(*n).ok().and_then(|u| LEnumItem::from_value("CameraPanMode", u)).is_some(),
+                Value::Number(n) => n.is_finite() && u32::try_from(n.trunc() as i64).ok().and_then(|u| LEnumItem::from_value("CameraPanMode", u)).is_some(),
+                _ => false,
+            };
+            if !ok {
+                return Err(rt_err(format!(
+                    "Unable to cast {} to CameraPanMode",
+                    crate::runtime::ext::cast_type_name(&v)
+                )));
+            }
+            none()
+        })(),
+        "PanUnits" => (|| {
+            let units = int_argument(lua, args, 1)?;
+            let step = PI / 4.0;
+            orbit(lua, this, false, |yaw, pitch| ((yaw / step).round() * step - units as f32 * step, pitch))?;
+            none()
+        })(),
+        "TiltUnits" => (|| {
+            let units = int_argument(lua, args, 1)?;
+            let step = PI / 18.0;
+            let limit = 81.0 * PI / 180.0;
+            let changed = orbit(lua, this, true, |yaw, pitch| {
+                (yaw, ((pitch / step).round() * step + units as f32 * step).clamp(-limit, limit))
+            })?;
+            one(Value::Boolean(changed))
+        })(),
+        "ZoomToExtents" => (|| {
+            // Adapted from roblox-engine-emulator (world/camera_moves.rs):
+            // size checked first, then cframe.
+            let size = vector3_argument(args, 2)?;
+            let center = cframe_argument(args, 1)?;
+            let r = rows_of(&center.rot);
+            let half = [size.x * 0.5, size.y * 0.5, size.z * 0.5];
+            let reach = |row: [f32; 3]| (row[0].abs() * half[0] + row[1].abs() * half[1]) + row[2].abs() * half[2];
+            let centre = center.pos.to_array();
+            let (mut middle, mut extent) = ([0.0f32; 3], [0.0f32; 3]);
+            for axis in 0..3 {
+                let bound = reach(r[axis]);
+                let (low, high) = (centre[axis] - bound, centre[axis] + bound);
+                middle[axis] = (low + high) * 0.5;
+                extent[axis] = (high - low) * 0.5;
+            }
+            let mut radius = dot3(extent, extent).sqrt();
+            if radius < 0.5 {
+                radius = 0.5;
+            }
+            let radians = fov_radians(lua, this)?;
+            let (width, height) = viewport_whole(lua, this)?;
+            let vertical = radians * 0.5;
+            let horizontal = ((radians * 0.5).tan() * (width / height)).atan();
+            let distance = radius / horizontal.max(vertical).sin();
+            let cf = {
+                let w = world(lua)?;
+                xf(w.d(), this, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY })
+            };
+            let col2 = cf.rot.z_axis.to_array();
+            let new_pos = Vec3::new(
+                middle[0] + col2[0] * distance,
+                middle[1] + col2[1] * distance,
+                middle[2] + col2[2] * distance,
+            );
+            write_camera_cframe(lua, this, Xform { pos: new_pos, rot: cf.rot })?;
+            let focus_xf = Xform { pos: Vec3::from_array(middle), rot: Mat3::IDENTITY };
+            store_prop(lua, this, "Focus", Variant::CFrame(focus_xf.to_cframe()))?;
+            none()
+        })(),
+        "GetLargestCutoffDistance" => (|| {
+            // Adapted from roblox-engine-emulator (world/camera_moves.rs).
+            if args.len() < 2 {
+                return Err(missing(1));
+            }
+            let v = arg(args, 1);
+            let Value::Table(tbl) = v else {
+                return Err(rt_err(format!("Expected table argument, got {}", lua_raw_type_name(&v))));
+            };
+            let n = tbl.raw_len();
+            let mut ignore = Vec::with_capacity(n);
+            for i in 1..=n {
+                let item: Value = tbl.raw_get(i)?;
+                if matches!(item, Value::Nil) {
+                    continue;
+                }
+                let Some(r) = opt_inst(&item) else {
+                    return Err(rt_err("Unable to cast value to Object"));
+                };
+                ignore.push(r);
+            }
             let (cf, focus) = {
                 let w = world(lua)?;
                 let d = w.d();
@@ -98,62 +503,199 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     xf(d, this, "Focus").map(|f| f.pos).unwrap_or(Vec3::ZERO),
                 )
             };
-            let off = cf.pos - focus;
-            let dist = off.length();
-            let look = -cf.rot.z_axis;
-            let pitch = look.y.clamp(-1.0, 1.0).asin().to_degrees();
-            // Yaw of the camera's position around the focus (0 = +Z side).
-            let yaw = off.x.atan2(off.z).to_degrees();
-            let (yaw, pitch) = if name == "PanUnits" {
-                (((yaw - 45.0 * n) / 45.0).round() * 45.0, pitch)
-            } else {
-                (yaw, (((pitch + 10.0 * n) / 10.0).round() * 10.0).clamp(-81.0, 81.0))
-            };
-            let (sy, cy) = yaw.to_radians().sin_cos();
-            let (sp, cp) = pitch.to_radians().sin_cos();
-            // Looking toward the focus: the position sits opposite the look.
-            let dir = Vec3::new(-sy * cp, sp, -cy * cp);
-            let pos = focus - dir * dist;
-            let x = look_at(pos, pos + dir, Vec3::Y);
-            store_prop(lua, this, "CFrame", Variant::CFrame(x.to_cframe()))?;
-            if name == "TiltUnits" {
-                one(Value::Boolean(true))
-            } else {
-                none()
+            let rows = rows_of(&cf.rot);
+            let near = near_plane(lua, this)?;
+            let radians = fov_radians(lua, this)?;
+            let (width, height) = viewport_whole(lua, this)?;
+            let half_y = near * (radians * 0.5).tan();
+            let half_x = half_y * (width / height);
+            let position = cf.pos.to_array();
+            let points = [(0.0f32, 0.0f32), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)].map(|(x, y)| {
+                let o = mat_vec(&rows, [x * half_x, y * half_y, -near]);
+                [o[0] + position[0], o[1] + position[1], o[2] + position[2]]
+            });
+            let centre = points[0];
+            let foc = focus.to_array();
+            let along = [centre[0] - foc[0], centre[1] - foc[1], centre[2] - foc[2]];
+            let direction = Vec3::from_array(along);
+            let mut largest = 0.0f32;
+            for point in points {
+                let origin = Vec3::new(
+                    foc[0] + (point[0] - centre[0]),
+                    foc[1] + (point[1] - centre[1]),
+                    foc[2] + (point[2] - centre[2]),
+                );
+                if let Some(hit_pos) = crate::runtime::ext::camera_cutoff_ray(lua, origin, direction, &ignore)? {
+                    let gap = [point[0] - hit_pos.x, point[1] - hit_pos.y, point[2] - hit_pos.z];
+                    largest = largest.max(dot3(gap, gap).sqrt());
+                }
             }
+            one(Value::Number(f64::from(largest)))
         })(),
         "Interpolate" => (|| {
-            let to = ud::<LCFrame>(&arg(args, 1)).ok_or_else(|| missing(1))?.0;
-            let focus = ud::<LCFrame>(&arg(args, 2)).ok_or_else(|| missing(2))?.0;
-            let dur = num_arg(args, 3).ok_or_else(|| missing(3))?;
-            let (from, focus_from, scriptable, doc_id) = {
+            // Cast last-to-first: duration, focus, endCFrame.
+            let dur = float_argument(lua, args, 3)? as f64;
+            let focus = cframe_argument(args, 2)?;
+            let to = cframe_argument(args, 1)?;
+            if dur <= 0.0 {
+                return Err(rt_err("Interpolation time must be positive."));
+            }
+            let (from, focus_from, scriptable) = {
                 let w = world(lua)?;
                 let d = w.d();
                 (
                     xf(d, this, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }),
                     xf(d, this, "Focus").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }),
                     rustudio_render::scene::enum_u32(d.prop(this, "CameraType")) == Some(6),
-                    d.id,
                 )
             };
             if !scriptable {
                 return Err(rt_err("Attempted to use interpolation with a camera mode other than scriptable."));
-            }
-            if !(dur > 0.0) {
-                return Err(rt_err("Interpolation time must be positive."));
             }
             let target = if (focus.pos - to.pos).length_squared() > 1e-8 {
                 look_at(to.pos, focus.pos, Vec3::Y)
             } else {
                 to
             };
-            INTERP.with(|m| {
-                m.borrow_mut().insert(
-                    (doc_id, this),
-                    Interp { from, to: target, focus_from, focus_to: focus, t: 0.0, dur },
-                )
-            });
+            with_cams(lua, |st| {
+                st.interp.insert(this, Interp { from, to: target, focus_from, focus_to: focus, t: 0.0, dur });
+            })?;
             none()
+        })(),
+        "WorldToViewportPoint" | "WorldToScreenPoint" => (|| {
+            // Adapted from roblox-engine-emulator (world/camera.rs View::project).
+            let point = vector3_argument(args, 1)?;
+            let (cf, vs, full, off, ortho_half, inset) = {
+                let (vw, vh) = viewport_raw(lua, this)?;
+                let w = world(lua)?;
+                let d = w.d();
+                let cf = xf(d, this, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                let dev = w.input.device;
+                let (fw, fh, ox, oy) = if dev.simulated {
+                    let [sw, sh] = dev.screen_or(w.input.view_size);
+                    if sw > 0.0 && (dev.safe[0] != 0.0 || dev.safe[1] != 0.0 || sw != vw || sh != vh) {
+                        (sw, sh, dev.safe[0], dev.safe[1])
+                    } else {
+                        (vw, vh, 0.0, 0.0)
+                    }
+                } else {
+                    (vw, vh, 0.0, 0.0)
+                };
+                let is_ortho = rustudio_render::scene::enum_u32(d.prop(this, "ProjectionType")) == Some(1);
+                let ortho = if is_ortho {
+                    let a = vw / vh.max(1.0);
+                    let s = f32p(d, this, "OrthographicSize", 35.0) * 0.5;
+                    let mode = rustudio_render::scene::enum_u32(d.prop(this, "OrthographicMode")).unwrap_or(0);
+                    let h = match mode {
+                        1 => s / a,
+                        2 if a >= 1.0 => s / a,
+                        3 => s / (1.0 + a * a).sqrt(),
+                        _ => s,
+                    };
+                    let stretch = f32p(d, this, "ViewStretch", 1.0);
+                    Some((h * a * stretch, h))
+                } else {
+                    None
+                };
+                let edit = w.mode == RunMode::Edit;
+                let top_inset = if edit || (vw <= 1.0 && vh <= 1.0) { 0.0 } else { 58.0 };
+                (cf, (vw, vh), (fw.round().max(1.0), fh.round().max(1.0)), (ox, oy), ortho, top_inset)
+            };
+            let (vx, vy, depth, visible) = if let Some((ow, oh)) = ortho_half {
+                let lp = cf.rot.transpose() * (point - cf.pos);
+                let z = -lp.z;
+                let x = (lp.x / ow + 1.0) * 0.5 * vs.0;
+                let y = (1.0 - lp.y / oh) * 0.5 * vs.1;
+                let vis = z > 0.0 && x >= 0.0 && x <= vs.0 && y >= 0.0 && y <= vs.1;
+                (x, y, z, vis)
+            } else {
+                let tan_y = (fov_radians(lua, this)? * 0.5).tan();
+                let m = cf.rot;
+                let c = cf.pos;
+                let rows = [m.x_axis, m.y_axis, m.z_axis];
+                let shift = |row: Vec3| -((row.x * c.x + row.y * c.y) + row.z * c.z);
+                let f = 1.0 / tan_y;
+                let sx = f / (full.0 / full.1);
+                let m0 = [sx * rows[0].x, sx * rows[0].y, sx * rows[0].z, sx * shift(rows[0])];
+                let m1 = [f * rows[1].x, f * rows[1].y, f * rows[1].z, f * shift(rows[1])];
+                let m3 = [-rows[2].x, -rows[2].y, -rows[2].z, -shift(rows[2])];
+                let dot = |r: [f32; 4]| ((r[0] * point.x + r[1] * point.y) + r[2] * point.z) + r[3];
+                let (cx, cy, cw) = (dot(m0), dot(m1), dot(m3));
+                let iw = 1.0 / cw;
+                let x = (cx * iw * 0.5 + 0.5) * full.0 - off.0;
+                let y = (0.5 - cy * iw * 0.5) * full.1 - off.1;
+                let vis = cw > 0.0 && (0.0..=vs.0).contains(&x) && (0.0..=vs.1).contains(&y);
+                (x, y, cw, vis)
+            };
+            let out_y = if name == "WorldToScreenPoint" { vy - inset } else { vy };
+            Ok(MultiValue::from_vec(vec![
+                Value::Vector(mlua::Vector::new(vx, out_y, depth)),
+                Value::Boolean(visible),
+            ]))
+        })(),
+        "ViewportPointToRay" | "ScreenPointToRay" => (|| {
+            // Adapted from roblox-engine-emulator (world/camera.rs View::ray).
+            // Cast last-to-first: depth (optional), y, x.
+            let depth = if args.len() >= 4 && !matches!(arg(args, 3), Value::Nil) {
+                float_argument(lua, args, 3)?
+            } else {
+                0.0
+            };
+            let y_in = float_argument(lua, args, 2)?;
+            let x_in = float_argument(lua, args, 1)?;
+            let (cf, vs, full, off, ortho_half, inset) = {
+                let (vw, vh) = viewport_raw(lua, this)?;
+                let w = world(lua)?;
+                let d = w.d();
+                let cf = xf(d, this, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                let dev = w.input.device;
+                let (fw, fh, ox, oy) = if dev.simulated {
+                    let [sw, sh] = dev.screen_or(w.input.view_size);
+                    if sw > 0.0 && (dev.safe[0] != 0.0 || dev.safe[1] != 0.0 || sw != vw || sh != vh) {
+                        (sw, sh, dev.safe[0], dev.safe[1])
+                    } else {
+                        (vw, vh, 0.0, 0.0)
+                    }
+                } else {
+                    (vw, vh, 0.0, 0.0)
+                };
+                let is_ortho = rustudio_render::scene::enum_u32(d.prop(this, "ProjectionType")) == Some(1);
+                let ortho = if is_ortho {
+                    let a = vw / vh.max(1.0);
+                    let s = f32p(d, this, "OrthographicSize", 35.0) * 0.5;
+                    let mode = rustudio_render::scene::enum_u32(d.prop(this, "OrthographicMode")).unwrap_or(0);
+                    let h = match mode {
+                        1 => s / a,
+                        2 if a >= 1.0 => s / a,
+                        3 => s / (1.0 + a * a).sqrt(),
+                        _ => s,
+                    };
+                    let stretch = f32p(d, this, "ViewStretch", 1.0);
+                    Some((h * a * stretch, h))
+                } else {
+                    None
+                };
+                let edit = w.mode == RunMode::Edit;
+                let top_inset = if edit || (vw <= 1.0 && vh <= 1.0) { 0.0 } else { 58.0 };
+                (cf, (vw, vh), (fw.round().max(1.0), fh.round().max(1.0)), (ox, oy), ortho, top_inset)
+            };
+            let y = if name == "ScreenPointToRay" { y_in + inset } else { y_in };
+            let (origin, direction) = if let Some((ow, oh)) = ortho_half {
+                let look = -cf.rot.z_axis;
+                let o = cf.pos + cf.rot.x_axis * ((2.0 * x_in / vs.0 - 1.0) * ow) + cf.rot.y_axis * ((1.0 - 2.0 * y / vs.1) * oh);
+                (o + look * depth, look)
+            } else {
+                let tan_y = (fov_radians(lua, this)? * 0.5).tan();
+                let near = near_plane(lua, this)?;
+                let focal = (full.1 * 0.5) / tan_y;
+                let raw = [((x_in + off.0) - full.0 * 0.5) / focal, (full.1 * 0.5 - (y + off.1)) / focal, -1.0f32];
+                let len = ((raw[0] * raw[0] + raw[1] * raw[1]) + raw[2] * raw[2]).sqrt();
+                let local = [raw[0] / len, raw[1] / len, raw[2] / len];
+                let dir = cf.rot * Vec3::from_array(local);
+                let along = near / (0.0 - local[2]);
+                (cf.pos + dir * (along + depth), dir)
+            };
+            one(Value::UserData(lua.create_userdata(LRay { origin, direction })?))
         })(),
         _ => return None,
     })
@@ -164,15 +706,20 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         return Ok(None);
     }
     Ok(Some(match key {
+        "ViewportSize" => {
+            let (w, h) = viewport_raw(lua, r)?;
+            Value::UserData(lua.create_userdata(LVector2(Vec2::new(w, h)))?)
+        }
+        "NearPlaneZ" => Value::Number(-f64::from(near_plane(lua, r)?)),
         "DiagonalFieldOfView" => {
-            let tv = half_tan(fov(lua, r)?);
-            let a = aspect(lua, r)?;
-            Value::Number(from_half_tan(tv * tv * (1.0 + a * a)) as f64)
+            let rad = fov_radians(lua, r)?;
+            let vp = viewport_whole(lua, r)?;
+            Value::Number(f64::from(diagonal_deg(rad, vp)))
         }
         "MaxAxisFieldOfView" => {
-            let v = fov(lua, r)?;
-            let a = aspect(lua, r)?;
-            Value::Number(if a >= 1.0 { from_half_tan(half_tan(v) * a) } else { v } as f64)
+            let rad = fov_radians(lua, r)?;
+            let vp = viewport_whole(lua, r)?;
+            Value::Number(f64::from(max_axis_deg(rad, vp)))
         }
         "ProjectionType" | "OrthographicMode" => {
             let (ty, def) = if key == "ProjectionType" {
@@ -191,6 +738,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }))
 }
 
+fn view_written_f32(lua: &Lua, value: &Value) -> mlua::Result<f32> {
+    Ok(match value {
+        Value::Number(n) => *n as f32,
+        Value::Integer(n) => *n as f32,
+        Value::String(_) => lua.coerce_number(value.clone())?.unwrap_or(0.0) as f32,
+        _ => 0.0,
+    })
+}
+
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
     if class != "Camera" {
         return Ok(false);
@@ -201,16 +757,73 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         })
     };
     match key {
-        "DiagonalFieldOfView" => {
+        "CFrame" | "CoordinateFrame" => {
+            let Some(cf) = opt_ud::<LCFrame>(value) else {
+                return Err(rt_err(format!(
+                    "Unable to assign property {key}. CoordinateFrame expected, got {}",
+                    crate::cmeta::type_name(value)
+                )));
+            };
+            write_camera_cframe(lua, r, cf.0)?;
+        }
+        "Focus" => {
+            let Some(cf) = opt_ud::<LCFrame>(value) else {
+                return Err(rt_err(format!(
+                    "Unable to assign property Focus. CoordinateFrame expected, got {}",
+                    crate::cmeta::type_name(value)
+                )));
+            };
+            let next = cf.0.to_cframe();
+            let changed = {
+                let w = world(lua)?;
+                match w.d().prop(r, "Focus") {
+                    Some(Variant::CFrame(old)) => {
+                        let a = Xform::from_cframe(&old);
+                        let b = cf.0;
+                        a.pos.x.to_bits() != b.pos.x.to_bits()
+                            || a.pos.y.to_bits() != b.pos.y.to_bits()
+                            || a.pos.z.to_bits() != b.pos.z.to_bits()
+                            || a.rot.to_cols_array().iter().zip(b.rot.to_cols_array()).any(|(x, y)| x.to_bits() != y.to_bits())
+                    }
+                    _ => true,
+                }
+            };
+            {
+                let mut w = world(lua)?;
+                if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                    inst.properties.insert(rbx_dom_weak::ustr("Focus"), Variant::CFrame(next));
+                }
+                w.dm().mark_prop(r, rbx_dom_weak::ustr("Focus"));
+            }
+            if changed {
+                notify_prop_in(lua, r, "Focus");
+            }
+        }
+        "FieldOfView" => {
             let d = number()?;
-            let a = aspect(lua, r)?;
-            let tv = (half_tan(d) / (1.0 + a * a)).max(0.0).sqrt();
-            set_fov(lua, r, from_half_tan(tv))?;
+            if !d.is_nan() {
+                let clamped = d.clamp(1.0, 120.0);
+                write_fov_radians(lua, r, None, clamped * PI / 180.0)?;
+            }
+        }
+        "DiagonalFieldOfView" => {
+            let d = view_written_f32(lua, value)?;
+            if !d.is_nan() {
+                let (width, height) = viewport_whole(lua, r)?;
+                let a = width / height;
+                let x = (d * PI / 180.0 * 0.5).tan();
+                let rad = (x / (1.0 + a * a)).sqrt().atan() * 2.0;
+                write_fov_radians(lua, r, Some("DiagonalFieldOfView"), rad)?;
+            }
         }
         "MaxAxisFieldOfView" => {
-            let m = number()?;
-            let a = aspect(lua, r)?;
-            set_fov(lua, r, if a >= 1.0 { from_half_tan(half_tan(m) / a) } else { m })?;
+            let m = view_written_f32(lua, value)?;
+            if !m.is_nan() {
+                let (width, height) = viewport_whole(lua, r)?;
+                let x = (m * PI / 180.0 * 0.5).tan();
+                let t = if width > height { x * (height / width) } else { x };
+                write_fov_radians(lua, r, Some("MaxAxisFieldOfView"), t.atan() * 2.0)?;
+            }
         }
         // Studio clamps OrthographicSize to [0.001, 100000].
         "OrthographicSize" => {
@@ -219,11 +832,21 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         "ViewStretch" => {
             store_prop(lua, r, key, Variant::Float32(number()?))?;
         }
+        "CameraType" => {
+            let v = enum_of(value, "CameraType").ok_or_else(|| {
+                rt_err(format!("Unable to assign property CameraType. EnumItem expected, got {}", value.type_name()))
+            })?;
+            if v != 6 {
+                with_cams(lua, |st| {
+                    st.rolls.remove(&r);
+                    st.interp.remove(&r);
+                })?;
+            }
+            store_prop(lua, r, key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(v)))?;
+        }
         "CameraSubject" => {
             let target = match value {
                 Value::Nil => {
-                    // In Roblox, setting workspace.CurrentCamera.CameraSubject = nil
-                    // resets it to the LocalPlayer's Character Humanoid if one exists.
                     let w = world(lua)?;
                     let d = w.d();
                     let is_current = d
@@ -273,22 +896,41 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     // The bundled PlayerModule consumes CameraOffset in both humanoid follow paths.
     (class == "Humanoid" && key == "CameraOffset")
-        || (class == "Camera" && matches!(key, "CameraSubject" | "DiagonalFieldOfView" | "MaxAxisFieldOfView"))
+        || (class == "Camera" && matches!(key, "CameraSubject" | "DiagonalFieldOfView" | "MaxAxisFieldOfView" | "FieldOfView" | "CFrame" | "CoordinateFrame"))
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     replenish_camera(lua)?;
-    let doc_id = match world(lua) {
-        Ok(w) => w.d().id,
-        Err(_) => return Ok(()),
+    // Sync spatial query cache on each physics/render step so newly parented parts
+    // enter GetLargestCutoffDistance on the next frame.
+    crate::runtime::ext::warm_queries(lua);
+    let cur_cam = {
+        let w = match world(lua) {
+            Ok(w) => w,
+            Err(_) => return Ok(()),
+        };
+        if w.side == Side::Server {
+            None
+        } else {
+            w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera"))
+        }
     };
+    if let Some(cam) = cur_cam {
+        let (added_screen, added_near) = with_cams(lua, |st| {
+            let s = st.start_cam != Some(cam) && st.screened.insert(cam);
+            let n = st.start_cam != Some(cam) && st.near_01.insert(cam);
+            (s, n)
+        })?;
+        if added_screen {
+            notify_prop_in(lua, cam, "ViewportSize");
+        }
+        if added_near {
+            notify_prop_in(lua, cam, "NearPlaneZ");
+        }
+    }
     let mut moves: Vec<(Ref, Xform, Xform, bool)> = Vec::new();
-    INTERP.with(|m| {
-        let mut m = m.borrow_mut();
-        m.retain(|(id, cam), it| {
-            if *id != doc_id {
-                return true;
-            }
+    with_cams(lua, |st| {
+        st.interp.retain(|cam, it| {
             it.t += dt;
             let k = (it.t / it.dur).min(1.0) as f32;
             let qa = Quat::from_mat3(&it.from.rot).normalize();
@@ -299,12 +941,12 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             moves.push((*cam, cf, focus, done));
             !done
         });
-    });
+    })?;
     for (cam, cf, focus, done) in moves {
         if !world(lua)?.d().exists(cam) {
             continue;
         }
-        store_prop(lua, cam, "CFrame", Variant::CFrame(cf.to_cframe()))?;
+        write_camera_cframe(lua, cam, cf)?;
         store_prop(lua, cam, "Focus", Variant::CFrame(focus.to_cframe()))?;
         if done {
             world(lua)?.fire(cam, "InterpolationFinished", vec![]);
@@ -313,13 +955,6 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     Ok(())
 }
 
-/// A Workspace.CurrentCamera a script destroyed, set to nil or moved out of
-/// Workspace is replaced at the frame's Heartbeat (`Document::
-/// replenish_camera`: the first Camera child of Workspace, else a new one),
-/// so scripts see nil only until then. [verified: Studio 0.747
-/// `Workspace::onHeartbeat` calls `Workspace::replenishCamera` every
-/// Heartbeat; neither the CurrentCamera setter nor
-/// `Workspace::onDescendantRemoving` does]
 fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
     let (ws, cam, made) = {
         let mut w = world(lua)?;
@@ -338,7 +973,6 @@ fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
     notify_prop_in(lua, ws, "CurrentCamera");
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

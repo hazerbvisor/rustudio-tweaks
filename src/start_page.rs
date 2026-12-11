@@ -259,6 +259,7 @@ pub(super) enum Do {
     Refresh,
     More(ExperienceSource),
     Account,
+    Settings,
     Copy(String),
 }
 
@@ -897,6 +898,9 @@ impl Editor {
                 if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O)) {
                     todo.push(Do::OpenFile(None));
                 }
+                if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::S)) {
+                    todo.push(Do::Settings);
+                }
             });
         }
 
@@ -1050,6 +1054,7 @@ impl Editor {
                     crate::studio_ui::save_recent(&self.ui);
                 }
                 Do::Account => self.game.account.open = !self.game.account.open,
+                Do::Settings => self.ui.studio_settings.open = !self.ui.studio_settings.open,
                 Do::Copy(s) => ctx.copy_text(s),
             }
         }
@@ -1164,6 +1169,51 @@ impl Editor {
                     if aresp.on_hover_text("Roblox account").clicked() {
                         todo.push(Do::Account);
                     }
+                }
+                let set_h = if touch { 32.0 } else { 24.0 };
+                let set_w = if touch { 32.0 } else { 28.0 };
+                let (sr, sresp) = ui.allocate_exact_size(Vec2::new(set_w, set_h), Sense::click());
+                self.ui_rects.insert("settings", sr);
+                let set_open = self.ui.studio_settings.open;
+                let set_hot = sresp.hovered() || sresp.is_pointer_button_down_on();
+                let set_fill = if set_open {
+                    theme::accent()
+                } else if set_hot {
+                    theme::hover_bg()
+                } else {
+                    theme::panel_alt()
+                };
+                let set_fg = if set_open {
+                    theme::text_on(theme::accent())
+                } else {
+                    theme::text()
+                };
+                ui.painter().rect_filled(sr, CornerRadius::same(4), set_fill);
+                if set_hot && !set_open {
+                    ui.painter().rect_stroke(
+                        sr,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0, theme::divider()),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                rustudio_engine::ti::paint(
+                    ui.painter(),
+                    Rect::from_center_size(sr.center(), Vec2::splat(if touch { 17.0 } else { 15.0 })),
+                    "settings",
+                    set_fg,
+                );
+                if set_hot {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if sresp
+                    .on_hover_text(format!(
+                        "Studio Settings ({})",
+                        crate::studio_ui::shortcut_label("Alt+S")
+                    ))
+                    .clicked()
+                {
+                    todo.push(Do::Settings);
                 }
                 ui.add_space(if narrow { 6.0 } else { 8.0 });
                 let search_w = if narrow {

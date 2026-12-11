@@ -1436,9 +1436,8 @@ pub struct WorldGuiPass {
     /// on first use. Keyed by egui's texture; the copy, its view, and the
     /// frame each was last used (and, for the font atlas, refilled).
     mips: std::collections::HashMap<wgpu::Texture, (wgpu::Texture, wgpu::TextureView, u64, TextureRevision)>,
-    /// Static textures' mip copies being made on another thread.
-    mips_making: std::collections::HashMap<wgpu::Texture, std::sync::mpsc::Receiver<(wgpu::Texture, wgpu::TextureView)>>,
-    /// Let-go mip copies waiting to be freed a few at a time (and whether
+    /// Static textures' mip copies being made on another thread (receiver + reserved bytes).
+    mips_making: std::collections::HashMap<wgpu::Texture, (std::sync::mpsc::Receiver<(wgpu::Texture, wgpu::TextureView)>, usize)>,
     /// they may be destroyed).
     mips_release: std::collections::VecDeque<(wgpu::Texture, bool)>,
     mip_pipeline: wgpu::RenderPipeline,
@@ -1756,7 +1755,13 @@ fn draw_mips(
             multiview_mask: None,
         });
         if let Some([left, top, right, bottom]) = dirty {
-            pass.set_scissor_rect(left, top, right - left, bottom - top);
+            let l = left.min(dst_size[0].saturating_sub(1));
+            let t = top.min(dst_size[1].saturating_sub(1));
+            let r = right.min(dst_size[0]);
+            let b = bottom.min(dst_size[1]);
+            if r > l && b > t {
+                pass.set_scissor_rect(l, t, r - l, b - t);
+            }
         }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bg, &[]);
@@ -1790,15 +1795,23 @@ pub fn font_atlas_key(width: u32, height: u32) -> egui_wgpu::prewarm::Key {
 /// A dirty rectangle in the source mip can affect a bilinear tap just
 /// outside its scaled bounds. Include a texel of padding on each side.
 fn mip_dirty_rect(rect: [u32; 4], source: [u32; 2], target: [u32; 2]) -> [u32; 4] {
-    let lower = |i: usize| {
-        let scaled = u64::from(rect[i]) * u64::from(target[i]) / u64::from(source[i]);
-        (scaled as u32).saturating_sub(1)
+    let max_x = target[0].max(1);
+    let max_y = target[1].max(1);
+    let src_x = source[0].max(1);
+    let src_y = source[1].max(1);
+    let lower = |v: u32, src: u32, dst: u32| -> u32 {
+        let scaled = u64::from(v) * u64::from(dst) / u64::from(src);
+        (scaled.min(u64::from(dst)) as u32).saturating_sub(1).min(dst - 1)
     };
-    let upper = |i: usize| {
-        let scaled = (u64::from(rect[i + 2]) * u64::from(target[i])).div_ceil(u64::from(source[i]));
-        (scaled as u32 + 1).min(target[i])
+    let upper = |v: u32, lo: u32, src: u32, dst: u32| -> u32 {
+        let scaled = (u64::from(v) * u64::from(dst)).div_ceil(u64::from(src));
+        (scaled.min(u64::from(dst)) as u32).saturating_add(1).clamp(lo + 1, dst)
     };
-    [lower(0), lower(1), upper(0), upper(1)]
+    let l = lower(rect[0], src_x, max_x);
+    let t = lower(rect[1], src_y, max_y);
+    let r = upper(rect[2], l, src_x, max_x);
+    let b = upper(rect[3], t, src_y, max_y);
+    [l, t, r, b]
 }
 
 impl WorldGuiPass {
@@ -2231,7 +2244,10 @@ impl WorldGuiPass {
 
     /// Copy and downsample a texture when its uploaded contents change.
     fn mips_vram_bytes(&self) -> usize {
-        self.mips.values().map(|(c, ..)| mip_tex_bytes(c)).sum()
+        let resident: usize = self.mips.values().map(|(c, ..)| mip_tex_bytes(c)).sum();
+        let in_flight: usize = self.mips_making.values().map(|(_, bytes)| *bytes).sum();
+        let releasing: usize = self.mips_release.iter().map(|(c, _)| mip_tex_bytes(c)).sum();
+        resident.saturating_add(in_flight).saturating_add(releasing)
     }
 
     /// Immediately frees all optional mipmap copies (and pending releases) so
@@ -2267,7 +2283,7 @@ impl WorldGuiPass {
     /// frame-to-frame GPU allocation/destruction thrashing when the visible
     /// working set exceeds the mip budget (overflow textures sample mip 0 directly).
     fn evict_mips_for(&mut self, need: usize) {
-        const LRU_MIN_IDLE_FRAMES: u64 = 120;
+        const LRU_MIN_IDLE_FRAMES: u64 = 60;
         let budget = crate::gpu_caps::world_gui_mips_budget();
         if budget == 0 || budget == usize::MAX || self.mips_vram_bytes().saturating_add(need) <= budget {
             return;
@@ -2312,25 +2328,36 @@ impl WorldGuiPass {
             return tex.create_view(&Default::default());
         }
         let frame = self.frame;
+        let size = tex.size();
         let mut dirty = None;
         let reuse = if let Some((copy, view, used, last)) = self.mips.get_mut(tex) {
             *used = frame;
-            if *last == revision {
-                return view.clone();
-            }
-            // The Context only tracks its latest delta. After skipped
-            // revisions, refill the full copy to include every missed write.
-            if let (TextureRevision::Atlas(previous), TextureRevision::Atlas(current)) = (*last, revision) {
-                if previous.wrapping_add(1) == current {
-                    dirty = self.font_texture_update.and_then(|(_, rect)| rect);
+            if copy.size() != size {
+                None
+            } else {
+                if *last == revision {
+                    return view.clone();
                 }
+                // The Context only tracks its latest delta. After skipped
+                // revisions, refill the full copy to include every missed write.
+                if let (TextureRevision::Atlas(previous), TextureRevision::Atlas(current)) = (*last, revision) {
+                    if previous.wrapping_add(1) == current {
+                        dirty = self.font_texture_update.and_then(|(_, rect)| rect).filter(|r| {
+                            r[0] < r[2] && r[1] < r[3] && r[2] <= size.width && r[3] <= size.height
+                        });
+                    }
+                }
+                *last = revision;
+                Some((copy.clone(), view.clone()))
             }
-            *last = revision;
-            Some((copy.clone(), view.clone()))
         } else {
             None
         };
-        let size = tex.size();
+        if reuse.is_none() {
+            if let Some((old_copy, ..)) = self.mips.remove(tex) {
+                self.mips_release.push_back((old_copy, true));
+            }
+        }
         let levels = 32 - size.width.max(size.height).max(1).leading_zeros();
         let _scope = rustudio_core::bench::scope(if reuse.is_some() { "gui_mip_update" } else { "gui_mip_new" });
         if reuse.is_none() && std::env::var_os("RUSTUDIO_ATLAS_TRACE").is_some() {
@@ -2439,9 +2466,9 @@ impl WorldGuiPass {
         // (let-go copies and bind groups are freed on another thread:
         // freeing a large texture costs an integrated GPU's driver tens of
         // milliseconds)
-        let gone_mips: Vec<_> = self.mips.extract_if(|_, (_, _, used, _)| frame - *used >= 600).collect();
+        let gone_mips: Vec<_> = self.mips.extract_if(|_, (_, _, used, _)| frame - *used >= 300).collect();
         let egui = rs.renderer.read();
-        let gone_groups: Vec<_> = self.tex_groups.extract_if(|_, (_, _, used)| frame - *used >= 600).collect();
+        let gone_groups: Vec<_> = self.tex_groups.extract_if(|_, (_, _, used)| frame - *used >= 300).collect();
         if !gone_groups.is_empty() {
             egui_wgpu::prewarm::drop_gpu_later(gone_groups);
         }
@@ -2453,7 +2480,7 @@ impl WorldGuiPass {
             let sampled = self.tex_groups.values().any(|(t, _, _)| *t == tex);
             self.mips_release.push_back((copy, !sampled));
         }
-        let mut budget: u64 = 8 << 20;
+        let mut budget: u64 = if self.mips_release.len() > 8 { 32 << 20 } else { 16 << 20 };
         let mut first = true;
         while let Some((copy, _)) = self.mips_release.front() {
             let size = copy.size();
@@ -2503,16 +2530,19 @@ impl WorldGuiPass {
             // (a static image's mip copy is made on another thread the first
             // time it is drawn; until it is, it draws as an image still
             // loading does: not at all. Fixed-step runs make it here.)
+            const MAX_IN_FLIGHT_MIPS: usize = 4;
             if mipped
                 && revision == TextureRevision::Static
                 && !this.mips.contains_key(&tex)
                 && !rustudio_core::sim_clock::on()
                 && !crate::gpu_caps::single_context_backend(device)
                 && !crate::gpu_health::oom_seen()
-                && this.mips_vram_bytes().saturating_add(mip_tex_bytes(&tex))
-                    <= crate::gpu_caps::world_gui_mips_budget()
+                && (this.mips_making.contains_key(&tex)
+                    || (this.mips_making.len() < MAX_IN_FLIGHT_MIPS
+                        && this.mips_vram_bytes().saturating_add(mip_tex_bytes(&tex))
+                            <= crate::gpu_caps::world_gui_mips_budget()))
             {
-                match this.mips_making.get(&tex).map(|rx| rx.try_recv()) {
+                match this.mips_making.get(&tex).map(|(rx, _)| rx.try_recv()) {
                     Some(Ok((copy, view))) => {
                         this.mips_making.remove(&tex);
                         this.mips.insert(tex.clone(), (copy, view, frame, revision));
@@ -2526,6 +2556,7 @@ impl WorldGuiPass {
                         let (device, queue) = (device.clone(), rs.queue.clone());
                         let (pipeline, bgl, sampler) = (this.mip_pipeline.clone(), this.mip_bgl.clone(), this.mip_sampler.clone());
                         let source = tex.clone();
+                        let need = mip_tex_bytes(&tex);
                         let made = std::thread::Builder::new().name("gui-mips".into()).spawn(move || {
                             // (GPU objects drop before the hold: render_thread::quiesce)
                             let Some(_gpu) = crate::render_thread::gpu_work() else { return };
@@ -2554,7 +2585,7 @@ impl WorldGuiPass {
                             let _ = tx.send((copy, view));
                         });
                         if made.is_ok() {
-                            this.mips_making.insert(tex.clone(), rx);
+                            this.mips_making.insert(tex.clone(), (rx, need));
                             return None;
                         }
                     }
@@ -2577,7 +2608,18 @@ impl WorldGuiPass {
             if crate::gpu_caps::pop_error_scope(val).is_some() {
                 return Some(this.white.clone());
             }
-            this.tex_groups.insert((id, wrap), (tex, bg.clone(), frame));
+            if let Some((old_tex, old_bg, _)) = this.tex_groups.insert((id, wrap), (tex.clone(), bg.clone(), frame)) {
+                if old_tex != tex {
+                    egui_wgpu::prewarm::drop_gpu_later(old_bg);
+                    // Release a replaced texture's mip copy immediately (e.g. a grown
+                    // font atlas) if no other cached bind group still samples it.
+                    if !this.tex_groups.values().any(|(t, _, _)| *t == old_tex) {
+                        if let Some((copy, ..)) = this.mips.remove(&old_tex) {
+                            this.mips_release.push_back((copy, true));
+                        }
+                    }
+                }
+            }
             Some(bg)
         };
         // SurfaceGuis: the meshes new this frame staged into the kept buffer.
@@ -3173,6 +3215,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mip_dirty_rect_clamps_out_of_bounds_inputs_safely() {
+        // Out-of-bounds dirty rect (e.g. stale atlas rect against smaller texture)
+        // must never underflow or exceed target bounds.
+        let r = mip_dirty_rect([830, 400, 900, 450], [512, 256], [512, 256]);
+        assert!(r[0] < r[2] && r[2] <= 512, "x out of bounds: {r:?}");
+        assert!(r[1] < r[3] && r[3] <= 256, "y out of bounds: {r:?}");
+        // Downsampled through every mip level down to 1x1 stays valid.
+        let mut rect = [830, 400, 900, 450];
+        let mut src = [1024, 512];
+        for l in 0..=10 {
+            let dst = [(1024u32 >> l).max(1), (512u32 >> l).max(1)];
+            rect = mip_dirty_rect(rect, src, dst);
+            assert!(rect[0] < rect[2] && rect[2] <= dst[0], "level {l}: {rect:?} vs {dst:?}");
+            assert!(rect[1] < rect[3] && rect[3] <= dst[1], "level {l}: {rect:?} vs {dst:?}");
+            src = dst;
         }
     }
 

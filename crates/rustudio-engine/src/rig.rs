@@ -110,24 +110,27 @@ pub(crate) const PROPORTIONS_NORMAL: [[f32; 3]; 8] = [
     [1.023, 1.506, 1.023],
     [1.079, 1.267, 1.129],
 ];
+// Exact f32 ratios adapted from roblox-engine-emulator (src/lua/rigs.luau).
 pub(crate) const PROPORTIONS_SLENDER: [[f32; 3]; 8] = [
-    [0.905346, 1.204232, 1.013333],
-    [0.985687, 1.004605, 1.013333],
-    [0.896289, 0.942, 0.896289],
-    [1.003556, 1.207921, 1.006222],
-    [0.947556, 1.174, 1.094222],
-    [0.976145, 1.40093, 0.909333],
-    [0.976145, 1.300518, 0.909333],
-    [1.02958, 1.133274, 1.003556],
+    [0.905346155166626, 1.204231858253479, 1.0133333206176758],
+    [0.9856870174407959, 1.0046048164367676, 1.0133333206176758],
+    [0.8962891697883606, 0.942, 0.8962892293930054],
+    [1.0035555362701416, 1.2079209089279175, 1.0062222480773926],
+    [0.9475555419921875, 1.174, 1.0942221879959106],
+    [0.9761450886726379, 1.4009301662445068, 0.909333348274231],
+    [0.9761450886726379, 1.3005181550979614, 0.909333348274231],
+    [1.0295801162719727, 1.1332736015319824, 1.0035555362701416],
 ];
 
 /// The proportions a body type / proportion pair asks of a part, relative
 /// to Classic: lerp(1, lerp(Normal, Slender, proportion), body_type).
 pub(crate) fn proportion_target(name: &str, proportion: f32, body_type: f32) -> Vec3 {
     let Some(k) = part_kind(name) else { return Vec3::ONE };
+    let p = proportion.clamp(0.0, 1.0);
+    let b = body_type.clamp(0.0, 1.0);
     let n = Vec3::from(PROPORTIONS_NORMAL[k]);
     let sl = Vec3::from(PROPORTIONS_SLENDER[k]);
-    Vec3::ONE.lerp(n.lerp(sl, proportion), body_type)
+    Vec3::ONE + b * ((n + p * (sl - n)) - Vec3::ONE)
 }
 
 
@@ -771,13 +774,45 @@ pub fn insert_character(
     scales: &Scales,
     humanoid: InstanceBuilder,
 ) -> Ref {
-    let model = match studio_character(dom, parent, name, rig, colors, scales, humanoid) {
+    insert_character_inner(dom, parent, name, rig, colors, scales, humanoid, true)
+}
+
+/// Like [`insert_character`] but leaves R15 unscaled so callers can run
+/// [`upgrade_rig`] before calling [`apply_r15_scales`] (matching Roblox's
+/// `CreateHumanoidModelFromDescription` order so `JointRotation` receives
+/// `OriginalPosition` and `BallSocketConstraint.MaxFrictionTorque` scales).
+pub fn insert_character_unscaled(
+    dom: &mut rbx_dom_weak::WeakDom,
+    parent: Ref,
+    name: &str,
+    rig: RigType,
+    colors: &BodyColors,
+    scales: &Scales,
+    humanoid: InstanceBuilder,
+) -> Ref {
+    insert_character_inner(dom, parent, name, rig, colors, scales, humanoid, false)
+}
+
+fn insert_character_inner(
+    dom: &mut rbx_dom_weak::WeakDom,
+    parent: Ref,
+    name: &str,
+    rig: RigType,
+    colors: &BodyColors,
+    scales: &Scales,
+    humanoid: InstanceBuilder,
+    scale_now: bool,
+) -> Ref {
+    let model = match studio_character(dom, parent, name, rig, colors, scales, humanoid, scale_now) {
         Ok(m) => m,
-        Err(humanoid) => dom.insert(parent, build_default(name, rig, colors, scales, humanoid)),
+        Err(humanoid) => {
+            let m = dom.insert(parent, build_default(name, rig, colors, scales, humanoid));
+            if rig == RigType::R15 {
+                turn_r15_grips(dom, m);
+            }
+            m
+        }
     };
-    if rig == RigType::R15 {
-        turn_r15_grips(dom, model);
-    }
     model
 }
 
@@ -790,14 +825,22 @@ fn turn_r15_grips(dom: &mut rbx_dom_weak::WeakDom, model: Ref) {
     let child = |dom: &rbx_dom_weak::WeakDom, of: Ref, n: &str| {
         dom.get_by_ref(of)?.children().iter().copied().find(|c| dom.get_by_ref(*c).is_some_and(|i| i.name == n))
     };
+    let c = (-std::f64::consts::FRAC_PI_2).cos() as f32;
     for (hand, grip) in [("LeftHand", "LeftGripAttachment"), ("RightHand", "RightGripAttachment")] {
         let Some(att) = child(dom, model, hand).and_then(|h| child(dom, h, grip)) else { continue };
         let Some(inst) = dom.get_by_ref_mut(att) else { continue };
         let pos = match inst.properties.get(&ustr("CFrame")) {
-            Some(Variant::CFrame(cf)) => Vec3::new(cf.position.x, cf.position.y, cf.position.z),
-            _ => Vec3::ZERO,
+            Some(Variant::CFrame(cf)) => cf.position,
+            _ => Vector3::new(0.0, 0.0, 0.0),
         };
-        let cf = Xform { pos, rot: Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2) }.to_cframe();
+        let cf = CFrame::new(
+            pos,
+            rbx_dom_weak::types::Matrix3::new(
+                Vector3::new(1.0, 0.0, -0.0),
+                Vector3::new(0.0, c, 1.0),
+                Vector3::new(0.0, -1.0, c),
+            ),
+        );
         inst.properties.insert(ustr("CFrame"), Variant::CFrame(cf));
     }
 }
@@ -816,17 +859,17 @@ fn take_from_file(
     let mut file = Document::decode(&bytes).ok()?;
     let root = file.root_ref();
     let top = dom_class_child(&file, root, class)?;
-    // A model made for a script starts without a parent; rbx_dom_weak only
-    // moves into an instance, so it waits in a parentless holder.
-    let parent = if parent.is_some() {
-        parent
+    if parent.is_some() {
+        file.transfer(top, dom, parent);
     } else {
-        dom.insert(
+        let holder = dom.insert(
             Ref::none(),
             InstanceBuilder::new("Folder").with_name("CharacterHolder"),
-        )
-    };
-    file.transfer(top, dom, parent);
+        );
+        file.transfer(top, dom, holder);
+        dom.transfer_within(top, Ref::none());
+        dom.destroy(holder);
+    }
     Some(top)
 }
 
@@ -838,6 +881,7 @@ fn studio_character(
     colors: &BodyColors,
     scales: &Scales,
     humanoid: InstanceBuilder,
+    scale_now: bool,
 ) -> Result<Ref, InstanceBuilder> {
     let Some(path) = studio_character_file(rig) else {
         return Err(humanoid);
@@ -915,7 +959,10 @@ fn studio_character(
                     dom.destroy(old);
                 }
             }
-            apply_r15_scales(dom, m, &s);
+            turn_r15_grips(dom, m);
+            if scale_now {
+                apply_r15_scales(dom, m, &s);
+            }
         }
         RigType::R6 => {
             for (jn, p0, p1, c0, c1) in R6_CLASSIC_JOINTS {
@@ -955,15 +1002,18 @@ fn studio_character(
         set(dom, p, "CanCollide", false);
         set(dom, p, "Anchored", false);
         if let Some(l) = limb {
-            let c = match l {
-                Limb::Head => colors.head,
-                Limb::Torso | Limb::Root => colors.torso,
-                Limb::LeftArm => colors.left_arm,
-                Limb::RightArm => colors.right_arm,
-                Limb::LeftLeg => colors.left_leg,
-                Limb::RightLeg => colors.right_leg,
-            };
-            set(dom, p, "Color", Color3uint8::new(c[0], c[1], c[2]));
+            if l != Limb::Root {
+                let c = match l {
+                    Limb::Head => colors.head,
+                    Limb::Torso => colors.torso,
+                    Limb::LeftArm => colors.left_arm,
+                    Limb::RightArm => colors.right_arm,
+                    Limb::LeftLeg => colors.left_leg,
+                    Limb::RightLeg => colors.right_leg,
+                    Limb::Root => unreachable!(),
+                };
+                set(dom, p, "Color", Color3uint8::new(c[0], c[1], c[2]));
+            }
         }
     }
     let bc = |c: [u8; 3]| Color3::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
@@ -989,7 +1039,22 @@ fn studio_character(
 /// default HumanoidDescription (BodyTypeScale 0.3, ProportionScale 1) this
 /// gives Studio's own Play character's sizes (mech::R15_DEFAULT_PART_SIZES);
 /// an avatar with BodyTypeScale 0 keeps the file's sizes.
-fn apply_r15_scales(dom: &mut rbx_dom_weak::WeakDom, m: Ref, s: &Scales) {
+// Adapted from roblox-engine-emulator (src/lua/rigs.luau).
+fn default_description_friction(name: &str) -> Option<f32> {
+    Some(match name {
+        "LeftHand" | "RightHand" => 16.179_634_1,
+        "LeftLowerArm" | "RightLowerArm" => 55.882_801_1,
+        "LeftUpperArm" | "RightUpperArm" => 47.937_030_8,
+        "LeftFoot" | "RightFoot" => 25.253_055_6,
+        "LeftLowerLeg" | "RightLowerLeg" => 67.240_417_5,
+        "UpperTorso" => 40.519_500_7,
+        "LeftUpperLeg" | "RightUpperLeg" => 24.025_192_3,
+        "Head" => 37.704_803_5,
+        _ => return None,
+    })
+}
+
+pub fn apply_r15_scales(dom: &mut rbx_dom_weak::WeakDom, m: Ref, s: &Scales) {
     let v3_of = |dom: &rbx_dom_weak::WeakDom, r: Ref, k: &str| match dom
         .get_by_ref(r)
         .and_then(|i| i.properties.get(&ustr(k)))
@@ -997,42 +1062,184 @@ fn apply_r15_scales(dom: &mut rbx_dom_weak::WeakDom, m: Ref, s: &Scales) {
         Some(Variant::Vector3(v)) => Some(Vec3::new(v.x, v.y, v.z)),
         _ => None,
     };
+    let cf_of = |dom: &rbx_dom_weak::WeakDom, r: Ref| match dom
+        .get_by_ref(r)
+        .and_then(|i| i.properties.get(&ustr("CFrame")))
+    {
+        Some(Variant::CFrame(c)) => *c,
+        _ => CFrame::identity(),
+    };
     let parts: Vec<Ref> = dom
         .get_by_ref(m)
         .map(|i| i.children().to_vec())
         .unwrap_or_default();
-    let unit_hwd = s.height == 1.0 && s.width == 1.0 && s.depth == 1.0 && s.head == 1.0;
-    for p in &parts {
-        let name = dom.get_by_ref(*p).map(|i| i.name.clone()).unwrap_or_default();
-        let head = name == "Head";
-        let orig = dom_child(dom, *p, "OriginalSize").and_then(|o| v3_of(dom, o, "Value"));
-        // A part the body type doesn't shape (the HumanoidRootPart) keeps
-        // its file CFrames at unit scales: its RootRigAttachment's
-        // OriginalPosition in the body file is stale (-0.35 against the
-        // real -1.0).
-        if part_kind(&name).is_none() && unit_hwd {
+    let is_default = s.body_type == 0.3_f32
+        && s.proportion == 1.0
+        && s.width == 1.0
+        && s.height == 1.0
+        && s.depth == 1.0
+        && s.head == 1.0;
+    let body_axes = Vec3::new(s.width, s.height, s.depth);
+    let root = dom_child(dom, m, "HumanoidRootPart");
+    for &p in &parts {
+        let Some(inst) = dom.get_by_ref(p) else { continue };
+        if !matches!(inst.class.as_str(), "Part" | "MeshPart") {
             continue;
         }
-        let ratio = proportion_target(&name, s.proportion, s.body_type);
-        let scale = |v: Vec3| scale_vec(v * ratio, s, head);
-        if let Some(orig) = orig {
-            set(dom, *p, "Size", rv(scale(orig)));
+        let name = inst.name.clone();
+        let kind = part_kind(&name);
+        if kind.is_none() && Some(p) != root {
+            continue;
         }
+        // Ensure every descendant Attachment has OriginalPosition (including
+        // JointRotation inside shoulder RigAttachments, adapted from
+        // roblox-engine-emulator src/lua/rigs.luau).
+        let mut att_desc: Vec<Ref> = Vec::new();
+        let mut stack: Vec<Ref> = dom.get_by_ref(p).map(|i| i.children().to_vec()).unwrap_or_default();
+        while let Some(c) = stack.pop() {
+            if let Some(ci) = dom.get_by_ref(c) {
+                if ci.class == "Attachment" {
+                    att_desc.push(c);
+                }
+                for &gc in ci.children() {
+                    stack.push(gc);
+                }
+            }
+        }
+        for a in att_desc {
+            if dom_child(dom, a, "OriginalPosition").is_none() {
+                let mut pos = {
+                    let c = cf_of(dom, a);
+                    Vec3::new(c.position.x, c.position.y, c.position.z)
+                };
+                if let Some(parent_ref) = dom.get_by_ref(a).map(|i| i.parent()) {
+                    if dom.get_by_ref(parent_ref).is_some_and(|pi| pi.class == "Attachment") {
+                        let pxf = Xform::from_cframe(&cf_of(dom, parent_ref));
+                        let cxf = Xform::from_cframe(&cf_of(dom, a));
+                        pos = pxf.pos + pxf.rot * cxf.pos;
+                    }
+                }
+                dom.insert(
+                    a,
+                    InstanceBuilder::new("Vector3Value")
+                        .with_name("OriginalPosition")
+                        .with_property("Value", Variant::Vector3(Vector3::new(pos.x, pos.y, pos.z))),
+                );
+            }
+        }
+        let head = name == "Head";
+        let factor = if kind.is_some() {
+            proportion_target(&name, s.proportion, s.body_type)
+        } else {
+            Vec3::ONE
+        };
+        let axes = if head { Vec3::splat(s.head) } else { body_axes };
+        if factor * axes == Vec3::ONE {
+            continue;
+        }
+        let before = dom_child(dom, p, "OriginalSize")
+            .and_then(|o| v3_of(dom, o, "Value"))
+            .or_else(|| v3_of(dom, p, "Size"))
+            .unwrap_or(Vec3::ONE);
+        let new_size = (before * factor) * axes;
+        set(dom, p, "Size", rv(new_size));
+        let vol_before = before.x as f64 * before.y as f64 * before.z as f64;
+        let vol_after = new_size.x as f64 * new_size.y as f64 * new_size.z as f64;
         let kids: Vec<Ref> = dom
-            .get_by_ref(*p)
+            .get_by_ref(p)
             .map(|i| i.children().to_vec())
             .unwrap_or_default();
-        for a in kids {
-            if dom.get_by_ref(a).is_some_and(|i| i.class == "Attachment") {
-                if let Some(orig) =
-                    dom_child(dom, a, "OriginalPosition").and_then(|o| v3_of(dom, o, "Value"))
-                {
-                    set(dom, a, "CFrame", cf_at(scale(orig)));
+        for c in kids {
+            let class = dom.get_by_ref(c).map(|i| i.class.clone()).unwrap_or_default();
+            if class == "Attachment" {
+                let cur_cf = cf_of(dom, c);
+                let new_pos = if kind.is_some() {
+                    let orig = dom_child(dom, c, "OriginalPosition")
+                        .and_then(|o| v3_of(dom, o, "Value"))
+                        .unwrap_or(Vec3::new(cur_cf.position.x, cur_cf.position.y, cur_cf.position.z));
+                    (orig * factor) * axes
+                } else {
+                    Vec3::new(cur_cf.position.x, cur_cf.position.y, cur_cf.position.z) * axes
+                };
+                let next_cf = CFrame::new(
+                    Vector3::new(new_pos.x, new_pos.y, new_pos.z),
+                    cur_cf.orientation,
+                );
+                set(dom, c, "CFrame", next_cf);
+            } else if class == "BallSocketConstraint" {
+                let next_f = if is_default {
+                    default_description_friction(&name)
+                } else if vol_before != 0.0 {
+                    let cur_f = match dom.get_by_ref(c).and_then(|i| i.properties.get(&ustr("MaxFrictionTorque"))) {
+                        Some(Variant::Float32(v)) => *v as f64,
+                        Some(Variant::Float64(v)) => *v,
+                        _ => 0.0,
+                    };
+                    Some((cur_f * vol_after / vol_before) as f32)
+                } else {
+                    None
+                };
+                if let Some(f) = next_f {
+                    set(dom, c, "MaxFrictionTorque", f);
                 }
             }
         }
     }
-    reseat_r15_joints(dom, m);
+    // Update Motor6D C0/C1 from RigAttachments (without resetting HipHeight
+    // when neither BodyTypeScale nor HeightScale changed).
+    for &p in &parts {
+        let kids: Vec<Ref> = dom
+            .get_by_ref(p)
+            .map(|i| i.children().to_vec())
+            .unwrap_or_default();
+        for j in kids {
+            let Some(i) = dom.get_by_ref(j) else { continue };
+            if i.class != "Motor6D" {
+                continue;
+            }
+            let att = format!("{}RigAttachment", i.name);
+            let ends = ["Part0", "Part1"].map(|k| match i.properties.get(&ustr(k)) {
+                Some(Variant::Ref(r)) => *r,
+                _ => Ref::none(),
+            });
+            for (k, part) in ["C0", "C1"].iter().zip(ends) {
+                let cf = dom_child(dom, part, &att)
+                    .and_then(|a| dom.get_by_ref(a)?.properties.get(&ustr("CFrame")).cloned());
+                if let Some(cf) = cf {
+                    set(dom, j, k, cf);
+                }
+            }
+        }
+    }
+    if let Some(h) = dom_class_child(dom, m, "Humanoid") {
+        if is_default {
+            set(dom, h, "HipHeight", 2.19242311_f32);
+        } else if s.body_type.clamp(0.0, 1.0) != 0.0 || s.height != 1.0 {
+            if let Some(hip) = r15_hip_height_right(dom, m) {
+                set(dom, h, "HipHeight", hip);
+            }
+        }
+    }
+}
+
+fn r15_hip_height_right(dom: &rbx_dom_weak::WeakDom, m: Ref) -> Option<f32> {
+    let y_of = |r: Ref, k: &str| match dom.get_by_ref(r)?.properties.get(&ustr(k)) {
+        Some(Variant::CFrame(c)) => Some(c.position.y as f64),
+        Some(Variant::Vector3(v)) => Some(v.y as f64),
+        _ => None,
+    };
+    let att = |part: &str, name: &str| y_of(dom_child(dom, dom_child(dom, m, part)?, name)?, "CFrame");
+    let root = dom_child(dom, m, "HumanoidRootPart")?;
+    let foot = dom_child(dom, m, "RightFoot")?;
+    let ankle_y = att("HumanoidRootPart", "RootRigAttachment")?
+        - att("LowerTorso", "RootRigAttachment")?
+        + att("LowerTorso", "RightHipRigAttachment")?
+        - att("RightUpperLeg", "RightHipRigAttachment")?
+        + att("RightUpperLeg", "RightKneeRigAttachment")?
+        - att("RightLowerLeg", "RightKneeRigAttachment")?
+        + att("RightLowerLeg", "RightAnkleRigAttachment")?
+        - att("RightFoot", "RightAnkleRigAttachment")?;
+    Some((-y_of(root, "Size")? * 0.5 - (ankle_y - y_of(foot, "Size")? * 0.5)) as f32)
 }
 
 /// Re-seats each R15 Motor6D on its two RigAttachments and sets the
@@ -2367,29 +2574,32 @@ pub struct UpgradeSpec {
 }
 
 pub fn upgrade_spec(joint: &str) -> Option<UpgradeSpec> {
+    // Unscaled Classic R15 BallSocketConstraint MaxFrictionTorque values
+    // (scaled by part volume in apply_r15_scales; adapted from
+    // roblox-engine-emulator src/lua/rigs.luau).
     let s = |upper, lo, hi, friction| UpgradeSpec { upper, twist: (lo, hi), friction, rotation: None };
     Some(match joint {
-        "LeftWrist" | "RightWrist" => s(30.0, -10.0, 10.0, 16.179_634),
-        "LeftElbow" | "RightElbow" => s(20.0, 5.0, 120.0, 55.882_8),
+        "LeftWrist" | "RightWrist" => s(30.0, -10.0, 10.0, 15.193_29),
+        "LeftElbow" | "RightElbow" => s(20.0, 5.0, 120.0, 52.447_754),
         "LeftShoulder" => UpgradeSpec {
             rotation: Some((
                 [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
                 [0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0],
             )),
-            ..s(110.0, -85.0, 85.0, 47.937_03)
+            ..s(110.0, -85.0, 85.0, 44.990_4)
         },
         "RightShoulder" => UpgradeSpec {
             rotation: Some((
                 [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
                 [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
             )),
-            ..s(110.0, -85.0, 85.0, 47.937_03)
+            ..s(110.0, -85.0, 85.0, 44.990_4)
         },
-        "LeftAnkle" | "RightAnkle" => s(10.0, -10.0, 10.0, 25.253_056),
-        "LeftKnee" | "RightKnee" => s(5.0, -120.0, -5.0, 67.240_42),
-        "Waist" => s(20.0, -40.0, 20.0, 40.519_5),
-        "LeftHip" | "RightHip" => s(40.0, -5.0, 80.0, 24.025_192),
-        "Neck" => s(45.0, -40.0, 40.0, 37.704_8),
+        "LeftAnkle" | "RightAnkle" => s(10.0, -10.0, 10.0, 24.042_973),
+        "LeftKnee" | "RightKnee" => s(5.0, -120.0, -5.0, 63.861_28),
+        "Waist" => s(20.0, -40.0, 20.0, 39.139_515),
+        "LeftHip" | "RightHip" => s(40.0, -5.0, 80.0, 22.204_262),
+        "Neck" => s(45.0, -40.0, 40.0, 40.876_52),
         _ => return None,
     })
 }

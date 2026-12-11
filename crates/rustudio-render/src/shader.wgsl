@@ -117,6 +117,8 @@ struct Globals {
     low_outdoor: vec4<f32>,
     sun_disc: vec4<f32>,       // xyz true astronomical sun direction, w tan(SunAngularSize/2) (0 = hidden)
     sun_disc_color: vec4<f32>, // xyz linear HDR sun colour (pre-texture, pre-atmos), w 1 = sample bound sun tex, 0 = procedural disc
+    moon_disc: vec4<f32>,      // xyz moon direction, w tan(MoonAngularSize/2) (0 = hidden)
+    moon_disc_color: vec4<f32>, // xyz linear HDR moon colour (pre-texture, pre-atmos), w 1 = sample bound moon tex, 0 = procedural disc
 };
 
 struct Light {
@@ -605,6 +607,64 @@ fn add_sun_disc(c: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     return e_out * e_out / k;
 }
 
+/// Moon celestial body: tangent-plane billboard at GetMoonDirection with
+/// angular diameter Sky.MoonAngularSize, modulated by Sky.MoonTextureId (bound
+/// at emissive_tex) or a procedural lunar disc fallback, attenuated by
+/// Atmosphere zenith transmittance exp2(fogOffset.x) and additively blended in
+/// Studio's sqrt-encoded HDR scene space.
+fn add_moon_disc(c: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    if (g.moon_disc.w <= 0.0) {
+        return c;
+    }
+    let m = g.moon_disc.xyz;
+    let cos_a = dot(dir, m);
+    if (cos_a <= 0.0) {
+        return c;
+    }
+    let u_raw = vec3<f32>(0.0, 1.0, 0.0) - m * m.y;
+    let moon_up = select(
+        normalize(vec3<f32>(0.0, 0.0, 1.0) - m * m.z),
+        normalize(u_raw),
+        length(u_raw) > 0.001,
+    );
+    let moon_right = cross(m, moon_up);
+    let p = dir / cos_a - m;
+    let q = vec2<f32>(dot(p, moon_right), dot(p, moon_up)) / g.moon_disc.w;
+    if (abs(q.x) > 1.0 || abs(q.y) > 1.0) {
+        return c;
+    }
+
+    var tex_rgb = vec3<f32>(1.0);
+    var tex_a = 0.0;
+    if (g.moon_disc_color.w > 0.5) {
+        let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+        let t = textureSampleLevel(emissive_tex, tex_sampler, uv, 0.0);
+        tex_rgb = t.rgb;
+        tex_a = t.a;
+    } else {
+        // Offline procedural fallback matching Roblox's default moon texture.
+        let r = length(q);
+        let edge = 1.0 - smoothstep(0.76, 0.92, r);
+        let halo = 0.14 * pow(max(1.0 - smoothstep(0.72, 1.0, r), 0.0), 1.8);
+        let maria = 0.5 + 0.5 * sin(q.x * 5.2 + 0.8) * cos(q.y * 4.7 - 0.5)
+            * sin((q.x - q.y) * 3.1 + 1.2);
+        tex_rgb = vec3<f32>(0.93, 0.95, 1.0) * (0.84 + 0.16 * maria);
+        tex_a = clamp(edge + halo, 0.0, 1.0);
+    }
+
+    if (tex_a <= 0.0) {
+        return c;
+    }
+
+    let atmos_atten = select(1.0, exp2(g.atmos_sky.x), g.atmos.w > 0.5);
+    let moon_lin = (tex_rgb * tex_rgb) * g.moon_disc_color.rgb * atmos_atten;
+    let k = 0.25 * max(g.params.y, 1e-4);
+    let e_sky = sqrt(clamp(max(c, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let e_moon = sqrt(clamp(max(moon_lin, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0))) * tex_a;
+    let e_out = min(e_sky + e_moon, vec3<f32>(1.0));
+    return e_out * e_out / k;
+}
+
 /// Night starfield (Sky.StarCount in g.sky_rot.x): jittered cube-face grid
 /// weighted by exact cube-to-sphere solid angle so density is uniform across
 /// the sky, with resolution-independent ~1 px anti-aliased points and natural
@@ -694,6 +754,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     }
     c += night_stars(dir, px_ang);
     c = add_sun_disc(c, dir);
+    c = add_moon_disc(c, dir);
 //#if PIXEL_PROBE
     pixel_probe_push(in.pos, 5.0, 0u, 1.0, c, 0.0, dir, 0.0, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), 0.0, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), c);
 //#endif
@@ -1335,26 +1396,57 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
         result.diffuse = local_lights(world, n);
         return result;
     }
+    let r2 = rough * rough;
+    let a = r2 * r2;
+    let a_num = a + a * a;
+    let ss_kd = ss * kd;
     let span = light_span(world);
     for (var j = span.start; j < span.end; j++) {
         if (light_culled(span, j, world, n)) { continue; }
         let li = light_index(span, j);
         let light = lights[li];
-        var radiance = local_light(light, world, n);
-        if (!any(radiance > vec3<f32>(0.0))) { continue; }
-        if (light.extra.w >= 0.0) { radiance *= light_shadow(i32(light.extra.w), world); }
-        else if (light.extra.z > 0.5) { radiance *= light_occlusion(world, n, light_point(light, world)); }
-        let direction = normalize(light_point(light, world) - world);
+        let range = light.pos_range.w;
+        if (range <= 0.0) { continue; }
+        let lp = light_point(light, world);
+        let to = lp - world;
+        let d2 = dot(to, to);
+        if (d2 >= range * range) { continue; }
+        let d = sqrt(d2);
+        let direction = to / max(d, 1e-4);
+        var k = light_falloff(d, range);
+        let kind = light.color.w;
+        var ndl = max(dot(n, direction), 0.0);
+        if (kind > 0.5) {
+            let c = dot(-direction, light.dir.xyz);
+            var cone: f32;
+            if (kind > 1.5 && light.dir.w >= 0.9999) {
+                cone = smoothstep(0.998, 0.9999, c);
+            } else {
+                cone = clamp((c - light.dir.w) / max(1.0 - light.dir.w, 1e-3), 0.0, 1.0);
+            }
+            k *= cone * cone;
+            if (kind > 1.5) {
+                k *= step(0.0, c);
+                ndl = clamp(dot(n, direction) + sqrt(light.extra.x * light.extra.y) / max(d, 1e-3), 0.0, 1.0);
+            }
+        }
+        var atten = k * ndl;
+        if (atten <= 0.0) { continue; }
+        if (light.extra.w >= 0.0) { atten *= light_shadow(i32(light.extra.w), world); }
+        else if (light.extra.z > 0.5) { atten *= light_occlusion(world, n, lp); }
+        if (atten <= 0.0) { continue; }
+        let radiance = light.color.rgb * atten;
         let vh = v + direction;
         let h = vh * inverseSqrt(max(dot(vh, vh), 0.0001));
         let nh = max(dot(n, h), 0.001);
         let lh = dot(direction, h);
-        let edge = pow(1.0 - lh, 5.0);
+        let e = 1.0 - lh;
+        let e2 = e * e;
+        let edge = e2 * e2 * e;
         let fresnel = vec3<f32>(edge) + f0 * (1.0 - edge);
-        let a = pow(rough, 4.0);
         let denominator = (nh * a - nh) * nh + 1.0;
-        let distribution = (a + a*a) / (denominator*denominator * (lh*3.0+0.5) * (nh*0.75+0.25));
-        result.diffuse += (vec3<f32>(kd) - fresnel * ss * kd) * radiance;
+        let distribution = a_num / (denominator * denominator * (lh * 3.0 + 0.5) * (nh * 0.75 + 0.25));
+        result.diffuse += (vec3<f32>(kd) - fresnel * ss_kd) * radiance;
         result.specular += fresnel * distribution * radiance;
     }
     return result;
@@ -2070,13 +2162,16 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         } else if (u32(mp1.z + 0.5) == 0u) {
             // Detail-only material (Plastic): keep base colour and flat plastic
             // roughness, perturbing only the surface normal by normalDetailScale.
+            // Studio fades the detail normal to 0 as Transparency or Reflectance
+            // reaches 0.5: clamp(alpha - 0.5, 0, 1) * clamp(1 - 2 * refl, 0, 1).
             let lq = material_lq;
             let depth = 1.0 / in.clip.w;
             let relief_fade = clamp(1.0 - depth * ENV_SPEC_FADE, 0.0, 1.0);
-            if (!lq && mp0.z != 0.0 && relief_fade > 0.0) {
+            let plastic_fade = clamp(2.0 * alpha - 1.0, 0.0, 1.0) * clamp(1.0 - 2.0 * pd.extra.z, 0.0, 1.0);
+            if (!lq && mp0.z != 0.0 && relief_fade > 0.0 && plastic_fade > 0.0) {
                 let dk = mp0.w * mp0.y;
                 let dn = textureSampleGrad(mat_surface, studs_sampler, muv * dk, layer, mdx * dk, mdy * dk);
-                let xy = (dn.rg * 2.0 - vec2<f32>(1.0)) * mp0.z * relief_fade;
+                let xy = (dn.rg * 2.0 - vec2<f32>(1.0)) * (mp0.z * relief_fade * plastic_fade);
                 let det = mdx.x * mdy.y - mdx.y * mdy.x;
                 if (abs(det) > 1e-20) {
                     let t = (wdx * mdy.y - wdy * mdx.y) / det;
@@ -2766,7 +2861,7 @@ struct TerrainOut {
 struct GrassOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(perspective, centroid) world: vec3<f32>,
-    @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
+    @location(1) @interpolate(perspective, centroid) normal_ao: vec4<f32>,
     @location(2) @interpolate(flat) palette_x: f32,
     @location(3) @interpolate(perspective, centroid) grass_direct: vec3<f32>,
     @location(4) @interpolate(perspective, centroid) grass_view: vec4<f32>,
@@ -2898,7 +2993,7 @@ fn vs_grass(v: TerrainIn) -> GrassOut {
     let p = grass_position(v, true);
     o.clip = g.view_proj * vec4<f32>(p - g.cam_pos.xyz, 1.0);
     o.world = p;
-    o.normal = v.normal.xyz;
+    o.normal_ao = vec4<f32>(v.normal.xyz, select(1.0, 0.0, v.palette.w == 2u));
     o.palette_x = f32(v.palette.x);
     // Grass frame data.x = 2.2 + 1.7 * Lamp0Dir.y. Lamp0Dir points
     // away from the sun; our sun_dir points toward it.
@@ -2919,6 +3014,72 @@ fn vs_grass(v: TerrainIn) -> GrassOut {
             pow(clamp(grass_h.y, 0.0, 1.0), 8.0) * grass_fade * grass_ao);
     }
     return o;
+}
+
+/// Local lighting on HQ grass blades: 1-tap LightGrid lookup in Soft/ShadowMap
+/// mode (GrassFSUnified LQ/SM) and clustered subsurface + blade-specular
+/// evaluation in Realistic/Future mode (GrassFSUnified Future). Zero loop
+/// iterations when no local light overlaps the blade's cell.
+fn local_grass_lights(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, tip_ao: f32) -> LocalPbr {
+    var result: LocalPbr;
+    result.diffuse = vec3<f32>(0.0);
+    result.specular = vec3<f32>(0.0);
+    if (g.sun_color.w > 0.5 || !(g.env_spec.z > 0.5)) {
+        result.diffuse = local_grid_light(world, vec3<f32>(0.0, 1.0, 0.0));
+        return result;
+    }
+    let span = light_span(world);
+    for (var j = span.start; j < span.end; j++) {
+        let li = light_index(span, j);
+        let light = lights[li];
+        let lp = light_point(light, world);
+        let to = lp - world;
+        let range = light.pos_range.w;
+        if (range <= 0.0) { continue; }
+        let d2 = max(dot(to, to), 1e-6);
+        if (d2 >= range * range) { continue; }
+        let d = sqrt(d2);
+        let dir = to / d;
+        var atten = light_falloff(d, range);
+        let kind = light.color.w;
+        if (kind > 0.5) {
+            let c = dot(-dir, light.dir.xyz);
+            var cone: f32;
+            if (kind > 1.5 && light.dir.w >= 0.9999) {
+                cone = smoothstep(0.998, 0.9999, c);
+            } else {
+                cone = clamp((c - light.dir.w) / max(1.0 - light.dir.w, 1e-3), 0.0, 1.0);
+            }
+            atten *= cone * cone;
+            if (kind > 1.5) {
+                atten *= step(0.0, c);
+            }
+        }
+        if (atten <= 0.0) { continue; }
+        if (light.extra.w >= 0.0) {
+            atten *= light_shadow(i32(light.extra.w), world);
+        } else if (light.extra.z > 0.5) {
+            atten *= light_occlusion(world, vec3<f32>(0.0, 1.0, 0.0), lp);
+        }
+        if (atten <= 0.0) { continue; }
+        let surf_boost = select(0.0, sqrt(light.extra.x * light.extra.y) / max(d, 1e-3), kind > 1.5);
+        let ndl = clamp(abs(dot(dir, n) + surf_boost), 0.0, 1.0);
+        let blade_trans = exp2(-clamp(tip_ao, 0.0, 1.0) * mix(2.2, 0.5, abs(dir.y)));
+        let lcol = light.color.rgb * blade_trans * atten;
+        let vh = dir + v;
+        let h = vh * inverseSqrt(max(dot(vh, vh), 1e-4));
+        let half_ndl = ndl * 0.5 + 0.5;
+        let back = clamp(dot(v, -dir) * (half_ndl * half_ndl * half_ndl), 0.0, 1.0);
+        let nh2 = dot(n, h) * dot(n, h);
+        let nh4 = nh2 * nh2;
+        let hy = clamp(h.y, 0.0, 1.0);
+        let hy2 = hy * hy;
+        let hy4 = hy2 * hy2;
+        let hy12 = hy4 * hy4 * hy4;
+        result.diffuse += (vec3<f32>(back) + vec3<f32>((ndl + 0.9) * 0.5263158)) * lcol;
+        result.specular += vec3<f32>((nh4 * nh4) * hy12) * lcol;
+    }
+    return result;
 }
 
 fn grass_blade_albedo(pal: u32) -> vec3<f32> {
@@ -2962,8 +3123,8 @@ fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
 //#endif
         return vec4<f32>(scene_enc(c), 1.0);
     }
-    // SHQ grass variants 3/7: single light_grid + single sun_shadow, no terrain
-    // texture fetches, height blend, tangent frame, BRDF LUT, or local lights.
+    // HQ grass: light_grid + sun_shadow + local lights (LightGrid in Soft/SM,
+    // clustered subsurface + blade specular in Realistic/Future).
     let grid_n = vec3<f32>(0.0, 1.0, 0.0);
     let lg = light_grid_channels(in.world, grid_n);
     let sv = lg.x;
@@ -2976,11 +3137,14 @@ fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
     }
     let grass_ambient = g.ambient.rgb + grass_indoor;
     let grass_outdoor = g.outdoor.rgb + grass_sky - grass_indoor;
-    var grass_c = albedo * albedo * (grass_ambient + grass_outdoor * sv + in.grass_direct * grass_shadow);
+    let grass_v = normalize(g.cam_pos.xyz - in.world);
+    let grass_local = local_grass_lights(in.world, in.normal_ao.xyz, grass_v, in.normal_ao.w);
+    let blade_base = albedo * albedo;
+    var grass_c = blade_base * (grass_ambient + grass_outdoor * sv + grass_local.diffuse + in.grass_direct * grass_shadow) + grass_local.specular;
     if (g.env_spec.z > 0.5) {
         let transmission = clamp(in.grass_view.z * pow(in.grass_view.x, 3.0), 0.0, 1.0);
         let highlight = pow(clamp(in.grass_view.y, 0.0, 1.0), 12.0) * in.grass_view.w;
-        grass_c += (albedo * albedo * transmission + vec3<f32>(highlight * sun_cover())) * g.sun_color.rgb * g.sun_dir.w * grass_shadow;
+        grass_c += (blade_base * transmission + vec3<f32>(highlight * sun_cover())) * g.sun_color.rgb * g.sun_dir.w * grass_shadow;
     }
     var pp_g_fog = 0.0;
     if (g.fog.z > 0.5) {
@@ -2988,7 +3152,7 @@ fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
         grass_c = mix(grass_c, fog_rgb_at(in.world), pp_g_fog);
     }
 //#if PIXEL_PROBE
-    pixel_probe_push(in.clip, 7.0, 1u | select(0u, 128u, pp_g_fog > 0.001) | select(0u, 256u, g.bloom.z > 0.5), 1.0, albedo * albedo, 0.8, in.normal, 0.04, grass_ambient, sv, grass_outdoor * sv, lg.y, vec3<f32>(0.0), grass_shadow, vec3<f32>(0.0), pp_g_fog, in.grass_direct * grass_shadow, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), grass_c);
+    pixel_probe_push(in.clip, 7.0, 1u | select(0u, 128u, pp_g_fog > 0.001) | select(0u, 256u, g.bloom.z > 0.5), 1.0, blade_base, 0.8, in.normal_ao.xyz, 0.04, grass_ambient, sv, grass_outdoor * sv, lg.y, vec3<f32>(0.0), grass_shadow, vec3<f32>(0.0), pp_g_fog, in.grass_direct * grass_shadow, vec3<f32>(0.0), grass_local.diffuse, grass_local.specular, grass_c);
 //#endif
     return vec4<f32>(scene_enc(grass_c), 1.0);
 }
@@ -3213,8 +3377,8 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     if (g.sun_color.w > 0.5) {
         light += g.lamp1.rgb * max(-dot(n, l), 0.0);
     }
-    let terrain_local = local_lights(in_world, select(n, n0, g.sun_color.w > 0.5));
-    light += terrain_local;
+    let terrain_local = local_pbr(in_world, select(n, n0, g.sun_color.w > 0.5), v, rough, f0, 1.0 - metal, sS);
+    light += terrain_local.diffuse;
     var c = base * light;
     // Sun highlight: GGX (a = roughness⁴), and the prefiltered environment
     // along the reflection at mip roughness × 5.
@@ -3225,8 +3389,10 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     let cover = sun_cover();
     let spec_cover = cover * select(cover, 1.0, g.sun_color.w > 0.5);
     let terrain_sun_spec = g.sun_color.rgb * g.sun_dir.w * spec * ndl * shadow * fade * spec_cover;
+    let terrain_local_spec = terrain_local.specular * fade;
     let terrain_env_spec = env_reflect(reflect(-v, n), rough, sv, false) * fe * sS;
     c += terrain_sun_spec;
+    c += terrain_local_spec;
     c += terrain_env_spec;
     var pp_t_fog = 0.0;
     if (g.fog.z > 0.5) {
@@ -3236,7 +3402,7 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     }
 //#if PIXEL_PROBE
     let pp_t_flags = 1u | 64u | select(0u, 128u, pp_t_fog > 0.001) | select(0u, 256u, g.bloom.z > 0.5);
-    pixel_probe_push(in.clip, 4.0, pp_t_flags, 1.0, base, rough, n, (f0.r + f0.g + f0.b) / 3.0, g.ambient.rgb, sv, g.outdoor.rgb * sv * sky_gain(), lg.y, sky_diffuse * (1.0 - metal), shadow, terrain_env_spec, pp_t_fog, sun_diffuse * (1.0 - metal), terrain_sun_spec, terrain_local, vec3<f32>(0.0), c);
+    pixel_probe_push(in.clip, 4.0, pp_t_flags, 1.0, base, rough, n, (f0.r + f0.g + f0.b) / 3.0, g.ambient.rgb, sv, g.outdoor.rgb * sv * sky_gain(), lg.y, sky_diffuse * (1.0 - metal), shadow, terrain_env_spec, pp_t_fog, sun_diffuse * (1.0 - metal), terrain_sun_spec, terrain_local.diffuse, terrain_local_spec, c);
 //#endif
     if (g.sky_rot.z > 3.5) {
         // RUSTUDIO_SHADE_DEBUG=skylight: the sky a point sees.
@@ -3273,11 +3439,18 @@ struct TerrainShadowOut {
     @builtin(position) clip: vec4<f32>,
 };
 
+// True when the shadow depth pipeline uses hardware per-fragment depth clamping
+// (`unclipped_depth: true`). Per-vertex near clamping warps giant triangles like
+// the Baseplate so their interpolated z exceeds 1.0 and gets far-clipped.
+override SHADOW_DEPTH_CLAMP: bool = false;
+
 @vertex
 fn vs_terrain_shadow(v: TerrainIn) -> TerrainShadowOut {
     var o: TerrainShadowOut;
     o.clip = sunp.vp * vec4<f32>(grass_position_from(v, false, sunp.centre.xyz) - sunp.centre.xyz, 1.0);
-    o.clip.z = max(o.clip.z, 0.0);
+    if (!SHADOW_DEPTH_CLAMP) {
+        o.clip.z = max(o.clip.z, 0.0);
+    }
     return o;
 }
 
@@ -3301,7 +3474,9 @@ struct ShadowCutoutOut {
 fn vs_shadow(v: PartIn) -> ShadowOut {
     var o: ShadowOut;
     o.clip = sunp.vp * vec4<f32>(part_rel(v, sunp.centre.xyz), 1.0);
-    o.clip.z = max(o.clip.z, 0.0);
+    if (!SHADOW_DEPTH_CLAMP) {
+        o.clip.z = max(o.clip.z, 0.0);
+    }
     // CastShadow false (render.rs NO_SHADOW_BIT): outside the clip box,
     // so the part casts nothing.
     if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
@@ -3314,7 +3489,9 @@ fn vs_shadow(v: PartIn) -> ShadowOut {
 fn vs_shadow_cutout(v: PartIn) -> ShadowCutoutOut {
     var o: ShadowCutoutOut;
     o.clip = sunp.vp * vec4<f32>(part_rel(v, sunp.centre.xyz), 1.0);
-    o.clip.z = max(o.clip.z, 0.0);
+    if (!SHADOW_DEPTH_CLAMP) {
+        o.clip.z = max(o.clip.z, 0.0);
+    }
     o.uv = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
     o.alpha = select(1.0, -v.vcol.a - 1.0, v.vcol.a < -0.5);
     if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
