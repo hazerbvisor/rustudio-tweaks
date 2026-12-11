@@ -35,7 +35,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 p384 = { version = "0.13", features = ["ecdh", "ecdsa"] }
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
-rsa = { version = "0.9", features = ["sha2"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2", "u64_digit"] }
 getrandom = "0.2"
 # Pure-Rust zstd decompressor (used at runtime on wasm32 and parity-tested on native).
 ruzstd = "0.9"

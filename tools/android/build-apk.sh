@@ -16,7 +16,7 @@ ROOT=$(pwd)
 
 ABIS=("arm64-v8a")
 OUT_SUFFIX="arm64-v8a"
-PROFILE="release"
+PROFILE="release-android"
 LOCKED="--locked"
 
 while [ "$#" -gt 0 ]; do
@@ -154,7 +154,7 @@ for ABI in "${ABIS[@]}"; do
     cp "$SO_SRC" "$STAGE/apk/lib/$ABI/librustudio_android.so"
 
     # Strip debug symbols on release builds to keep APK size reasonable.
-    if [ "$PROFILE" = "release" ] && [ -x "$TOOLCHAIN/llvm-strip" ]; then
+    if [[ "$PROFILE" == release* ]] && [ -x "$TOOLCHAIN/llvm-strip" ]; then
         "$TOOLCHAIN/llvm-strip" --strip-unneeded "$STAGE/apk/lib/$ABI/librustudio_android.so"
     fi
 

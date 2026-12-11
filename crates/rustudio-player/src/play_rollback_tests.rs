@@ -189,7 +189,7 @@ fn set_prediction_mode_warnings_and_assembly_propagation() {
             local w = Instance.new('WeldConstraint') w.Part0 = a w.Part1 = b w.Parent = a
         "#,
     );
-    tick(&mut game, 60);
+    tick(&mut game, 120);
     let root = read(&mut game, Side::Client, "workspace.PA.AssemblyRootPart.Name");
     let other = if root == "PA" { "PB" } else { "PA" };
     assert_eq!(

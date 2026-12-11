@@ -147,6 +147,35 @@ test("caches public read-only Roblox API GETs but never authenticated ones", asy
   assert.equal(authRes.status, 200);
   assert.equal(seenInit.cf, undefined);
   assert.equal(authRes.headers.get("Cache-Control"), "no-store");
+
+  const cdRes = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/contentdelivery.roblox.com/v1/content/abc?sig=1"),
+    ENV,
+    mockFetch
+  );
+  assert.equal(cdRes.status, 200);
+  assert.equal(seenInit.cf?.cacheTtl, 86400);
+  assert.equal(cdRes.headers.get("Cache-Control"), "public, max-age=86400");
+
+  const adPubRes = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/assetdelivery.roblox.com/v2/assetId/1818"),
+    ENV,
+    mockFetch
+  );
+  assert.equal(adPubRes.status, 200);
+  assert.equal(seenInit.cf?.cacheTtl, 300);
+  assert.equal(adPubRes.headers.get("Cache-Control"), "public, max-age=300");
+
+  const adAuthRes = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/assetdelivery.roblox.com/v2/assetId/1818", {
+      headers: { "x-rbx-cookie": "secret" },
+    }),
+    ENV,
+    mockFetch
+  );
+  assert.equal(adAuthRes.status, 200);
+  assert.equal(seenInit.cf, undefined);
+  assert.equal(adAuthRes.headers.get("Cache-Control"), "no-store");
 });
 
 test("forwards Studio UA and DataStore / Team Create headers", async () => {

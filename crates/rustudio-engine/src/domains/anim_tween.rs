@@ -122,57 +122,58 @@ fn bounce_out(mut t: f64) -> f64 {
     }
 }
 
+#[inline]
+fn f32r(x: f64) -> f64 {
+    (x as f32) as f64
+}
+
+/// Adapted from `roblox-engine-emulator` (`src/services/tween.rs`):
+/// bit-exact Studio `TweenService:GetValue` easing curves (float32 alpha & rounding).
 fn ease_in(style: &str, t: f64) -> f64 {
-    use std::f64::consts::PI;
+    const HALF_PI: f64 = std::f64::consts::PI / 2.0;
     match style {
         "Linear" => t,
-        "Sine" => 1.0 - (t * PI / 2.0).cos(),
-        "Cubic" => t * t * t,
-        "Quart" => t.powi(4),
-        "Quint" => t.powi(5),
-        "Exponential" => {
-            if t == 0.0 {
-                0.0
-            } else {
-                2f64.powf(10.0 * (t - 1.0))
-            }
-        }
-        "Circular" => 1.0 - (1.0 - t * t).max(0.0).sqrt(),
+        "Sine" => f32r(1.0 - (t * HALF_PI).cos()),
+        "Cubic" => f32r(t * t * t),
+        "Quart" => f32r(t * t * t * t),
+        "Quint" => f32r(t * t * t * t * t),
+        "Exponential" => f32r(2f64.powf(f32r(f32r(t - 1.0) * 10.0))),
+        "Circular" => f32r(1.0 - f32r(f32r(1.0 - f32r(t * t)).max(0.0).sqrt())),
         "Back" => {
-            let s = 1.70158;
-            t * t * ((s + 1.0) * t - s)
+            let s = f32r(1.70158);
+            let s1 = f32r(s + 1.0);
+            f32r(f32r(t * t) * f32r(f32r(s1 * t) - s))
         }
-        // Studio's TweenService Elastic: period 4/13 (t_ease: every row
-        // matches; the textbook 0.3 is off by up to 0.02).
-        "Elastic" => {
-            if t == 0.0 || t == 1.0 {
-                return t;
-            }
-            let u = 1.0 - t;
-            -(2f64.powf(-10.0 * u)) * ((u - 1.0 / 13.0) * 6.5 * PI).sin()
-        }
-        "Bounce" => 1.0 - bounce_out(1.0 - t),
-        _ => t * t, // Quad
+        "Elastic" => f32r((13.0 * HALF_PI * t).sin() * 2f64.powf(f32r(f32r(t - 1.0) * 10.0))),
+        "Bounce" => f32r(1.0 - bounce_out(f32r(1.0 - t))),
+        _ => f32r(t * t), // Quad
     }
 }
 
 /// TweenService:GetValue(alpha, style, direction).
 pub fn ease(alpha: f64, style: &str, dir: &str) -> f64 {
-    let a = if alpha.is_nan() { 0.0 } else { alpha.clamp(0.0, 1.0) };
-    if style == "Linear" {
-        return a;
+    if alpha.is_nan() {
+        return f64::NAN;
     }
-    match dir {
-        "In" => ease_in(style, a),
+    let t = f32r(alpha);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let out = match dir {
+        "In" => ease_in(style, t),
         "InOut" => {
-            if a < 0.5 {
-                ease_in(style, a * 2.0) / 2.0
+            if t < 0.5 {
+                f32r(ease_in(style, f32r(t * 2.0)) * 0.5)
             } else {
-                1.0 - ease_in(style, (1.0 - a) * 2.0) / 2.0
+                f32r(1.0 - f32r(ease_in(style, f32r(f32r(1.0 - t) * 2.0)) * 0.5))
             }
         }
-        _ => 1.0 - ease_in(style, 1.0 - a),
-    }
+        _ => f32r(1.0 - ease_in(style, f32r(1.0 - t))),
+    };
+    if out == 0.0 { 0.0 } else { out }
 }
 
 // ---------------------------------------------------------- interpolation
@@ -253,34 +254,159 @@ fn completed(lua: &Lua, tw: Ref, s: State) -> mlua::Result<()> {
     Ok(())
 }
 
-/// TweenService:Create: a Tween instance, registered here.
-fn create(lua: &Lua, (inst, info, goals): (Value, Value, Value)) -> mlua::Result<Value> {
-    let Some(target) = opt_inst(&inst) else {
-        return Err(rt_err("TweenService:Create: Unable to cast value to Object"));
+/// TweenService:Create: a Tween instance, registered here (Studio 0.747
+/// right-to-left argument validation; credit: roblox-engine-emulator).
+fn tween_prop_types(vt: rbx_dom_weak::types::VariantType) -> Option<(&'static str, &'static str)> {
+    use rbx_dom_weak::types::VariantType as VT;
+    Some(match vt {
+        VT::Float64 => ("number", "double"),
+        VT::Float32 => ("number", "float"),
+        VT::Int32 => ("number", "int"),
+        VT::Int64 => ("number", "int64"),
+        VT::Bool => ("boolean", "bool"),
+        VT::CFrame => ("CFrame", "CoordinateFrame"),
+        VT::Rect => ("Rect", "Rect2D"),
+        VT::Color3 | VT::Color3uint8 => ("Color3", "Color3"),
+        VT::UDim => ("UDim", "UDim"),
+        VT::UDim2 => ("UDim2", "UDim2"),
+        VT::Vector2 => ("Vector2", "Vector2"),
+        VT::Vector2int16 => ("Vector2int16", "Vector2int16"),
+        VT::Vector3 => ("Vector3", "Vector3"),
+        _ => return None,
+    })
+}
+
+fn create(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    use crate::runtime::stubs::cast_value_name;
+    let inst = args.get(0).cloned().unwrap_or(Value::Nil);
+    let info = args.get(1).cloned().unwrap_or(Value::Nil);
+    let goals = args.get(2).cloned().unwrap_or(Value::Nil);
+    // 3: propertyTable (Dictionary)
+    let goals = match goals {
+        Value::Nil => return Err(rt_err("Argument 3 missing or nil")),
+        Value::Table(t) if t.raw_len() == 0 => t,
+        other => {
+            return Err(rt_err(format!(
+                "Unable to cast {} to Dictionary",
+                cast_value_name(lua, &other)
+            )))
+        }
     };
-    let Value::Table(goals) = goals else {
-        return Err(rt_err("TweenService:Create: property table expected"));
-    };
-    let ti = ud::<LTweenInfo>(&info);
     let mut list = Vec::new();
     for pair in goals.pairs::<Value, Value>() {
         let (k, v) = pair?;
-        if let Value::String(s) = k {
-            list.push((s.to_str()?.to_string(), v));
-        }
+        let (key, is_str_key) = match k {
+            Value::String(s) => (s.to_str()?.to_string(), true),
+            Value::Integer(n) => (n.to_string(), false),
+            Value::Number(n) => (n.to_string(), false),
+            _ => return Err(rt_err("Invalid table key type used")),
+        };
+        list.push((key, is_str_key, v));
     }
-    let r = super::super::super::ext::create_any(lua, "Tween")?;
-    let (time, style, dir, repeats, reverses, delay) = match &ti {
-        Some(t) => (t.time, t.easing_style.name.clone(), t.easing_direction.name.clone(), t.repeat_count, t.reverses, t.delay_time),
-        None => (1.0, "Quad".into(), "Out".into(), 0, false, 0.0),
+    // 2: tweenInfo (TweenInfo or non-empty string)
+    let (info_val, ti) = match &info {
+        Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+        _ if ud::<LTweenInfo>(&info).is_some() => (info.clone(), ud::<LTweenInfo>(&info).unwrap()),
+        Value::String(s) if !s.as_bytes().is_empty() => {
+            let time = lua.coerce_number(info.clone())?.unwrap_or(0.0);
+            let target_is_nil = inst.is_nil();
+            let ti = LTweenInfo {
+                time,
+                easing_style: LEnumItem {
+                    enum_type: "EasingStyle".into(),
+                    name: if target_is_nil { String::new() } else { "Linear".into() },
+                    value: 0,
+                },
+                easing_direction: LEnumItem {
+                    enum_type: "EasingDirection".into(),
+                    name: String::new(),
+                    value: 0,
+                },
+                repeat_count: 0,
+                reverses: false,
+                delay_time: 0.0,
+            };
+            let ud_val = Value::UserData(lua.create_userdata(ti.clone())?);
+            (ud_val, ti)
+        }
+        other => {
+            return Err(rt_err(format!(
+                "Unable to cast {} to TweenInfo",
+                cast_value_name(lua, other)
+            )))
+        }
     };
+    // 1: instance (nil allowed if goals is empty; else Instance)
+    let target = match &inst {
+        Value::Nil => None,
+        _ => match opt_inst(&inst) {
+            Some(r) => Some(r),
+            None => return Err(rt_err("Unable to cast value to Object")),
+        },
+    };
+    let mut validated_goals = Vec::with_capacity(list.len());
+    for (key, is_str_key, goal) in list {
+        let Some(tr) = target else {
+            return Err(rt_err("TweenService:Create failed because Instance is null"));
+        };
+        let (class, obj_name) = {
+            let w = world(lua)?;
+            let Some(i) = w.d().dom.get_by_ref(tr) else {
+                return Err(rt_err("TweenService:Create failed because Instance is null"));
+            };
+            (i.class.to_string(), i.name.clone())
+        };
+        let desc = if is_str_key {
+            crate::runtime::tween_prop_info(&class, &key)
+        } else {
+            None
+        };
+        let Some((canon, vt, read_only)) = desc else {
+            return Err(rt_err(format!(
+                "TweenService:Create no property named '{key}' for object '{obj_name}'"
+            )));
+        };
+        if read_only {
+            return Err(rt_err(format!(
+                "TweenService:Create property named '{key}' on object '{obj_name}' is read only"
+            )));
+        }
+        let Some((script_ty, engine_ty)) = tween_prop_types(vt) else {
+            return Err(rt_err(format!(
+                "TweenService:Create property named '{key}' on object '{obj_name}' is not a data type that can be tweened"
+            )));
+        };
+        let goal_ty = crate::cmeta::lua_typeof(lua, &goal);
+        if goal_ty != script_ty {
+            return Err(rt_err(format!(
+                "TweenService:Create property named '{key}' cannot be tweened due to type mismatch (property is a '{engine_ty}', but given type is '{}')",
+                cast_value_name(lua, &goal)
+            )));
+        }
+        validated_goals.push((canon.to_string(), goal));
+    }
+    let list = validated_goals;
+    let target_ref = target.unwrap_or_else(Ref::none);
+    let r = super::super::super::ext::create_any(lua, "Tween")?;
+    let (time, style, dir, repeats, reverses, delay) = (
+        ti.time,
+        ti.easing_style.name.clone(),
+        if ti.easing_direction.name.is_empty() {
+            "In".into()
+        } else {
+            ti.easing_direction.name.clone()
+        },
+        ti.repeat_count,
+        ti.reverses,
+        ti.delay_time,
+    );
     tweens(lua).all.insert(
         r,
         Tween {
             me: None,
-            inst: target,
+            inst: target_ref,
             inst_val: inst,
-            info,
+            info: info_val,
             time,
             style,
             dir,
@@ -392,7 +518,29 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "__rs_tween_ease",
         lua.create_function(|_, (a, s, d): (f64, Value, Value)| {
-            Ok(ease(a, &enum_name(&s, "Quad"), &enum_name(&d, "Out")))
+            let resolve = |v: &Value, ty: &str, dflt: &str| -> String {
+                if let Some(e) = ud::<LEnumItem>(v) {
+                    return e.name;
+                }
+                match v {
+                    Value::String(st) => st.to_str().ok().map(|x| x.to_string()).unwrap_or_else(|| dflt.to_string()),
+                    Value::Integer(n) => LEnumItem::from_value(ty, *n as u32)
+                        .map(|e| e.name)
+                        .unwrap_or_else(|| dflt.to_string()),
+                    Value::Number(n) => LEnumItem::from_value(ty, n.trunc() as u32)
+                        .map(|e| e.name)
+                        .unwrap_or_else(|| dflt.to_string()),
+                    _ => dflt.to_string(),
+                }
+            };
+            let style = resolve(&s, "EasingStyle", "Quad");
+            if matches!(style.as_str(), "Spring" | "Bezier") {
+                return Err(rt_err(
+                    "TweenService:GetValue does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier",
+                ));
+            }
+            let dir = resolve(&d, "EasingDirection", "Out");
+            Ok(ease(a, &style, &dir))
         })?,
     )?;
     Ok(())
@@ -447,6 +595,10 @@ fn step_one(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<bool> {
         let Some(tw) = t.all.get_mut(&r) else { return Ok(false) };
         if tw.state != State::Playing {
             return Ok(false);
+        }
+        // A tween created with `nil` instance stays Playing forever without completing.
+        if tw.inst.is_none() {
+            return Ok(true);
         }
         tw.elapsed += dt;
         let period = tw.time * if tw.reverses { 2.0 } else { 1.0 };

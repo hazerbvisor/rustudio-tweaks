@@ -386,7 +386,12 @@ local function assettype_name(id)
 	return tostring(id)
 end
 
+local function is_server_only()
+	local ok, rs = pcall(function() return game:GetService("RunService") end)
+	return ok and rs and rs:IsServer() and not rs:IsClient()
+end
 M.GetInventoryAsync = function(self, assetTypes)
+	if is_server_only() then error("This method can only be called on the client", 0) end
 	cast(assetTypes, 1, "Array")
 	local cats = {}
 	for i, t in assetTypes do
@@ -417,6 +422,7 @@ end
 M.GetInventory = M.GetInventoryAsync
 
 M.GetOutfitsAsync = function(self, source, outfitType)
+	if is_server_only() then error("This method can only be called on the client", 0) end
 	source = enumarg(source, 1, Enum.OutfitSource, Enum.OutfitSource.All)
 	outfitType = enumarg(outfitType, 2, Enum.OutfitType, Enum.OutfitType.All)
 	need_access()
@@ -431,7 +437,6 @@ M.GetOutfitsAsync = function(self, source, outfitType)
 	end)
 end
 M.GetOutfits = M.GetOutfitsAsync
-
 local function hexcolor(s)
 	if type(s) ~= "string" then
 		error("AvatarEditorService hex color was not a string when converting to Color3", 0)
@@ -492,6 +497,7 @@ end
 M.GetBatchItemDetails = M.GetBatchItemDetailsAsync
 
 M.GetFavoriteAsync = function(self, itemId, itemType)
+	if is_server_only() then error("This method can only be called on the client", 0) end
 	itemId = cast(itemId, 1, "int64")
 	itemType = enumarg(itemType, 2, Enum.AvatarItemType)
 	local kind = itemType == Enum.AvatarItemType.Bundle and "bundles" or "assets"
@@ -799,10 +805,12 @@ M.LoadGeneratedAvatarAsync = function(self, generationId)
 	error("Unable to find id.", 0)
 end
 M.LoadAvatar2DPreviewAsync = function(self, previewId)
+	if is_server_only() then
+		error("AvatarCreationService:LoadAvatarPreviewImageAsync should only be called on the client.", 0)
+	end
 	argcheck(previewId, 1)
 	error("Unable to find id.", 0)
 end
-
 M.GenerateAvatarAsync = function(self, params, cb)
 	cast(params, 1, "Dictionary")
 	local n = 0
@@ -835,11 +843,13 @@ M.RequestAvatarGenerationSessionAsync = function(self, player, callback)
 end
 
 M.AutoSetupAvatarAsync = function(self, player, params, cb)
+	if not is_server_only() then
+		error("AvatarCreationService::AutoSetupAvatarAsync can only be called on the server", 0)
+	end
 	player_arg(player, 1)
 	cast(params, 2, "Dictionary")
 	error("AvatarCreationService:AutoSetupAvatarAsync - Avatar auto setup is not available for this experience", 0)
 end
-
 M.PrepareAvatarForPreviewAsync = function(self, model)
 	argcheck(model, 1)
 	if typeof(model) ~= "Instance" or not model:FindFirstChildOfClass("Humanoid") then

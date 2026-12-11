@@ -26,7 +26,7 @@ use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket};
 use crate::error::{NetError, Result};
 use crate::handshake;
 use crate::live::{
-    initial_stream_request, reserve_seen_ids, sync_received_shared, templates, EditGate,
+    initial_stream_request, reserve_seen_ids, templates, EditGate,
     InitialState, JoinStage, LiveEdit, LiveEvent, LiveSession, Outcome, BATCH_SIZE, BYTES_PER_TICK,
     EDITS_PER_TICK, MAX_FRAME_SIZE, RECENT_EDITS, REP_CONTROL,
 };
@@ -901,8 +901,9 @@ async fn run_web(
         local_user,
         ..InitialState::default()
     };
-    let shared_known = Arc::new(std::sync::Mutex::new(crate::writer::SharedSent::default()));
-    let mut gate = EditGate::with_shared(shared_known.clone());
+    let shared_sent = Arc::new(std::sync::Mutex::new(crate::writer::SharedSent::default()));
+    decoder.set_sent_shared(shared_sent.clone());
+    let mut gate = EditGate::with_shared(shared_sent);
     let mut recent: VecDeque<(Instant, String)> = VecDeque::new();
     let mut last_ping = Instant::now();
     let mut dgram_ping_seq: u64 = 1;
@@ -1195,7 +1196,6 @@ async fn run_web(
                             enqueue_msg(&mut writers, replication, &body);
                         }
                     }
-                    sync_received_shared(&mut decoder, &shared_known);
                     reserve_seen_ids(&next_id, &ops);
                     let instances = ops.iter().any(|op| matches!(op, RepOp::NewInstance { .. }));
                     for op in &ops {

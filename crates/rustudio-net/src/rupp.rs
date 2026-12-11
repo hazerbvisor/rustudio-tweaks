@@ -113,29 +113,33 @@ pub fn parse_header(d: &[u8]) -> Option<(usize, Option<(u8, [u8; 16])>)> {
 /// WebSocket↔UDP driver on `wasm32`.
 pub struct RuppFramer {
     rcc: (Ipv4Addr, u16),
-    state: TokenState,
+    state: Option<TokenState>,
     pub datagrams_in: u64,
     pub datagrams_out: u64,
     pub token_switches: u64,
 }
 
 impl RuppFramer {
-    pub fn new(rcc: (Ipv4Addr, u16), join_token: [u8; 16]) -> Self {
+    pub fn new(rcc: (Ipv4Addr, u16), join_token: Option<[u8; 16]>) -> Self {
         Self {
             rcc,
-            state: TokenState {
+            state: join_token.map(|token| TokenState {
                 kind: TOKEN_TYPE_JOIN,
-                token: join_token,
-            },
+                token,
+            }),
             datagrams_in: 0,
             datagrams_out: 0,
             token_switches: 0,
         }
     }
 
-    /// Prepend the current RUPP client->relay header to a raw QUIC datagram.
+    /// Prepend the current RUPP client->relay header to a raw QUIC datagram
+    /// (or pass through unchanged when dialing directly with no token).
     pub fn wrap(&mut self, quic_datagram: &[u8]) -> Vec<u8> {
-        let hdr = client_header(self.state.kind, &self.state.token, self.rcc);
+        let hdr = match &self.state {
+            Some(st) => client_header(st.kind, &st.token, self.rcc),
+            None => Vec::new(),
+        };
         let mut buf = Vec::with_capacity(hdr.len() + quic_datagram.len());
         buf.extend_from_slice(&hdr);
         buf.extend_from_slice(quic_datagram);
@@ -145,14 +149,20 @@ impl RuppFramer {
 
     /// Strip a relay->client RUPP header, updating the rotating TT token if present.
     pub fn unwrap<'a>(&mut self, wire: &'a [u8]) -> Option<&'a [u8]> {
-        let (hl, tok) = parse_header(wire)?;
-        if let Some((kind, token)) = tok {
-            if self.state.kind != kind || self.state.token != token {
-                self.state.kind = kind;
-                self.state.token = token;
-                self.token_switches += 1;
+        let hl = match self.state.as_mut() {
+            None => 0,
+            Some(st) => {
+                let (hl, tok) = parse_header(wire)?;
+                if let Some((kind, token)) = tok {
+                    if st.kind != kind || st.token != token {
+                        st.kind = kind;
+                        st.token = token;
+                        self.token_switches += 1;
+                    }
+                }
+                hl
             }
-        }
+        };
         let payload = &wire[hl..];
         if payload.is_empty() {
             return None;
@@ -167,7 +177,8 @@ pub struct RuppSocket {
     io: tokio::net::UdpSocket,
     relay: SocketAddr,
     rcc: (Ipv4Addr, u16),
-    state: Mutex<TokenState>,
+    /// The RUPP token to send; `None` for a direct dial (no relay, no header).
+    state: Mutex<Option<TokenState>>,
     /// Counters for diagnostics: datagrams in, datagrams out, token switches.
     pub stats: Mutex<(u64, u64, u64)>,
 }
@@ -182,14 +193,16 @@ impl fmt::Debug for RuppSocket {
 #[cfg(not(target_arch = "wasm32"))]
 impl RuppSocket {
     /// Bind an ephemeral UDP socket for a relay. Must run inside a tokio runtime.
-    pub fn bind(relay: SocketAddr, rcc: (Ipv4Addr, u16), join_token: [u8; 16]) -> io::Result<Arc<RuppSocket>> {
+    /// With no `join_token` the socket dials `relay` (then the RCC itself)
+    /// directly and adds or strips no RUPP header.
+    pub fn bind(relay: SocketAddr, rcc: (Ipv4Addr, u16), join_token: Option<[u8; 16]>) -> io::Result<Arc<RuppSocket>> {
         let std = std::net::UdpSocket::bind("0.0.0.0:0")?;
         std.set_nonblocking(true)?;
         Ok(Arc::new(RuppSocket {
             io: tokio::net::UdpSocket::from_std(std)?,
             relay,
             rcc,
-            state: Mutex::new(TokenState { kind: TOKEN_TYPE_JOIN, token: join_token }),
+            state: Mutex::new(join_token.map(|token| TokenState { kind: TOKEN_TYPE_JOIN, token })),
             stats: Mutex::new((0, 0, 0)),
         }))
     }
@@ -212,8 +225,8 @@ impl AsyncUdpSocket for RuppSocket {
     }
 
     fn try_send(&self, t: &Transmit) -> io::Result<()> {
-        let st = self.state.lock().unwrap().clone();
-        let hdr = client_header_array(st.kind, &st.token, self.rcc);
+        let hdr_arr = self.state.lock().unwrap().as_ref().map(|st| client_header_array(st.kind, &st.token, self.rcc));
+        let hdr: &[u8] = hdr_arr.as_ref().map_or(&[][..], |a| &a[..]);
         // one datagram per segment (max_transmit_segments is 1, but be safe)
         let seg = t.segment_size.unwrap_or(t.contents.len()).max(1);
         let mut stack_buf = [0u8; 2048];
@@ -252,6 +265,7 @@ impl AsyncUdpSocket for RuppSocket {
         let mut token_switches = 0u64;
         let mut latest_token: Option<(u8, [u8; 16])> = None;
 
+        let direct = self.state.lock().unwrap().is_none();
         // First datagram via poll_recv_from to register waker if Pending;
         // subsequent datagrams via non-blocking try_recv_from up to bufs.len().
         loop {
@@ -279,13 +293,18 @@ impl AsyncUdpSocket for RuppSocket {
                 }
             };
             let d = &raw[..n];
-            let Some((hl, tok)) = parse_header(d) else { continue };
-            if let Some(t) = tok {
-                if latest_token != Some(t) {
-                    latest_token = Some(t);
-                    token_switches += 1;
+            let hl = if direct {
+                0
+            } else {
+                let Some((hl, tok)) = parse_header(d) else { continue };
+                if let Some(t) = tok {
+                    if latest_token != Some(t) {
+                        latest_token = Some(t);
+                        token_switches += 1;
+                    }
                 }
-            }
+                hl
+            };
             let q = &d[hl..];
             if q.is_empty() || q.len() > bufs[count].len() {
                 continue;
@@ -298,12 +317,13 @@ impl AsyncUdpSocket for RuppSocket {
             }
         }
         if let Some((kind, token)) = latest_token {
-            let mut st = self.state.lock().unwrap();
-            if st.kind != kind || st.token != token {
-                st.kind = kind;
-                st.token = token;
-            } else {
-                token_switches = 0;
+            if let Some(st) = self.state.lock().unwrap().as_mut() {
+                if st.kind != kind || st.token != token {
+                    st.kind = kind;
+                    st.token = token;
+                } else {
+                    token_switches = 0;
+                }
             }
         }
         if count > 0 || token_switches > 0 {

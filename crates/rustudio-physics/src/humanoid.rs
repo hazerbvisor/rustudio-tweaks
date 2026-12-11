@@ -593,6 +593,11 @@ impl Humanoid {
 
     /// One frame: timers, transitions, the state's update.
     pub fn frame(&mut self, inp: &FrameIn) -> FrameOut {
+        self.frame_enabled(inp, |_| true)
+    }
+
+    /// One frame respecting `Humanoid:SetStateEnabled(state, false)`.
+    pub fn frame_enabled(&mut self, inp: &FrameIn, enabled: impl Fn(State) -> bool) -> FrameOut {
         let mut out = FrameOut::default();
         // Studio: a floor found resets the no-floor time; then
         // Studio: S −= dt, S += dt.
@@ -606,7 +611,7 @@ impl Humanoid {
         // Studio: the first event of the row that holds and whose
         // target is enabled.
         let from = self.state;
-        if let Some(&(_, to)) = row(from).iter().find(|(e, _)| self.holds(*e, inp)) {
+        if let Some(&(_, to)) = row(from).iter().find(|(e, to)| enabled(*to) && self.holds(*e, inp)) {
             if to != from {
                 self.enter(to, from, inp);
                 out.changed = Some((from, to));

@@ -1633,6 +1633,14 @@ private final class RustudioIosBridge: NSObject {
             switch mode {
             case 1: mask = .landscape
             case 2: mask = .portrait
+            case 3:
+                switch scene.interfaceOrientation {
+                case .portrait: mask = .portrait
+                case .portraitUpsideDown: mask = .portraitUpsideDown
+                case .landscapeLeft: mask = .landscapeLeft
+                case .landscapeRight: mask = .landscapeRight
+                default: mask = .allButUpsideDown
+                }
             default: mask = .allButUpsideDown
             }
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }

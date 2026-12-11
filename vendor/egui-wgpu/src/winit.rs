@@ -161,7 +161,11 @@ impl Painter {
         } else if present_mode == wgpu::PresentMode::Mailbox
             && !surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox)
         {
-            wgpu::PresentMode::Fifo
+            if surface_state.present_modes.contains(&wgpu::PresentMode::FifoRelaxed) {
+                wgpu::PresentMode::FifoRelaxed
+            } else {
+                wgpu::PresentMode::Fifo
+            }
         } else {
             present_mode
         };

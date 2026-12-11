@@ -287,6 +287,17 @@ impl<T: UserData + MaybeSend + MaybeSync + 'static> IntoLua for T {
     fn into_lua(self, lua: &Lua) -> Result<Value> {
         Ok(Value::UserData(lua.create_userdata(self)?))
     }
+
+    #[inline]
+    unsafe fn push_into_stack(self, lua: &RawLua) -> Result<()> {
+        #[cfg(feature = "luau")]
+        if let Some(tag) = T::inline_tag() {
+            if lua.inline_tag_registered(tag) {
+                return lua.push_inline_userdata(self, tag);
+            }
+        }
+        lua.push_value(&self.into_lua(lua.lua())?)
+    }
 }
 
 impl IntoLua for Error {

@@ -214,7 +214,12 @@ end
 local priorMetadata=M.GetMetadata
 M.GetMetadata=function(self)if infos[self]then return copy(infos[self].metadata)end;if priorMetadata then return priorMetadata(self)end;error('DataStoreKeyInfo has no metadata',0)end
 M.GetUserIds=function(self)return copy(assert(infos[self],'DataStoreKeyInfo has no metadata').ids)end
+local function published()
+ if not game:GetService('RunService'):IsServer()then error("DataStore can't be accessed from client",0)end
+ if game.PlaceId==0 then error('You must publish this place to the web to access DataStore.',0)end
+end
 local function net(method,path,body,headers,operation,units)
+ published()
  for attempt=0,5 do
   local queued=false
   while not wire.consume(method,path,units)do
@@ -239,24 +244,53 @@ local function checked(r,missing)
  local code,message=failure(r);if missing and(code==11 or code==12)then return nil end
  error('502: API Services rejected request with error. Error code: '..code..' Reason: '..message,0)
 end
-local function published()
- if not game:GetService('RunService'):IsServer()then error("DataStore can't be accessed from client",0)end
- if game.PlaceId==0 then error('You must publish this place to the web to access DataStore.',0)end
+local function castStr(v)
+ local t=typeof(v)
+ if t=='string' then return v
+ elseif t=='table' then return '{}'
+ elseif t=='Instance' then return 'Instance'
+ elseif t=='EnumItem' then return v.Name
+ else return tostring(v) end
 end
 local function label(v,what)
- if v==nil then error('Argument 1 missing or nil',0)end;v=tostring(v)
+ if v==nil then error('Argument 1 missing or nil',0)end;v=castStr(v)
  if #v==0 then error('101: '..what.." name can't be empty.",0)end
  if #v>50 then error('102: '..what..' name exceeds the 50 character limit.',0)end
  return v
 end
-local function getStore(name,scope,ordered,options)
- published();if name==nil then error('Argument 1 missing or nil',0)end;name=tostring(name);if #name==0 then error("DataStore name can't be empty string",0)end;if #name>50 then error('DataStore name is too long',0)end;scope=scope==nil and 'global'or tostring(scope);if #scope==0 then error("DataStore scope can't be empty string",0)end;if #scope>50 then error('DataStore scope is too long',0)end
- local all=options and options.AllScopes or false;local id=(ordered and 'ordered:'or'standard:')..name..'\0'..scope..'\0'..tostring(all)
- if not handles[id]then local obj=wire.create(ordered and 'OrderedDataStore'or'DataStore');stores[obj]={name=name,scope=scope,ordered=ordered,all=all,cache={}};handles[id]=obj end;return handles[id]
+local function getStore(name,scope,ordered,options,isGlobal)
+ if not isGlobal then
+  if name==nil then error('Argument 1 missing or nil',0)end
+  name=castStr(name)
+  if #name==0 then error("DataStore name can't be empty string",0)end
+  if #name>50 then error('DataStore name is too long',0)end
+  if scope==nil then
+   scope='global'
+  else
+   scope=castStr(scope)
+   if #scope==0 then error("DataStore scope can't be empty string",0)end
+   if #scope>50 then error('DataStore scope is too long',0)end
+  end
+  if options~=nil then
+   if typeof(options)~='Instance' then error('Unable to cast value to Object',0)end
+   if not options:IsA('DataStoreOptions') then error('510: Options instance not of type DataStoreOptions',0)end
+  end
+ end
+ if not game:GetService('RunService'):IsServer()then error("DataStore can't be accessed from client",0)end
+ local all=options and options.AllScopes or false
+ local id=(isGlobal and 'global' or ((ordered and 'ordered:'or'standard:')..name..'\0'..scope..'\0'..tostring(all)))
+ if not handles[id]then
+  local obj=wire.create(ordered and 'OrderedDataStore'or'DataStore')
+  obj.Name=isGlobal and '' or name
+  obj.Parent=game:GetService('DataStoreService')
+  stores[obj]={name=isGlobal and '__global__3a0c3317-5845-4d63-bd11-1acc26b8a6c3-1' or name,scope=isGlobal and 'u' or scope,ordered=ordered,all=all,cache={}}
+  handles[id]=obj
+ end
+ return handles[id]
 end
-M.GetDataStore=function(_,name,scope,options)return getStore(name,scope,false,options)end
-M.GetOrderedDataStore=function(_,name,scope)return getStore(name,scope,true)end
-M.GetGlobalDataStore=function()return getStore('__global__3a0c3317-5845-4d63-bd11-1acc26b8a6c3-1','u',false)end
+M.GetDataStore=function(_,name,scope,options)return getStore(name,scope,false,options,false)end
+M.GetOrderedDataStore=function(_,name,scope)return getStore(name,scope,true,nil,false)end
+M.GetGlobalDataStore=function()return getStore(nil,nil,false,nil,true)end
 local function state(self)return assert(stores[self],'DataStore handle is unavailable')end
 local function path(s,key,suffix)
  if s.all then if key==nil then error('Argument 1 missing or nil',0)end;key=tostring(key);local split=string.find(key,'/',1,true);if not split or split==1 then error('Invalid key format with allScopes = true.',0)end;label(string.sub(key,split+1),'Key');if split-1>50 then error('DataStore scope is too long',0)end else key=label(key,'Key')end;suffix=suffix or ''
