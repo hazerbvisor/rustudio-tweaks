@@ -4704,7 +4704,6 @@ dependencies = [
  "egui_dock",
  "flate2",
  "glam 0.30.10",
- "icu_normalizer",
  "image",
  "js-sys",
  "libc",

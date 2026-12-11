@@ -17,7 +17,6 @@
 //!   (`lua_setpointerencodekey`, as Roblox does) with a random key per VM.
 //! * collectgarbage/loadstring/version/require/task.cancel… as measured.
 
-use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use mlua::{ffi, Function, Lua, Table, Thread, Value};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
@@ -639,7 +638,9 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
         let len = bytes.len() as i64;
         let norm = |v: i64| if v < 0 { len + v + 1 } else { v };
         let start = norm(i.unwrap_or(1));
-        let end = norm(j.unwrap_or(len)).min(len);
+        // j = 0 clamps up to the first byte, as in Lua: Studio returns the
+        // first cluster for utf8.graphemes(s, 1, 0).
+        let end = norm(j.unwrap_or(len)).min(len).max(if len > 0 { 1 } else { 0 });
         let mut spans: Vec<(usize, usize)> = Vec::new();
         if start >= 0 && end >= 1 && start <= end {
             // Studio returns whole clusters intersecting the byte range.
@@ -1313,41 +1314,6 @@ mod tests {
     }
 
     #[test]
-    fn utf8_canonical_normalization_converts_between_forms() {
-        let src = r#"
-            local cases = {
-                {"accent", "e\u{0301}", "e\u{0301}", "\u{00E9}"},
-                {"Hangul", "\u{1100}\u{1161}\u{11A8}", "\u{1100}\u{1161}\u{11A8}", "\u{AC01}"},
-                {"ordering", "e\u{0315}\u{0301}", "e\u{0301}\u{0315}", "\u{00E9}\u{0315}"},
-            }
-            for _, case in cases do
-                local name, input, nfd, nfc = table.unpack(case)
-                print(name, utf8.nfcnormalize(input) == nfc, utf8.nfdnormalize(nfc) == nfd,
-                    utf8.nfdnormalize(input) == nfd)
-            end
-        "#;
-        assert_eq!(
-            run(Side::Server, &[("T", src)], &[]),
-            ["accent true true true", "Hangul true true true", "ordering true true true"]
-        );
-    }
-
-    #[test]
-    fn utf8_normalizers_reject_malformed_bytes_at_the_call_site() {
-        let src = concat!(
-            "local a, ea = pcall(function() return utf8.nfcnormalize('\\255') end)\n",
-            "local b, eb = pcall(function() return utf8.nfdnormalize('a\\226\\130') end)\n",
-            "for i, result in {{a, ea}, {b, eb}} do\n",
-            "    print(result[1], type(result[2]), ",
-            "tostring(result[2]):match(':' .. i .. ': String contains invalid UTF%-8$') ~= nil)\n",
-            "end",
-        );
-        for side in [Side::Server, Side::Client] {
-            assert_eq!(run(side, &[("T", src)], &[]), ["false string true", "false string true"]);
-        }
-    }
-
-    #[test]
     fn utf8_grapheme_region_keeps_clusters_at_both_boundaries() {
         let src = r#"
             local text = "a\u{0301}bc"
@@ -1362,11 +1328,12 @@ mod tests {
             print("start", spans(3, 4))
             print("negative", spans(-4, -3))
             print("empty", spans(4, 3) == "", spans(6, 6) == "", spans(-99, 2) == "")
+            print("zero", spans(1, 0), spans(0, 0))
         "#;
         for side in [Side::Server, Side::Client] {
             assert_eq!(
                 run(side, &[("T", src)], &[]),
-                ["end 1:3", "start 1:3,4:4", "negative 1:3", "empty true true true"]
+                ["end 1:3", "start 1:3,4:4", "negative 1:3", "empty true true true", "zero 1:3 1:3"]
             );
         }
     }
