@@ -77,6 +77,9 @@ const REPLICATED_SERVICES: &[&str] = &[
     "ProximityPromptService",
     "PolicyService",
     "RobloxReplicatedStorage",
+    // (legacy unions' `CSGK…` meshes) [verified: Studio 0.750, a Folder put
+    // in the server's CSGDictionaryService reached the client's]
+    "CSGDictionaryService",
 ];
 
 fn is_not_replicated_prop(class: &str, prop: &str) -> bool {
@@ -1819,6 +1822,7 @@ fn apply_op(
                 return;
             };
             let v = wire_prop_variant(&class_str, &name, v);
+            crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));
             // An Animator's track slot: stored without Changed (hidden,
             // NotScriptable), then the client's own tracks follow it.
             if crate::anim_replicate::is_slot_origin_prop(&name).is_some()
@@ -3448,5 +3452,71 @@ mod tests {
         map.begin_frame(1.0 / 60.0);
         map.begin_frame(1.0 / 60.0);
         assert_eq!(map.gate_client_remotes(vec![]).len(), 1);
+    }
+
+    /// A legacy union whose MeshData is a `CSGK…` key finds its mesh on the
+    /// client: CSGDictionaryService's entries replicate [verified: Studio
+    /// 0.750, a Folder put in the server's CSGDictionaryService reached the
+    /// client's].
+    #[test]
+    fn a_legacy_union_resolves_its_csg_dictionary_mesh_on_the_client() {
+        const KEY: &str = "CSGK62b5db54ca4f52fce1ca958f91edfb5c";
+        // A 1-triangle SolidMesh (version 0), as in rustudio-core's
+        // union_mesh_ignores_orphan_csgk_key_and_resolves_csg_dictionary.
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"SolidMesh");
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&3u64.to_le_bytes());
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for x in p {
+                blob.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for n in [0u64, 0, 0, 3] {
+            blob.extend_from_slice(&n.to_le_bytes());
+        }
+        blob.extend_from_slice(&[0u8, 1, 1]);
+        for _ in 0..3 {
+            blob.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let mut sd = Document::new_place();
+        let root = sd.dom.root_ref();
+        let dict = sd
+            .find_child(root, "CSGDictionaryService")
+            .unwrap_or_else(|| sd.dom.insert(root, InstanceBuilder::new("CSGDictionaryService").with_name("CSGDictionaryService")));
+        sd.dom.insert(
+            dict,
+            InstanceBuilder::new("BinaryStringValue")
+                .with_name(KEY)
+                .with_property("Value", rbx_dom_weak::types::BinaryString::from(blob)),
+        );
+        let ws = sd.workspace().unwrap();
+        let u = sd.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("LegacyUnion")
+                .with_property("MeshData", rbx_dom_weak::types::BinaryString::from(KEY.as_bytes().to_vec())),
+        );
+        sd.mark_tree(dict);
+        sd.mark_tree(u);
+        assert!(rustudio_core::mesh::union_mesh(&sd, u).is_some(), "server");
+        let (cd, map) = initial_client(&sd, "c".into());
+        assert!(rustudio_core::mesh::union_mesh(&cd, map.s2c[&u]).is_some(), "client");
+    }
+
+    /// A replicated property change counts toward Stats.DataSendKbps (as
+    /// before #147): a 1 MB string sends its instance and property ids (6
+    /// bytes) and the string (1 000 000 + 2).
+    #[test]
+    fn a_replicated_property_change_counts_toward_data_send_kbps() {
+        use crate::runtime::domains::services::perf;
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"local v = Instance.new("StringValue") v.Name = "Big" v.Parent = workspace"#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        s.lua.load("workspace.Big.Value = string.rep('x', 1000000)").exec().unwrap();
+        let before = perf::thread_bytes(true, false);
+        sync(&s, &c, &mut map, false);
+        assert_eq!(c.lua.load("return #workspace.Big.Value").eval::<i64>().unwrap(), 1_000_000);
+        assert_eq!(perf::thread_bytes(true, false) - before, 1_000_008);
     }
 }

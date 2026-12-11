@@ -8982,11 +8982,22 @@ pub fn get_core_native(lua: &Lua, key: &Value) -> mlua::Result<Value> {
             return Ok(Value::Boolean(on));
         }
         if ks == "ChatActive" {
+            // The fallback chat UI's window, open or not, when that UI runs:
+            // its topbar button and a touch start close it without SetCore.
+            let live = lua
+                .globals()
+                .get::<Function>("__rs_pc_get_core")
+                .ok()
+                .and_then(|f| f.call::<Option<bool>>("ChatActive").ok().flatten());
             let stored = with_core_gui(lua, |st| st.chat_active.clone())?;
             if let Some(sent) = stored {
-                return super::table_copy::materialize_value(lua, &sent);
+                let v = super::table_copy::materialize_value(lua, &sent)?;
+                let on = !matches!(v, Value::Nil | Value::Boolean(false));
+                if live.is_none_or(|l| l == on) {
+                    return Ok(v);
+                }
             }
-            return Ok(Value::Boolean(true));
+            return Ok(Value::Boolean(live.unwrap_or(true)));
         }
         if ks.starts_with("Player") && ks.ends_with("Event") {
             let existing = with_core_gui(lua, |st| st.events.get(&ks).copied())?;

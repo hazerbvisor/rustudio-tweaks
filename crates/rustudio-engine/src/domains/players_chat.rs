@@ -2926,4 +2926,45 @@ mod removed_player_tests {
             .collect();
         assert!(errs.is_empty(), "unexpected client errors: {errs:#?}");
     }
+
+    /// GetCore("ChatActive") answers whether the fallback chat window is open
+    /// now, also when the chat UI closed it itself (its topbar button, a touch
+    /// start) rather than SetCore (as before #147).
+    #[test]
+    fn get_core_chat_active_follows_the_fallback_chat_ui() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let tcs = d.dom.insert(
+            root,
+            InstanceBuilder::new("TextChatService")
+                .with_name("TextChatService")
+                .with_property("CreateDefaultTextChannels", Variant::Bool(true)),
+        );
+        d.dom.insert(tcs, InstanceBuilder::new("ChatWindowConfiguration").with_name("ChatWindowConfiguration"));
+        d.dom.insert(tcs, InstanceBuilder::new("ChatInputBarConfiguration").with_name("ChatInputBarConfiguration"));
+        let players = d.find_child(root, "Players").unwrap();
+        let lp = d.dom.insert(
+            players,
+            InstanceBuilder::new("Player").with_name("Tester").with_property("UserId", Variant::Int64(1)),
+        );
+        if let Some(i) = d.dom.get_by_ref_mut(players) {
+            i.properties.insert("LocalPlayer".into(), Variant::Ref(lp));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1024.0, 768.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        // The chat UI's own close path (what its topbar button calls).
+        rt.lua.load(r#"__rs_pc_set_core("ChatActive", false)"#).exec().unwrap();
+        rt.step(1.0 / 30.0);
+        let active: Option<bool> = rt
+            .lua
+            .load(r#"return game:GetService("StarterGui"):GetCore("ChatActive")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(active, Some(false));
+    }
 }
