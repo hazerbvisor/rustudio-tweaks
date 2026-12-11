@@ -208,3 +208,17 @@ end
 "#);
     assert_eq!(out.matches("false Beta is not enabled").count(), 5, "{out}");
 }
+
+/// One operation covers at most MAX_VOXELS voxels (4 MiB of buffers over
+/// 4 channels); a region past it is refused before any buffer is made.
+#[test]
+fn region_size_is_capped_at_the_buffer_limit() {
+    let out = beta(r#"
+local T = workspace.Terrain
+local function e(r) local ok, m = pcall(function() return T:WriteVoxelsAsync_beta(r, 4, {"SolidMaterial"}) end) print("E", ok, typeof(m) == "string" and m or typeof(m)) end
+e(Region3.new(Vector3.zero, Vector3.new(4096, 4096, 4)))
+e(Region3.new(Vector3.zero, Vector3.new(4096, 4096, 8)))
+"#);
+    assert!(out.contains("E true Object"), "{out}");
+    assert!(out.contains("E false Region is too large"), "{out}");
+}

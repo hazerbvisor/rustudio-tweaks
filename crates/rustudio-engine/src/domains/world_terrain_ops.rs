@@ -66,9 +66,10 @@ const SOLID_OCCUPANCY: u8 = 1;
 const LIQUID_OCCUPANCY: u8 = 2;
 const SOLID_MATERIAL_INDEX: u8 = 6;
 
-/// `DFIntTerrainMaxBufferSizeBytes` default value (4 MiB).
-/// table): the most voxels one operation may cover.
-const MAX_VOXELS: u64 = 1 << 30;
+/// `DFIntTerrainMaxBufferSizeBytes` default value (4 MiB) split over the
+/// most channels one operation may ask for (4): the most voxels one
+/// operation may cover, so its block stays within 4 MiB of buffers.
+const MAX_VOXELS: u64 = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {

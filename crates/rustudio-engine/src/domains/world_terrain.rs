@@ -20,10 +20,11 @@
 //!   terrain's MaterialColors), 23…63 empty; slots 0 / 1 (Air, Water) can't
 //!   be set or reset; others take a terrain material, a variant name and a
 //!   colour. Messages are Studio's.
-//! - Read / Write / Modify / Iterate / ClearVoxelsAsync_beta: Studio
-//!   refuses them all ("Beta is not enabled", before any argument check),
-//!   so their operation objects (TerrainIterate/Modify/WriteOperation) are
-//!   never reached by a script.
+//! - Read / Write / Modify / Iterate / ClearVoxelsAsync_beta and their
+//!   operation objects live in `world_terrain_ops.rs`. Studio refuses them
+//!   all by default ("Beta is not enabled", before any argument check), and
+//!   so does rustudio unless `RUSTUDIO_TERRAIN_ASYNC_BETA=1` switches the
+//!   beta on.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
