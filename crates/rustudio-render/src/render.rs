@@ -467,6 +467,9 @@ pub struct Frame<'a> {
     pub clouds: Option<crate::clouds::CloudsLook>,
     /// The scene environment probe's work this frame (env_probe.rs).
     pub probe: Option<env_probe_gpu::ProbeFrame>,
+    /// Studio's View > Show Wireframe Rendering: draws parts and terrain as
+    /// cross-platform `LineList` wireframes over the sky.
+    pub wireframe: bool,
 }
 
 /// Studs per side of the cells static parts are grouped into.
@@ -666,9 +669,32 @@ pub mod gpu_check {
                     fog: [0.0; 4],
                 }),
                 probe: None,
+                wireframe: false,
             };
             r.render(&rs, [320, 180], &frame);
             r.draw_world_gui(&rs, (0, None), &[], Some(&test_fx), None);
+            r.finish_frame(&rs);
+        }
+        // Verify cross-platform wireframe rendering pass (parts + terrain).
+        {
+            let frame = Frame {
+                globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: proj * view,
+                fov_y: 1.0,
+                lights: &test_lights,
+                shadows: false,
+                immediate_shadows: false,
+                sun_cascades: cascades,
+                lines: &[],
+                sky: true,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: true,
+            };
+            r.render(&rs, [320, 180], &frame);
             r.finish_frame(&rs);
         }
         // The env probe's faces and a ViewportFrame: drawn with the startup
@@ -692,6 +718,7 @@ pub mod gpu_check {
             water: Default::default(),
             clouds: None,
             probe: Some(probe),
+            wireframe: false,
         };
         r.render(&rs, [320, 180], &frame);
         r.finish_frame(&rs);
@@ -878,6 +905,7 @@ mod gpu_tests {
                 water: Default::default(),
                 clouds: None,
                 probe: None,
+                wireframe: false,
             };
             r.render(&rs, size, &frame);
             r.finish_frame(&rs);
@@ -1450,6 +1478,7 @@ mod cull_tests {
             water: Default::default(),
             clouds: None,
             probe: None,
+            wireframe: false,
         };
         r.render(rs, [320, 180], &frame);
         r.finish_frame(rs);
@@ -1536,6 +1565,7 @@ mod cull_tests {
             water: Default::default(),
             clouds: None,
             probe: None,
+            wireframe: false,
         };
         r.render(&rs, [320, 180], &frame);
         r.finish_frame(&rs);
@@ -2884,6 +2914,59 @@ impl Mesh {
     }
 }
 
+/// Builds a deduplicated `LineList` index buffer from a `TriangleList` index
+/// slice for cross-platform wireframe rendering (WebGL2, WebGPU, and native).
+fn build_wire_indices(tri_indices: &[u32], base_shift: u32) -> Vec<u32> {
+    let tri_count = tri_indices.len() / 3;
+    let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::with_capacity(tri_count * 2);
+    let mut out = Vec::with_capacity(tri_count * 4);
+    for tri in tri_indices.chunks_exact(3) {
+        let a = tri[0].wrapping_add(base_shift);
+        let b = tri[1].wrapping_add(base_shift);
+        let c = tri[2].wrapping_add(base_shift);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if u == v {
+                continue;
+            }
+            let key = if u < v { (u, v) } else { (v, u) };
+            if seen.insert(key) {
+                out.push(u);
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// Builds a sequential `LineList` index buffer (`0,1, 1,2, 2,0, ...`) for
+/// non-indexed `TriangleList` vertex buffers (unindexed meshes and terrain).
+fn build_seq_wire_indices(corners: u32, base_shift: u32) -> Vec<u32> {
+    let tri_count = (corners / 3) as usize;
+    let mut out = Vec::with_capacity(tri_count * 6);
+    for t in 0..tri_count {
+        let i = base_shift.wrapping_add((t as u32) * 3);
+        out.extend_from_slice(&[i, i + 1, i + 1, i + 2, i + 2, i]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod wireframe_index_tests {
+    use super::*;
+
+    #[test]
+    fn wire_indices_deduplicate_shared_edges_and_apply_base_shift() {
+        // Two triangles forming a quad sharing diagonal (0, 2).
+        let quad = [0u32, 1, 2, 2, 3, 0];
+        let edges = build_wire_indices(&quad, 10);
+        // 5 unique edges = 10 indices, all shifted by +10.
+        assert_eq!(edges.len(), 10);
+        assert!(edges.iter().all(|&i| (10..=13).contains(&i)));
+        let seq = build_seq_wire_indices(6, 4);
+        assert_eq!(seq, vec![4, 5, 5, 6, 6, 4, 7, 8, 8, 9, 9, 7]);
+    }
+}
+
 struct Target {
     samples: u32,
     size: [u32; 2],
@@ -2992,6 +3075,8 @@ struct ViewportPipelines {
     linear_transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_decal_color: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    part_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
+    terrain_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
 
 // Some OpenGL drivers lack the color-buffer-float extension that wgpu
@@ -3310,6 +3395,8 @@ impl ViewportPipelines {
             linear_transparent: std::sync::OnceLock::new(),
             linear_transparent_culled: std::sync::OnceLock::new(),
             linear_decal_color: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            part_wireframe: std::sync::OnceLock::new(),
+            terrain_wireframe: std::sync::OnceLock::new(),
         }
     }
 
@@ -3770,6 +3857,66 @@ impl ViewportPipelines {
 
     fn grass_low(&self, device: &wgpu::Device) -> Option<&wgpu::RenderPipeline> {
         self.grass_low.as_ref().map(|slot| slot.get_or_init(|| self.build_grass_pipeline(device, &[("TERRAIN_LOW", 1.0)])))
+    }
+
+    fn part_wireframe(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.part_wireframe.get_or_init(|| {
+            let buffers = part_vertex_buffers();
+            self.make(
+                device,
+                "parts-wireframe",
+                "vs_part_wireframe",
+                "fs_wireframe",
+                &buffers,
+                wgpu::PrimitiveTopology::LineList,
+                None,
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            )
+        })
+    }
+
+    fn terrain_wireframe(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.terrain_wireframe.get_or_init(|| {
+            crate::with_shader_stack(|| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("terrain-wireframe"),
+                    layout: Some(&self.terrain_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader,
+                        entry_point: Some("vs_terrain_wireframe"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(terrain_vertex_layout())],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::LineList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: self.ms(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader,
+                        entry_point: Some("fs_wireframe"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: SCENE_FORMAT,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: crate::pipeline_cache::current(),
+                })
+            })
+        })
     }
 
     fn ssao_down(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -4325,6 +4472,13 @@ pub struct Renderer {
     pool: MeshPool,
     /// (mesh, cull back) -> the second slot drawing it the other way.
     cull_alias: HashMap<(u32, bool, MeshFidelity), u32>,
+    /// Lazily built `LineList` triangle-edge index buffers for View > Show
+    /// Wireframe Rendering, keyed by `(bind_key, first_index, base_vertex,
+    /// corners_start, corners_end)`. Cleared when wireframe mode is off.
+    wire_indices: HashMap<(u64, u32, u32, u32, u32), (wgpu::Buffer, u32)>,
+    /// Shared sequential `LineList` index buffer (`0,1,1,2,2,0,...`) for
+    /// non-indexed meshes and terrain chunks in wireframe mode.
+    wire_seq: Option<(wgpu::Buffer, u32)>,
     tex_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Texture bind groups; index 0 is plain white.
@@ -5383,6 +5537,8 @@ impl Renderer {
             free_skin_slots: Vec::new(),
             pool: MeshPool::new(queue),
             cull_alias: HashMap::new(),
+            wire_indices: HashMap::new(),
+            wire_seq: None,
             tex_layout,
             sampler,
             textures: Vec::new(),
@@ -8217,7 +8373,7 @@ impl Renderer {
         let lod_k = if off.lod { 0.0 } else { lod_px / focal };
         let draw_distance = if off.distance { f32::INFINITY } else { frame.quality.map_or(f32::INFINITY, |p| p.distance()) };
 
-        if !off.occlusion {
+        if !off.occlusion && !frame.wireframe {
             let _occ_scope = rustudio_core::bench::scope("r_occlusion");
             let dyn_key = (self.items_generation, self.static_gen, self.mesh_gen, self.dyn_occluders.len());
             let occ_key = (
@@ -8864,6 +9020,84 @@ impl Renderer {
             None
         };
 
+        if frame.wireframe {
+            let mut max_seq_corners = 0u32;
+            let mut ensure_mesh_wire = |mesh_idx: usize, lod: usize| {
+                let Some(mesh) = self.meshes.get(mesh_idx) else {
+                    return;
+                };
+                let corners = mesh.lod_corners(lod);
+                if corners.is_empty() || mesh.vbuf.size() == 0 {
+                    return;
+                }
+                let base_shift = if cfg!(target_arch = "wasm32") { mesh.base_vertex } else { 0 };
+                if let Some(remap) = &mesh.remap {
+                    let key = (mesh.bind_key, mesh.first_index, mesh.base_vertex, corners.start, corners.end);
+                    self.wire_indices.entry(key).or_insert_with(|| {
+                        let start = (corners.start as usize).min(remap.len());
+                        let end = (corners.end as usize).min(remap.len());
+                        let idx = build_wire_indices(&remap[start..end], base_shift);
+                        let count = idx.len() as u32;
+                        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("wireframe mesh indices"),
+                            contents: bytemuck::cast_slice(&idx),
+                            usage: wgpu::BufferUsages::INDEX,
+                        });
+                        (buf, count)
+                    });
+                } else if cfg!(target_arch = "wasm32") && (mesh.base_vertex != 0 || corners.start != 0) {
+                    let key = (mesh.bind_key, mesh.first_index, mesh.base_vertex, corners.start, corners.end);
+                    self.wire_indices.entry(key).or_insert_with(|| {
+                        let idx = build_seq_wire_indices(corners.end - corners.start, mesh.base_vertex + corners.start);
+                        let count = idx.len() as u32;
+                        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("wireframe mesh seq indices"),
+                            contents: bytemuck::cast_slice(&idx),
+                            usage: wgpu::BufferUsages::INDEX,
+                        });
+                        (buf, count)
+                    });
+                } else {
+                    max_seq_corners = max_seq_corners.max(corners.end - corners.start);
+                }
+            };
+            for r in static_ranges.iter().filter(|r| matches!(r.0, Pass::Opaque | Pass::Cutout)) {
+                ensure_mesh_wire(r.1 .0, r.4);
+            }
+            for r in opaque_runs.iter().chain(cutout_runs.iter()).chain(water_runs.iter()) {
+                let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
+                ensure_mesh_wire(r.0 .0, lod);
+            }
+            for r in &blend_runs {
+                if raw[r.1 as usize].extra[3] == DECAL_TEX_MODE {
+                    continue;
+                }
+                let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
+                ensure_mesh_wire(r.0 .0, lod);
+            }
+            for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
+                max_seq_corners = max_seq_corners.max(c.count);
+            }
+            for c in self.terrain_water_chunks.values().chain(self.terrain_lod_water.values()) {
+                max_seq_corners = max_seq_corners.max(c.count);
+            }
+            let max_tris_bytes = device.limits().max_buffer_size / (6 * 4);
+            let clamped_corners = max_seq_corners.min((max_tris_bytes.min(u32::MAX as u64 / 6) as u32) * 3);
+            let need_grow = self.wire_seq.as_ref().is_none_or(|(_, cap)| *cap < clamped_corners);
+            if clamped_corners >= 3 && need_grow {
+                let idx = build_seq_wire_indices(clamped_corners, 0);
+                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("wireframe seq indices"),
+                    contents: bytemuck::cast_slice(&idx),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                self.wire_seq = Some((buf, clamped_corners));
+            }
+        } else if !self.wire_indices.is_empty() || self.wire_seq.is_some() {
+            self.wire_indices.clear();
+            self.wire_seq = None;
+        }
+
         let target = self.target.as_ref()?;
         let normal_viewport = self.pipelines[sample_slot(samples)].as_ref()?;
         let viewport = if probe_active {
@@ -9247,7 +9481,7 @@ impl Renderer {
         // drawn over a copy of that when they change; at most a budget of
         // lights a frame, the nearest and longest waiting first.
         // (the reduced binding set and mobile memory budget have no light shadow atlas to read)
-        if !self.reduced && !self.lshadow.disabled {
+        if !frame.wireframe && !self.reduced && !self.lshadow.disabled {
             let _ls = rustudio_core::bench::scope("r_lshadow");
             let unit = rustudio_core::mech::LSHADOW_FACE;
             struct Lit<'a> {
@@ -9719,7 +9953,7 @@ impl Renderer {
         // With terrain water in view the scene is drawn in three passes:
         // the opaque scene; then (after copying its colour) the water,
         // which looks through it; then decals and see-through parts.
-        let split = water_seen || !water_runs.is_empty() || has_chunk_water || has_glass || has_neon;
+        let split = !frame.wireframe && (water_seen || !water_runs.is_empty() || has_chunk_water || has_glass || has_neon);
         let mut calls = 0usize;
         // The mesh (slot 0 vertices and indices) and texture (group 1) the
         // current pass has bound, so runs of one mesh across cells bind it
@@ -10006,6 +10240,131 @@ impl Renderer {
                 pass.set_bind_group(3, bg, &[]);
             }
 
+            if frame.wireframe {
+                if frame.sky {
+                    pass.set_bind_group(1, self.sun_tex_bg.as_ref().unwrap_or(&self.textures[0]), &[]);
+                    pass.set_pipeline(&viewport.sky);
+                    pass.draw(0..3, 0..1);
+                    if self.sun_tex_bg.is_some() {
+                        pass.set_bind_group(1, &self.textures[0], &[]);
+                    }
+                    if let Some(c) = self.clouds[cloud_slot].as_ref().filter(|_| frame.clouds.is_some()) {
+                        let globals_bg = self.sky_globals.as_ref().map_or(&self.globals_bg, |(_, bg)| bg);
+                        c.draw_over_sky(device, &mut pass, globals_bg);
+                        pass.set_bind_group(0, &self.globals_bg, &[]);
+                        pass.set_bind_group(1, &self.textures[0], &[]);
+                        pass.set_bind_group(2, &target.glass_bg, &[]);
+                    }
+                }
+                let last_wire_vbuf = std::cell::Cell::new(u64::MAX);
+                let last_wire_ibuf: std::cell::Cell<Option<(u64, u32, u32, u32, u32)>> = std::cell::Cell::new(None);
+                const SEQ_IBUF_KEY: (u64, u32, u32, u32, u32) = (u64::MAX, 0, 0, 0, 0);
+                let draw_wire = |pass: &mut wgpu::RenderPass,
+                                 mesh_idx: usize,
+                                 instances: std::ops::Range<u32>,
+                                 lod: usize,
+                                 calls: &mut usize| {
+                    let Some(mesh) = self.meshes.get(mesh_idx) else {
+                        return;
+                    };
+                    let corners = mesh.lod_corners(lod);
+                    if corners.is_empty() || mesh.vbuf.size() == 0 {
+                        return;
+                    }
+                    let key = (mesh.bind_key, mesh.first_index, mesh.base_vertex, corners.start, corners.end);
+                    if let Some((ibuf, count)) = self.wire_indices.get(&key) {
+                        if *count == 0 {
+                            return;
+                        }
+                        if last_wire_vbuf.get() != mesh.bind_key {
+                            pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                            last_wire_vbuf.set(mesh.bind_key);
+                        }
+                        if last_wire_ibuf.get() != Some(key) {
+                            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            last_wire_ibuf.set(Some(key));
+                        }
+                        let base_vertex = if cfg!(target_arch = "wasm32") { 0 } else { mesh.base_vertex as i32 };
+                        pass.draw_indexed(0..*count, base_vertex, instances);
+                        *calls += 1;
+                    } else if let Some((seq_buf, seq_cap)) = self.wire_seq.as_ref() {
+                        let tris = (corners.end - corners.start).min(*seq_cap) / 3;
+                        if tris == 0 {
+                            return;
+                        }
+                        if last_wire_vbuf.get() != mesh.bind_key {
+                            pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                            last_wire_vbuf.set(mesh.bind_key);
+                        }
+                        if last_wire_ibuf.get() != Some(SEQ_IBUF_KEY) {
+                            pass.set_index_buffer(seq_buf.slice(..), wgpu::IndexFormat::Uint32);
+                            last_wire_ibuf.set(Some(SEQ_IBUF_KEY));
+                        }
+                        let base_vertex = if cfg!(target_arch = "wasm32") {
+                            0
+                        } else {
+                            (mesh.base_vertex + corners.start) as i32
+                        };
+                        pass.draw_indexed(0..tris * 6, base_vertex, instances);
+                        *calls += 1;
+                    }
+                };
+                pass.set_pipeline(viewport.part_wireframe(device));
+                pass.set_vertex_buffer(1, self.static_buf.slice(..));
+                for r in static_ranges.iter().filter(|r| matches!(r.0, Pass::Opaque | Pass::Cutout)) {
+                    draw_wire(&mut pass, r.1 .0, r.2..r.3, r.4, &mut calls);
+                }
+                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                for r in opaque_runs.iter().chain(cutout_runs.iter()).chain(water_runs.iter()) {
+                    let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
+                    draw_wire(&mut pass, r.0 .0, r.1..r.2, lod, &mut calls);
+                }
+                for r in &blend_runs {
+                    if raw[r.1 as usize].extra[3] == DECAL_TEX_MODE {
+                        continue;
+                    }
+                    let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
+                    draw_wire(&mut pass, r.0 .0, r.1..r.2, lod, &mut calls);
+                }
+                if !visible_water_chunks.is_empty() {
+                    if let Some((seq_buf, seq_cap)) = self.wire_seq.as_ref() {
+                        pass.set_vertex_buffer(1, self.terrain_water_instance_buf.slice(..));
+                        pass.set_index_buffer(seq_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        for (_, c) in &visible_water_chunks {
+                            let tris = c.count.min(*seq_cap) / 3;
+                            if tris > 0 {
+                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                                pass.draw_indexed(0..tris * 6, 0, 0..1);
+                                calls += 1;
+                            }
+                        }
+                    }
+                }
+                if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
+                    if let Some((seq_buf, seq_cap)) = self.wire_seq.as_ref() {
+                        pass.set_bind_group(1, &self.terrain_bg, &[]);
+                        pass.set_pipeline(viewport.terrain_wireframe(device));
+                        pass.set_index_buffer(seq_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
+                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
+                                continue;
+                            }
+                            if frame.quality.is_some() && box_distance(cam, c.lo, c.hi) > draw_distance {
+                                continue;
+                            }
+                            let tris = c.count.min(*seq_cap) / 3;
+                            if tris > 0 {
+                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                                pass.draw_indexed(0..tris * 6, 0, 0..1);
+                                calls += 1;
+                            }
+                        }
+                        pass.set_bind_group(1, &self.textures[0], &[]);
+                    }
+                }
+                unbind();
+                lines(&mut pass);
+            } else {
             // Loaded meshes are two-sided unless mesh_cull_slot culls them
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
             let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
@@ -10237,6 +10596,7 @@ impl Renderer {
                 see_through(&mut pass, &mut calls);
                 lines(&mut pass);
             }
+            }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: scene (opaque, terrain, blends)");
         if self.pixel_probe.is_recording() {
@@ -10366,10 +10726,12 @@ impl Renderer {
         // SSAO, then its multiply into the scene.
         // Performance > Ambient occlusion Off skips both (a full-resolution
         // pass on a weak chip).
-        if frame.quality.map_or_else(
-            || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
-            |profile| profile.ssao(),
-        ) {
+        if !frame.wireframe
+            && frame.quality.map_or_else(
+                || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
+                |profile| profile.ssao(),
+            )
+        {
             // Downsample depth + encoded scene to half-res RGBA8_UNORM in one MRT pass
             // (matching Studio event 358 without copying the full-res scene buffer).
             {
