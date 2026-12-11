@@ -7503,15 +7503,16 @@ fn find_named_child_plain(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<
         return Ok(None);
     };
     // Still here under that name; with several, the first in child order.
-    list.retain(|c| {
-        d.dom.get_by_ref(*c).is_some_and(|ci| {
-            ci.parent() == r && ci.name == name && !(hide_core && security::is_hidden_service_class(&ci.class))
-        })
-    });
-    Ok(match list.len() {
+    // (The index is shared by every caller, so only stale entries leave it;
+    // what this caller may see is filtered below.)
+    list.retain(|c| d.dom.get_by_ref(*c).is_some_and(|ci| ci.parent() == r && ci.name == name));
+    let visible = |c: &Ref| {
+        !(hide_core && d.dom.get_by_ref(*c).is_some_and(|ci| security::is_hidden_service_class(&ci.class)))
+    };
+    Ok(match list.iter().filter(|c| visible(c)).count() {
         0 => None,
-        1 => Some(list[0]),
-        _ => i.children().iter().copied().find(|c| list.contains(c)),
+        1 => list.iter().copied().find(|c| visible(c)),
+        _ => i.children().iter().copied().find(|c| list.contains(c) && visible(c)),
     })
 }
 
@@ -11861,10 +11862,15 @@ fn alias_walk(lua: &Lua, start: Ref, rel: &str, full_path: &str) -> Result<Ref, 
             }
             node = p;
         } else {
-            let c = d
-                .dom
-                .get_by_ref(node)
-                .and_then(|i| i.children().iter().copied().find(|&ch| d.dom.get_by_ref(ch).is_some_and(|ci| ci.name == comp)));
+            // As the direct path's FindFirstChild: no hidden core service for game scripts.
+            let hide_core = d.dom.root_ref() == node && security::hides_core_services(lua);
+            let c = d.dom.get_by_ref(node).and_then(|i| {
+                i.children().iter().copied().find(|&ch| {
+                    d.dom.get_by_ref(ch).is_some_and(|ci| {
+                        ci.name == comp && !(hide_core && security::is_hidden_service_class(&ci.class))
+                    })
+                })
+            });
             let Some(c) = c else {
                 return Err(fail(format!("could not resolve child component \"{comp}\"")));
             };
@@ -17067,6 +17073,41 @@ mod legacy_tests {
             text.iter().any(|t| t.starts_with("prefix") && t.contains("must start with a valid prefix")),
             "{text:?}"
         );
+    }
+
+    /// A `.config` alias to `@game/CoreGui` resolves like the direct path, so
+    /// a game script cannot require a CoreGui module through it. Studio 0.750
+    /// (measured in Play) hides CoreGui from game scripts (GetService,
+    /// FindService and game.CoreGui all give nil).
+    #[test]
+    fn config_alias_does_not_reach_hidden_core_services() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let cg = match d.find_child(root, "CoreGui") {
+            Some(c) => c,
+            None => d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")),
+        };
+        d.dom.insert(
+            cg,
+            InstanceBuilder::new("ModuleScript").with_name("Probe").with_property("Source", "return 'leaked'".to_string()),
+        );
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        d.dom.insert(
+            sss,
+            InstanceBuilder::new("ModuleScript")
+                .with_name(".config")
+                .with_property("Source", "return { luau = { aliases = { core = '@game/CoreGui' } } }".to_string()),
+        );
+        let out = run_in(
+            d,
+            "print('alias', pcall(function() return require('@core/Probe') end))\n\
+             print('direct', pcall(function() return require('@game/CoreGui/Probe') end))",
+        );
+        let text: Vec<&str> = out.iter().map(|(_, t)| t.as_str()).collect();
+        for (tag, path) in [("alias", "@core/Probe"), ("direct", "@game/CoreGui/Probe")] {
+            let want = format!("{tag} false error requiring \"{path}\": could not resolve child component \"CoreGui\"");
+            assert!(text.iter().any(|t| t.starts_with(&want)), "{tag}: {text:?}");
+        }
     }
 
     #[test]
