@@ -801,7 +801,7 @@ static WORLD: std::sync::LazyLock<Mutex<WorldMemo>> =
     std::sync::LazyLock::new(|| Mutex::new(WorldMemo { doc: 0, revision: 0, memo: Default::default() }));
 
 impl Frames<'_> {
-    fn world(&mut self, r: Ref) -> Xform {
+    fn world_with_facs(&mut self, r: Ref, facs: Option<&HashMap<String, Xform>>) -> Xform {
         if let Some(x) = self.memo.get(&r) {
             return *x;
         }
@@ -810,14 +810,25 @@ impl Frames<'_> {
         let Some(i) = doc.dom.get_by_ref(r) else { return id };
         let mut local = cf(doc, r, "CFrame");
         if i.class == "Bone" {
-            local = mul(&local, &cf(doc, r, "Transform"));
+            let bone_tr = cf(doc, r, "Transform");
+            local = mul(&local, &bone_tr);
+            // Compose FaceControls FACS offset onto animated or static Bones.
+            // Skip only if avatar_face::step() already baked the exact FACS
+            // offset into Bone.Transform (avoids double-application in Play).
+            if let Some(l) = facs.and_then(|f| f.get(&i.name)).copied() {
+                let already_applied = (bone_tr.pos - l.pos).length_squared() < 1e-6
+                    && bone_tr.rot.abs_diff_eq(l.rot, 1e-4);
+                if !already_applied {
+                    local = mul(&local, &l);
+                }
+            }
         }
         // The nearest Attachment / BasePart above (Models and folders skipped).
         let mut up = i.parent();
         let parent = loop {
             let Some(p) = doc.dom.get_by_ref(up) else { break id };
             if rustudio_core::doc::is_a(&p.class, "Attachment") {
-                break self.world(up);
+                break self.world_with_facs(up, facs);
             }
             if rustudio_core::doc::is_a(&p.class, "BasePart") {
                 break if p.class == "Terrain" { id } else { cf(doc, up, "CFrame") };
@@ -834,13 +845,23 @@ impl Frames<'_> {
 /// every bone is at its bind pose.
 pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<Vec<Xform>> {
     let look = lookup(doc, part, base);
+    let facs = if base.facs.is_some() { facs_offsets(doc, part, base, scale) } else { HashMap::new() };
     let mut world = WORLD.lock().unwrap_or_else(|e| e.into_inner());
     if world.doc != doc.id || world.revision != doc.revision {
         world.doc = doc.id;
         world.revision = doc.revision;
         world.memo.clear();
     }
-    let mut frames = Frames { doc, memo: &mut world.memo };
+    let mut facs_memo = rustc_hash::FxHashMap::default();
+    let mut frames = if facs.is_empty() {
+        Frames { doc, memo: &mut world.memo }
+    } else {
+        // Keep FACS-posed bone frames isolated from the shared skeleton cache
+        // while propagating parent FACS offsets hierarchically to child Bones.
+        drop(world);
+        Frames { doc, memo: &mut facs_memo }
+    };
+    let facs_opt = (!facs.is_empty()).then_some(&facs);
     let n = base.skin.bones.len();
     let bind: Vec<Xform> = base
         .skin
@@ -849,7 +870,6 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
         .map(|b| Xform { pos: (b.pos - base.center) * scale, rot: b.rot })
         .collect();
     let bind_inv: Vec<Xform> = bind.iter().map(inv).collect();
-    let facs = if base.facs.is_some() { facs_offsets(doc, part, base, scale) } else { HashMap::new() };
     let part_inv = inv(&cf(doc, part, "CFrame"));
     let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
     let mut mats: Vec<Option<Xform>> = vec![None; n];
@@ -863,17 +883,7 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
             let sb = &base.skin.bones[i];
             match look.bones[i] {
                 Some(Target::Bone(b)) => {
-                    let mut now = mul(&part_inv, &frames.world(b));
-                    // Compose FaceControls FACS offset when the Bone's own Transform
-                    // is still identity (e.g. Edit mode or non-Lua FaceControls).
-                    if let Some(l) = facs.get(&sb.name).copied() {
-                        let bone_tr = cf(doc, b, "Transform");
-                        let is_ident = bone_tr.pos.length_squared() < 1e-8
-                            && bone_tr.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5);
-                        if is_ident {
-                            now = mul(&now, &l);
-                        }
-                    }
+                    let now = mul(&part_inv, &frames.world_with_facs(b, facs_opt));
                     mats[i] = Some(mul(&now, &bind_inv[i]));
                     progress = true;
                 }
@@ -1657,6 +1667,97 @@ mod tests {
             "UpperTorso's Head bone must bind to sibling Part(Head), not Head's internal Bone: {:?}",
             l.bones[1]
         );
+    }
+
+    #[test]
+    fn facs_composes_onto_animated_bones_without_double_applying() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        use rustudio_core::mesh::{Facs, Skin, SkinBone};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let head = dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_property("CFrame", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0)),
+        );
+        let anim_tr = Xform {
+            pos: Vec3::new(0.0, 0.5, 0.0),
+            rot: Mat3::from_rotation_y(std::f32::consts::FRAC_PI_4),
+        };
+        let jaw = dom.insert(
+            head,
+            InstanceBuilder::new("Bone")
+                .with_name("Jaw")
+                .with_property("CFrame", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())
+                .with_property("Transform", anim_tr.to_cframe()),
+        );
+        let _lip = dom.insert(
+            jaw,
+            InstanceBuilder::new("Bone")
+                .with_name("LowerLip")
+                .with_property("CFrame", Xform { pos: Vec3::new(0.0, -0.2, 0.0), rot: Mat3::IDENTITY }.to_cframe())
+                .with_property("Transform", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        let _fc = dom.insert(
+            head,
+            InstanceBuilder::new("FaceControls")
+                .with_name("FaceControls")
+                .with_property("JawDrop", Variant::Float32(1.0)),
+        );
+        let mut doc = Document::from_play_dom(dom, "facs_test".into());
+
+        let facs = Facs {
+            bones: vec!["Jaw".into()],
+            controls: vec!["JawDrop".into()],
+            cols: 1,
+            mats: [vec![0.0], vec![-0.25], vec![0.0], vec![0.0], vec![0.0], vec![0.0]],
+            two: vec![],
+            three: vec![],
+        };
+        let base = Base {
+            positions: vec![Vec3::ZERO; 3],
+            normals: vec![Vec3::Y; 3],
+            uvs: vec![Vec2::ZERO; 3],
+            colors: vec![Vec4::ONE; 3],
+            extent: Vec3::splat(2.0),
+            center: Vec3::ZERO,
+            skin: Skin {
+                bones: vec![
+                    SkinBone { name: "Jaw".into(), parent: None, pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                    SkinBone { name: "LowerLip".into(), parent: Some(0), pos: Vec3::new(0.0, -0.2, 0.0), rot: Mat3::IDENTITY },
+                ],
+                corner_bones: vec![[0, 1, 0, 0]; 3],
+                corner_weights: vec![[0.5, 0.5, 0.0, 0.0]; 3],
+                corner_vertex: vec![0, 1, 2],
+                vertex_bones: vec![],
+                vertex_weights: vec![],
+            },
+            firsts: vec![0, 1, 2],
+            corner_unique: vec![0, 1, 2],
+            facs: Some(facs),
+            whole: true,
+        };
+
+        // 1. Animated Jaw (pos.y = +0.5) + FACS JawDrop (pos.y = -0.25) -> net pos.y = +0.25,
+        //    and child LowerLip inherits Jaw's composed transform.
+        let mats = matrices(&doc, head, &base, Vec3::ONE).expect("animated + FACS must produce matrices");
+        assert!((mats[0].pos.y - 0.25).abs() < 1e-4, "expected Jaw pos.y=0.25, got {:?}", mats[0].pos);
+        assert!((mats[1].pos.y - 0.25).abs() < 1e-4, "expected child LowerLip to inherit Jaw FACS, got {:?}", mats[1].pos);
+
+        // 2. When avatar_face::step() already baked the exact FACS offset into Bone.Transform,
+        //    matrices() must NOT double-apply it (pos.y stays -0.25, not -0.50).
+        let facs_only = Xform { pos: Vec3::new(0.0, -0.25, 0.0), rot: Mat3::IDENTITY };
+        doc.dom
+            .get_by_ref_mut(jaw)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("Transform"), Variant::CFrame(facs_only.to_cframe()));
+        doc.revision += 1;
+        let mats2 = matrices(&doc, head, &base, Vec3::ONE).expect("baked FACS must produce matrices");
+        assert!((mats2[0].pos.y - (-0.25)).abs() < 1e-4, "must not double-apply baked FACS, got {:?}", mats2[0].pos);
     }
 }
 

@@ -143,6 +143,7 @@ Workspace.AuthorityMode Server (crates/rustudio-core/src/authority.rs). Studio
 | Max slope | 89° | Humanoid.MaxSlopeAngle default (Roblox docs) |
 | Movement keys | Roblox's own ControlModule (Keyboard): ContextActionService PlayerActions CharacterForward W / Up, Backward S / Down, Left A, Right D, Jump Space; Player:Move relative to the camera's heading. The Left / Right arrows turn the camera (CameraInput) | PlayerModule source (Studio install); Studio's key tool can't send arrow keys, so that part is from the scripts |
 | Health / death | Humanoid.Health 100; at 0 (or below FallenPartsDestroyHeight −500) limbs fall apart, respawn after 5 s | Players.RespawnTime default 5; Workspace.FallenPartsDestroyHeight default −500 |
+| MaxHealth | a write below 0 or NaN stores 0, and Health is left as it was until its next write, which clamps it to 0..MaxHealth | Studio 0.750 (server Script in Play): MaxHealth = -1 and 0/0 read back 0 with Health still 100; Health = 5 then reads 0 |
 | Look | Studio's offline colours: head and arms (245, 205, 48), torso (13, 105, 172), legs (164, 189, 71); Place A's viewmodel arms take their colour from these | Roblox Studio |
 | Camera | the client's Workspace.CurrentCamera, moved by Roblox's CameraModule (Classic camera, Poppercam, ZoomController, MouseLockController, TransparencyController); see "Player controller" | Studio: starts 12.5 studs from the head, pitch −15°, both matched |
 

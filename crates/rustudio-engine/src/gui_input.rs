@@ -1119,6 +1119,7 @@ impl Gui {
             self.cache.clear();
             self.clear_billboard_canvases();
             self.text_fit.clear_galleys();
+            self.no_cache = Some("atlas reset");
             self.cache_with.atlas = cur_atlas;
             self.cache_with.fill = cur_fill;
             self.cache_with.atlas_gen = cur_gen;
@@ -1444,14 +1445,15 @@ impl Gui {
                 }
             }
         }
-        // Path2D control points and SortOrder.Custom orders mutate GuiShare outside the DOM.
-        let (p2d_rev, cs_rev) = {
+        // Path2D control points, SortOrder.Custom orders, and StyleSheet overrides mutate GuiShare outside the DOM.
+        let (p2d_rev, cs_rev, st_rev) = {
             let sh = super::share();
-            (sh.path2d_rev, sh.custom_sorts_rev)
+            (sh.path2d_rev, sh.custom_sorts_rev, sh.styled_rev)
         };
-        if p2d_rev != self.path2d_rev || cs_rev != self.custom_sorts_rev {
+        if p2d_rev != self.path2d_rev || cs_rev != self.custom_sorts_rev || st_rev != self.styled_rev {
             self.path2d_rev = p2d_rev;
             self.custom_sorts_rev = cs_rev;
+            self.styled_rev = st_rev;
             self.cache.clear();
             self.memo.clear();
             self.clear_billboard_canvases();
@@ -1467,6 +1469,7 @@ impl Gui {
 
     /// Draws every GUI in view and remembers what can be clicked.
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
+        let _styled = super::enter_styled(inp.doc.id);
         self.vf_live.clear();
         self.hits.clear();
         for b in self.world_batches.drain(..) {
@@ -2412,6 +2415,9 @@ impl Gui {
                             }
                             if it.clip != Rect::EVERYTHING {
                                 mesh = clip_mesh(mesh, it.clip);
+                            }
+                            if let Some(planes) = &it.rot_clips {
+                                mesh = clip_mesh_planes(mesh, planes);
                             }
                             Some((b, Arc::new(mesh)))
                         });

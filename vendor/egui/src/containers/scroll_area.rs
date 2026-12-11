@@ -795,12 +795,29 @@ impl ScrollArea {
             }
         }
 
-        let content_max_rect = Rect::from_min_size(inner_rect.min - state.offset, content_max_size);
-
-        // Round to pixels to avoid widgets appearing to "float" when scrolling fractional amounts:
-        let content_max_rect = content_max_rect
-            .round_to_pixels(ui.pixels_per_point())
+        // Round origin to pixels to avoid widgets appearing to "float" when scrolling
+        // fractional amounts, and floor the finite max size to pixels so independent
+        // min/max rounding can never expand `content_max_rect` past `content_max_size`
+        // (which otherwise ratchets justified Popup/ComboBox menus by +1 physical pixel
+        // per frame at fractional DPIs like 1.333 or 2.625).
+        let ppp = ui.pixels_per_point();
+        let content_min = (inner_rect.min - state.offset)
+            .round_to_pixels(ppp)
             .round_ui();
+        let content_size_clamped = Vec2::new(
+            if content_max_size.x.is_finite() {
+                ((content_max_size.x * ppp).floor() / ppp).max(0.0)
+            } else {
+                content_max_size.x
+            },
+            if content_max_size.y.is_finite() {
+                ((content_max_size.y * ppp).floor() / ppp).max(0.0)
+            } else {
+                content_max_size.y
+            },
+        )
+        .round_ui();
+        let content_max_rect = Rect::from_min_size(content_min, content_size_clamped);
 
         let mut content_ui = ui.new_child(
             UiBuilder::new()

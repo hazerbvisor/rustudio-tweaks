@@ -233,6 +233,7 @@ fn main() {
             }
             egui_wgpu::wgpu::DeviceDescriptor {
                 label: Some("rustudio-web wgpu device"),
+                required_features: adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL,
                 required_limits,
                 ..Default::default()
             }

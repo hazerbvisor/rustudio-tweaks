@@ -42,6 +42,8 @@ pub mod misc;
 pub mod controls;
 #[path = "world_drag.rs"]
 pub mod drag;
+#[path = "world_groups.rs"]
+pub mod groups;
 
 pub const METHODS: &[(&str, &str)] = &[
     // BasePart (some core methods are answered here first, see `call`).
@@ -68,6 +70,30 @@ pub const METHODS: &[(&str, &str)] = &[
     ("JoinToOutsiders", "Workspace"),
     ("UnjoinFromOutsiders", "Workspace"),
     ("PGSIsEnabled", "Workspace"),
+    // Collision groups (WorldRoot & PhysicsService)
+    ("RegisterCollisionGroup", "WorldRoot"),
+    ("UnregisterCollisionGroup", "WorldRoot"),
+    ("RenameCollisionGroup", "WorldRoot"),
+    ("CollisionGroupSetCollidable", "WorldRoot"),
+    ("CollisionGroupsAreCollidable", "WorldRoot"),
+    ("IsCollisionGroupRegistered", "WorldRoot"),
+    ("GetRegisteredCollisionGroups", "WorldRoot"),
+    ("GetMaxCollisionGroups", "WorldRoot"),
+    ("RegisterCollisionGroup", "PhysicsService"),
+    ("CreateCollisionGroup", "PhysicsService"),
+    ("UnregisterCollisionGroup", "PhysicsService"),
+    ("RemoveCollisionGroup", "PhysicsService"),
+    ("RenameCollisionGroup", "PhysicsService"),
+    ("CollisionGroupSetCollidable", "PhysicsService"),
+    ("CollisionGroupsAreCollidable", "PhysicsService"),
+    ("IsCollisionGroupRegistered", "PhysicsService"),
+    ("GetRegisteredCollisionGroups", "PhysicsService"),
+    ("GetCollisionGroups", "PhysicsService"),
+    ("GetCollisionGroupId", "PhysicsService"),
+    ("GetCollisionGroupName", "PhysicsService"),
+    ("GetMaxCollisionGroups", "PhysicsService"),
+    ("SetPartCollisionGroup", "PhysicsService"),
+    ("CollisionGroupContainsPart", "PhysicsService"),
     // Lighting
     ("GetMinutesAfterMidnight", "Lighting"),
     ("SetMinutesAfterMidnight", "Lighting"),
@@ -80,7 +106,14 @@ pub const METHODS: &[(&str, &str)] = &[
     ("TiltUnits", "Camera"),
     ("SetCameraPanMode", "Camera"),
     ("Interpolate", "Camera"),
-    // Constraints, attachments, movers, sensors
+    ("ZoomToExtents", "Camera"),
+    ("GetLargestCutoffDistance", "Camera"),
+    ("GetRoll", "Camera"),
+    ("SetRoll", "Camera"),
+    ("WorldToViewportPoint", "Camera"),
+    ("WorldToScreenPoint", "Camera"),
+    ("ViewportPointToRay", "Camera"),
+    ("ScreenPointToRay", "Camera"),
     ("GetDebugAppliedForce", "Constraint"),
     ("GetDebugAppliedTorque", "Constraint"),
     ("GetConstraints", "Attachment"),
@@ -132,6 +165,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("ClearVoxelsAsync_beta", "Terrain"),
     ("ApplyTransform", "TerrainRegion"),
     ("ApplyTransformSubregion", "TerrainRegion"),
+    ("GetBlock", "TerrainWriteOperation"),
+    ("CommitBlock", "TerrainWriteOperation"),
+    ("CommitBlock", "TerrainModifyOperation"),
+    ("CommitBlock", "TerrainIterateOperation"),
     // Misc
     ("SetTextureOffset", "Beam"),
     ("Clear", "Trail"),
@@ -199,6 +236,11 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("DragEnd", "DragDetector"),
     // world_misc.rs `flag_captured`, from the server's touches.
     ("FlagCaptured", "FlagStand"),
+    // world_terrain_ops.rs: the voxel operations' blocks, a frame after
+    // they are made.
+    ("Ready", "TerrainReadOperation"),
+    ("Ready", "TerrainModifyOperation"),
+    ("Ready", "TerrainIterateOperation"),
 ];
 
 pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
@@ -206,6 +248,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         let w = world(lua).ok()?;
         w.d().class_of(this)?.to_string()
     };
+    if let Some(r) = groups::call(lua, name, this, &class, args) {
+        return Some(r);
+    }
     if let Some(r) = part::call(lua, name, this, &class, args) {
         return Some(r);
     }
@@ -249,15 +294,30 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 }
 
 pub fn write_acts(class: &str, key: &str) -> bool {
-    camera::write_acts(class, key) || constraints::write_acts(class, key) || misc::write_acts(class, key)
+    matches!((class, key), ("TrussPart", "Size"))
+        || camera::write_acts(class, key)
+        || constraints::write_acts(class, key)
+        || misc::write_acts(class, key)
 }
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    groups::install(lua)?;
     Ok(())
+}
+
+/// Drops what this domain keeps per instance for instances
+/// `Runtime::collect` freed.
+pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
+    camera::forget_collected(lua, freed);
+}
+
+pub fn on_enter(lua: &Lua) {
+    groups::on_enter(lua);
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     camera::step(lua, dt)?;
+    terrain::step(lua)?;
     if world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
         return Ok(());
     }

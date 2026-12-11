@@ -742,7 +742,7 @@ if player then
 		end
 	end)
 
-	RunService.RenderStepped:Connect(function()
+	RunService:BindToRenderStep("ControlScriptRenderstep", Enum.RenderPriority.Input.Value, function()
 		local ch = player.Character
 		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
 		if controlsEnabled and hum then
@@ -1070,7 +1070,7 @@ UserInputService.InputChanged:Connect(function(input, gpe)
 \t\tcamDist = math.clamp(camDist - input.Position.Z * 1.5, 4, 40)
 \tend
 end)
-RunService.RenderStepped:Connect(function()
+RunService:BindToRenderStep(\"cameraRenderUpdate\", Enum.RenderPriority.Camera.Value, function()
 \tlocal cam = workspace.CurrentCamera
 \tif not cam or cam.CameraType ~= Enum.CameraType.Custom then return end
 \tlocal ch = player.Character

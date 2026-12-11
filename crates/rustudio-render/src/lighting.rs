@@ -77,6 +77,16 @@ pub fn tone_curve_on(d: &Document) -> bool {
     saved_technology(d).is_some_and(|t| !mech::TECHNOLOGY_NO_TONE_CURVE.contains(&t))
 }
 
+/// A Realistic light's linearised colour before Brightness: `Color^2.2` on the
+/// float channels directly (no rounding to u8, and negative channels clamped to 0).
+fn light_unit_color(v: Option<Variant>) -> Vec3 {
+    let c = match v {
+        Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
+        v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
+    };
+    c.max(Vec3::ZERO).powf(2.2)
+}
+
 /// Studio's linearisation: a colour channel squared (gamma 2.0).
 pub fn sq(c: [u8; 3]) -> Vec3 {
     let f = |v: u8| (v as f32 / 255.0).powi(2);
@@ -489,6 +499,7 @@ pub fn globals(
     });
     let haze_cube = atmos.map(|a| atmos_haze_cube(&a, &atmos_irr));
     let (celestial_shown, sun_angular_size, sun_tex_id) = sky_sun_props(d);
+    let (_, moon_angular_size, moon_tex_id) = sky_moon_props(d);
     let star_count = if celestial_shown {
         d.find_child(d.dom.root_ref(), "Lighting")
             .and_then(|l| sky_child(d, l))
@@ -546,6 +557,23 @@ pub fn globals(
     } else {
         0
     };
+    // Moon celestial body (Studio's GetMoonDirection = (-sun.x, -sun.y, sun.z),
+    // sprite brightness = clamp((moon.y + 0.1) * 10, 0, 1) * 0.8, default
+    // MoonAngularSize = 11 degrees, MoonTextureId = "rbxasset://sky/moon.jpg").
+    let moon_u = Vec3::new(-sun_u.x, -sun_u.y, sun_u.z).normalize_or_zero();
+    let show_moon = celestial_shown && moon_angular_size > 0.0 && !moon_tex_id.is_empty() && !raw_debug;
+    let moon_v = ((moon_u.y + 0.1) * 10.0).clamp(0.0, 1.0) * 0.8;
+    let moon_disc_lin = Vec3::splat(moon_v * moon_v);
+    let moon_tan_half = if show_moon && moon_v > 0.0 {
+        (moon_angular_size * 0.5).to_radians().tan()
+    } else {
+        0.0
+    };
+    let moon_texture_token = if show_moon && moon_tan_half > 0.0 {
+        register_sun_texture_uri(&moon_tex_id)
+    } else {
+        0
+    };
     let globals = Globals {
         view_proj: mat_cols(cam.view_proj_reverse_z_rel(rect)),
         inv_view_proj: mat_cols(cam.inv_view_proj_rel(rect)),
@@ -561,6 +589,8 @@ pub fn globals(
         low_outdoor: (outdoor_extra + outdoor_diffuse - indoor_diffuse).extend(0.0).to_array(),
         sun_disc: sun_u.extend(sun_tan_half).to_array(),
         sun_disc_color: sun_disc_lin.extend(0.0).to_array(),
+        moon_disc: moon_u.extend(moon_tan_half).to_array(),
+        moon_disc_color: moon_disc_lin.extend(0.0).to_array(),
         sky_top: (sq(mech::SKY_GRADIENT_TOP)).extend(1.0).to_array(),
         sky_horizon: (sq(mech::SKY_GRADIENT_HORIZON)).extend(1.0).to_array(),
         params: [
@@ -740,6 +770,7 @@ pub fn globals(
         near_plane: mech::NEAR,
         is_ortho: cam.ortho.is_some(),
         sun_texture_token,
+        moon_texture_token,
     };
     FrameLighting {
         globals,
@@ -1054,20 +1085,18 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
         return None;
     };
     let source_color = d.prop(l, "Color");
-    let rgb = color_of(source_color.clone()).unwrap_or([255, 255, 255]);
-    // Realistic (Future): Studio's light record holds Color^2.2 ×
-    // Brightness (read from its light buffer to 4 digits).
+    // Realistic (Future): light record holds Color^2.2 × Brightness on float channels.
     let unit_color = if soft {
         // Studio: round(Color * 256), saturate to a byte,
         // then square byte/255 before accumulating voxel radiance.
         let c = match source_color {
             Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
-            _ => Vec3::from_array(rgb.map(|v| v as f32 / 255.0)),
+            v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
         };
         let c = (c * 256.0).round().clamp(Vec3::ZERO, Vec3::splat(255.0)) / 255.0;
         c * c
     } else {
-        (Vec3::new(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32) / 255.0).powf(2.2)
+        light_unit_color(source_color)
     };
     // Face (NormalId): Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5.
     let face = |f: u32| match f {
@@ -1184,6 +1213,35 @@ pub fn sky_sun_props(d: &Document) -> (bool, f32, String) {
             _ => None,
         })
         .unwrap_or_else(|| "rbxasset://sky/sun.jpg".to_string());
+    (celestial, angular_size, texture_id)
+}
+
+/// Sky.CelestialBodiesShown, Sky.MoonAngularSize (degrees), and Sky.MoonTextureId
+/// for the active Sky child under Lighting. Defaults match Roblox Studio when
+/// Sky or individual properties are omitted (`true`, `11.0`, `"rbxasset://sky/moon.jpg"`).
+pub fn sky_moon_props(d: &Document) -> (bool, f32, String) {
+    let sky = d
+        .find_child(d.dom.root_ref(), "Lighting")
+        .and_then(|l| sky_child(d, l));
+    let celestial = sky
+        .and_then(|s| match d.prop(s, "CelestialBodiesShown") {
+            Some(Variant::Bool(b)) => Some(b),
+            _ => None,
+        })
+        .unwrap_or(true);
+    let angular_size = sky
+        .and_then(|s| f32_of(d.prop(s, "MoonAngularSize")))
+        .filter(|v| v.is_finite())
+        .unwrap_or(11.0)
+        .clamp(0.0, 60.0);
+    let texture_id = sky
+        .and_then(|s| match d.prop(s, "MoonTextureId") {
+            Some(Variant::ContentId(c)) => Some(c.as_str().trim().to_string()),
+            Some(Variant::String(s)) => Some(s.trim().to_string()),
+            Some(Variant::Content(c)) => Some(c.as_uri().unwrap_or("").trim().to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "rbxasset://sky/moon.jpg".to_string());
     (celestial, angular_size, texture_id)
 }
 
@@ -1690,6 +1748,26 @@ mod tests {
         let fl_night = eval(&d_night);
         assert!(fl_night.globals.sun_dir[1] > 0.0, "moon light direction points above horizon");
         assert_eq!(fl_night.globals.sun_disc[3], 0.0, "sun disc must not appear at moon position");
+
+        // Moon disc: hidden at noon (below horizon), visible at midnight at
+        // GetMoonDirection = (-sun.x, -sun.y, sun.z) with default 11 deg diameter
+        // and 0.8^2 = 0.64 linear color, and respects CelestialBodiesShown / MoonTextureId.
+        assert_eq!(fl_default.globals.moon_disc[3], 0.0, "moon must be hidden below horizon at noon");
+        assert_eq!(fl_default.postfx.moon_texture_token, 0);
+        let (m_shown, m_ang, m_tex) = sky_moon_props(&d_night);
+        assert!(m_shown);
+        assert_eq!(m_ang, 11.0);
+        assert_eq!(m_tex, "rbxasset://sky/moon.jpg");
+        assert!(
+            (fl_night.globals.moon_disc[3] - 5.5_f32.to_radians().tan()).abs() < 1e-5,
+            "expected default 11deg moon angular size, got {:?}",
+            fl_night.globals.moon_disc
+        );
+        assert!((fl_night.globals.moon_disc_color[0] - 0.64).abs() < 1e-4);
+        assert!(fl_night.globals.moon_disc[1] > 0.5, "moon must be above horizon at midnight");
+        assert!(fl_night.postfx.moon_texture_token > 0);
+        assert_eq!(fl_hidden.globals.moon_disc[3], 0.0);
+        assert_eq!(fl_hidden.postfx.moon_texture_token, 0);
     }
 
     #[test]
@@ -1884,5 +1962,24 @@ mod clock_tests {
         // The sun is below the horizon at 02:48, above it at 14:00 (latitude 60).
         assert!(sun_direction(clock_hours(None, Some(Variant::String("02:48:00".into()))), 60.0).y < 0.0);
         assert!(sun_direction(clock_hours(None, None), 60.0).y > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod light_color_tests {
+    use super::*;
+
+    #[test]
+    fn light_color_stays_float() {
+        use rbx_dom_weak::types::{Color3, Color3uint8};
+        let c = light_unit_color(Some(Variant::Color3(Color3::new(0.5021, 2.0, -0.5))));
+        assert!((c.x - 0.5021f32.powf(2.2)).abs() < 1e-6, "no rounding to u8: {c}");
+        assert!((c.y - 2.0f32.powf(2.2)).abs() < 1e-4, "no clamp to 1: {c}");
+        assert_eq!(c.z, 0.0, "negative channels clamp to 0");
+        assert_eq!(
+            light_unit_color(Some(Variant::Color3uint8(Color3uint8::new(255, 0, 255)))),
+            Vec3::new(1.0, 0.0, 1.0)
+        );
+        assert_eq!(light_unit_color(None), Vec3::ONE);
     }
 }

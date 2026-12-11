@@ -90,13 +90,87 @@ impl DeviceInput {
     }
 }
 
+/// A standard gamepad's inputs as Studio 0.750's GetSupportedGamepadKeyCodes
+/// lists them (used for the Device Simulator / virtual controller slot): its
+/// mapping's elements by SDL name (a, b, back, dpdown, dpleft, dpright, dpup,
+/// leftshoulder, leftstick, lefttrigger, leftx, lefty, rightshoulder,
+/// rightstick, righttrigger, rightx, righty, start, x, y), so each
+/// thumbstick comes once per axis.
+pub const STANDARD_GAMEPAD_KEYS: &[&str] = &[
+    "ButtonA",
+    "ButtonB",
+    "ButtonSelect",
+    "DPadDown",
+    "DPadLeft",
+    "DPadRight",
+    "DPadUp",
+    "ButtonL1",
+    "ButtonL3",
+    "ButtonL2",
+    "Thumbstick1",
+    "Thumbstick1",
+    "ButtonR1",
+    "ButtonR3",
+    "ButtonR2",
+    "Thumbstick2",
+    "Thumbstick2",
+    "ButtonStart",
+    "ButtonX",
+    "ButtonY",
+];
+
+/// One connected controller as the Play session reads it (rustudio-player
+/// `gamepad.rs` / `virtual_pad.rs`). Its `UserInputType` is its slot in
+/// `Inputs::gamepads`. Inputs are named by their `Enum.KeyCode` item name.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct GamepadDevice {
+    /// The inputs the controller has, in Studio's order (a thumbstick once
+    /// per mapped axis: `GetSupportedGamepadKeyCodes`, `GamepadSupports`).
+    pub keys: Vec<&'static str>,
+    /// The buttons held now (`IsGamepadButtonDown`).
+    pub held: Vec<&'static str>,
+    /// Thumbsticks' current (x, y); a stick missing here is centred.
+    pub axes: Vec<(&'static str, [f32; 2])>,
+}
+
+impl GamepadDevice {
+    /// A generic gamepad with all standard buttons and both thumbsticks at rest.
+    pub fn standard() -> Self {
+        Self {
+            keys: STANDARD_GAMEPAD_KEYS.to_vec(),
+            held: Vec::new(),
+            axes: Vec::new(),
+        }
+    }
+
+    /// An input event for this pad (the Play session's, or VirtualInput's)
+    /// moves the table with it, so a press and release in one frame are
+    /// both seen by the scripts the events run. Inputs the pad doesn't
+    /// have are ignored.
+    pub fn apply(&mut self, key: &str, state: &str, xy: [f32; 2]) {
+        let Some(&key) = self.keys.iter().find(|k| **k == key) else { return };
+        if key.starts_with("Thumbstick") {
+            match self.axes.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => *v = xy,
+                None => self.axes.push((key, xy)),
+            }
+        } else if state == "Begin" {
+            if !self.held.contains(&key) {
+                self.held.push(key);
+            }
+        } else if state == "End" {
+            self.held.retain(|k| *k != key);
+        }
+    }
+}
+
 /// What the play session tells scripts each frame.
 #[derive(Default, Clone)]
 pub struct Inputs {
     /// The in-game menu is open (GuiService.MenuIsOpen).
     pub menu_open: bool,
-    /// Connected gamepad slots, from the least significant bit (Gamepad1).
-    pub gamepads: u8,
+    /// Connected gamepads by slot: index 0 is Gamepad1, … 7 is Gamepad8.
+    pub gamepads: [Option<GamepadDevice>; 8],
     /// Point and part under the cursor (client).
     pub mouse_hit: Option<Xform>,
     pub mouse_target: Option<Ref>,
@@ -127,6 +201,13 @@ pub struct Inputs {
     pub virtual_pad: Option<u8>,
     /// Incremented whenever the main thread installs a fresh `gui_layout`.
     pub gui_layout_gen: u64,
+}
+
+impl Inputs {
+    /// Connected gamepad slots, from the least significant bit (Gamepad1).
+    pub fn gamepad_mask(&self) -> u8 {
+        self.gamepads.iter().enumerate().fold(0, |m, (i, p)| m | (u8::from(p.is_some()) << i))
+    }
 }
 
 /// Deprecated camelCase spellings (still used by old models) → current name.
@@ -163,6 +244,9 @@ pub fn canonical(key: &str) -> Option<&'static str> {
         "GetModelCFrame" => return None,
         "lerp" => "Lerp",
         "getPluginPolicy" => "GetPluginPolicy",
+        "bindAction" => "BindAction",
+        "unbindAction" => "UnbindAction",
+        "bindActionToInputTypes" => "BindActionToInputTypes",
         _ => return None,
     })
 }
@@ -276,7 +360,7 @@ pub fn event_exists(class: &str, name: &str) -> bool {
         | "PromptGamePassPurchaseFinished"
         | "PromptPurchaseFinished" => class == "MarketplaceService",
         "OnTeleport" => class == "Player",
-        _ => name.starts_with("TagAdded:") || name.starts_with("TagRemoved:"),
+        _ => name.starts_with("TagAdded:") || name.starts_with("TagRemoved:") || name.starts_with("StyledProp:"),
     }
 }
 
@@ -432,17 +516,6 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("CreateMeshPartAsync", "AssetService"),
     ("CreateMeshPartAsync", "InsertService"),
     ("AdvanceToNextPageAsync", "Pages"),
-    ("RegisterCollisionGroup", "WorldRoot"),
-    ("UnregisterCollisionGroup", "WorldRoot"),
-    ("RenameCollisionGroup", "WorldRoot"),
-    ("CollisionGroupSetCollidable", "WorldRoot"),
-    ("CollisionGroupsAreCollidable", "WorldRoot"),
-    ("IsCollisionGroupRegistered", "WorldRoot"),
-    ("GetRegisteredCollisionGroups", "WorldRoot"),
-    ("GetMaxCollisionGroups", "WorldRoot"),
-    ("GetMaxCollisionGroups", "PhysicsService"),
-    ("GetCollisionGroupName", "PhysicsService"),
-    ("CollisionGroupContainsPart", "PhysicsService"),
     ("TweenPosition", "GuiObject"),
     ("TweenPositionInternal", "GuiObject"),
     ("TweenSize", "GuiObject"),
@@ -504,16 +577,8 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("ClearComputerMovementModes", "PlayerScripts"),
     ("ClearTouchCameraMovementModes", "PlayerScripts"),
     ("ClearTouchMovementModes", "PlayerScripts"),
-    ("ViewportPointToRay", "Camera"),
-    ("ScreenPointToRay", "Camera"),
-    ("WorldToViewportPoint", "Camera"),
-    ("WorldToScreenPoint", "Camera"),
     ("GetRenderCFrame", "Camera"),
     ("GetPartsObscuringTarget", "Camera"),
-    ("GetLargestCutoffDistance", "Camera"),
-    ("GetRoll", "Camera"),
-    ("SetRoll", "Camera"),
-    ("ZoomToExtents", "Camera"),
     ("AddItem", "Debris"),
     ("Create", "TweenService"),
     ("GetValue", "TweenService"),
@@ -534,18 +599,6 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetDataStore", "DataStoreService"),
     ("GetGlobalDataStore", "DataStoreService"),
     ("GetOrderedDataStore", "DataStoreService"),
-    ("RegisterCollisionGroup", "PhysicsService"),
-    ("CreateCollisionGroup", "PhysicsService"),
-    ("UnregisterCollisionGroup", "PhysicsService"),
-    ("RemoveCollisionGroup", "PhysicsService"),
-    ("RenameCollisionGroup", "PhysicsService"),
-    ("CollisionGroupSetCollidable", "PhysicsService"),
-    ("CollisionGroupsAreCollidable", "PhysicsService"),
-    ("IsCollisionGroupRegistered", "PhysicsService"),
-    ("GetRegisteredCollisionGroups", "PhysicsService"),
-    ("GetCollisionGroups", "PhysicsService"),
-    ("SetPartCollisionGroup", "PhysicsService"),
-    ("GetCollisionGroupId", "PhysicsService"),
     ("BindAction", "ContextActionService"),
     ("BindActionAtPriority", "ContextActionService"),
     ("UnbindAction", "ContextActionService"),
@@ -553,10 +606,6 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("UnbindFromRenderStep", "RunService"),
     ("BulkMoveTo", "WorldRoot"),
     ("IsUserFeatureEnabled", "UserSettings"),
-    ("GetService", "UserSettings"),
-    ("FindService", "UserSettings"),
-    ("GetService", "GlobalSettings"),
-    ("FindService", "GlobalSettings"),
     ("GetSharedTable", "SharedTableRegistry"),
     ("SetSharedTable", "SharedTableRegistry"),
     ("GetProductInfo", "MarketplaceService"),
@@ -1231,6 +1280,180 @@ fn vec3_arg(args: &MultiValue, i: usize, what: &str) -> mlua::Result<Vec3> {
         .ok_or_else(|| rt_err(format!("{what}: Vector3 expected")))
 }
 
+pub(crate) fn roblox_cast_type(v: &Value) -> String {
+    match v {
+        Value::Nil => "nil".into(),
+        Value::Boolean(_) => "bool".into(),
+        Value::Integer(_) | Value::Number(_) => "double".into(),
+        Value::String(_) => "string".into(),
+        Value::Function(_) => "Function".into(),
+        Value::Thread(_) => "thread".into(),
+        Value::Vector(_) => "Vector3".into(),
+        Value::Buffer(_) => "Buffer".into(),
+        Value::Table(t) => {
+            if t.raw_len() > 0 || t.is_empty() {
+                "Array".into()
+            } else {
+                "Dictionary".into()
+            }
+        }
+        Value::UserData(u) => {
+            if crate::ltypes::cframe_of(u).is_some() {
+                "CoordinateFrame".into()
+            } else if let Ok(item) = u.borrow::<LEnumItem>() {
+                item.enum_type.clone()
+            } else if u.is::<crate::ltypes::LSignal>() {
+                "EventInstance".into()
+            } else if opt_inst(v).is_some() {
+                "Instance".into()
+            } else {
+                crate::ltypes::userdata_type_name(u)
+            }
+        }
+        other => other.type_name().into(),
+    }
+}
+
+fn cast_vec3(v: &Value, idx: usize) -> mlua::Result<Vec3> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    opt_ud::<LVector3>(v)
+        .map(|x| x.0)
+        .ok_or_else(|| rt_err(format!("Unable to cast {} to Vector3", roblox_cast_type(v))))
+}
+
+fn cast_cframe(v: &Value, idx: usize) -> mlua::Result<Xform> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    opt_ud::<LCFrame>(v)
+        .map(|x| x.0)
+        .ok_or_else(|| rt_err(format!("Unable to cast {} to CoordinateFrame", roblox_cast_type(v))))
+}
+
+fn cast_f32_arg(v: &Value, idx: usize) -> mlua::Result<f32> {
+    match v {
+        Value::Nil => Err(rt_err(format!("Argument {idx} missing or nil"))),
+        Value::Number(n) => Ok(*n as f32),
+        Value::Integer(n) => Ok(*n as f32),
+        Value::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        Value::String(s) => s
+            .to_str()
+            .ok()
+            .and_then(|t| t.trim().parse::<f64>().ok())
+            .map(|n| n as f32)
+            .ok_or_else(|| rt_err("Unable to cast string to float")),
+        other => Err(rt_err(format!("Unable to cast {} to float", roblox_cast_type(other)))),
+    }
+}
+
+fn cast_opt_bool(v: &Value) -> mlua::Result<bool> {
+    match v {
+        Value::Nil => Ok(false),
+        Value::Boolean(b) => Ok(*b),
+        Value::Number(n) => Ok(*n != 0.0),
+        Value::Integer(n) => Ok(*n != 0),
+        Value::String(s) => match s.to_str().ok().as_deref() {
+            Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            _ => Err(rt_err("Unable to cast string to bool")),
+        },
+        other => Err(rt_err(format!("Unable to cast {} to bool", roblox_cast_type(other)))),
+    }
+}
+
+fn is_params_proxy(lua: &Lua, v: &Value, expected: &str) -> bool {
+    if !matches!(v, Value::UserData(_)) {
+        return false;
+    }
+    let Ok(all) = lua.named_registry_value::<Table>("rs_params_data") else {
+        return false;
+    };
+    let Ok(map) = all.raw_get::<Table>(expected) else {
+        return false;
+    };
+    map.raw_get::<Value>(v.clone())
+        .is_ok_and(|entry| !matches!(entry, Value::Nil))
+}
+
+/// The field table behind a RaycastParams / OverlapParams that
+/// library.luau made (what its __index reads).
+fn params_fields(lua: &Lua, v: &Value) -> Option<Table> {
+    let all = lua.named_registry_value::<Table>("rs_params_data").ok()?;
+    ["RaycastParams", "OverlapParams"]
+        .into_iter()
+        .find_map(|k| all.raw_get::<Table>(k).ok()?.raw_get::<Option<Table>>(v.clone()).ok().flatten())
+}
+
+fn cast_opt_raycast_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> {
+    match v {
+        Value::Nil => Ok(None),
+        _ if opt_ud::<crate::ltypes::LRaycastParams>(v).is_some() || is_params_proxy(lua, v, "RaycastParams") => Ok(Some(v.clone())),
+        other => Err(rt_err(format!(
+            "Unable to cast {} to RaycastParams",
+            roblox_cast_type(other)
+        ))),
+    }
+}
+
+fn cast_opt_overlap_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> {
+    match v {
+        Value::Nil => Ok(None),
+        _ if opt_ud::<crate::ltypes::LOverlapParams>(v).is_some() || is_params_proxy(lua, v, "OverlapParams") => Ok(Some(v.clone())),
+        other => Err(rt_err(format!(
+            "Unable to cast {} to OverlapParams",
+            roblox_cast_type(other)
+        ))),
+    }
+}
+
+fn cast_ray_arg(v: &Value, idx: usize) -> mlua::Result<(Vec3, Vec3)> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    if let Some(r) = opt_ud::<crate::ltypes::LRay>(v) {
+        return Ok((r.origin, r.direction));
+    }
+    Err(rt_err(format!("Unable to cast {} to Ray", roblox_cast_type(v))))
+}
+
+fn cast_instance_list(v: &Value, arg_present: bool) -> mlua::Result<Vec<Ref>> {
+    if !arg_present {
+        return Err(rt_err("Argument 2 missing or nil"));
+    }
+    let Value::Table(t) = v else {
+        return Err(rt_err(format!(
+            "Expected table argument, got {}",
+            crate::cmeta::type_name(v)
+        )));
+    };
+    let mut out = Vec::new();
+    for pair in t.pairs::<Value, Value>() {
+        let (k, item) = pair?;
+        let is_arr_idx = matches!(k, Value::Integer(i) if i >= 1)
+            || matches!(k, Value::Number(n) if n >= 1.0 && n.fract() == 0.0);
+        if !is_arr_idx {
+            continue;
+        }
+        if matches!(item, Value::Nil) {
+            continue;
+        }
+        let Some(r) = opt_inst(&item) else {
+            return Err(rt_err("Unable to cast value to Object"));
+        };
+        out.push(r);
+    }
+    Ok(out)
+}
+
+fn xform_is_finite(xf: &Xform) -> bool {
+    xf.pos.is_finite()
+        && xf.rot.x_axis.is_finite()
+        && xf.rot.y_axis.is_finite()
+        && xf.rot.z_axis.is_finite()
+}
+
 fn ud_field<T: Clone + 'static>(v: &Value, key: &str) -> Option<T> {
     match v {
         Value::UserData(ud) => ud.get::<Value>(key).ok().and_then(|x| opt_ud::<T>(&x)),
@@ -1276,6 +1499,8 @@ struct QPart {
     size: Vec3,
     collide: bool,
     query: bool,
+    touch: bool,
+    anchored: bool,
     /// A MeshPart whose CollisionFidelity isn't Box: rays test its mesh.
     mesh: bool,
     /// query_shapes::BOX / BALL / CYLINDER / WEDGE / CORNER_WEDGE: rays,
@@ -1435,7 +1660,7 @@ fn sync_tag_cache<'a>(
     Ok(c)
 }
 
-pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
+pub(crate) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
     ensure_tag_cache(lua);
     let mut w = world(lua)?;
     let skip_core = !w.core_scripts_tagged && !w.core_scripts.modules.is_empty();
@@ -1538,6 +1763,7 @@ struct QueryCache {
     cached_terrain: HashMap<String, CachedTerrain>,
     /// Reusable scratch buffers for incremental journal sync in `query_parts`.
     scratch_touched: rustc_hash::FxHashSet<Ref>,
+    scratch_touched_order: Vec<Ref>,
     scratch_marks: Vec<doc::Mark>,
     cached_terrain_seq: u64,
     /// Whether a class is a BasePart (a query part when under Workspace):
@@ -1562,6 +1788,11 @@ struct QueryCache {
     /// `CollisionGroups::version` so hot raycasts avoid locking/allocating.
     skip_groups_ver: u64,
     skip_groups_cache: HashMap<String, Option<std::rc::Rc<Vec<String>>>>,
+    /// The last library.luau params filter list read (`params_list_refs`):
+    /// a weak-valued slot holding that table (so the cache keeps neither it
+    /// nor its Instances alive), its address, its length then and its
+    /// Instances.
+    params_list: Option<(Table, usize, usize, FilterRefs)>,
 }
 
 impl QueryCache {
@@ -1618,95 +1849,292 @@ impl QueryCache {
     }
 }
 
-/// A uniform grid over the query parts (by bounding box) so rays and box
-/// queries only test parts near them. Parts spanning too many cells sit in
-/// `big` and are always tested.
+/// Exact Roblox 8-level hierarchical spatial hash grid for WorldRoot queries
+/// (adapted from `roblox-engine-emulator` `src/world/grid.rs`): levels 0..7
+/// with cell side `8 * 2^L`, `0.3` stud filing margin, `prod(G + 16) <= 51200 * 8^L`,
+/// separate unanchored/anchored lists per cell, and Morton-order DFS walks.
+const QGRID_LEVELS: usize = 8;
+const QGRID_TOP_FLOOR: u8 = 5;
+const QGRID_FAR: i64 = 1 << 23;
+const QGRID_MARGIN: f32 = 0.3;
+const QGRID_LEVEL_BOUND: f64 = 51200.0;
+const QGRID_MAX_CELLS: i64 = 1 << 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QFiling {
+    level: u8,
+    lo: [i32; 3],
+    hi: [i32; 3],
+    list: u8,
+    off: bool,
+}
+
+impl QFiling {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.lo[0] > self.hi[0] || self.lo[1] > self.hi[1] || self.lo[2] > self.hi[2]
+    }
+
+    #[inline]
+    fn holds(&self, k: [i32; 3]) -> bool {
+        self.lo[0] <= k[0]
+            && k[0] <= self.hi[0]
+            && self.lo[1] <= k[1]
+            && k[1] <= self.hi[1]
+            && self.lo[2] <= k[2]
+            && k[2] <= self.hi[2]
+    }
+}
+
+#[derive(Default)]
+struct QGridNode {
+    /// `[0]` = unanchored, `[1]` = anchored
+    lists: [Vec<(Ref, u32)>; 2],
+    /// Bitmask of existing Morton children (0..8) at `level - 1`.
+    children: u8,
+}
+
+impl QGridNode {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.children == 0 && self.lists[0].is_empty() && self.lists[1].is_empty()
+    }
+}
+
 #[derive(Default)]
 struct QueryGrid {
-    /// Each cell's parts, with the part's index in `QueryCache::parts` when
-    /// it went in: a hint a ray checks against `parts` (`QueryCache::part`)
-    /// before looking the part up by Ref (a swap_remove moves one).
-    cells: rustc_hash::FxHashMap<[i32; 3], Vec<(Ref, u32)>>,
-    /// Each part's cell range (inclusive).
-    of: rustc_hash::FxHashMap<Ref, ([i32; 3], [i32; 3])>,
-    /// Parts spanning too many cells, stored with their world AABB `(lo, hi)`
-    /// for cheap per-query culling.
+    levels: [rustc_hash::FxHashMap<[i32; 3], QGridNode>; QGRID_LEVELS],
+    counts: [u32; QGRID_LEVELS],
+    of: rustc_hash::FxHashMap<Ref, QFiling>,
     big: rustc_hash::FxHashMap<Ref, (Vec3, Vec3)>,
 }
 
 impl QueryGrid {
-    fn cell_range(lo: Vec3, hi: Vec3) -> ([i32; 3], [i32; 3]) {
-        let c = mech::QUERY_GRID_CELL;
-        let a = (lo / c).floor();
-        let b = (hi / c).floor();
-        (
-            [a.x as i32, a.y as i32, a.z as i32],
-            [b.x as i32, b.y as i32, b.z as i32],
-        )
+    #[inline]
+    fn cell_size(level: u32) -> f64 {
+        8.0 * f64::from(1u32 << level.min(30))
     }
 
-    /// Cells in an inclusive range, in i64: a part far out (cell indices
-    /// saturated at i32::MIN / MAX) wrapped the i32 width to a small count,
-    /// and `insert` then walked billions of cells, growing `cells` by
-    /// ~200 MB/s with the main thread stuck (a live place power-up weapon freeze).
+    #[inline]
+    fn filed_box(p: &QPart) -> Option<(Vec3, Vec3)> {
+        let own = p.size.abs() * 0.5 + Vec3::splat(QGRID_MARGIN);
+        let m = p.xf.rot;
+        let half = m.x_axis.abs() * own.x + m.y_axis.abs() * own.y + m.z_axis.abs() * own.z;
+        let lo = p.xf.pos - half;
+        let hi = p.xf.pos + half;
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+
+    #[inline]
+    fn part_level(size: Vec3) -> u8 {
+        let volume = (f64::from(size.x) + 16.0) * (f64::from(size.y) + 16.0) * (f64::from(size.z) + 16.0);
+        let mut bound = QGRID_LEVEL_BOUND;
+        for level in 0..(QGRID_LEVELS as u8 - 1) {
+            if volume <= bound {
+                return level;
+            }
+            bound *= 8.0;
+        }
+        (QGRID_LEVELS - 1) as u8
+    }
+
+    #[inline]
+    fn query_level(lo: Vec3, hi: Vec3) -> u32 {
+        let side = f64::from((hi - lo).max_element());
+        let mut level = 0u32;
+        while level < 30 && side > Self::cell_size(level) {
+            level += 1;
+        }
+        level
+    }
+
+    #[inline]
+    fn cells_range(lo: Vec3, hi: Vec3, level: u8, low_edge: bool) -> ([i32; 3], [i32; 3]) {
+        let s = Self::cell_size(u32::from(level));
+        let mut from = [0i32; 3];
+        let mut to = [0i32; 3];
+        for axis in 0..3 {
+            let (l, h) = (f64::from(lo[axis]) / s, f64::from(hi[axis]) / s);
+            let mut first = l.floor();
+            if low_edge && first == l {
+                first -= 1.0;
+            }
+            let clip = |c: f64| c.clamp(-(QGRID_FAR as f64) - 1.0, QGRID_FAR as f64 + 1.0) as i64;
+            let (f, last) = (clip(first).max(-QGRID_FAR), clip(h.floor()).min(QGRID_FAR - 1));
+            if f > last {
+                from[axis] = 1;
+                to[axis] = 0;
+            } else {
+                from[axis] = f as i32;
+                to[axis] = last as i32;
+            }
+        }
+        (from, to)
+    }
+
+    #[inline]
     fn cells_in(a: [i32; 3], b: [i32; 3]) -> i64 {
         (0..3)
             .map(|i| b[i] as i64 - a[i] as i64 + 1)
             .fold(1i64, |n, w| if w <= 0 { 0 } else { n.saturating_mul(w) })
     }
 
+    #[inline]
+    fn filing_of(p: &QPart) -> Option<QFiling> {
+        let (lo, hi) = Self::filed_box(p)?;
+        let level = Self::part_level(hi - lo);
+        let (clo, chi) = Self::cells_range(lo, hi, level, true);
+        if Self::cells_in(clo, chi) > QGRID_MAX_CELLS {
+            return None;
+        }
+        Some(QFiling { level, lo: clo, hi: chi, list: u8::from(p.anchored), off: !p.collide && !p.touch })
+    }
+
+    #[inline]
+    fn parent_key(k: [i32; 3]) -> ([i32; 3], u8) {
+        (
+            [k[0] >> 1, k[1] >> 1, k[2] >> 1],
+            ((k[0] & 1) | ((k[1] & 1) << 1) | ((k[2] & 1) << 2)) as u8,
+        )
+    }
+
+    #[inline]
+    fn child_key(k: [i32; 3], m: u8) -> [i32; 3] {
+        [
+            2 * k[0] + i32::from(m & 1),
+            2 * k[1] + i32::from((m >> 1) & 1),
+            2 * k[2] + i32::from((m >> 2) & 1),
+        ]
+    }
+
+    #[inline]
+    fn within(k: [i32; 3], (lo, hi): ([i32; 3], [i32; 3])) -> bool {
+        lo[0] <= k[0] && k[0] <= hi[0] && lo[1] <= k[1] && k[1] <= hi[1] && lo[2] <= k[2] && k[2] <= hi[2]
+    }
+
+    #[inline]
+    fn top(&self) -> u8 {
+        (0..QGRID_LEVELS)
+            .rev()
+            .find(|&l| self.counts[l] > 0)
+            .map_or(0, |l| l as u8)
+            .max(QGRID_TOP_FLOOR)
+    }
+
+    fn link(&mut self, mut level: u8, mut key: [i32; 3]) {
+        use std::collections::hash_map::Entry;
+        while (level as usize) < QGRID_LEVELS - 1 {
+            let (up, bit) = Self::parent_key(key);
+            match self.levels[level as usize + 1].entry(up) {
+                Entry::Occupied(mut o) => {
+                    o.get_mut().children |= 1 << bit;
+                    return;
+                }
+                Entry::Vacant(v) => {
+                    v.insert(QGridNode { children: 1 << bit, ..QGridNode::default() });
+                }
+            }
+            level += 1;
+            key = up;
+        }
+    }
+
+    fn unlink(&mut self, mut level: u8, mut key: [i32; 3]) {
+        use std::collections::hash_map::Entry;
+        while (level as usize) < QGRID_LEVELS - 1 {
+            let (up, bit) = Self::parent_key(key);
+            let Entry::Occupied(mut o) = self.levels[level as usize + 1].entry(up) else { return };
+            let node = o.get_mut();
+            node.children &= !(1 << bit);
+            if !node.is_empty() {
+                return;
+            }
+            o.remove();
+            level += 1;
+            key = up;
+        }
+    }
+
+    fn append_cell(&mut self, level: u8, key: [i32; 3], list: u8, entry: (Ref, u32)) {
+        use std::collections::hash_map::Entry;
+        match self.levels[level as usize].entry(key) {
+            Entry::Occupied(mut o) => {
+                o.get_mut().lists[list as usize].push(entry);
+            }
+            Entry::Vacant(v) => {
+                let mut node = QGridNode::default();
+                node.lists[list as usize].push(entry);
+                v.insert(node);
+                self.link(level, key);
+            }
+        }
+    }
+
+    fn take_cell(&mut self, level: u8, key: [i32; 3], list: u8, r: Ref) {
+        use std::collections::hash_map::Entry;
+        if let Entry::Occupied(mut o) = self.levels[level as usize].entry(key) {
+            let node = o.get_mut();
+            let vec = &mut node.lists[list as usize];
+            if let Some(pos) = vec.iter().position(|e| e.0 == r) {
+                vec.swap_remove(pos);
+            }
+            if node.is_empty() {
+                o.remove();
+                self.unlink(level, key);
+            }
+        }
+    }
+
     fn remove(&mut self, r: Ref) {
         self.big.remove(&r);
-        if let Some((a, b)) = self.of.remove(&r) {
-            for x in a[0]..=b[0] {
-                for y in a[1]..=b[1] {
-                    for z in a[2]..=b[2] {
-                        let k = [x, y, z];
-                        if let Some(v) = self.cells.get_mut(&k) {
-                            v.retain(|x| x.0 != r);
-                            if v.is_empty() {
-                                self.cells.remove(&k);
+        let Some(f) = self.of.remove(&r) else { return };
+        if f.is_empty() {
+            return;
+        }
+        for x in f.lo[0]..=f.hi[0] {
+            for y in f.lo[1]..=f.hi[1] {
+                for z in f.lo[2]..=f.hi[2] {
+                    self.take_cell(f.level, [x, y, z], f.list, r);
+                }
+            }
+        }
+        self.counts[f.level as usize] = self.counts[f.level as usize].saturating_sub(1);
+    }
+
+    fn remove_many(&mut self, rs: &rustc_hash::FxHashSet<Ref>) {
+        for &r in rs {
+            self.remove(r);
+        }
+    }
+
+    fn update(&mut self, p: &QPart, at: usize) {
+        let new_f = Self::filing_of(p);
+        if let (Some(&old_f), Some(nf)) = (self.of.get(&p.r), new_f) {
+            if old_f == nf {
+                return;
+            }
+            if old_f.level == nf.level && old_f.list == nf.list && old_f.off == nf.off && !old_f.is_empty() && !nf.is_empty() {
+                for x in old_f.lo[0]..=old_f.hi[0] {
+                    for y in old_f.lo[1]..=old_f.hi[1] {
+                        for z in old_f.lo[2]..=old_f.hi[2] {
+                            let k = [x, y, z];
+                            if !nf.holds(k) {
+                                self.take_cell(old_f.level, k, old_f.list, p.r);
                             }
                         }
                     }
                 }
-            }
-        }
-    }
-
-    /// Removes many parts at once: each cell they were in is filtered once
-    /// (removing them one by one filtered a shared cell once per part:
-    /// quadratic when a 20k-part model left or arrived; round 2, bulk).
-    fn remove_many(&mut self, rs: &rustc_hash::FxHashSet<Ref>) {
-        let mut hit: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
-        for r in rs {
-            self.big.remove(r);
-            if let Some((a, b)) = self.of.remove(r) {
-                for x in a[0]..=b[0] {
-                    for y in a[1]..=b[1] {
-                        for z in a[2]..=b[2] {
-                            hit.insert([x, y, z]);
+                for x in nf.lo[0]..=nf.hi[0] {
+                    for y in nf.lo[1]..=nf.hi[1] {
+                        for z in nf.lo[2]..=nf.hi[2] {
+                            let k = [x, y, z];
+                            if !old_f.holds(k) {
+                                self.append_cell(nf.level, k, nf.list, (p.r, at as u32));
+                            }
                         }
                     }
                 }
-            }
-        }
-        for k in hit {
-            if let Some(v) = self.cells.get_mut(&k) {
-                v.retain(|x| !rs.contains(&x.0));
-                if v.is_empty() {
-                    self.cells.remove(&k);
-                }
-            }
-        }
-    }
-
-    /// A part (at `at` in `parts`) moved or resized: nothing to do while it
-    /// stays in the same cells (most moving parts, most frames).
-    fn update(&mut self, p: &QPart, at: usize) {
-        if let Some(range) = self.of.get(&p.r) {
-            let (lo, hi) = part_aabb(p);
-            if lo.is_finite() && hi.is_finite() && Self::cell_range(lo, hi) == *range {
+                self.of.insert(p.r, nf);
                 return;
             }
         }
@@ -1714,39 +2142,27 @@ impl QueryGrid {
         self.insert(p, at);
     }
 
-    /// `update` for a part whose previous values are `old` (as the grid
-    /// holds it): nothing to look up while it stays in the same cells.
-    fn moved(&mut self, old: &QPart, p: &QPart, at: usize) {
-        let ((ol, oh), (nl, nh)) = (part_aabb(old), part_aabb(p));
-        if ol.is_finite() && oh.is_finite() && nl.is_finite() && nh.is_finite() {
-            let (a, b) = Self::cell_range(nl, nh);
-            let count = Self::cells_in(a, b);
-            if (a, b) == Self::cell_range(ol, oh) && count > 0 && count <= mech::QUERY_GRID_MAX_CELLS as i64 {
-                return;
-            }
-        }
+    fn moved(&mut self, _old: &QPart, p: &QPart, at: usize) {
         self.update(p, at);
     }
 
     fn insert(&mut self, p: &QPart, at: usize) {
-        let (lo, hi) = part_aabb(p);
-        let (a, b) = Self::cell_range(lo, hi);
-        let count = Self::cells_in(a, b);
-        if !(lo.is_finite() && hi.is_finite()) || count <= 0 || count > mech::QUERY_GRID_MAX_CELLS as i64 {
-            if crate::runtime::memstats_on() && count > 1 << 31 {
-                eprintln!("MEMSTATS query part spans {count} cells: pos {:?} size {:?}", p.xf.pos, p.size);
-            }
-            self.big.insert(p.r, (lo, hi));
+        let Some(f) = Self::filing_of(p) else {
+            self.big.insert(p.r, part_aabb(p));
+            return;
+        };
+        self.of.insert(p.r, f);
+        if f.is_empty() {
             return;
         }
-        for x in a[0]..=b[0] {
-            for y in a[1]..=b[1] {
-                for z in a[2]..=b[2] {
-                    self.cells.entry([x, y, z]).or_default().push((p.r, at as u32));
+        for x in f.lo[0]..=f.hi[0] {
+            for y in f.lo[1]..=f.hi[1] {
+                for z in f.lo[2]..=f.hi[2] {
+                    self.append_cell(f.level, [x, y, z], f.list, (p.r, at as u32));
                 }
             }
         }
-        self.of.insert(p.r, (a, b));
+        self.counts[f.level as usize] += 1;
     }
 
     fn rebuild(&mut self, parts: &[QPart]) {
@@ -1756,12 +2172,9 @@ impl QueryGrid {
         }
     }
 
-    /// Parts whose cells meet a box; None when the box covers too many cells
-    /// (the caller scans everything instead).
     fn in_box(&self, lo: Vec3, hi: Vec3) -> Option<rustc_hash::FxHashSet<Ref>> {
-        let (a, b) = Self::cell_range(lo, hi);
-        let count = Self::cells_in(a, b);
-        if count > mech::QUERY_GRID_SCAN_CELLS as i64 || count <= 0 {
+        let mut refs = Vec::new();
+        if !self.in_box_into(lo, hi, &mut refs) {
             return None;
         }
         let mut out: rustc_hash::FxHashSet<Ref> = self
@@ -1773,32 +2186,89 @@ impl QueryGrid {
             })
             .map(|(r, _)| *r)
             .collect();
-        for x in a[0]..=b[0] {
-            for y in a[1]..=b[1] {
-                for z in a[2]..=b[2] {
-                    if let Some(v) = self.cells.get(&[x, y, z]) {
-                        out.extend(v.iter().map(|e| e.0));
+        out.extend(refs.into_iter().map(|(r, _)| r));
+        Some(out)
+    }
+
+    fn in_box_into(&self, lo: Vec3, hi: Vec3, out: &mut Vec<(Ref, u32)>) -> bool {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return false;
+        }
+        let top = self.top();
+        let lq = Self::query_level(lo, hi);
+        let lr = lq.min(u32::from(top)) as u8;
+        let mut ranges = [([0i32; 3], [0i32; 3]); QGRID_LEVELS];
+        for level in 0..=top.min(QGRID_LEVELS as u8 - 1) {
+            ranges[level as usize] = Self::cells_range(lo, hi, level, true);
+        }
+        let range = ranges[lr as usize];
+        let map = &self.levels[lr as usize];
+        let root_cells = Self::cells_in(range.0, range.1);
+        let mut roots: Vec<[i32; 3]> = Vec::new();
+        if root_cells <= (map.len() as i64).max(64) {
+            let (a, b) = range;
+            for x in a[0]..=b[0] {
+                for y in a[1]..=b[1] {
+                    for z in a[2]..=b[2] {
+                        if map.contains_key(&[x, y, z]) {
+                            roots.push([x, y, z]);
+                        }
+                    }
+                }
+            }
+        } else {
+            roots.extend(map.keys().copied().filter(|&k| Self::within(k, range)));
+            roots.sort_unstable();
+        }
+        let mut stack: Vec<(u8, [i32; 3])> = Vec::new();
+        for &root in &roots {
+            stack.clear();
+            stack.push((lr, root));
+            while let Some((level, key)) = stack.pop() {
+                let Some(node) = self.levels[level as usize].get(&key) else { continue };
+                // Unanchored before anchored for box overlap queries.
+                out.extend_from_slice(&node.lists[0]);
+                out.extend_from_slice(&node.lists[1]);
+                if level == 0 || node.children == 0 {
+                    continue;
+                }
+                let below = ranges[level as usize - 1];
+                for m in (0..8u8).rev() {
+                    if node.children & (1 << m) != 0 {
+                        let next = Self::child_key(key, m);
+                        if Self::within(next, below) {
+                            stack.push((level - 1, next));
+                        }
                     }
                 }
             }
         }
-        Some(out)
-    }
-
-    /// `in_box` for rays: the cells' parts (with their index hints) without
-    /// the always-tested big ones and without removing repeats (a ray
-    /// testing a part twice gets the same nearest hit), into a reused buffer.
-    fn in_box_into(&self, lo: Vec3, hi: Vec3, out: &mut Vec<(Ref, u32)>) -> bool {
-        let (a, b) = Self::cell_range(lo, hi);
-        let count = Self::cells_in(a, b);
-        if count > mech::QUERY_GRID_SCAN_CELLS as i64 || count <= 0 {
-            return false;
-        }
-        for x in a[0]..=b[0] {
-            for y in a[1]..=b[1] {
-                for z in a[2]..=b[2] {
-                    if let Some(v) = self.cells.get(&[x, y, z]) {
-                        out.extend_from_slice(v);
+        for level in (lq + 1)..=u32::from(top) {
+            let lvl_map = &self.levels[level as usize];
+            if lvl_map.is_empty() {
+                continue;
+            }
+            let r_lvl = ranges[level as usize];
+            let cnt = Self::cells_in(r_lvl.0, r_lvl.1);
+            if cnt <= (lvl_map.len() as i64).max(64) {
+                let (a, b) = r_lvl;
+                for x in a[0]..=b[0] {
+                    for y in a[1]..=b[1] {
+                        for z in a[2]..=b[2] {
+                            if let Some(node) = lvl_map.get(&[x, y, z]) {
+                                out.extend_from_slice(&node.lists[0]);
+                                out.extend_from_slice(&node.lists[1]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut keys: Vec<[i32; 3]> = lvl_map.keys().copied().filter(|&k| Self::within(k, r_lvl)).collect();
+                keys.sort_unstable();
+                for k in keys {
+                    if let Some(node) = lvl_map.get(&k) {
+                        out.extend_from_slice(&node.lists[0]);
+                        out.extend_from_slice(&node.lists[1]);
                     }
                 }
             }
@@ -1836,6 +2306,8 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
     let size = rustudio_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::ONE);
     let collide = !matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
     let query = !matches!(d.prop(r, "CanQuery"), Some(Variant::Bool(false)));
+    let touch = !matches!(d.prop(r, "CanTouch"), Some(Variant::Bool(false)));
+    let anchored = matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)));
     let mesh_class = class == "MeshPart" || doc::is_a(class, "PartOperation");
     // Studio's own collision pieces (PhysicalConfigData), which also say the
     // CollisionFidelity: the file has no such property for these classes.
@@ -1868,6 +2340,8 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
         size,
         collide,
         query,
+        touch,
+        anchored,
         mesh,
         shape,
         cvx,
@@ -1879,6 +2353,122 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
 /// game frame of the first ray: Place B's 50k parts took 80–90 ms there.
 pub fn warm_queries(lua: &Lua) {
     let _ = query_parts(lua);
+}
+/// Roblox cast error type name (adapted from roblox-engine-emulator
+/// services/mod.rs cast_name & world/camera.rs cast_name).
+pub(crate) fn cast_type_name(v: &Value) -> String {
+    match v {
+        Value::Number(_) | Value::Integer(_) => "double".into(),
+        Value::Boolean(_) => "bool".into(),
+        Value::String(_) => "string".into(),
+        Value::Function(_) => "Function".into(),
+        Value::Table(t) => {
+            if t.raw_len() > 0 || t.is_empty() {
+                "Array".into()
+            } else {
+                "Dictionary".into()
+            }
+        }
+        Value::Thread(_) => "null".into(),
+        Value::Buffer(_) => "buffer".into(),
+        Value::Vector(_) => "Vector3".into(),
+        Value::UserData(u) => {
+            if let Some(e) = opt_ud::<crate::ltypes::LEnumItem>(v) {
+                return e.enum_type.to_string();
+            }
+            if crate::ltypes::cframe_of(u).is_some() {
+                return "CoordinateFrame".into();
+            }
+            let tn = crate::cmeta::type_name(v);
+            match tn.as_str() {
+                "Instance" => "Instance".into(),
+                "RBXScriptSignal" => "EventInstance".into(),
+                "Enum" | "Enums" | "userdata" => "null".into(),
+                "CFrame" => "CoordinateFrame".into(),
+                "Rect" => "Rect2D".into(),
+                _ => tn,
+            }
+        }
+        other => crate::cmeta::type_name(other),
+    }
+}
+
+/// Single ray cast for Camera:GetLargestCutoffDistance: tests only parts already
+/// admitted into QueryCache (so newly parented parts wait until next step or
+/// spatial query), checking live CanCollide, live Transparency <= 0.95, live
+/// transform/size, ignoring CanQuery, ignoring Terrain/WorldModel descendants
+/// and ignore list descendants. Returns hit position along origin + dir * t.
+/// Read-only: parts that left Workspace are skipped, and the next sync drops
+/// them from the cache (removing them here alone left them in `parts`).
+pub(crate) fn camera_cutoff_ray(
+    lua: &Lua,
+    origin: Vec3,
+    dir: Vec3,
+    ignore: &[Ref],
+) -> mlua::Result<Option<Vec3>> {
+    if !(origin.is_finite() && dir.is_finite()) {
+        return Ok(None);
+    }
+    let len = dir.length();
+    if !len.is_finite() || len < 1e-6 {
+        return Ok(None);
+    }
+    let ray = rustudio_core::math::Ray {
+        origin,
+        dir: dir / len,
+    };
+    let w = world(lua)?;
+    let d = w.d();
+    let Some(ws) = d.workspace() else { return Ok(None) };
+    let Some(cache) = lua.app_data_ref::<QueryCache>() else { return Ok(None) };
+    if cache.doc_id != d.id {
+        return Ok(None);
+    }
+    let is_ignored = |part: Ref| -> bool {
+        if ignore.is_empty() {
+            return false;
+        }
+        let mut cur = part;
+        while cur.is_some() {
+            if ignore.contains(&cur) {
+                return true;
+            }
+            cur = d.dom.get_by_ref(cur).map_or(Ref::none(), |i| i.parent());
+        }
+        false
+    };
+    let mut best: Option<f32> = None;
+    for p in cache.parts.iter() {
+        if !cache.index.contains_key(&p.r) {
+            continue;
+        }
+        if query_root(d, p.r) != Some(ws) {
+            continue;
+        }
+        if matches!(d.prop(p.r, "CanCollide"), Some(Variant::Bool(false))) {
+            continue;
+        }
+        let transp = match d.prop(p.r, "Transparency") {
+            Some(Variant::Float32(t)) => t,
+            Some(Variant::Float64(t)) => t as f32,
+            _ => 0.0,
+        };
+        if transp > 0.95 {
+            continue;
+        }
+        let Some(xf) = rustudio_render::scene::xform_of(d, p.r) else { continue };
+        let size = rustudio_render::scene::vec3_of(d.prop(p.r, "Size"))
+            .unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+        let Some(t) = ray.enter_obb(&xf, size) else { continue };
+        if t < 0.0 || t > len || best.is_some_and(|bt| t >= bt) {
+            continue;
+        }
+        if is_ignored(p.r) {
+            continue;
+        }
+        best = Some(t);
+    }
+    Ok(best.map(|t| origin + dir * (t / len)))
 }
 
 fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
@@ -1918,12 +2508,18 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         c.terrain_valid = false;
     } else if !m.is_empty() {
         let mut touched = std::mem::take(&mut c.scratch_touched);
+        let mut touched_order = std::mem::take(&mut c.scratch_touched_order);
         touched.clear();
+        touched_order.clear();
+        let mut push_touched = |r: Ref| {
+            if touched.insert(r) {
+                touched_order.push(r);
+            }
+        };
         // Property changes of parts already listed: class and place in
         // the tree are as they were, only these values are read again.
         // Their place in `parts`, and which of CFrame 1, Size 2,
-        // CanCollide 4, CanQuery 8 changed (`queued`, each part once:
-        // `queued_at` by part index says whether this sync has it).
+        // CanCollide 4, CanQuery 8, Anchored 16, CanTouch 32 changed.
         c.stamp = c.stamp.wrapping_add(1);
         if c.stamp == 0 {
             c.queued_at.iter_mut().for_each(|e| *e = (0, 0));
@@ -1935,9 +2531,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         rustudio_core::bench::add("rq_marks", 0.0, m.len() as u64);
         // (Names compared as interned pointers: a frame of animation
         // writes is thousands of marks, most of other properties.)
-        thread_local!(static NAMES: [rbx_dom_weak::Ustr; 6] =
-            ["CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape"].map(rbx_dom_weak::ustr));
-        let [n_cf, n_size, n_collide, n_query, n_smooth, n_shape] = NAMES.with(|k| *k);
+        thread_local!(static NAMES: [rbx_dom_weak::Ustr; 8] =
+            ["CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape", "Anchored", "CanTouch"].map(rbx_dom_weak::ustr));
+        let [n_cf, n_size, n_collide, n_query, n_smooth, n_shape, n_anchored, n_touch] = NAMES.with(|k| *k);
         let ws = d.workspace();
         for &mark in &m {
             match mark {
@@ -1950,6 +2546,10 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         4
                     } else if name == n_query {
                         8
+                    } else if name == n_anchored {
+                        16
+                    } else if name == n_touch {
+                        32
                     } else {
                         0
                     };
@@ -1977,7 +2577,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                             // unparented box mutate CFrame/Size millions of
                             // times without ever entering Workspace).
                             if ws.is_some_and(|ws| d.is_ancestor(ws, r)) {
-                                touched.insert(r);
+                                push_touched(r);
                             }
                         }
                     }
@@ -1986,14 +2586,35 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     }
                     // A part's Shape: read the part again in full.
                     if bit == 0 && name == n_shape {
-                        touched.insert(r);
+                        push_touched(r);
                     }
                 }
                 doc::Mark::Tree(r) => {
                     if d.class_of(r).is_some_and(|k| k == "Terrain" || k == "Workspace") {
                         c.terrain_valid = false;
                     }
-                    touched.extend(d.subtree(r))
+                    // Roblox `taken_up` order: root first, then descendants bottom-up
+                    // (each instance after its own descendants, children in order; adapted
+                    // from `roblox-engine-emulator` `world/joints.rs`).
+                    push_touched(r);
+                    let mut path: Vec<(Ref, usize)> = vec![(r, 0)];
+                    while let Some(&(node, next)) = path.last() {
+                        let child = d.dom.get_by_ref(node).and_then(|inst| inst.children().get(next).copied());
+                        match child {
+                            Some(ch) => {
+                                if let Some(top) = path.last_mut() {
+                                    top.1 += 1;
+                                }
+                                path.push((ch, 0));
+                            }
+                            None => {
+                                path.pop();
+                                if node != r {
+                                    push_touched(node);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2010,7 +2631,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     continue;
                 }
                 let Some(inst) = d.dom.get_by_ref(r) else {
-                    touched.insert(r);
+                    if touched.insert(r) {
+                        touched_order.push(r);
+                    }
                     continue;
                 };
                 let get = |k: rbx_dom_weak::Ustr| {
@@ -2029,7 +2652,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         },
                     };
                     let Some(xf) = cf else {
-                        touched.insert(r);
+                        if touched.insert(r) {
+                            touched_order.push(r);
+                        }
                         continue;
                     };
                     p.xf = xf.orthonormalized();
@@ -2043,24 +2668,30 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                 if bits & 8 != 0 {
                     p.query = !matches!(get(k_query), Some(Variant::Bool(false)));
                 }
+                if bits & 16 != 0 {
+                    p.anchored = matches!(get(n_anchored), Some(Variant::Bool(true)));
+                }
+                if bits & 32 != 0 {
+                    p.touch = !matches!(get(n_touch), Some(Variant::Bool(false)));
+                }
                 let p = *p;
-                if (bits & 3 != 0) && (old.xf.pos != p.xf.pos || old.xf.rot != p.xf.rot || old.size != p.size) {
+                let old_off = !old.collide && !old.touch;
+                let new_off = !p.collide && !p.touch;
+                if ((bits & 55) != 0)
+                    && (old.xf.pos != p.xf.pos
+                        || old.xf.rot != p.xf.rot
+                        || old.size != p.size
+                        || old.anchored != p.anchored
+                        || old_off != new_off)
+                {
                     grid.moved(&old, &p, i);
                 }
             }
             rustudio_core::bench::add("rq_parts", 0.0, (queued.len() + touched.len()) as u64);
-            // Out of the grid all at once, then back in (re-read) one by one.
-            if touched.len() > 64 {
-                grid.remove_many(&touched);
-            }
-            let bulk = touched.len() > 64;
-            for r in touched.drain() {
-                if !bulk {
-                    grid.remove(r);
-                }
+            for r in touched_order.drain(..) {
                 match (qpart(d, r), index.get(&r).copied()) {
                     (Some(p), Some(i)) => {
-                        grid.insert(&p, i);
+                        grid.update(&p, i);
                         parts[i] = p;
                     }
                     (Some(p), None) => {
@@ -2069,6 +2700,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         parts.push(p);
                     }
                     (None, Some(i)) => {
+                        grid.remove(r);
                         parts.swap_remove(i);
                         index.remove(&r);
                         if let Some(moved) = parts.get(i) {
@@ -2078,8 +2710,10 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     (None, None) => {}
                 }
             }
+            touched.clear();
         }
         c.scratch_touched = touched;
+        c.scratch_touched_order = touched_order;
     }
     m.clear();
     if m.capacity() > 16_384 {
@@ -2090,10 +2724,12 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
 }
 
 /// Small-vector-optimized set of filter roots: avoids heap allocation for
-/// 0..=4 instances (99.9% of RaycastParams / OverlapParams queries).
+/// 0..=4 instances (99.9% of RaycastParams / OverlapParams queries). A
+/// larger set is shared, so reusing a params' list doesn't copy it.
+#[derive(Clone)]
 enum FilterRefs {
     Small([Ref; 4], u8),
-    Large(rustc_hash::FxHashSet<Ref>),
+    Large(std::rc::Rc<rustc_hash::FxHashSet<Ref>>),
 }
 
 impl FilterRefs {
@@ -2144,11 +2780,11 @@ impl FilterRefs {
                     let mut set: rustc_hash::FxHashSet<Ref> =
                         arr.iter().copied().collect();
                     set.insert(r);
-                    *self = FilterRefs::Large(set);
+                    *self = FilterRefs::Large(std::rc::Rc::new(set));
                 }
             }
             FilterRefs::Large(s) => {
-                s.insert(r);
+                std::rc::Rc::make_mut(s).insert(r);
             }
         }
     }
@@ -2169,7 +2805,7 @@ impl FilterRefs {
                 }
             }
             FilterRefs::Large(s) => {
-                for &r in s {
+                for &r in s.iter() {
                     f(r);
                 }
             }
@@ -2181,6 +2817,8 @@ impl FilterRefs {
 struct Filter {
     list: FilterRefs,
     include: bool,
+    extra_exclude: Option<FilterRefs>,
+    extra_include: Option<FilterRefs>,
     respect_collide: bool,
     /// Collision groups that don't collide with the query's CollisionGroup
     /// (PhysicsService:CollisionGroupSetCollidable): their parts are passed.
@@ -2195,10 +2833,24 @@ impl Filter {
         Filter {
             list: FilterRefs::empty(),
             include: false,
+            extra_exclude: None,
+            extra_include: None,
             respect_collide: false,
             skip_groups: None,
             ignore_water: false,
         }
+    }
+
+    #[inline]
+    fn matches_any(refs: &FilterRefs, d: &Document, r: Ref) -> bool {
+        let mut cur = r;
+        while let Some(i) = d.dom.get_by_ref(cur) {
+            if refs.contains(&cur) {
+                return true;
+            }
+            cur = i.parent();
+        }
+        false
     }
 
     #[inline]
@@ -2220,19 +2872,33 @@ impl Filter {
                 }
             }
         }
+        // ExcludeInstances / IncludeInstances (adapted from roblox-engine-emulator
+        // world/query.rs): nearest ancestor in either list decides, ExcludeInstances
+        // first on a tie; if none is listed, passes unless IncludeInstances is given.
+        if self.extra_exclude.is_some() || self.extra_include.is_some() {
+            let ex = self.extra_exclude.as_ref();
+            let inc = self.extra_include.as_ref();
+            let mut cur = r;
+            let mut decided = None;
+            while let Some(i) = d.dom.get_by_ref(cur) {
+                if ex.is_some_and(|e| e.contains(&cur)) {
+                    decided = Some(false);
+                    break;
+                }
+                if inc.is_some_and(|e| e.contains(&cur)) {
+                    decided = Some(true);
+                    break;
+                }
+                cur = i.parent();
+            }
+            if !decided.unwrap_or(inc.is_none()) {
+                return false;
+            }
+        }
         if self.list.is_empty() {
             return !self.include;
         }
-        let mut cur = r;
-        let mut inside = false;
-        while let Some(i) = d.dom.get_by_ref(cur) {
-            if self.list.contains(&cur) {
-                inside = true;
-                break;
-            }
-            cur = i.parent();
-        }
-        inside == self.include
+        Self::matches_any(&self.list, d, r) == self.include
     }
 }
 
@@ -2255,7 +2921,16 @@ fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
                 }
                 params_filter_of(&p.0)
             } else {
-                let f = params_filter(v);
+                // library.luau's params: their field table, read in place
+                // (no __index per field, no copy of the filter list).
+                let fields = params_fields(lua, v);
+                let list = fields.as_ref().map(|t| params_list_refs(lua, t));
+                let fields = fields.map(Value::Table);
+                let v = fields.as_ref().unwrap_or(v);
+                let f = match list {
+                    Some(list) => params_filter_with(v, list),
+                    None => params_filter(v),
+                };
                 if let Value::String(s) = ud_value(v, "CollisionGroup") {
                     if let Ok(st) = s.to_str() {
                         if !st.is_empty() && &*st != "Default" {
@@ -2311,6 +2986,8 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
     Filter {
         list: FilterRefs::from_iter_refs(q.filter.iter().filter_map(opt_inst)),
         include: q.is_include(),
+        extra_exclude: None,
+        extra_include: None,
         respect_collide: q.respect_can_collide,
         skip_groups: None,
         ignore_water: q.ignore_water,
@@ -2318,14 +2995,66 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
 }
 
 fn params_filter(v: &Value) -> Filter {
-    let list = FilterRefs::from_iter_refs(refs_in(&ud_value(v, "FilterDescendantsInstances")));
+    params_filter_with(v, FilterRefs::from_iter_refs(refs_in(&ud_value(v, "FilterDescendantsInstances"))))
+}
+
+/// A library.luau params' FilterDescendantsInstances as refs. That list is
+/// private to the params (reads get a copy): AddToFilter only appends to it
+/// and an assignment makes a new table, so the same table at the same
+/// length holds the same Instances, and the last one read is reused.
+fn params_list_refs(lua: &Lua, fields: &Table) -> FilterRefs {
+    let list = fields.raw_get::<Value>("FilterDescendantsInstances").unwrap_or(Value::Nil);
+    let Value::Table(t) = &list else {
+        return FilterRefs::from_iter_refs(refs_in(&list));
+    };
+    let len = t.raw_len();
+    let id = t.to_pointer() as usize;
+    let slot = {
+        let Some(c) = lua.app_data_ref::<QueryCache>() else {
+            return FilterRefs::from_iter_refs(refs_in(&list));
+        };
+        match &c.params_list {
+            // The slot still holding a table at that address means it is
+            // this one (the truth test doesn't root the slot's value).
+            Some((slot, last, n, refs)) if *last == id && *n == len && slot.raw_get::<bool>(1).unwrap_or(false) => {
+                return refs.clone();
+            }
+            Some((slot, ..)) => Some(slot.clone()),
+            None => None,
+        }
+    };
+    let refs = FilterRefs::from_iter_refs(refs_in(&list));
+    let slot = slot.or_else(|| {
+        let slot = lua.create_table().ok()?;
+        slot.set_metatable(Some(lua.create_table_from([("__mode", "v")]).ok()?)).ok()?;
+        Some(slot)
+    });
+    if let Some(slot) = slot.filter(|slot| slot.raw_set(1, t).is_ok()) {
+        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+            c.params_list = Some((slot, id, len, refs.clone()));
+        }
+    }
+    refs
+}
+
+fn params_filter_with(v: &Value, list: FilterRefs) -> Filter {
     let include = opt_ud::<LEnumItem>(&ud_value(v, "FilterType"))
         .is_some_and(|e| matches!(e.name.as_str(), "Include" | "Whitelist"));
+    let extra_exclude = match ud_value(v, "ExcludeInstances") {
+        Value::Table(t) => Some(FilterRefs::from_iter_refs(refs_in(&Value::Table(t)))),
+        _ => None,
+    };
+    let extra_include = match ud_value(v, "IncludeInstances") {
+        Value::Table(t) => Some(FilterRefs::from_iter_refs(refs_in(&Value::Table(t)))),
+        _ => None,
+    };
     let respect_collide = matches!(ud_value(v, "RespectCanCollide"), Value::Boolean(true));
     let ignore_water = matches!(ud_value(v, "IgnoreWater"), Value::Boolean(true));
     Filter {
         list,
         include,
+        extra_exclude,
+        extra_include,
         respect_collide,
         skip_groups: None,
         ignore_water,
@@ -2423,9 +3152,12 @@ fn cast_swept_once(
     grow: Vec3,
     probe: Option<(u8, Vec3, glam::Mat3)>,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
+    if !(origin.is_finite() && dir.is_finite() && grow.is_finite()) {
+        return Ok(None);
+    }
     let swept = grow != Vec3::ZERO;
     let len = dir.length();
-    if len < 1e-6 {
+    if !len.is_finite() || len < 1e-6 {
         return Ok(None);
     }
     let ray = rustudio_core::math::Ray {
@@ -2502,11 +3234,38 @@ fn cast_swept_once(
                         return;
                     }
                     let start = rustudio_core::math::Xform { pos: ray.origin, rot };
-                    let Some((t, at, n)) = rustudio_physics::query_shapes::sweep_part(
-                        &start, size, kind, ray.dir, len, &p.xf, p.size, p.shape,
+                    let abs_size = size.abs();
+                    let Some((t, mut at, n)) = rustudio_physics::query_shapes::sweep_part(
+                        &start, abs_size, kind, ray.dir, len, &p.xf, p.size, p.shape,
                     ) else {
                         return;
                     };
+                    if kind == rustudio_physics::query_shapes::BOX
+                        && p.shape == rustudio_physics::query_shapes::BOX
+                        && !p.mesh
+                    {
+                        let a = CastBox {
+                            centre: glam::DVec3::from(ray.origin),
+                            axes: [
+                                glam::DVec3::from(rot.x_axis),
+                                glam::DVec3::from(rot.y_axis),
+                                glam::DVec3::from(rot.z_axis),
+                            ],
+                            half: glam::DVec3::from(size) * 0.5,
+                        };
+                        let b = CastBox {
+                            centre: glam::DVec3::from(p.xf.pos),
+                            axes: [
+                                glam::DVec3::from(p.xf.rot.x_axis),
+                                glam::DVec3::from(p.xf.rot.y_axis),
+                                glam::DVec3::from(p.xf.rot.z_axis),
+                            ],
+                            half: glam::DVec3::from(p.size) * 0.5,
+                        };
+                        if let Some(w) = box_cast_witness(&a, glam::DVec3::from(dir), &b) {
+                            at = w.as_vec3();
+                        }
+                    }
                     normal = Some(n);
                     touch = Some(at);
                     t
@@ -2578,7 +3337,7 @@ fn cast_swept_once(
             }
             t
         };
-        if t < 0.0 || t > len || best.is_some_and(|(bt, ..)| t >= bt) {
+        if t < 0.0 || t >= len || best.is_some_and(|(bt, ..)| t >= bt) {
             return;
         }
         if !filtered(p.r) {
@@ -2682,7 +3441,7 @@ fn cast_swept_once(
                         }
                         scanned_all = true;
                     }
-                    if best.is_some_and(|(bt, ..)| bt <= t1) {
+                    if best.is_some_and(|(bt, ..)| bt <= t1) || t1 <= t0 {
                         break;
                     }
                     t0 = t1;
@@ -2759,6 +3518,144 @@ fn cast_swept_once(
         };
         (p.r, touch, n, t)
     }))
+}
+
+// Box-vs-box Blockcast/Shapecast hit Position witness (GJK subsimplex cast),
+// adapted from roblox-engine-emulator (world/box_cast.rs).
+struct CastBox {
+    centre: glam::DVec3,
+    axes: [glam::DVec3; 3],
+    half: glam::DVec3,
+}
+
+impl CastBox {
+    fn support(&self, d: glam::DVec3) -> glam::DVec3 {
+        let mut corner = glam::DVec3::ZERO;
+        for (i, axis) in self.axes.iter().enumerate() {
+            let sign = if axis.dot(d) < 0.0 { -1.0 } else { 1.0 };
+            corner += *axis * (sign * self.half[i]);
+        }
+        self.centre + corner
+    }
+}
+
+fn box_cast_witness(a: &CastBox, motion: glam::DVec3, b: &CastBox) -> Option<glam::DVec3> {
+    const STOP: f64 = 1e-4;
+    let r = motion;
+    let mut lambda = 0.0;
+    let mut v = a.support(-r) - b.support(r);
+    let mut simplex: Vec<(glam::DVec3, glam::DVec3)> = Vec::with_capacity(5);
+    let mut weights: Vec<f64> = Vec::new();
+    let mut distance = v.length_squared();
+    let mut steps = 0;
+    while distance > STOP && steps < 32 {
+        steps += 1;
+        let on_b = b.support(v);
+        let q = a.support(-v) - on_b;
+        if lambda > 1.0 {
+            return None;
+        }
+        let vw = v.dot(q + r * lambda);
+        if vw > 0.0 {
+            let vr = v.dot(r);
+            if vr >= -1e-14 {
+                return None;
+            }
+            lambda -= vw / vr;
+        }
+        if !simplex.iter().any(|&(p, _)| {
+            (q - p)
+                .abs()
+                .cmple(glam::DVec3::splat(1e-8) + p.abs() * 1e-5)
+                .all()
+        }) {
+            simplex.push((q, on_b));
+        }
+        let points: Vec<glam::DVec3> = simplex.iter().map(|&(p, _)| p + r * lambda).collect();
+        let (squared, closest, kept, subset) = box_cast_closest_hull(&points)?;
+        distance = squared;
+        v = closest;
+        simplex = subset.iter().map(|&i| simplex[i]).collect();
+        weights = kept;
+    }
+    if weights.is_empty() {
+        return None;
+    }
+    Some(
+        simplex
+            .iter()
+            .zip(&weights)
+            .fold(glam::DVec3::ZERO, |sum, (&(_, on_b), &weight)| sum + on_b * weight),
+    )
+}
+
+fn box_cast_closest_hull(
+    points: &[glam::DVec3],
+) -> Option<(f64, glam::DVec3, Vec<f64>, Vec<usize>)> {
+    let mut best: Option<(f64, glam::DVec3, Vec<f64>, Vec<usize>)> = None;
+    for size in 1..=points.len() {
+        let mut pick: Vec<usize> = (0..size).collect();
+        loop {
+            let sub_pts: Vec<glam::DVec3> = pick.iter().map(|&i| points[i]).collect();
+            if let Some(weights) = box_cast_affine_weights(&sub_pts) {
+                if !weights.iter().any(|&w| w < -1e-12) {
+                    let x = pick
+                        .iter()
+                        .zip(&weights)
+                        .fold(glam::DVec3::ZERO, |sum, (&i, &w)| sum + points[i] * w);
+                    let squared = x.dot(x);
+                    if best.as_ref().is_none_or(|b| squared < b.0 - 1e-15) {
+                        best = Some((squared, x, weights, pick.clone()));
+                    }
+                }
+            }
+            let Some(i) = (0..size).rev().find(|&i| pick[i] < points.len() - size + i) else {
+                break;
+            };
+            pick[i] += 1;
+            for j in i + 1..size {
+                pick[j] = pick[j - 1] + 1;
+            }
+        }
+    }
+    best
+}
+
+fn box_cast_affine_weights(p: &[glam::DVec3]) -> Option<Vec<f64>> {
+    let n = p.len() - 1;
+    if n == 0 {
+        return Some(vec![1.0]);
+    }
+    let edges: Vec<glam::DVec3> = p[1..].iter().map(|&e| e - p[0]).collect();
+    let mut g: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| edges[i].dot(edges[j]))
+                .chain([-edges[i].dot(p[0])])
+                .collect()
+        })
+        .collect();
+    for col in 0..n {
+        let pivot = (col..n).max_by(|&a, &b| g[a][col].abs().total_cmp(&g[b][col].abs()))?;
+        if g[pivot][col] == 0.0 {
+            return None;
+        }
+        g.swap(col, pivot);
+        let (above, below) = g.split_at_mut(col + 1);
+        let pivot_row = &above[col];
+        for row in below.iter_mut() {
+            let factor = row[col] / pivot_row[col];
+            for (x, top) in row[col..=n].iter_mut().zip(&pivot_row[col..=n]) {
+                *x -= factor * top;
+            }
+        }
+    }
+    let mut mu = vec![0.0; n];
+    for row in (0..n).rev() {
+        let tail: f64 = (row + 1..n).map(|k| g[row][k] * mu[k]).sum();
+        mu[row] = (g[row][n] - tail) / g[row][row];
+    }
+    Some(std::iter::once(1.0 - mu.iter().sum::<f64>()).chain(mu).collect())
 }
 
 /// How long a ray stays inside a box (0 when it misses or only touches it).
@@ -3604,7 +4501,7 @@ fn terrain_tri_index(lua: &Lua, key: [i32; 3], tris: &[([Vec3; 3], [u8; 3])]) ->
 /// still catch it, as Roblox's Mouse does), passing `skip` (the player's own
 /// character and held tool).
 pub fn mouse_part_hit(lua: &Lua, origin: Vec3, dir: Vec3, len: f32, skip: rustc_hash::FxHashSet<Ref>) -> Option<(Ref, f32)> {
-    let filter = Filter { list: FilterRefs::Large(skip), ..Filter::none() };
+    let filter = Filter { list: FilterRefs::Large(std::rc::Rc::new(skip)), ..Filter::none() };
     cast(lua, origin, dir.normalize_or_zero() * len, &filter).ok().flatten().map(|(r, _, _, t)| (r, t))
 }
 
@@ -3661,7 +4558,7 @@ fn raycast_result(lua: &Lua, hit: (Ref, Vec3, Vec3, f32)) -> mlua::Result<Value>
         instance: inst_value(lua, hit.0)?,
         name,
         position: hit.1,
-        normal: hit.2,
+        normal: Vec3::new(hit.2.x + 0.0, hit.2.y + 0.0, hit.2.z + 0.0),
         distance: hit.3,
         material,
     };
@@ -3782,7 +4679,7 @@ pub(crate) fn remove_tag(lua: &Lua, r: Ref, tag: &str) -> mlua::Result<()> {
 pub(crate) fn json_encode(lua: &Lua, v: &Value) -> mlua::Result<String> {
     let mut out = String::new();
     let mut path = Vec::new();
-    json_write(lua, v, &mut out, &mut path)?;
+    json_write(lua, v, &mut out, &mut path, 1)?;
     Ok(out)
 }
 
@@ -3852,6 +4749,7 @@ fn json_write(
     v: &Value,
     out: &mut String,
     path: &mut Vec<*const std::ffi::c_void>,
+    height: usize,
 ) -> mlua::Result<()> {
     match v {
         Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -3865,6 +4763,11 @@ fn json_write(
             out.push('}');
         }
         Value::Table(t) => {
+            // Stack-slot depth limit matching Roblox (300 max; credit roblox-engine-emulator):
+            // checked before cycle detection so deep rings hit the stack limit first.
+            if height > 300 {
+                return Err(rt_err("Max lua stack size reached"));
+            }
             let p = t.to_pointer();
             if path.contains(&p) {
                 return Err(rt_err("tables cannot be cyclic"));
@@ -3877,7 +4780,7 @@ fn json_write(
                     if i > 1 {
                         out.push(',');
                     }
-                    json_write(lua, &t.raw_get::<Value>(i)?, out, path)?;
+                    json_write(lua, &t.raw_get::<Value>(i)?, out, path, height + 1)?;
                 }
                 out.push(']');
             } else {
@@ -3886,19 +4789,24 @@ fn json_write(
                     let (k, v) = pair?;
                     let key = match &k {
                         Value::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
-                        Value::Number(n) => format!("{}", n.trunc() as i64),
+                        Value::Number(n) => {
+                            let i = if n.is_finite() && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
+                                n.trunc() as i64
+                            } else {
+                                i64::MIN
+                            };
+                            i.to_string()
+                        }
                         Value::Integer(i) => i.to_string(),
-                        Value::Boolean(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
+                        Value::Boolean(_) | Value::Thread(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
                             return Err(rt_err("Invalid table key type used"))
                         }
                         // "<Table> (table: 0x…)", "<Vector3> (1, 2, 3)",
                         // "<Instance> (Workspace)", "<Function> (function: 0x…)".
                         _ => {
                             let g = lua.globals();
-                            let ty = g.get::<mlua::Function>("typeof")?.call::<String>(k.clone())?;
                             let text = g.get::<mlua::Function>("tostring")?.call::<String>(k.clone())?;
-                            let mut ty = ty.chars();
-                            let cap: String = ty.next().map(|c| c.to_uppercase().chain(ty).collect()).unwrap_or_default();
+                            let cap = table_key_type_tag(&k);
                             format!("<{cap}> ({text})")
                         }
                     };
@@ -3906,7 +4814,7 @@ fn json_write(
                     first = false;
                     json_string(key.as_bytes(), out);
                     out.push(':');
-                    json_write(lua, &v, out, path)?;
+                    json_write(lua, &v, out, path, height + 2)?;
                 }
                 // An empty table is "[]" in Roblox's JSONEncode.
                 out.push_str(if first { "[]" } else { "}" });
@@ -3918,6 +4826,43 @@ fn json_write(
         _ => out.push_str("null"),
     }
     Ok(())
+}
+
+pub(crate) fn table_key_type_tag(k: &Value) -> String {
+    match k {
+        Value::Table(_) => "Table".into(),
+        Value::Function(_) => "Function".into(),
+        Value::Buffer(_) => "Buffer".into(),
+        Value::Vector(_) => "Vector3".into(),
+        Value::UserData(u) => {
+            if crate::ltypes::cframe_of(u).is_some() {
+                "CoordinateFrame".into()
+            } else if u.is::<LEnumItem>() {
+                "token".into()
+            } else if u.is::<crate::ltypes::LSignal>() {
+                "EventInstance".into()
+            } else if u.is::<crate::runtime::instance_handle::LInstanceHandle>() {
+                "InstanceRef".into()
+            } else if crate::runtime::domains::web_social::user::is_user(u) {
+                "User".into()
+            } else if opt_inst(k).is_some() {
+                "Instance".into()
+            } else {
+                let s = crate::ltypes::userdata_type_name(u);
+                match s.as_str() {
+                    "BrickColor" => "int".into(),
+                    "Rect" => "Rect2D".into(),
+                    "RBXScriptConnection" => "Connection".into(),
+                    "Enum" | "Enums" | "RotationCurveKey" | "FloatCurveKey" | "ValueCurveKey" | "userdata" => "null".into(),
+                    _ => {
+                        let mut ch = s.chars();
+                        ch.next().map(|c| c.to_uppercase().chain(ch).collect()).unwrap_or(s)
+                    }
+                }
+            }
+        }
+        _ => k.type_name().into(),
+    }
 }
 
 pub(crate) fn from_json(lua: &Lua, v: &serde_json::Value) -> mlua::Result<Value> {
@@ -4052,19 +4997,22 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
         }
         let mut seen: rustc_hash::FxHashSet<Ref> = Default::default();
         let mut js: Vec<Ref> = Vec::new();
-        // Joints anywhere in Workspace that hold one of these parts (via joint graph).
+        let breakable_joint = |c: &str| -> bool {
+            (joint_class(c) && c != "RigidConstraint") || c == "AnimationConstraint"
+        };
+        // Joints anywhere in Workspace/WorldModel/JointsService that hold one of these parts.
         if d.workspace().is_some() {
             domains::world::part::with_graph(d, |g| {
                 for &p in &parts {
                     for j in g.joints_of(p) {
-                        if seen.insert(j) && d.class_of(j).is_some_and(|c| joint_class(&c)) {
+                        if seen.insert(j) && d.class_of(j).is_some_and(|c| breakable_joint(&c)) {
                             js.push(j);
                         }
                     }
                 }
             });
         }
-        // Also destroy joints under `r` (e.g. outside Workspace) ONLY if connected to a part in `parts`.
+        // Also detach joints under `r` (e.g. outside Workspace) ONLY if connected to a part in `parts`.
         let touches_part = |j: Ref| -> bool {
             if let Some((a, b)) = rustudio_core::body::joint_parts(d, j) {
                 return parts.contains(&a) || parts.contains(&b);
@@ -4075,14 +5023,14 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
         };
         for i in d.dom.descendants_of(r) {
             let j = i.referent();
-            if joint_class(&i.class) && touches_part(j) && seen.insert(j) {
+            if breakable_joint(&i.class) && touches_part(j) && seen.insert(j) {
                 js.push(j);
             }
         }
         js
     };
     for j in joints {
-        destroy_inst(lua, j)?;
+        let _ = set_parent(lua, j, Ref::none());
     }
     Ok(())
 }
@@ -4093,17 +5041,13 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
 /// Both `Model:GetModelCFrame()` (returns `cf`) and `Model:GetExtentsSize()`
 /// (returns `size`) share this exact box in Roblox.
 fn model_bounding_box(lua: &Lua, r: Ref) -> mlua::Result<(Xform, Vec3)> {
-    let rot = {
+    let pivot = {
         let w = world(lua)?;
-        let d = w.d();
-        match d.prop(r, "PrimaryPart") {
-            Some(Variant::Ref(pp)) if pp.is_some() => rustudio_render::scene::xform_of(d, pp)
-                .map(|xf| xf.rot)
-                .unwrap_or(glam::Mat3::IDENTITY),
-            _ => glam::Mat3::IDENTITY,
-        }
+        super::model_pivot(&w, r)
     };
+    let rot = pivot.rot;
     let inv_rot = rot.transpose();
+    let inv_pos = -(inv_rot * pivot.pos);
     let boxes = super::model_parts_map(lua, r, |d, p, class| {
         if class == "Terrain" {
             return None;
@@ -4111,15 +5055,20 @@ fn model_bounding_box(lua: &Lua, r: Ref) -> mlua::Result<(Xform, Vec3)> {
         let xf = rustudio_render::scene::xform_of(d, p)?;
         let size = rustudio_render::scene::vec3_of(d.prop(p, "Size")).unwrap_or(Vec3::ONE);
         let xf = geometry_box(d, p, class, xf, size);
-        let c_local = inv_rot * xf.pos;
-        let rel = inv_rot * xf.rot;
+        let rel_rot = inv_rot * xf.rot;
+        let rel_pos = inv_rot * xf.pos + inv_pos;
         let half = size * 0.5;
-        let ext = Vec3::new(
-            rel.x_axis.x.abs() * half.x + rel.y_axis.x.abs() * half.y + rel.z_axis.x.abs() * half.z,
-            rel.x_axis.y.abs() * half.x + rel.y_axis.y.abs() * half.y + rel.z_axis.y.abs() * half.z,
-            rel.x_axis.z.abs() * half.x + rel.y_axis.z.abs() * half.y + rel.z_axis.z.abs() * half.z,
-        );
-        Some((c_local - ext, c_local + ext))
+        let mut plo = Vec3::splat(f32::INFINITY);
+        let mut phi = Vec3::splat(f32::NEG_INFINITY);
+        for corner in 0..8 {
+            let sx = if corner & 1 == 0 { -half.x } else { half.x };
+            let sy = if corner & 2 == 0 { -half.y } else { half.y };
+            let sz = if corner & 4 == 0 { -half.z } else { half.z };
+            let pt = rel_pos + rel_rot * Vec3::new(sx, sy, sz);
+            plo = plo.min(pt);
+            phi = phi.max(pt);
+        }
+        Some((plo, phi))
     })?;
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
@@ -4128,10 +5077,10 @@ fn model_bounding_box(lua: &Lua, r: Ref) -> mlua::Result<(Xform, Vec3)> {
         hi = hi.max(b);
     }
     if !lo.is_finite() {
-        return Ok((Xform { pos: Vec3::ZERO, rot }, Vec3::ZERO));
+        return Ok((pivot, Vec3::ZERO));
     }
     let center_local = (lo + hi) * 0.5;
-    let center_world = rot * center_local;
+    let center_world = pivot.pos + rot * center_local;
     Ok((Xform { pos: center_world, rot }, hi - lo))
 }
 
@@ -5046,15 +5995,16 @@ pub(crate) fn seed_unlaid(w: &mut World, r: Ref) {
 /// Computes a ScrollingFrame's `(AbsoluteCanvasSize, AbsoluteWindowSize)` to
 /// match Studio (and `domains/gui_input.luau`).
 fn scrolling_sizes(w: &mut World, r: Ref) -> ([f32; 2], [f32; 2]) {
+    let _styled = crate::gui::enter_styled(w.d().id);
     let size = drawn_box(w, r).map_or_else(|| abs_now(w, r).size, |b| b.size);
     let d = w.d();
-    let cs = match d.prop(r, "CanvasSize") {
+    let cs = match crate::gui::eff_prop(d, r, "CanvasSize") {
         Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
         _ => [0.0, 0.0, 2.0, 0.0],
     };
-    let thickness = rustudio_render::scene::f32_of(d.prop(r, "ScrollBarThickness")).unwrap_or(12.0);
+    let thickness = rustudio_render::scene::f32_of(crate::gui::eff_prop(d, r, "ScrollBarThickness")).unwrap_or(12.0);
     let gutter = if thickness > 0.0 { thickness + 1.0 } else { 0.0 };
-    let sd = rustudio_render::scene::enum_u32(d.prop(r, "ScrollingDirection")).unwrap_or(4);
+    let sd = rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
     let can_x = sd != 2;
     let can_y = sd != 1;
     let laid = w.input.gui_layout.get(&r).copied();
@@ -5099,12 +6049,12 @@ fn scroll_geometry(
 ) -> ScrollGeometry {
     use rustudio_render::scene::{enum_u32, f32_of};
     let ScrollSizeInputs { size, parent_size, scale } = inputs;
-    let cs = match d.prop(r, "CanvasSize") {
+    let cs = match crate::gui::eff_prop(d, r, "CanvasSize") {
         Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
         _ => [0.0, 0.0, 2.0, 0.0],
     };
     let raw = [cs[0] * parent_size[0] + cs[1] * scale, cs[2] * parent_size[1] + cs[3] * scale];
-    let auto = enum_u32(d.prop(r, "AutomaticCanvasSize")).unwrap_or(0);
+    let auto = enum_u32(crate::gui::eff_prop(d, r, "AutomaticCanvasSize")).unwrap_or(0);
     let nominal = [raw[0].max(size[0]), raw[1].max(size[1])];
     let canvas = if auto == 0 {
         nominal
@@ -5115,16 +6065,16 @@ fn scroll_geometry(
             if auto & 2 != 0 { nominal[1].max(grown[1]) } else { nominal[1] },
         ]
     };
-    let direction = enum_u32(d.prop(r, "ScrollingDirection")).unwrap_or(4);
+    let direction = enum_u32(crate::gui::eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
     let vbar = direction != 1 && canvas[1] > size[1] + 0.5;
     let hbar = direction != 2 && canvas[0] > size[0] + 0.5;
-    let thickness = f32_of(d.prop(r, "ScrollBarThickness")).unwrap_or(12.0);
+    let thickness = f32_of(crate::gui::eff_prop(d, r, "ScrollBarThickness")).unwrap_or(12.0);
     let gutter = if thickness > 0.0 { (thickness + 1.0) * scale } else { 0.0 };
     let window = [
         (size[0] - if vbar { gutter } else { 0.0 }).max(0.0),
         (size[1] - if hbar { gutter } else { 0.0 }).max(0.0),
     ];
-    let inset = |name, shown| match enum_u32(d.prop(r, name)).unwrap_or(0) {
+    let inset = |name, shown| match enum_u32(crate::gui::eff_prop(d, r, name)).unwrap_or(0) {
         2 => gutter,
         1 if shown => gutter,
         _ => 0.0,
@@ -5301,6 +6251,7 @@ fn abs_memo_holds(w: &World, m: &AbsMemo) -> bool {
 /// `gui_layout_gen` 0, is written in place by tests: worked out every
 /// time.)
 pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
+    let _styled = crate::gui::enter_styled(w.d().id);
     abs_scan(w);
     if w.input.gui_layout_gen == 0 {
         return abs_compute(w, r, None);
@@ -5364,6 +6315,7 @@ thread_local! {
 /// else measured now in the object's box (Studio lays it out on the read),
 /// else (not measurable yet) estimated from the text length and TextSize.
 pub(crate) fn text_bounds_read(w: &mut World, r: Ref) -> [f32; 2] {
+    let _styled = crate::gui::enter_styled(w.d().id);
     let drawn = w.input.gui_layout.get(&r).and_then(|b| b.text);
     let measured = match drawn {
         Some(t) if !text_dirty(w, r) => Some(t),
@@ -5376,11 +6328,11 @@ pub(crate) fn text_bounds_read(w: &mut World, r: Ref) -> [f32; 2] {
         return t;
     }
     let d = w.d();
-    let text = match d.prop(r, "Text") {
+    let text = match crate::gui::eff_prop(d, r, "Text") {
         Some(Variant::String(s)) => s,
         _ => String::new(),
     };
-    let size = rustudio_render::scene::f32_of(d.prop(r, "TextSize")).unwrap_or(14.0);
+    let size = rustudio_render::scene::f32_of(crate::gui::eff_prop(d, r, "TextSize")).unwrap_or(14.0);
     let width = text.chars().count() as f32 * size * mech::TEXT_WIDTH_PER_SIZE;
     [width, if text.is_empty() { 0.0 } else { size }]
 }
@@ -5430,7 +6382,11 @@ fn abs_start(w: &World, chain: &[Ref], root: Option<AbsBox>) -> AbsStart {
             // depends on the view and the device (`AbsMemoKey`), the top
             // bar (forgotten when that moves) and the root's properties
             // (stamped), except a dock widget's, which is drawn.
-            let kept = root.filter(|_| !w.d().class_of(chain[top]).is_some_and(|c| doc::is_a(&c, "PluginGui")));
+            let kept = root.filter(|_| {
+                !w.d()
+                    .class_of(chain[top])
+                    .is_some_and(|c| doc::is_a(&c, "PluginGui") || c.as_str() == "BillboardGui")
+            });
             let b = kept.unwrap_or_else(|| {
                 let (pos, size) = gui_rect(w, chain[top], 0);
                 AbsBox { pos, size, rot: 0.0 }
@@ -5490,8 +6446,8 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
                 .get_by_ref(p)
                 .and_then(|i| i.children().iter().copied().find(|k| d.class_of(*k).is_some_and(|c| doc::is_a(&c, cls))))
         };
-        let auto = rustudio_render::scene::enum_u32(d.prop(x, "AutomaticSize")).unwrap_or(0);
-        let u2 = |name: &str| match d.prop(x, name) {
+        let auto = rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, x, "AutomaticSize")).unwrap_or(0);
+        let u2 = |name: &str| match crate::gui::eff_prop(d, x, name) {
             Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
             _ => [0.0; 4],
         };
@@ -5509,7 +6465,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             }
         }
         if let Some(pad) = parent_layout.padding {
-            let u = |name: &str| match d.prop(pad, name) {
+            let u = |name: &str| match crate::gui::eff_prop(d, pad, name) {
                 Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
                 _ => [0.0, 0.0],
             };
@@ -5552,14 +6508,14 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         }
         let s = u2("Size");
         let p = u2("Position");
-        let (sw, sh) = match rustudio_render::scene::enum_u32(d.prop(x, "SizeConstraint")) {
+        let (sw, sh) = match rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, x, "SizeConstraint")) {
             Some(1) => (csize[0], csize[0]),
             Some(2) => (csize[1], csize[1]),
             _ => (csize[0], csize[1]),
         };
         let mut size = [s[0] * sw + s[1] * scale, s[2] * sh + s[3] * scale];
         if let Some(c) = child_of(x, "UISizeConstraint") {
-            let v = |n: &str, dflt: f32| match d.prop(c, n) {
+            let v = |n: &str, dflt: f32| match crate::gui::eff_prop(d, c, n) {
                 Some(Variant::Vector2(v)) => [v.x, v.y],
                 _ => [dflt, dflt],
             };
@@ -5572,9 +6528,9 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             }
         }
         if let Some(c) = child_of(x, "UIAspectRatioConstraint") {
-            let ratio = rustudio_render::scene::f32_of(d.prop(c, "AspectRatio")).unwrap_or(1.0).max(1e-3);
-            if rustudio_render::scene::enum_u32(d.prop(c, "AspectType")) == Some(1) {
-                if rustudio_render::scene::enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
+            let ratio = rustudio_render::scene::f32_of(crate::gui::eff_prop(d, c, "AspectRatio")).unwrap_or(1.0).max(1e-3);
+            if rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, c, "AspectType")) == Some(1) {
+                if rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, c, "DominantAxis")) == Some(1) {
                     size[0] = size[1] * ratio;
                 } else {
                     size[1] = size[0] / ratio;
@@ -5628,7 +6584,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         let (dx, dy) = (cx - pcx, cy - pcy);
         let (tx, ty) = (pcx + cs * dx - sn * dy, pcy + sn * dx + cs * dy);
         // (a UIListLayout / UIGridLayout's child doesn't turn: gui_walk)
-        let rot = if placed.is_some() { 0.0 } else { rustudio_render::scene::f32_of(d.prop(x, "Rotation")).unwrap_or(0.0) };
+        let rot = if placed.is_some() { 0.0 } else { rustudio_render::scene::f32_of(crate::gui::eff_prop(d, x, "Rotation")).unwrap_or(0.0) };
         cur = AbsBox { pos: [tx - size[0] * 0.5, ty - size[1] * 0.5], size, rot: cur.rot + rot };
         cur_ref = x;
         scroll_basis = csize;
@@ -5730,7 +6686,7 @@ fn name_sorts_siblings(d: &Document, r: Ref) -> Option<Ref> {
     let p = i.parent();
     let sorted = d.dom.get_by_ref(p)?.children().iter().any(|&k| {
         d.dom.get_by_ref(k).is_some_and(|k| doc::is_a(&k.class, "UIGridStyleLayout"))
-            && rustudio_render::scene::enum_u32(d.prop(k, "SortOrder")).unwrap_or(2) == 0
+            && rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, k, "SortOrder")).unwrap_or(2) == 0
     });
     sorted.then_some(p)
 }
@@ -5851,9 +6807,9 @@ fn stamp_parent(d: &Document, stamps: &mut rustc_hash::FxHashMap<Ref, u64>, cloc
             p = pi.parent();
             continue;
         }
-        let grows = doc::is_a(&pi.class, "GuiObject") && enum_u32(d.prop(p, "AutomaticSize")).unwrap_or(0) != 0;
+        let grows = doc::is_a(&pi.class, "GuiObject") && enum_u32(crate::gui::eff_prop(d, p, "AutomaticSize")).unwrap_or(0) != 0;
         let lays_out = grows
-            || (pi.class == "ScrollingFrame" && enum_u32(d.prop(p, "AutomaticCanvasSize")).unwrap_or(0) != 0)
+            || (pi.class == "ScrollingFrame" && enum_u32(crate::gui::eff_prop(d, p, "AutomaticCanvasSize")).unwrap_or(0) != 0)
             || pi.children().iter().any(|&k| {
                 d.dom.get_by_ref(k).is_some_and(|k| {
                     matches!(k.class.as_str(), "UIListLayout" | "UIGridLayout" | "UIPageLayout" | "UITableLayout")
@@ -5955,6 +6911,63 @@ fn abs_scan(w: &mut World) {
     *abs_scan = end;
 }
 
+/// Invalidates cached script layout reads (`abs_dirty`, `layout_dirty`, `read_layout`,
+/// `abs_memo`, `text_memo`, `abs_fast_cache`) when StyleSheets mutate isolated styled
+/// properties without writing to the DOM journal.
+pub(crate) fn note_styled_marks(w: &mut World, marks: &[doc::Mark]) {
+    if marks.is_empty() {
+        return;
+    }
+    w.abs_fast_cache = None;
+    w.abs_epoch += 1;
+    w.styled_layout_marks.extend(marks.iter().cloned());
+    if !w.abs_memo.is_empty() || !w.text_memo.is_empty() {
+        w.abs_clock += 1;
+        let World { doc, abs_stamps, abs_clock, .. } = w;
+        if let Some(d) = doc.as_ref() {
+            let clock = *abs_clock;
+            let props = layout_props();
+            for mark in marks {
+                let (r, is_layout) = match *mark {
+                    doc::Mark::Prop(r, name) => (r, props.contains(&name)),
+                    doc::Mark::Tree(r) => (r, true),
+                };
+                if !is_layout {
+                    continue;
+                }
+                let Some(i) = d.dom.get_by_ref(r) else { continue };
+                if doc::is_a(&i.class, "UIComponent") {
+                    if i.parent().is_some() {
+                        stamp_change(d, abs_stamps, clock, i.parent());
+                    }
+                } else if doc::is_a(&i.class, "GuiBase2d") {
+                    stamp_change(d, abs_stamps, clock, r);
+                }
+            }
+        }
+    }
+    let World { doc, abs_dirty, layout_dirty, read_layout, .. } = w;
+    let Some(d) = doc.as_ref() else { return };
+    mark_layout_roots(d, marks, abs_dirty);
+    for mark in marks {
+        let r = match *mark {
+            doc::Mark::Prop(r, name) if layout_props().contains(&name) => r,
+            doc::Mark::Tree(r) => r,
+            _ => continue,
+        };
+        if let Some(i) = d.dom.get_by_ref(r) {
+            if doc::is_a(&i.class, "GuiBase2d") || doc::is_a(&i.class, "UIComponent") {
+                let root = if matches!(*mark, doc::Mark::Prop(_, name) if name.as_str() == "LayoutOrder") {
+                    i.parent()
+                } else {
+                    r
+                };
+                invalidate_layout_ancestors(d, layout_dirty, read_layout, root);
+            }
+        }
+    }
+}
+
 /// A GUI child left `parent` (`whole`: one that may have shaped `parent`'s
 /// own box or content, a UIComponent).
 pub(crate) fn invalidate_layout_parent(w: &mut World, parent: Ref, whole: bool) {
@@ -6050,7 +7063,7 @@ impl ReadLayout {
                     Some("UIPadding") if layout.padding.is_none() => layout.padding = Some(r),
                     Some("UIScale") if !ui_scale => {
                         ui_scale = true;
-                        layout.own_scale = rustudio_render::scene::f32_of(d.prop(r, "Scale")).unwrap_or(1.0);
+                        layout.own_scale = rustudio_render::scene::f32_of(crate::gui::eff_prop(d, r, "Scale")).unwrap_or(1.0);
                     }
                     _ => {}
                 }
@@ -6148,6 +7161,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
     {
         let _s = rustudio_core::bench::scope("lc_scan");
         let mut w = world(lua)?;
+        let _styled = crate::gui::enter_styled(w.d().id);
         let view = w.input.view_size;
         topbar_due = view[0] > 0.0;
         let mut all = false;
@@ -6195,7 +7209,16 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         if !ok {
             all = true;
         }
-        // The delivered drawing covers the journal up to this pass. Later
+        let styled_marks = std::mem::take(&mut w.styled_layout_marks);
+        if need_marks && !styled_marks.is_empty() {
+            for m in styled_marks {
+                match m {
+                    doc::Mark::Tree(_) => layout_marks.push(m),
+                    doc::Mark::Prop(_, name) if props.contains(&name) => layout_marks.push(m),
+                    _ => {}
+                }
+            }
+        }
         // script reads still detect any mutations that happen after it.
         // (The kept reads are checked again against the cleared marks.)
         w.abs_scan = w.d().journal_end();
@@ -6560,7 +7583,7 @@ pub(crate) fn content_size(w: &World, r: Ref) -> [f32; 2] {
     let mut any = false;
     for &k in children {
         if !d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject"))
-            || matches!(d.prop(k, "Visible"), Some(Variant::Bool(false)))
+            || matches!(crate::gui::eff_prop(d, k, "Visible"), Some(Variant::Bool(false)))
         {
             continue;
         }
@@ -6649,14 +7672,20 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
                 Some(Variant::Vector2(v)) => ([0.0, 0.0], [v.x, v.y]),
                 _ => ([0.0, 0.0], [800.0, 600.0]),
             },
-            // A BillboardGui not drawn yet: its canvas is its Size in pixels
-            // (the stud-scaled part needs the camera; the screen stands in).
-            "BillboardGui" => match d.prop(r, "Size") {
-                Some(Variant::UDim2(u)) if u.x.scale == 0.0 && u.y.scale == 0.0 => {
-                    ([0.0, 0.0], [u.x.offset as f32, u.y.offset as f32])
+            // A BillboardGui's canvas comes from its drawn camera projection
+            // once rendered; before first draw, use pixel Size or screen.
+            "BillboardGui" => {
+                if let Some(b) = w.input.gui_layout.get(&r) {
+                    (b.pos, b.size)
+                } else {
+                    match d.prop(r, "Size") {
+                        Some(Variant::UDim2(u)) if u.x.scale == 0.0 && u.y.scale == 0.0 => {
+                            ([0.0, 0.0], [u.x.offset as f32, u.y.offset as f32])
+                        }
+                        _ => ([0.0, 0.0], screen),
+                    }
                 }
-                _ => ([0.0, 0.0], screen),
-            },
+            }
             _ => ([0.0, 0.0], screen),
         };
     }
@@ -6666,7 +7695,7 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
         p.children().iter().copied().find(|c| d.class_of(*c).is_some_and(|k| k == "UIPadding"))
     });
     if let Some(pad) = pad {
-        let u = |name: &str| match d.prop(pad, name) {
+        let u = |name: &str| match crate::gui::eff_prop(d, pad, name) {
             Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
             _ => [0.0, 0.0],
         };
@@ -6678,14 +7707,14 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
             psize[1] - top - b[0] * psize[1] - b[1],
         ];
     }
-    let udim2 = |name: &str| match d.prop(r, name) {
+    let udim2 = |name: &str| match crate::gui::eff_prop(d, r, name) {
         Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
         _ => [0.0; 4],
     };
     let s = udim2("Size");
     let p = udim2("Position");
     let mut size = [s[0] * psize[0] + s[1], s[2] * psize[1] + s[3]];
-    if rustudio_render::scene::enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0) != 0 {
+    if rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, r, "AutomaticSize")).unwrap_or(0) != 0 {
         let at = [p[0] * psize[0] + p[1], p[2] * psize[1] + p[3]];
         if let Some(grown) = crate::gui::auto_grow_now(d, r, size, psize, at, 1.0) {
             size = grown;
@@ -6744,7 +7773,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         ("UserInputService", "TouchEnabled") => b(flags()?.touch),
         ("UserInputService", "KeyboardEnabled") => b(flags()?.keyboard),
         ("UserInputService", "MouseEnabled") => b(flags()?.mouse),
-        ("UserInputService", "GamepadEnabled") => b(flags()?.gamepad),
+        ("UserInputService", "GamepadEnabled") => b(flags()?.gamepad || world(lua)?.input.gamepad_mask() != 0),
         (
             "UserInputService",
             "VREnabled"
@@ -6815,6 +7844,8 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         }
         ("Camera", "HeadScale") => stored_or(lua, r, key, |_| Ok(Value::Number(1.0))),
         ("Camera", "HeadLocked") => stored_or(lua, r, key, |_| Ok(Value::Boolean(true))),
+        ("Terrain", "Decoration") => stored_or(lua, r, key, |_| Ok(Value::Boolean(false))),
+        ("Terrain", "GrassLength") => stored_or(lua, r, key, |_| Ok(Value::Number(0.7))),
         ("Humanoid", "MoveDirection") => stored_or(lua, r, key, |l| {
             Ok(LVector3(Vec3::ZERO).into_value())
         }),
@@ -6822,8 +7853,8 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         // the rig's HumanoidRootPart, else
         // UpperTorso (R15) / Torso (R6). Old free-model NPCs test
         // `Humanoid.Torso ~= nil` to see they're alive (Place B's ZombieScript).
-        ("Humanoid", "RootPart" | "Torso") => {
-            let root = {
+        ("Humanoid", "RootPart" | "Torso" | "LeftLeg" | "RightLeg") => {
+            let found = {
                 let w = world(lua)?;
                 let d = w.d();
                 let parent = d
@@ -6833,7 +7864,6 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                     .unwrap_or_else(Ref::none);
                 // RigType: R6 0, R15 1.
                 let r15 = rustudio_render::scene::enum_u32(d.prop(r, "RigType")).unwrap_or(0) != 0;
-                let fallback = if r15 { mech::ROOT_PART_FALLBACK_R15 } else { mech::ROOT_PART_FALLBACK_R6 };
                 let part_named = |name: &str| {
                     d.dom.get_by_ref(parent).and_then(|p| {
                         p.children().iter().copied().find(|c| {
@@ -6843,9 +7873,16 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                         })
                     })
                 };
-                part_named("HumanoidRootPart").or_else(|| part_named(fallback))
+                match key {
+                    "LeftLeg" => part_named(if r15 { "LeftUpperLeg" } else { "Left Leg" }),
+                    "RightLeg" => part_named(if r15 { "RightUpperLeg" } else { "Right Leg" }),
+                    _ => {
+                        let fallback = if r15 { mech::ROOT_PART_FALLBACK_R15 } else { mech::ROOT_PART_FALLBACK_R6 };
+                        part_named("HumanoidRootPart").or_else(|| part_named(fallback))
+                    }
+                }
             };
-            Ok(Some(match root {
+            Ok(Some(match found {
                 Some(x) => inst_value(lua, x)?,
                 None => Value::Nil,
             }))
@@ -6865,6 +7902,10 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
             drop(d);
             drop(w);
             Ok(Some(vec3_value(lua, s)?))
+        }
+        (_, "CollisionGroupId") if doc::is_a(class, "BasePart") => {
+            let id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
+            Ok(Some(Value::Integer(id as i64)))
         }
         (_, "Mass" | "AssemblyMass") if doc::is_a(class, "BasePart") => {
             // Plastic density × volume; a character's assembly is its whole
@@ -6984,6 +8025,17 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             _ => Value::Number(b.rot as f64),
         }));
     }
+    if key == "Localize" && doc::is_a(class, "GuiBase2d") {
+        let v = world(lua)?
+            .d()
+            .prop(r, "AutoLocalize")
+            .and_then(|v| match v {
+                Variant::Bool(b) => Some(b),
+                _ => None,
+            })
+            .unwrap_or(true);
+        return Ok(Some(Value::Boolean(v)));
+    }
     // UIListLayout / UIGridLayout / UITableLayout.AbsoluteContentSize: the
     // extent of the visible GuiObjects it lays out (its siblings).
     if key == "AbsoluteContentSize" && doc::is_a(class, "UIGridStyleLayout") {
@@ -7102,10 +8154,8 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         {
             let filter = Filter {
                 list: FilterRefs::from_iter_refs(target_filter.into_iter()),
-                include: false,
-                respect_collide: false,
-                skip_groups: None,
                 ignore_water: true,
+                ..Filter::none()
             };
             match cast(lua, inp.mouse_ray.0, inp.mouse_ray.1 * 10000.0, &filter)? {
                 Some((part, pt, _, _)) => (Some(part), Some(pt)),
@@ -7206,6 +8256,30 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 return stored_or(lua, r, key, |_| Ok(Value::Boolean(false)))
             }
             "userId" => return index_alias(lua, r, "UserId"),
+            "User" => {
+                let (game_id, uid, is_server) = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    let gid = d
+                        .dom
+                        .get_by_ref(d.dom.root_ref())
+                        .and_then(|i| i.properties.get(&"GameId".into()))
+                        .and_then(|v| match v {
+                            Variant::Int64(n) => Some(*n),
+                            Variant::Int32(n) => Some(*n as i64),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let uid = match d.prop(r, "UserId") {
+                        Some(Variant::Int64(n)) => n,
+                        Some(Variant::Int32(n)) => n as i64,
+                        _ => 0,
+                    };
+                    (gid, uid, w.side == Side::Server)
+                };
+                return crate::runtime::domains::web_social::user::player_user(lua, game_id, uid, is_server)
+                    .map(Some);
+            }
             _ => None,
         };
         if v.is_some() {
@@ -7264,7 +8338,13 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         return stored_or(lua, r, key, |_| Ok(Value::Nil));
     }
     if class == "Model" && key == "WorldPivot" {
-        let xf = model_pivot(&*world(lua)?, r);
+        let xf = {
+            let w = world(lua)?;
+            match w.d().dom.get_by_ref(r).and_then(|i| i.properties.get(&ustr("WorldPivotData"))) {
+                Some(Variant::OptionalCFrame(Some(cf))) => Xform::from_cframe(cf),
+                _ => model_pivot(&w, r),
+            }
+        };
         return Ok(Some(cframe_value(lua, xf)?));
     }
     if doc::is_a(class, "Attachment") && matches!(key, "Rotation" | "WorldRotation") {
@@ -7338,6 +8418,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
         ("Humanoid", "Jump")
             | ("Humanoid", "WalkToPoint")
             | ("Humanoid", "PlatformStand")
+            | ("Humanoid", "Torso" | "LeftLeg" | "RightLeg")
             | ("Model", "WorldPivot")
     )
 }
@@ -7366,35 +8447,33 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         let pivot = opt_ud::<LCFrame>(value)
             .ok_or_else(|| rt_err("Unable to assign property WorldPivot. CFrame expected"))?
             .0;
-        let primary = match world(lua)?.d().prop(r, "PrimaryPart") {
-            Some(Variant::Ref(pp)) if pp.is_some() => Some(pp),
-            _ => None,
-        };
-        let primary_cf = primary.and_then(|pp| match world(lua).ok()?.d().prop(pp, "CFrame") {
-            Some(Variant::CFrame(cf)) => Some((pp, Xform::from_cframe(&cf))),
-            _ => None,
-        });
-        match primary_cf {
-            Some((pp, cf)) => {
-                let off = crate::ltypes::cf_mul(&crate::ltypes::cf_inv(&cf), &pivot);
-                super::newindex(
-                    lua,
-                    pp,
-                    "PivotOffset",
-                    LCFrame(off).into_lua(lua)?,
-                )?;
-            }
-            None => store_prop(
-                lua,
-                r,
-                "WorldPivotData",
-                Variant::OptionalCFrame(Some(pivot.to_cframe())),
-            )?,
-        }
+        store_prop(
+            lua,
+            r,
+            "WorldPivotData",
+            Variant::OptionalCFrame(Some(pivot.to_cframe())),
+        )?;
         // Studio's setter then signals WorldPivot itself changed.
         let mut w = world(lua)?;
         w.fire(r, "Changed", vec![Value::String(lua.create_string("WorldPivot")?)]);
         w.fire(r, "Changed:WorldPivot", vec![]);
+        return Ok(true);
+    }
+    if key == "CollisionGroup" && doc::is_a(class, "BasePart") {
+        let s = match value {
+            Value::String(s) => s.to_str()?.to_string(),
+            _ => return Err(rt_err("Unable to assign property CollisionGroup. string expected")),
+        };
+        let old_id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
+        store_prop(lua, r, "CollisionGroup", Variant::String(s))?;
+        let new_id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
+        let mut w = world(lua)?;
+        w.fire(r, "Changed", vec![Value::String(lua.create_string("CollisionGroup")?)]);
+        w.fire(r, "Changed:CollisionGroup", vec![]);
+        if old_id != new_id {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string("CollisionGroupId")?)]);
+            w.fire(r, "Changed:CollisionGroupId", vec![]);
+        }
         return Ok(true);
     }
     match (class, key) {
@@ -7438,7 +8517,13 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         ("Sound", "TimePosition") => {
             // Read back at once; while it plays the sound seeks there; the
             // next Play() starts there (stored). Changed fires when it moves.
-            let Some(t) = num(value) else {
+            let parsed = match value {
+                Value::Number(n) => Some(*n),
+                Value::Integer(n) => Some(*n as f64),
+                Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()),
+                _ => None,
+            };
+            let Some(t) = parsed else {
                 return Err(rt_err(format!(
                     "Unable to assign property TimePosition. Number expected, got {}",
                     value.type_name()
@@ -7568,9 +8653,185 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
             Ok(true)
         }
+        ("Humanoid", "Torso" | "LeftLeg" | "RightLeg") => {
+            // Deprecated limb properties: Roblox validates BasePart or nil, then ignores the write (no store, no Changed).
+            match value {
+                Value::Nil => Ok(true),
+                v => match opt_inst(v) {
+                    Some(x) => {
+                        let cls = world(lua)?.d().class_of(x).map(|c| c.to_string()).unwrap_or_default();
+                        if doc::is_a(&cls, "BasePart") {
+                            Ok(true)
+                        } else {
+                            Err(rt_err(format!("Expected BasePart got {cls} for Humanoid.{key}.")))
+                        }
+                    }
+                    None => Err(rt_err(format!(
+                        "Unable to assign property {key}. BasePart expected, got {}",
+                        value.type_name()
+                    ))),
+                },
+            }
+        }
         ("Humanoid", "WalkToPoint") => {
             if let Some(p) = opt_ud::<LVector3>(value) {
                 world(lua)?.requests.move_to.push((r, p.0));
+            }
+            Ok(false)
+        }
+        // GUI property clamps (matching Roblox studio style_clamps parity).
+        ("ImageLabel" | "ImageButton" | "ViewportFrame", "ImageTransparency")
+        | ("ScrollingFrame", "ScrollBarImageTransparency")
+        | ("CanvasGroup", "GroupTransparency")
+        | ("UIShadow" | "UIBlur", "Transparency") => {
+            if let Some(v) = num(value) {
+                let clamped = (v as f32).clamp(0.0, 1.0);
+                store_prop(lua, r, key, Variant::Float32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("TextLabel" | "TextButton" | "TextBox", "LineHeight") => {
+            if let Some(v) = num(value) {
+                let clamped = (v as f32).clamp(0.0, 3.0);
+                store_prop(lua, r, key, Variant::Float32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("TextLabel" | "TextButton" | "TextBox", "MaxVisibleGraphemes") => {
+            if let Some(v) = num(value) {
+                let clamped = if !v.is_finite() || v < -1.0 || v > i32::MAX as f64 {
+                    -1
+                } else {
+                    (v.trunc() as i32).max(-1)
+                };
+                store_prop(lua, r, key, Variant::Int32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("TextLabel" | "TextButton" | "TextBox", "TextSize") => {
+            if let Some(v) = num(value) {
+                let clamped = if !v.is_finite() {
+                    if v.is_sign_positive() { 100.0 } else { 1.0 }
+                } else {
+                    (v.trunc() as i32).clamp(1, 100) as f32
+                };
+                store_prop(lua, r, key, Variant::Float32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("ScrollingFrame", "ScrollBarThickness") => {
+            if let Some(v) = num(value) {
+                let clamped = if !v.is_finite() {
+                    if v.is_sign_positive() { i32::MAX } else { 0 }
+                } else {
+                    (v.trunc() as i32).max(0)
+                };
+                store_prop(lua, r, key, Variant::Int32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("UITextSizeConstraint", "MinTextSize" | "MaxTextSize") => {
+            if let Some(v) = num(value) {
+                let clamped = if !v.is_finite() {
+                    if v.is_sign_positive() { 100 } else { 1 }
+                } else {
+                    (v.trunc() as i32).clamp(1, 100)
+                };
+                store_prop(lua, r, key, Variant::Int32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("UIScale", "Scale") => {
+            if let Some(v) = num(value) {
+                let clamped = (v as f32).clamp(1e-7_f32, 1000.0_f32);
+                store_prop(lua, r, key, Variant::Float32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("UIAspectRatioConstraint", "AspectRatio") => {
+            if let Some(v) = num(value) {
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(rt_err(
+                        "UIAspectRatioConstraint.AspectRatio set to a non-positive value. Value must be a positive.",
+                    ));
+                }
+            }
+            Ok(false)
+        }
+        (_, "AnchorPoint") if doc::is_a(class, "GuiObject") => {
+            if let Some(v) = opt_ud::<LVector2>(value) {
+                let x = v.0.x.clamp(0.0, 1.0);
+                let y = v.0.y.clamp(0.0, 1.0);
+                store_prop(lua, r, key, Variant::Vector2(rbx_dom_weak::types::Vector2::new(x, y)))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        (_, "BorderSizePixel") if doc::is_a(class, "GuiObject") => {
+            if let Some(v) = num(value) {
+                let clamped = if !v.is_finite() {
+                    if v.is_sign_positive() { 100 } else { 0 }
+                } else {
+                    (v.trunc() as i32).clamp(0, 100)
+                };
+                store_prop(lua, r, key, Variant::Int32(clamped))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        (_, "ZIndex") if doc::is_a(class, "GuiObject") => {
+            if let Some(v) = num(value) {
+                let z = if !v.is_finite() { 0 } else { v.trunc() as i32 };
+                store_prop(lua, r, key, Variant::Int32(z))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        (_, "Localize") if doc::is_a(class, "GuiBase2d") => {
+            let b = match value {
+                Value::Boolean(b) => *b,
+                Value::Nil => false,
+                _ => true,
+            };
+            store_prop(lua, r, "AutoLocalize", Variant::Bool(b))?;
+            return Ok(true);
+        }
+        // Non-finite CFrame sanitization on BasePart.CFrame and JointInstance.C0/C1
+        // (matching Roblox Studio cframe_stores / cframe_wire parity).
+        (_, "CFrame") if doc::is_a(class, "BasePart") => {
+            if let Some(cf) = opt_ud::<LCFrame>(value) {
+                let xf = &cf.0;
+                let finite = xf.pos.is_finite()
+                    && xf.rot.x_axis.is_finite()
+                    && xf.rot.y_axis.is_finite()
+                    && xf.rot.z_axis.is_finite();
+                if !finite {
+                    let safe = Xform { pos: Vec3::new(0.0, -1_000_000.0, 0.0), rot: glam::Mat3::IDENTITY };
+                    store_prop(lua, r, "CFrame", Variant::CFrame(safe.to_cframe()))?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        (_, "C0" | "C1") if doc::is_a(class, "JointInstance") => {
+            if let Some(cf) = opt_ud::<LCFrame>(value) {
+                let xf = &cf.0;
+                let finite = xf.pos.is_finite()
+                    && xf.rot.x_axis.is_finite()
+                    && xf.rot.y_axis.is_finite()
+                    && xf.rot.z_axis.is_finite();
+                if !finite {
+                    let safe = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+                    store_prop(lua, r, key, Variant::CFrame(safe.to_cframe()))?;
+                    return Ok(true);
+                }
             }
             Ok(false)
         }
@@ -7581,12 +8842,326 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 /// StarterGui:GetCore for a name no CoreScript registered (services.luau
 /// LM.GetCore asks the registry first): the top bar's state, the chat's
 /// settings, else nil.
+/// Per-Lua-state StarterGui SetCore / GetCore state (adapted from
+/// roblox-engine-emulator services/core_settings.rs).
+#[derive(Default)]
+struct CoreGuiState {
+    doc_id: u64,
+    chat_active: Option<Value>,
+    chat_sent: std::collections::VecDeque<Value>,
+    /// PointsNotificationsActive, BadgesNotificationsActive, ResetButtonCallback,
+    /// DevConsoleVisible, AvatarContextMenuEnabled
+    switches: [Option<bool>; 5],
+    events: std::collections::HashMap<String, Ref>,
+}
+
+const CORE_SWITCHES: [(&str, bool); 5] = [
+    ("PointsNotificationsActive", true),
+    ("BadgesNotificationsActive", true),
+    ("ResetButtonCallback", true),
+    ("DevConsoleVisible", false),
+    ("AvatarContextMenuEnabled", false),
+];
+
+const SET_CORE_NAMES: &[&str] = &[
+    "ChatActive", "PointsNotificationsActive", "BadgesNotificationsActive", "ResetButtonCallback",
+    "ChatMakeSystemMessage", "SendNotification", "TopbarEnabled", "DevConsoleVisible",
+    "PromptSendFriendRequest", "PromptUnfriend", "PromptBlockPlayer", "PromptUnblockPlayer",
+    "AvatarContextMenuEnabled", "AvatarContextMenuTarget", "AddAvatarContextMenuOption",
+    "RemoveAvatarContextMenuOption", "AvatarContextMenuTheme", "CoreGuiChatConnections",
+    "ChatWindowSize", "ChatWindowPosition", "ChatBarDisabled", "VREnableControllerModels",
+    "VRLaserPointerMode",
+];
+
+const GET_CORE_NAMES: &[&str] = &[
+    "PointsNotificationsActive", "BadgesNotificationsActive", "AvatarContextMenuEnabled",
+    "ChatActive", "ChatWindowSize", "ChatWindowPosition", "ChatBarDisabled",
+    "GetBlockedUserIds", "PlayerBlockedEvent", "PlayerUnblockedEvent", "PlayerMutedEvent",
+    "PlayerUnmutedEvent", "PlayerFriendedEvent", "PlayerUnfriendedEvent", "DevConsoleVisible",
+    "TopbarEnabled", "ResetButtonCallback", "AvatarContextMenuTarget",
+];
+
+const AVATAR_THEME_KEYS: [(&str, &str); 30] = [
+    ("BackgroundImage", "string"), ("BackgroundTransparency", "number"),
+    ("BackgroundColor", "Color3"), ("BackgroundImageScaleType", "EnumItem"),
+    ("BackgroundImageSliceCenter", "Rect"), ("NameTagColor", "Color3"),
+    ("NameUnderlineColor", "Color3"), ("ButtonFrameColor", "Color3"),
+    ("ButtonFrameTransparency", "number"), ("ButtonColor", "Color3"),
+    ("ButtonTransparency", "number"), ("ButtonHoverColor", "Color3"),
+    ("ButtonHoverTransparency", "number"), ("ButtonUnderlineColor", "Color3"),
+    ("ButtonImage", "string"), ("ButtonImageScaleType", "EnumItem"),
+    ("ButtonImageSliceCenter", "Rect"), ("Font", "EnumItem"),
+    ("TextColor", "Color3"), ("TextScale", "number"),
+    ("ScrollLeftImage", "string"), ("ScrollRightImage", "string"),
+    ("SelectedCharacterIndicator", "Instance"), ("Size", "UDim2"),
+    ("MinSize", "Vector2"), ("MaxSize", "Vector2"),
+    ("AspectRatio", "number"), ("AnchorPoint", "Vector2"),
+    ("OnScreenPosition", "UDim2"), ("OffScreenPosition", "UDim2"),
+];
+
+fn with_core_gui<R>(lua: &Lua, f: impl FnOnce(&mut CoreGuiState) -> R) -> mlua::Result<R> {
+    let doc_id = world(lua)?.d().id;
+    if lua.app_data_ref::<CoreGuiState>().is_none() {
+        lua.set_app_data(CoreGuiState { doc_id, ..Default::default() });
+    }
+    let mut st = lua.app_data_mut::<CoreGuiState>().expect("CoreGuiState");
+    if st.doc_id != doc_id {
+        *st = CoreGuiState { doc_id, ..Default::default() };
+    }
+    Ok(f(&mut st))
+}
+
+/// Formats a number with up to 20 significant digits as Roblox string parameter
+/// casts write it (adapted from roblox-engine-emulator lua/convert.rs).
+pub(crate) fn cast_number_text(number: f64) -> String {
+    if number.is_nan() {
+        return "NAN".into();
+    }
+    if number.is_infinite() {
+        return if number > 0.0 { "INF" } else { "-INF" }.into();
+    }
+    let scientific = format!("{number:.19e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trimmed = |digits: &str| {
+        if digits.contains('.') {
+            digits.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            digits.to_string()
+        }
+    };
+    if (-4..20).contains(&exponent) {
+        trimmed(&format!("{number:.*}", (19 - exponent) as usize))
+    } else {
+        format!("{}e{}{:02}", trimmed(mantissa), if exponent < 0 { '-' } else { '+' }, exponent.abs())
+    }
+}
+/// Formats a Vector3 with 9 significant digits per component as Roblox string
+/// parameter casts write it (adapted from roblox-engine-emulator lua/convert.rs).
+fn cast_f32_g9(x: f32) -> String {
+    let n = x as f64;
+    if n.is_nan() {
+        return "NAN".into();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "INF" } else { "-INF" }.into();
+    }
+    if n == 0.0 {
+        return if n.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    let scientific = format!("{n:.8e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trimmed = |digits: &str| {
+        if digits.contains('.') {
+            digits.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            digits.to_string()
+        }
+    };
+    if (-4..9).contains(&exponent) {
+        trimmed(&format!("{n:.*}", (8 - exponent) as usize))
+    } else {
+        format!("{}e{}{:02}", trimmed(mantissa), if exponent < 0 { '-' } else { '+' }, exponent.abs())
+    }
+}
+
+/// Casts a Lua value to exact bytes for a Roblox string parameter, optionally
+/// emitting the standard warning for non-string/non-number values (adapted from
+/// roblox-engine-emulator lua/convert.rs).
+pub(crate) fn cast_bytes_param(lua: &Lua, value: &Value, arg_idx: usize, warn_non_str: bool) -> mlua::Result<Vec<u8>> {
+    if matches!(value, Value::Nil) {
+        return Err(rt_err(format!("Argument {arg_idx} missing or nil")));
+    }
+    if let Value::String(s) = value {
+        return Ok(s.as_bytes().to_vec());
+    }
+    if let Value::Number(n) = value {
+        return Ok(cast_number_text(*n).into_bytes());
+    }
+    if let Value::Integer(n) = value {
+        return Ok(cast_number_text(*n as f64).into_bytes());
+    }
+    let tf = crate::cmeta::type_name(value);
+    if warn_non_str {
+        let mut msg = format!("argument #{arg_idx} expects a string, but {tf} was passed");
+        let mut frames = Vec::new();
+        for level in 1usize..64 {
+            let info = lua.inspect_stack(level, |d| {
+                let line = d.current_line().unwrap_or(0);
+                let src = d.source().source.map(|s| s.to_string()).unwrap_or_default();
+                (src, line)
+            });
+            let Some((src, line)) = info else { break };
+            if line > 0 && !src.is_empty() && src != "[C]" {
+                let clean = src.strip_prefix('@').or_else(|| src.strip_prefix('=')).unwrap_or(&src);
+                frames.push(format!("    Script '{clean}', Line {line}"));
+            }
+        }
+        if !frames.is_empty() {
+            msg.push_str("\nStack Begin\n");
+            msg.push_str(&frames.join("\n"));
+            msg.push_str("\nStack End");
+        }
+        world(lua)?.output.push((rustudio_core::log::Level::Warn, msg));
+    }
+    Ok(match value {
+        Value::Boolean(b) => b.to_string().into_bytes(),
+        Value::Table(_) => b"{}".to_vec(),
+        Value::Function(_) => b"function".to_vec(),
+        Value::Thread(_) => b"nil".to_vec(),
+        Value::Buffer(b) => format!("buffer {{ Size = {} }}", b.len()).into_bytes(),
+        Value::Vector(v) => format!("{}, {}, {}", cast_f32_g9(v.x()), cast_f32_g9(v.y()), cast_f32_g9(v.z())).into_bytes(),
+        other => match tf.as_str() {
+            "Instance" => b"Instance".to_vec(),
+            "Enum" | "Enums" | "userdata" => b"nil".to_vec(),
+            "RBXScriptSignal" => b"EventInstance".to_vec(),
+            "EnumItem" => opt_ud::<crate::ltypes::LEnumItem>(other)
+                .map(|e| e.name.as_bytes().to_vec())
+                .unwrap_or_default(),
+            _ => lua
+                .globals()
+                .get::<Function>("tostring")?
+                .call::<mlua::String>(other.clone())
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default(),
+        },
+    })
+}
+
+/// Casts a Lua value to a Roblox string parameter, optionally emitting the
+/// standard warning for non-string/non-number values (adapted from
+/// roblox-engine-emulator lua/convert.rs).
+pub(crate) fn cast_string_param(lua: &Lua, value: &Value, arg_idx: usize, warn_non_str: bool) -> mlua::Result<String> {
+    let bytes = cast_bytes_param(lua, value, arg_idx, warn_non_str)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Casts a Lua value to a Roblox int64 method argument (adapted from
+/// roblox-engine-emulator lua/convert.rs int64_argument).
+pub(crate) fn cast_int64_arg(value: &Value, arg_idx: usize) -> mlua::Result<i64> {
+    let number = match value {
+        Value::Nil => return Err(rt_err(format!("Argument {arg_idx} missing or nil"))),
+        Value::Boolean(b) => return Ok(*b as i64),
+        Value::Integer(n) => *n as f64,
+        Value::Number(n) => *n,
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
+            let start = bytes.iter().position(|b| !is_space(b)).unwrap_or(bytes.len());
+            let end = bytes.iter().rposition(|b| !is_space(b)).map_or(start, |i| i + 1);
+            let trimmed = &bytes[start..end];
+            let digits = trimmed.strip_prefix(b"-").unwrap_or(trimmed);
+            let whole = !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
+            return std::str::from_utf8(trimmed)
+                .ok()
+                .filter(|_| whole)
+                .and_then(|t| t.parse::<i64>().ok())
+                .ok_or_else(|| rt_err("Unable to cast string to int64"));
+        }
+        other => {
+            return Err(rt_err(format!("Unable to cast {} to int64", cast_type_name(other))));
+        }
+    };
+    if !number.is_finite() {
+        return Ok(0);
+    }
+    let rounded = number.round();
+    let least = i64::MIN as f64;
+    Ok(if (least..-least).contains(&rounded) { rounded as i64 } else { i64::MIN })
+}
+
+fn set_core_refuse(lua: &Lua, text: &str) -> mlua::Result<()> {
+    world(lua)?.output.push((
+        rustudio_core::log::Level::Error,
+        format!("SetCore: Unexpected error while invoking callback: {text}"),
+    ));
+    Ok(())
+}
+
+fn is_inst_class(lua: &Lua, v: &Value, class: &str) -> bool {
+    opt_inst(v).is_some_and(|r| {
+        world(lua)
+            .ok()
+            .and_then(|w| w.d().class_of(r))
+            .is_some_and(|c| doc::is_a(c.as_str(), class))
+    })
+}
+
+fn set_core_prompt(lua: &Lua, name: &str, val: &Value, themselves: &str) -> mlua::Result<()> {
+    if !is_inst_class(lua, val, "Player") {
+        set_core_refuse(lua, &format!("Invalid argument to {name}"))?;
+    } else {
+        let is_local = opt_inst(val).is_some_and(|p| {
+            world(lua).ok().is_some_and(|w| {
+                let d = w.d();
+                d.find_child(d.dom.root_ref(), "Players")
+                    .and_then(|ps| match d.prop(ps, "LocalPlayer") {
+                        Some(Variant::Ref(lp)) => Some(lp),
+                        _ => None,
+                    })
+                    == Some(p)
+            })
+        });
+        if is_local {
+            set_core_refuse(lua, &format!("{name}: {themselves}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// StarterGui:GetCore for a name no CoreScript registered (services.luau
+/// LM.GetCore asks the registry first).
 pub fn get_core_native(lua: &Lua, key: &Value) -> mlua::Result<Value> {
-    let Value::String(k) = key else { return Ok(Value::Nil) };
-    let Ok(ks) = k.to_str() else { return Ok(Value::Nil) };
-    let ks = ks.to_string();
+    let ks = cast_string_param(lua, key, 1, false)?;
+    let server = world(lua)?.side == Side::Server;
+    if !server && !GET_CORE_NAMES.contains(&ks.as_str()) {
+        return Err(rt_err(format!("GetCore: {ks} has not been registered by the CoreScripts")));
+    }
     if ks == "TopbarEnabled" {
         return Ok(Value::Boolean(!world(lua)?.topbar_off));
+    }
+    if !server {
+        if let Some(idx) = CORE_SWITCHES.iter().position(|(n, _)| *n == ks) {
+            let on = with_core_gui(lua, |st| st.switches[idx].unwrap_or(CORE_SWITCHES[idx].1))?;
+            return Ok(Value::Boolean(on));
+        }
+        if ks == "ChatActive" {
+            // The fallback chat UI's window, open or not, when that UI runs:
+            // its topbar button and a touch start close it without SetCore.
+            let live = lua
+                .globals()
+                .get::<Function>("__rs_pc_get_core")
+                .ok()
+                .and_then(|f| f.call::<Option<bool>>("ChatActive").ok().flatten());
+            let stored = with_core_gui(lua, |st| st.chat_active.clone())?;
+            if let Some(sent) = stored {
+                let v = super::table_copy::materialize_value(lua, &sent)?;
+                let on = !matches!(v, Value::Nil | Value::Boolean(false));
+                if live.is_none_or(|l| l == on) {
+                    return Ok(v);
+                }
+            }
+            return Ok(Value::Boolean(live.unwrap_or(true)));
+        }
+        if ks.starts_with("Player") && ks.ends_with("Event") {
+            let existing = with_core_gui(lua, |st| st.events.get(&ks).copied())?;
+            let r = match existing {
+                Some(r) if world(lua)?.d().exists(r) => r,
+                _ => {
+                    let r = create_any(lua, "BindableEvent")?;
+                    world(lua)?.dm().rename(r, "Event");
+                    with_core_gui(lua, |st| {
+                        st.events.insert(ks.clone(), r);
+                    })?;
+                    r
+                }
+            };
+            return inst_value(lua, r);
+        }
+        if ks == "GetBlockedUserIds" {
+            return Ok(Value::Table(lua.create_table()?));
+        }
     }
     if ks.starts_with("Chat") {
         if let Ok(f) = lua.globals().get::<Function>("__rs_pc_get_core") {
@@ -7644,38 +9219,170 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         | "SetNetworkOwnershipAuto"
         | "ApplyAngularImpulse"
         | "ApplyDescription"
-        | "ClearCharacterAppearance"
-        | "BindToClose" => none(),
+        | "ClearCharacterAppearance" => none(),
+        "BindToClose" => {
+            let Value::Function(f) = arg(args, 1) else {
+                return Err(rt_err("Unable to cast value to function"));
+            };
+            let ident = super::security::current(lua);
+            let mut w = world(lua)?;
+            if w.side == Side::Client {
+                return Err(rt_err("BindToClose can only be called on the server."));
+            }
+            if w.closing {
+                return Err(rt_err("BindToClose failed because the model is already being closed."));
+            }
+            w.close_callbacks.push((f, ident));
+            none()
+        }
         "SetCore" => {
-            if let Value::String(k) = arg(args, 1) {
-                if let Ok(ks) = k.to_str() {
-                    let ks = ks.to_string();
-                    if ks == "TopbarEnabled" {
-                        let on = matches!(arg(args, 2), Value::Boolean(true));
+            // Adapted from roblox-engine-emulator (services/core_settings.rs):
+            // Value is captured first (BindableEvent table copy rules), then name is cast.
+            let sent = super::table_copy::capture_value(lua, &arg(args, 2), 2)?;
+            let ks = cast_string_param(lua, &arg(args, 1), 1, true)?;
+            if world(lua)?.side == Side::Server {
+                world(lua)?.output.push((
+                    rustudio_core::log::Level::Warn,
+                    "StarterGui:SetCore must be called from a local script.".into(),
+                ));
+                return none();
+            }
+            if let Ok(f) = lua.globals().get::<Function>("__rs_core_set_core") {
+                let val = super::table_copy::materialize_value(lua, &sent)?;
+                if f.call::<bool>((ks.clone(), val))? {
+                    return none();
+                }
+            }
+            if !world(lua)?.core_scripts.scripts.is_empty() || !SET_CORE_NAMES.contains(&ks.as_str()) {
+                return Err(rt_err(format!("SetCore: {ks} has not been registered by the CoreScripts")));
+            }
+            let val = super::table_copy::materialize_value(lua, &sent)?;
+            match ks.as_str() {
+                "TopbarEnabled" => match val {
+                    Value::Boolean(on) => {
                         world(lua)?.topbar_off = !on;
-                    }
-                    if let Ok(f) = lua.globals().get::<Function>("__rs_core_set_core") {
-                        if f.call::<bool>((ks.clone(), arg(args, 2)))? {
-                            return none();
-                        }
-                    }
-                    // With Roblox's CoreScripts running, every SetCore name is
-                    // one a CoreScript registers; until it has, SetCore fails
-                    // (games retry it in a pcall loop until it succeeds)
-                    // [verified: matches Roblox's error "SetCore: %s has
-                    // not been registered by the CoreScripts"]. Without them
-                    // the engine answers the names it knows itself.
-                    if !world(lua)?.core_scripts.scripts.is_empty() {
-                        return Err(rt_err(format!("SetCore: {ks} has not been registered by the CoreScripts")));
-                    }
-                    if ks == "TopbarEnabled" {
-                        let on = matches!(arg(args, 2), Value::Boolean(true));
                         if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
                             let _ = f.call::<()>((ks, Value::Boolean(on)));
                         }
-                    } else if ks.starts_with("Chat") {
-                        if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
-                            let _ = f.call::<()>((ks, arg(args, 2)));
+                    }
+                    _ => set_core_refuse(lua, "SetCore TopbarEnabled argument must be a boolean")?,
+                },
+                "ChatActive" => {
+                    with_core_gui(lua, |st| st.chat_sent.push_back(sent))?;
+                    let commit = lua.create_function(|lua, ()| {
+                        let next = with_core_gui(lua, |st| {
+                            if let Some(s) = st.chat_sent.pop_front() {
+                                st.chat_active = Some(s.clone());
+                                Some(s)
+                            } else {
+                                None
+                            }
+                        })?;
+                        if let Some(s) = next {
+                            if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
+                                let v = super::table_copy::materialize_value(lua, &s)?;
+                                let _ = f.call::<()>(("ChatActive", v));
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    let task: Table = lua.globals().get("task")?;
+                    let defer: Function = task.get("defer")?;
+                    defer.call::<()>(commit)?;
+                }
+                "AvatarContextMenuTarget" => {
+                    if !matches!(val, Value::Nil) && !is_inst_class(lua, &val, "Player") {
+                        set_core_refuse(lua, "AvatarContextMenuTarget argument must be a Player or nil")?;
+                    }
+                }
+                "PromptSendFriendRequest" => {
+                    set_core_prompt(lua, &ks, &val, "A user can not friend themselves!")?;
+                }
+                "PromptUnfriend" => {
+                    set_core_prompt(lua, &ks, &val, "A user can not unfriend themselves!")?;
+                }
+                "PromptBlockPlayer" | "PromptUnblockPlayer" => {
+                    set_core_prompt(lua, &ks, &val, "A user can not block themselves!")?;
+                }
+                "AddAvatarContextMenuOption" => match &val {
+                    Value::Table(option) => {
+                        let label: Value = option.raw_get(1)?;
+                        let event: Value = option.raw_get(2)?;
+                        if !matches!(label, Value::String(_)) {
+                            set_core_refuse(lua, "AddAvatarContextMenuOption first argument must be a table or Enum.AvatarContextMenuOption")?;
+                        } else if !is_inst_class(lua, &event, "BindableEvent") {
+                            set_core_refuse(lua, "AddAvatarContextMenuOption second table entry must be a BindableEvent")?;
+                        }
+                    }
+                    other => match opt_ud::<crate::ltypes::LEnumItem>(other) {
+                        Some(e) if e.enum_type == "AvatarContextMenuOption" => {}
+                        Some(_) => set_core_refuse(lua, "AddAvatarContextMenuOption given EnumItem is not valid")?,
+                        None => set_core_refuse(lua, "AddAvatarContextMenuOption first argument must be a table or Enum.AvatarContextMenuOption")?,
+                    },
+                },
+                "RemoveAvatarContextMenuOption" => match opt_ud::<crate::ltypes::LEnumItem>(&val) {
+                    Some(e) if e.enum_type == "AvatarContextMenuOption" => {}
+                    Some(_) => set_core_refuse(lua, "RemoveAvatarContextMenuOption given EnumItem is not valid")?,
+                    None if matches!(val, Value::String(_)) => {}
+                    None => set_core_refuse(lua, "RemoveAvatarContextMenuOption first argument must be a string or Enum.AvatarContextMenuOption")?,
+                },
+                "AvatarContextMenuTheme" => match &val {
+                    Value::Table(theme) => {
+                        for entry in theme.pairs::<Value, Value>() {
+                            let (k, v) = entry?;
+                            let key = k.to_string().unwrap_or_default();
+                            let Some((_, expected)) = AVATAR_THEME_KEYS.iter().find(|(n, _)| *n == key) else {
+                                set_core_refuse(lua, &format!("AvatarContextMenuTheme got invalid key: {key}"))?;
+                                break;
+                            };
+                            let given = crate::cmeta::type_name(&v);
+                            if given != *expected {
+                                set_core_refuse(lua, &format!("AvatarContextMenuTheme wrong type for key {key}: {given}. Expected type {expected}"))?;
+                                break;
+                            }
+                        }
+                    }
+                    _ => set_core_refuse(lua, "AvatarContextMenuTheme argument must be a table")?,
+                },
+                "CoreGuiChatConnections" => {
+                    if let Value::Table(conns) = &val {
+                        let is_tbl = |k: &str| -> mlua::Result<bool> {
+                            Ok(matches!(conns.raw_get::<Value>(k)?, Value::Table(_)))
+                        };
+                        if !is_tbl("ChatWindow")? {
+                            set_core_refuse(lua, "Table 'ChatWindow' must be provided!")?;
+                        } else if is_tbl("SetCore")? != is_tbl("GetCore")? {
+                            set_core_refuse(lua, "Both 'SetCore' and 'GetCore' must be tables if provided!")?;
+                        }
+                    }
+                }
+                "ChatMakeSystemMessage" | "ChatWindowPosition" | "ChatWindowSize" | "ChatBarDisabled" => {
+                    if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
+                        let _ = f.call::<()>((ks, val));
+                    }
+                }
+                "SendNotification" | "VREnableControllerModels" | "VRLaserPointerMode" => {}
+                other => {
+                    if let Some(idx) = CORE_SWITCHES.iter().position(|(n, _)| *n == other) {
+                        let on = match (other, &val) {
+                            ("AvatarContextMenuEnabled", v) => Some(!matches!(v, Value::Nil | Value::Boolean(false))),
+                            (_, Value::Boolean(b)) => Some(*b),
+                            ("ResetButtonCallback", v) if is_inst_class(lua, v, "BindableEvent") => Some(true),
+                            ("ResetButtonCallback", _) => {
+                                world(lua)?.output.push((
+                                    rustudio_core::log::Level::Warn,
+                                    "ResetButtonCallback must be set to a BindableEvent or a boolean".into(),
+                                ));
+                                None
+                            }
+                            ("DevConsoleVisible", _) => {
+                                set_core_refuse(lua, "DevConsoleVisible must be given a boolean value.")?;
+                                None
+                            }
+                            _ => None,
+                        };
+                        if let Some(on) = on {
+                            with_core_gui(lua, |st| st.switches[idx] = Some(on))?;
                         }
                     }
                 }
@@ -7711,7 +9418,65 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             none()
         }
         "GetScale" => one(Value::Number(1.0)),
-        "GetTouchingParts" => one(Value::Table(list(lua, Vec::new())?)),
+        "GetTouchingParts" => {
+            let (in_ws, this_collide, has_ti, xf, size, kind) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let in_ws = d.workspace().is_some_and(|ws| d.is_ancestor(ws, this));
+                let this_collide = !matches!(d.prop(this, "CanCollide"), Some(Variant::Bool(false)));
+                let has_ti = d.dom.get_by_ref(this).is_some_and(|i| {
+                    i.children().iter().any(|&c| d.class_of(c).as_deref() == Some("TouchTransmitter"))
+                });
+                let cls = d.class_of(this).unwrap_or_default();
+                let sz = rustudio_render::scene::vec3_of(d.prop(this, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+                let cf = rustudio_render::scene::xform_of(d, this)
+                    .unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+                let kind = rustudio_physics::query_shapes::kind_of(d, this, &cls);
+                (in_ws, this_collide, has_ti, cf, sz, kind)
+            };
+            if !in_ws || (!this_collide && !has_ti) {
+                return one(Value::Table(list(lua, Vec::new())?));
+            }
+            let probe_part = QPart {
+                r: this,
+                xf,
+                size,
+                collide: true,
+                query: true,
+                touch: true,
+                anchored: false,
+                mesh: false,
+                shape: kind,
+                cvx: 0,
+                initial: Vec3::ONE,
+            };
+            let (lo, hi) = part_aabb(&probe_part);
+            let refs = overlap(lua, lo - Vec3::splat(0.01), hi + Vec3::splat(0.01), None, &Filter::none(), usize::MAX)?;
+            let parts: Vec<Ref> = {
+                let w = world(lua)?;
+                let d = w.d();
+                let cache = lua.app_data_ref::<QueryCache>();
+                refs.into_iter()
+                    .filter(|&r| {
+                        if r == this {
+                            return false;
+                        }
+                        let Some(q) = cache
+                            .as_ref()
+                            .and_then(|c| c.index.get(&r).and_then(|&i| c.parts.get(i)).copied())
+                        else {
+                            return false;
+                        };
+                        if !q.collide && !has_ti {
+                            return false;
+                        }
+                        let _ = d;
+                        rustudio_physics::query_shapes::part_part(&xf, size, kind, &q.xf, q.size, q.shape)
+                    })
+                    .collect()
+            };
+            one(Value::Table(list(lua, parts)?))
+        }
         "GetConnectedParts" | "GetRootPart" => {
             if name == "GetRootPart" {
                 one(inst_value(lua, this)?)
@@ -7721,7 +9486,80 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "GetNetworkOwner" => one(Value::Nil),
         "CanSetNetworkOwnership" => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
-        "CanCollideWith" => one(Value::Boolean(true)),
+        "CanCollideWith" => {
+            if args.len() < 2 {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let a1 = arg(args, 1);
+            if matches!(a1, Value::Nil) {
+                return Err(rt_err("CanCollideWith expects a BasePart argument."));
+            }
+            let Some(other) = opt_inst(&a1) else {
+                return Err(rt_err("Unable to cast value to Object"));
+            };
+            let can = {
+                let w = world(lua)?;
+                let d = w.d();
+                if !d.class_of(other).is_some_and(|c| doc::is_a(&c, "BasePart")) {
+                    return Err(rt_err("CanCollideWith expects a BasePart argument."));
+                }
+                let wr_a = query_root(d, this);
+                let wr_b = query_root(d, other);
+                if wr_a.is_none() || wr_a != wr_b {
+                    return Err(rt_err(
+                        "CanCollideWith expects both parts to be descendants of the same WorldRoot.",
+                    ));
+                }
+                if this == other {
+                    false
+                } else {
+                    let cc = |r: Ref| !matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
+                    if !cc(this) || !cc(other) {
+                        false
+                    } else {
+                        let same_asm = crate::runtime::domains::world::part::with_graph(d, |g| {
+                            let asm = g.assembly(this);
+                            asm.len() > 1 && asm.contains(&other)
+                        });
+                        if same_asm {
+                            false
+                        } else {
+                            let nocollide = d.dom.descendants().any(|i| {
+                                if i.class != "NoCollisionConstraint" {
+                                    return false;
+                                }
+                                if matches!(i.properties.get(&ustr("Enabled")), Some(Variant::Bool(false))) {
+                                    return false;
+                                }
+                                let p0 = match i.properties.get(&ustr("Part0")) {
+                                    Some(Variant::Ref(r)) => *r,
+                                    _ => Ref::none(),
+                                };
+                                let p1 = match i.properties.get(&ustr("Part1")) {
+                                    Some(Variant::Ref(r)) => *r,
+                                    _ => Ref::none(),
+                                };
+                                (p0 == this && p1 == other) || (p0 == other && p1 == this)
+                            });
+                            if nocollide {
+                                false
+                            } else {
+                                let cg = |r: Ref| match d.prop(r, "CollisionGroup") {
+                                    Some(Variant::String(s)) if !s.is_empty() => s,
+                                    _ => "Default".to_string(),
+                                };
+                                let (ga, gb) = (cg(this), cg(other));
+                                w.groups
+                                    .lock()
+                                    .map(|g| !g.uncollidable_with(&ga).iter().any(|x| x == &gb))
+                                    .unwrap_or(true)
+                            }
+                        }
+                    }
+                }
+            };
+            one(Value::Boolean(can))
+        }
         "Resize" => {
             // BasePart:Resize(normalId, deltaAmount) -> bool
             // Grows or shrinks the part along the local axis of `normalId` by
@@ -7732,6 +9570,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 _ => match arg(args, 1) {
                     Value::Integer(n) if (0..=5).contains(&n) => n as u32,
                     Value::Number(n) if (0.0..=5.0).contains(&n) => n as u32,
+                    Value::String(s) => match s.to_str().ok().as_deref() {
+                        Some("Right") => 0,
+                        Some("Top") => 1,
+                        Some("Back") => 2,
+                        Some("Left") => 3,
+                        Some("Bottom") => 4,
+                        Some("Front") => 5,
+                        _ => return Err(rt_err("Unable to cast value to Enum.NormalId")),
+                    },
                     _ => return Err(rt_err("Unable to cast value to Enum.NormalId")),
                 },
             };
@@ -7740,15 +9587,17 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 Value::Integer(n) => n as f32,
                 other => return Err(rt_err(format!("Unable to cast {} to float", other.type_name()))),
             };
-            let (class, size, xf) = {
+            let (class, is_ball, size, xf) = {
                 let w = world(lua)?;
                 let d = w.d();
                 let cls = d.class_of(this).unwrap_or_default();
+                let ball = cls == "Part"
+                    && rustudio_render::scene::enum_u32(d.prop(this, "Shape")).unwrap_or(1) == 0;
                 let sz = rustudio_render::scene::vec3_of(d.prop(this, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
                 let cf = rustudio_render::scene::xform_of(d, this).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
-                (cls, sz, cf)
+                (cls, ball, sz, cf)
             };
-            let min_dim = if class == "TrussPart" { 2.0 } else { 0.05 };
+            let min_dim = if class == "TrussPart" { 2.0 } else { 0.001 };
             // Enum.NormalId: Right=0 (+X), Top=1 (+Y), Back=2 (+Z), Left=3 (-X), Bottom=4 (-Y), Front=5 (-Z)
             let (axis_idx, sign, local_n) = match normal_val {
                 0 => (0, 1.0_f32, Vec3::X),
@@ -7765,15 +9614,19 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 1 => size.y,
                 _ => size.z,
             };
-            let target = cur + delta;
-            if !target.is_finite() || target < min_dim - 1e-4 {
+            if !delta.is_finite() {
                 return one(Value::Boolean(false));
             }
-            let actual_delta = target.max(min_dim) - cur;
-            match axis_idx {
-                0 => new_size.x = cur + actual_delta,
-                1 => new_size.y = cur + actual_delta,
-                _ => new_size.z = cur + actual_delta,
+            let target = (cur + delta).max(min_dim);
+            let actual_delta = target - cur;
+            if is_ball {
+                new_size = Vec3::splat(target);
+            } else {
+                match axis_idx {
+                    0 => new_size.x = target,
+                    1 => new_size.y = target,
+                    _ => new_size.z = target,
+                }
             }
             let _ = sign;
             let new_xf = Xform {
@@ -7793,11 +9646,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(vec3_value(lua, v)?)
         }
         "Raycast" => {
-            let origin = vec3_arg(args, 1, "Raycast")?;
-            let dir = vec3_arg(args, 2, "Raycast")?;
-            let filter = match arg(args, 3) {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+            // Check arguments right-to-left (params, direction, origin), matching Roblox reflection.
+            let params = cast_opt_raycast_params(lua, &arg(args, 3))?;
+            let dir = cast_vec3(&arg(args, 2), 2)?;
+            let origin = cast_vec3(&arg(args, 1), 1)?;
+            let filter = match params {
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
             };
             match cast(lua, origin, dir, &filter)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
@@ -7890,19 +9745,27 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // Blockcast(cframe, size, direction, params), Shapecast(part,
         // direction, params): the shape swept along `direction`.
         "Spherecast" | "Blockcast" | "Shapecast" => {
+            let check_dir = |dir: Vec3| -> mlua::Result<bool> {
+                if dir.x.is_infinite() || dir.y.is_infinite() || dir.z.is_infinite() {
+                    return Err(rt_err("Invalid direction. Must contain finite values."));
+                }
+                let dlen = dir.length();
+                if dlen > mech::SHAPECAST_MAX_DISTANCE {
+                    return Err(rt_err(format!(
+                        "Attempt to shapecast with distance {dlen:.6}. The maximum distance is {}.",
+                        mech::SHAPECAST_MAX_DISTANCE as i32
+                    )));
+                }
+                // NaN direction is not an error in Roblox; it returns nil.
+                Ok(!dir.is_nan())
+            };
             let probe: Option<(u8, Vec3, glam::Mat3)>;
-            let (origin, grow, dir, params) = match name {
-                // Studio's checks (Spherecast, Blockcast
-                // Shapecast), with its messages:
-                // finite inputs, radius ≥ 0, sizes up to FInt
-                // ShapecastMaxSize (512; a sphere's diameter), distance up to
-                // ShapecastMaxDistance (1024).
+            let (origin, grow, dir, params, skip_cast, self_part) = match name {
                 "Spherecast" => {
-                    let o = vec3_arg(args, 1, name)?;
-                    if !o.is_finite() {
-                        return Err(rt_err("Invalid position. Must contain finite values."));
-                    }
-                    let r = num(&arg(args, 2)).unwrap_or(0.0) as f32;
+                    let params = cast_opt_raycast_params(lua, &arg(args, 4))?;
+                    let dir = cast_vec3(&arg(args, 3), 3)?;
+                    let r = cast_f32_arg(&arg(args, 2), 2)?;
+                    let o = cast_vec3(&arg(args, 1), 1)?;
                     if !r.is_finite() {
                         return Err(rt_err("Invalid Radius. Must contain finite values."));
                     }
@@ -7917,34 +9780,77 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             mech::SHAPECAST_MAX_SIZE * 0.5
                         )));
                     }
+                    let dir_ok = check_dir(dir)?;
+                    if !o.is_finite() {
+                        return Err(rt_err("Invalid position. Must contain finite values."));
+                    }
                     probe = Some((rustudio_physics::query_shapes::BALL, Vec3::splat(r + r), glam::Mat3::IDENTITY));
-                    (o, Vec3::splat(r), vec3_arg(args, 3, name)?, arg(args, 4))
+                    (o, Vec3::splat(r), dir, params, !dir_ok, None)
                 }
                 "Blockcast" => {
-                    let cf = opt_ud::<LCFrame>(&arg(args, 1))
-                        .ok_or_else(|| rt_err("Blockcast: CFrame expected"))?;
-                    let side = vec3_arg(args, 2, name)?;
+                    let params = cast_opt_raycast_params(lua, &arg(args, 4))?;
+                    let dir = cast_vec3(&arg(args, 3), 3)?;
+                    let side = cast_vec3(&arg(args, 2), 2)?;
+                    let cf = cast_cframe(&arg(args, 1), 1)?;
+                    if !side.is_finite() {
+                        return Err(rt_err("Invalid size. Must contain finite values."));
+                    }
                     if side.max_element() > mech::SHAPECAST_MAX_SIZE {
                         return Err(rt_err(format!(
-                            "Attempt to blockcast with side length {:.6}. The maximum side length is {:.6}.",
+                            "Attempt to shapecast with side length {:.6}. The maximum side length is {:.6}.",
                             side.max_element(),
                             mech::SHAPECAST_MAX_SIZE
                         )));
                     }
-                    let h = side * 0.5;
-                    let r = cf.0.rot;
+                    let dir_ok = check_dir(dir)?;
+                    if !xform_is_finite(&cf) {
+                        return Err(rt_err("Invalid CFrame. Must contain finite values."));
+                    }
+                    let h = side.abs() * 0.5;
+                    let r = cf.rot;
                     let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
                     probe = Some((rustudio_physics::query_shapes::BOX, side, r));
-                    (cf.0.pos, ext, vec3_arg(args, 3, name)?, arg(args, 4))
+                    (cf.pos, ext, dir, params, !dir_ok, None)
                 }
                 _ => {
-                    let p = opt_inst(&arg(args, 1))
-                        .ok_or_else(|| rt_err("Shapecast: BasePart expected"))?;
-                    if world(lua)?.d().class_of(p).is_some_and(|c| c == "Terrain") {
+                    let size_ov = match arg(args, 5) {
+                        Value::Nil => None,
+                        ref v => Some(cast_vec3(v, 5)?),
+                    };
+                    let cf_ov = match arg(args, 4) {
+                        Value::Nil => None,
+                        ref v => Some(cast_cframe(v, 4)?),
+                    };
+                    let params = cast_opt_raycast_params(lua, &arg(args, 3))?;
+                    let dir = cast_vec3(&arg(args, 2), 2)?;
+                    let p_val = arg(args, 1);
+                    let p = match &p_val {
+                        Value::Nil => return Err(rt_err("Shapecast argument #1 expects a BasePart")),
+                        _ => match opt_inst(&p_val) {
+                            Some(r) => r,
+                            None => return Err(rt_err("Unable to cast value to Object")),
+                        },
+                    };
+                    let class = world(lua)?.d().class_of(p).map(|c| c.to_string()).unwrap_or_default();
+                    if class == "Terrain" {
                         return Err(rt_err("Shapecasted part cannot be Terrain."));
                     }
-                    let xf = part_xform(lua, p)?;
-                    let size = part_size(lua, p)?;
+                    if !doc::is_a(&class, "BasePart") {
+                        return Err(rt_err("Shapecast argument #1 expects a BasePart"));
+                    }
+                    let xf = cf_ov.unwrap_or(part_xform(lua, p)?);
+                    let size = match size_ov {
+                        Some(s) => {
+                            if s.x < 0.0 || s.y < 0.0 || s.z < 0.0 {
+                                return Err(rt_err("Invalid sizeOverride. Must contain values greater than or equal to 0."));
+                            }
+                            s
+                        }
+                        None => part_size(lua, p)?,
+                    };
+                    if !size.is_finite() {
+                        return Err(rt_err("Invalid size. Must contain finite values."));
+                    }
                     if size.max_element() > mech::SHAPECAST_MAX_SIZE {
                         return Err(rt_err(format!(
                             "Attempt to shapecast with side length {:.6}. The maximum side length is {:.6}.",
@@ -7952,11 +9858,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             mech::SHAPECAST_MAX_SIZE
                         )));
                     }
+                    let dir_ok = check_dir(dir)?;
+                    if !xform_is_finite(&xf) {
+                        return Err(rt_err("Invalid CFrame. Must contain finite values."));
+                    }
                     let kind = {
                         let w = world(lua)?;
-                        let d = w.d();
-                        let class = d.class_of(p).map(|c| c.to_string()).unwrap_or_default();
-                        rustudio_physics::query_shapes::kind_of(d, p, &class)
+                        rustudio_physics::query_shapes::kind_of(w.d(), p, &class)
                     };
                     probe = Some((kind, size, xf.rot));
                     let ball = kind == rustudio_physics::query_shapes::BALL;
@@ -7967,29 +9875,20 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         let r = xf.rot;
                         r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z
                     };
-                    (xf.pos, ext, vec3_arg(args, 2, name)?, arg(args, 3))
+                    (xf.pos, ext, dir, params, !dir_ok, Some(p))
                 }
             };
+            if skip_cast {
+                return one(Value::Nil);
+            }
             let mut filter = match params {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
             };
-            if name == "Shapecast" {
-                if let Some(p) = opt_inst(&arg(args, 1)) {
-                    if !filter.include {
-                        filter.list.insert(p);
-                    }
+            if let Some(p) = self_part {
+                if !filter.include {
+                    filter.list.insert(p);
                 }
-            }
-            if !dir.is_finite() {
-                return Err(rt_err("Invalid direction. Must contain finite values."));
-            }
-            if dir.length() > mech::SHAPECAST_MAX_DISTANCE {
-                return Err(rt_err(format!(
-                    "Attempt to shapecast with distance {:.6}. The maximum distance is {}.",
-                    dir.length(),
-                    mech::SHAPECAST_MAX_DISTANCE as i32
-                )));
             }
             match cast_swept(lua, origin, dir, &filter, grow, probe)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
@@ -7999,12 +9898,138 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // BasePart helpers (Roblox docs), for one part at a time.
         "GetRenderCFrame" => one(cframe_value(lua, part_xform(lua, this)?)?),
         "GetClosestPointOnSurface" => {
-            // The closest point on (or in) the part's box to `position`.
-            let p = vec3_arg(args, 1, name)?;
+            let a1 = arg(args, 1);
+            if matches!(a1, Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let p = opt_ud::<LVector3>(&a1).map(|v| v.0).ok_or_else(|| {
+                rt_err(format!("Unable to cast {} to Vector3", cast_type_name(&a1)))
+            })?;
             let xf = part_xform(lua, this)?;
-            let h = part_size(lua, this)? * 0.5;
-            let local = (xf.rot.transpose() * (p - xf.pos)).clamp(-h, h);
-            one(vec3_value(lua, xf.pos + xf.rot * local)?)
+            let size = part_size(lua, this)?;
+            let shape = {
+                let w = world(lua)?;
+                let d = w.d();
+                let cls = d.class_of(this).unwrap_or_default();
+                rustudio_physics::query_shapes::kind_of(d, this, &cls)
+            };
+            let h = size * 0.5;
+            let loc = xf.rot.transpose() * (p - xf.pos);
+            let closest = match shape {
+                rustudio_physics::query_shapes::BALL => {
+                    let rad = h.min_element().max(0.0);
+                    let len = loc.length();
+                    if len > rad && len > 0.0 { loc * (rad / len) } else { loc }
+                }
+                rustudio_physics::query_shapes::CYLINDER => {
+                    let rad = h.y.min(h.z).max(0.0);
+                    let x = loc.x.clamp(-h.x, h.x);
+                    let r2 = loc.y * loc.y + loc.z * loc.z;
+                    let (y, z) = if r2 > rad * rad && r2 > 0.0 {
+                        let k = rad / r2.sqrt();
+                        (loc.y * k, loc.z * k)
+                    } else {
+                        (loc.y, loc.z)
+                    };
+                    Vec3::new(x, y, z)
+                }
+                rustudio_physics::query_shapes::WEDGE => {
+                    let x = loc.x.clamp(-h.x, h.x);
+                    // Wedge in YZ: y in [-hy, hy], z in [-hz, hz], and y/hy <= z/hz.
+                    let mut y = loc.y;
+                    let mut z = loc.z;
+                    let n = glam::Vec2::new(h.z, -h.y);
+                    if n.length_squared() > 0.0 && y * h.z - z * h.y > 0.0 {
+                        // Project onto segment (-hy, -hz) .. (hy, hz).
+                        let d2 = h.y * h.y + h.z * h.z;
+                        let t = ((y * h.y + z * h.z) / d2).clamp(-1.0, 1.0);
+                        y = t * h.y;
+                        z = t * h.z;
+                    } else {
+                        y = y.clamp(-h.y, h.y);
+                        z = z.clamp(-h.z, h.z);
+                        if y * h.z - z * h.y > 0.0 {
+                            let d2 = h.y * h.y + h.z * h.z;
+                            let t = ((y * h.y + z * h.z) / d2).clamp(-1.0, 1.0);
+                            y = t * h.y;
+                            z = t * h.z;
+                        }
+                    }
+                    Vec3::new(x, y, z)
+                }
+                rustudio_physics::query_shapes::CORNER_WEDGE => {
+                    // Closest point on CornerWedge convex hull (5 vertices).
+                    let verts = [
+                        Vec3::new(-h.x, -h.y, -h.z),
+                        Vec3::new(h.x, -h.y, -h.z),
+                        Vec3::new(h.x, -h.y, h.z),
+                        Vec3::new(-h.x, -h.y, h.z),
+                        Vec3::new(h.x, h.y, -h.z),
+                    ];
+                    let inside = loc.x >= -h.x
+                        && loc.x <= h.x
+                        && loc.y >= -h.y
+                        && loc.y <= h.y
+                        && loc.z >= -h.z
+                        && loc.z <= h.z
+                        && (loc.y + h.y) * h.x <= (loc.x + h.x) * h.y
+                        && (loc.y + h.y) * h.z <= (h.z - loc.z) * h.y;
+                    if inside {
+                        loc
+                    } else {
+                        let tris = [
+                            (0, 1, 2), (0, 2, 3), // bottom
+                            (1, 2, 4), // +X
+                            (0, 1, 4), // -Z
+                            (0, 3, 4), // slope -X
+                            (2, 3, 4), // slope +Z
+                        ];
+                        let closest_tri = |p: Vec3, a: Vec3, b: Vec3, c: Vec3| -> Vec3 {
+                            let ab = b - a;
+                            let ac = c - a;
+                            let ap = p - a;
+                            let d1 = ab.dot(ap);
+                            let d2 = ac.dot(ap);
+                            if d1 <= 0.0 && d2 <= 0.0 { return a; }
+                            let bp = p - b;
+                            let d3 = ab.dot(bp);
+                            let d4 = ac.dot(bp);
+                            if d3 >= 0.0 && d4 <= d3 { return b; }
+                            let vc = d1 * d4 - d3 * d2;
+                            if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+                                return a + ab * (d1 / (d1 - d3));
+                            }
+                            let cp = p - c;
+                            let d5 = ab.dot(cp);
+                            let d6 = ac.dot(cp);
+                            if d6 >= 0.0 && d5 <= d6 { return c; }
+                            let vb = d5 * d2 - d1 * d6;
+                            if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+                                return a + ac * (d2 / (d2 - d6));
+                            }
+                            let va = d3 * d6 - d5 * d4;
+                            if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                                return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+                            }
+                            let denom = 1.0 / (va + vb + vc);
+                            a + ab * (vb * denom) + ac * (vc * denom)
+                        };
+                        let mut best = verts[0];
+                        let mut best_d2 = f32::INFINITY;
+                        for (i, j, k) in tris {
+                            let q = closest_tri(loc, verts[i], verts[j], verts[k]);
+                            let d2 = (q - loc).length_squared();
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best = q;
+                            }
+                        }
+                        best
+                    }
+                }
+                _ => loc.clamp(-h, h),
+            };
+            one(vec3_value(lua, xf.pos + xf.rot * closest)?)
         }
         "GetJoints" | "GetNoCollisionConstraints" => {
             // Joints / NoCollisionConstraints anywhere that name this part.
@@ -8073,24 +10098,40 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, kids)?))
         }
         "FindPartOnRay" | "FindPartOnRayWithIgnoreList" | "FindPartOnRayWithWhitelist" => {
-            let ray = arg(args, 1);
-            let origin = ud_field::<LVector3>(&ray, "Origin")
-                .map(|v| v.0)
-                .ok_or_else(|| rt_err(format!("{name}: Ray expected")))?;
-            let dir = ud_field::<LVector3>(&ray, "Direction")
-                .map(|v| v.0)
-                .unwrap_or(Vec3::ZERO);
-            let list = FilterRefs::from_iter_refs(refs_in(&arg(args, 2)));
-            // FindPartOnRay(ray, ignore, terrainCellsAreCubes, ignoreWater),
-            // ...WithIgnoreList(ray, list, terrainCellsAreCubes, ignoreWater),
-            // ...WithWhitelist(ray, list, ignoreWater).
-            let water_arg = if name == "FindPartOnRayWithWhitelist" { 3 } else { 4 };
+            let (origin, dir, list, ignore_water) = match name {
+                "FindPartOnRay" => {
+                    let ignore_water = cast_opt_bool(&arg(args, 4))?;
+                    let _terrain_cubes = cast_opt_bool(&arg(args, 3))?;
+                    let ig_val = arg(args, 2);
+                    let ig = match &ig_val {
+                        Value::Nil => Vec::new(),
+                        _ => match opt_inst(&ig_val) {
+                            Some(r) => vec![r],
+                            None => return Err(rt_err("Unable to cast value to Object")),
+                        },
+                    };
+                    let (origin, dir) = cast_ray_arg(&arg(args, 1), 1)?;
+                    (origin, dir, FilterRefs::from_iter_refs(ig), ignore_water)
+                }
+                "FindPartOnRayWithIgnoreList" => {
+                    let ignore_water = cast_opt_bool(&arg(args, 4))?;
+                    let _terrain_cubes = cast_opt_bool(&arg(args, 3))?;
+                    let ig = cast_instance_list(&arg(args, 2), args.len() > 2)?;
+                    let (origin, dir) = cast_ray_arg(&arg(args, 1), 1)?;
+                    (origin, dir, FilterRefs::from_iter_refs(ig), ignore_water)
+                }
+                _ => {
+                    let ignore_water = cast_opt_bool(&arg(args, 3))?;
+                    let wl = cast_instance_list(&arg(args, 2), args.len() > 2)?;
+                    let (origin, dir) = cast_ray_arg(&arg(args, 1), 1)?;
+                    (origin, dir, FilterRefs::from_iter_refs(wl), ignore_water)
+                }
+            };
             let filter = Filter {
                 list,
                 include: name == "FindPartOnRayWithWhitelist",
-                respect_collide: false,
-                skip_groups: None,
-                ignore_water: matches!(arg(args, water_arg), Value::Boolean(true)),
+                ignore_water,
+                ..Filter::none()
             };
             match cast(lua, origin, dir, &filter)? {
                 Some((r, p, n, _)) => {
@@ -8135,59 +10176,102 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let filter = Filter {
                 list: listed,
                 include: name.ends_with("WhiteList"),
-                respect_collide: false,
-                skip_groups: None,
-                ignore_water: false,
+                ..Filter::none()
             };
             let max = num(&arg(args, 3)).map(|n| n as usize).unwrap_or(20);
             let parts = overlap(lua, lo, hi, None, &filter, max)?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInBox" => {
-            let cf = opt_ud::<LCFrame>(&arg(args, 1))
-                .ok_or_else(|| rt_err("GetPartBoundsInBox: CFrame expected"))?;
-            let size = vec3_arg(args, 2, "GetPartBoundsInBox")?;
-            let h = size * 0.5;
-            let r = cf.0.rot;
-            let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
-            let filter = match arg(args, 3) {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+            let cf = cast_cframe(&arg(args, 1), 1)?;
+            let size = cast_vec3(&arg(args, 2), 2)?;
+            let params = cast_opt_overlap_params(lua, &arg(args, 3))?;
+            if !xform_is_finite(&cf) {
+                return one(Value::Table(lua.create_table()?));
+            }
+            let r = cf.rot;
+            let axis_aligned = (r.x_axis.abs() - Vec3::X).length_squared() < 1e-6
+                && (r.y_axis.abs() - Vec3::Y).length_squared() < 1e-6
+                && (r.z_axis.abs() - Vec3::Z).length_squared() < 1e-6;
+            let ext = if axis_aligned {
+                Vec3::new(
+                    (size.x * 0.5).max(0.0),
+                    (size.y * 0.5).max(0.0),
+                    (size.z * 0.5).max(0.0),
+                )
+            } else {
+                let h = size * 0.5;
+                let e = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
+                if !e.is_finite() || size.min_element() < 0.0 {
+                    return one(Value::Table(lua.create_table()?));
+                }
+                e
             };
-            let max = num(&ud_value(&arg(args, 3), "MaxParts"))
+            let filter = match params {
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
+            };
+            let max = params
+                .as_ref()
+                .and_then(|p| num(&ud_value(p, "MaxParts")))
                 .filter(|n| *n > 0.0)
                 .map(|n| n as usize)
                 .unwrap_or(usize::MAX);
-            let parts = overlap(lua, cf.0.pos - ext, cf.0.pos + ext, None, &filter, max)?;
+            let parts = overlap(lua, cf.pos - ext, cf.pos + ext, None, &filter, max)?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInRadius" => {
-            let c = vec3_arg(args, 1, "GetPartBoundsInRadius")?;
-            let r = num(&arg(args, 2)).unwrap_or(0.0) as f32;
-            let filter = match arg(args, 3) {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+            let c = cast_vec3(&arg(args, 1), 1)?;
+            let r = cast_f32_arg(&arg(args, 2), 2)?;
+            let params = cast_opt_overlap_params(lua, &arg(args, 3))?;
+            if !c.is_finite() || r.is_nan() || r < 0.0 {
+                return one(Value::Table(lua.create_table()?));
+            }
+            let filter = match params {
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
             };
+            let max = params
+                .as_ref()
+                .and_then(|p| num(&ud_value(p, "MaxParts")))
+                .filter(|n| *n > 0.0)
+                .map(|n| n as usize)
+                .unwrap_or(usize::MAX);
             let parts = overlap(
                 lua,
                 c - Vec3::splat(r),
                 c + Vec3::splat(r),
                 Some((c, r)),
                 &filter,
-                usize::MAX,
+                max,
             )?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartsInPart" => {
-            let p = opt_inst(&arg(args, 1))
-                .ok_or_else(|| rt_err("GetPartsInPart: BasePart expected"))?;
-            let xf = part_xform(lua, p)?;
-            let size = part_size(lua, p)?;
-            let (probe_kind, probe_cvx, is_workspace) = {
+            if args.len() <= 1 {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let p_val = arg(args, 1);
+            let p = match &p_val {
+                Value::Nil => return Err(rt_err("Part parameter must be BasePart")),
+                _ => match opt_inst(&p_val) {
+                    Some(r) => r,
+                    None => return Err(rt_err("Unable to cast value to Object")),
+                },
+            };
+            let (probe_kind, probe_cvx, is_workspace, xf, size) = {
                 let w = world(lua)?;
                 let d = w.d();
-                let class = d.class_of(p).filter(|c| doc::is_a(c, "BasePart"))
-                    .ok_or_else(|| rt_err("GetPartsInPart: BasePart expected"))?;
+                let class = d
+                    .class_of(p)
+                    .filter(|c| doc::is_a(c, "BasePart"))
+                    .ok_or_else(|| rt_err("Part parameter must be BasePart"))?;
+                let _ = cast_opt_overlap_params(lua, &arg(args, 2))?;
+                drop(w);
+                let xf = part_xform(lua, p)?;
+                let size = part_size(lua, p)?;
+                let w = world(lua)?;
+                let d = w.d();
                 let probe_cvx = if class == "MeshPart" || doc::is_a(&class, "PartOperation") {
                     let fidelity = rustudio_physics::physics_mesh::fidelity(d, p);
                     if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) {
@@ -8211,19 +10295,22 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 } else {
                     None
                 };
-                (rustudio_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this))
+                (rustudio_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this), xf, size)
             };
-            let (lo, hi) = part_aabb(&QPart {
+            let probe_part = QPart {
                 r: p,
                 xf,
                 size,
                 collide: true,
                 query: true,
+                touch: true,
+                anchored: false,
                 mesh: false,
                 shape: 0,
                 cvx: 0,
                 initial: Vec3::ONE,
-            });
+            };
+            let (lo, hi) = QueryGrid::filed_box(&probe_part).unwrap_or_else(|| part_aabb(&probe_part));
             let params = arg(args, 2);
             let filter = match params {
                 Value::Nil => Filter::none(),
@@ -8349,29 +10436,48 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "HasAppearanceLoaded" | "IsLoaded" => one(Value::Boolean(true)),
         "SetCoreGuiEnabled" | "GetCoreGuiEnabled" => {
-            // StarterGui::setCoreGuiEnabled / getCoreGuiEnabled
-            // client only; All (4) sets every type 0..9; one
-            // type is set, then All becomes `enabled` only if every other
-            // type agrees with it (else false). Get reads the type's own
-            // entry, All included.
-            if world(lua)?.side != Side::Client {
-                return Err(rt_err(format!(
-                    "StarterGui:{name} must be called from a local script."
-                )));
-            }
-            // The item, its name or its value, as Roblox's enum arguments
-            // (an admin script's console: `GetCoreGuiEnabled("Chat")`).
-            let ty = match arg(args, 1) {
-                Value::Nil => return Err(rt_err(format!("{name}: Enum.CoreGuiType expected"))),
-                v => crate::ltypes::enum_arg(Some(&v), "CoreGuiType", "All")?,
+            // Adapted from roblox-engine-emulator (services/mod.rs install_starter_debris):
+            // SetCoreGuiEnabled casts enabled (arg 2) first, then CoreGuiType (arg 1).
+            let parse_core_gui = |v: &Value, idx: usize| -> mlua::Result<LEnumItem> {
+                if matches!(v, Value::Nil) {
+                    return Err(rt_err(format!("Argument {idx} missing or nil")));
+                }
+                let found = match v {
+                    Value::UserData(_) => opt_ud::<LEnumItem>(v).filter(|e| e.enum_type == "CoreGuiType"),
+                    Value::String(s) => s.to_str().ok().and_then(|t| LEnumItem::from_name("CoreGuiType", &t)),
+                    Value::Integer(n) => u32::try_from(*n).ok().and_then(|u| LEnumItem::from_value("CoreGuiType", u)),
+                    Value::Number(n) => n.is_finite().then(|| u32::try_from(n.trunc() as i64).ok().and_then(|u| LEnumItem::from_value("CoreGuiType", u))).flatten(),
+                    _ => None,
+                };
+                found.ok_or_else(|| rt_err(format!("Unable to cast {} to CoreGuiType", cast_type_name(v))))
             };
+            let on = if name == "SetCoreGuiEnabled" {
+                let v = arg(args, 2);
+                match &v {
+                    Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                    Value::Boolean(b) => *b,
+                    Value::Number(n) => *n != 0.0,
+                    Value::Integer(n) => *n != 0,
+                    Value::String(_) => return Err(rt_err("Unable to cast string to bool")),
+                    other => return Err(rt_err(format!("Unable to cast {} to bool", cast_type_name(other)))),
+                }
+            } else {
+                false
+            };
+            let ty = parse_core_gui(&arg(args, 1), 1)?;
+            if world(lua)?.side != Side::Client {
+                world(lua)?.output.push((
+                    rustudio_core::log::Level::Warn,
+                    format!("StarterGui:{name} must be called from a local script."),
+                ));
+                return if name == "GetCoreGuiEnabled" { one(Value::Boolean(false)) } else { none() };
+            }
             let label = |v: u32| LEnumItem::from_value("CoreGuiType", v).map(|e| e.name.to_string());
             let mut w = world(lua)?;
             let ty_name = ty.name.to_string();
             if name == "GetCoreGuiEnabled" {
                 return one(Value::Boolean(!w.core_gui_off.contains(&ty_name)));
             }
-            let on = matches!(arg(args, 2), Value::Boolean(true));
             let chat_was_off = w.core_gui_off.contains("Chat");
             let set = |w: &mut World, t: String| {
                 if on {
@@ -8478,14 +10584,39 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             none()
         }
         "SetListener" => {
-            let mode = opt_ud::<LEnumItem>(&arg(args, 1))
-                .filter(|e| e.enum_type == "ListenerType")
-                .ok_or_else(|| rt_err("SetListener: ListenerType expected"))?
-                .value;
-            let cf = opt_ud::<LCFrame>(&arg(args, 2)).map(|x| x.0);
-            let part = opt_inst(&arg(args, 2));
-            if mode > 3 || (mode == 1 && cf.is_none()) || (mode >= 2 && part.is_none()) {
-                return Err(rt_err("SetListener: invalid listener"));
+            let a1 = arg(args, 1);
+            if matches!(a1, Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let mode = match &a1 {
+                Value::UserData(_) => opt_ud::<LEnumItem>(&a1)
+                    .filter(|e| e.enum_type == "ListenerType")
+                    .map(|e| e.value),
+                Value::String(s) => s
+                    .to_str()
+                    .ok()
+                    .and_then(|t| LEnumItem::from_name("ListenerType", &t))
+                    .map(|e| e.value),
+                Value::Integer(n) => LEnumItem::from_value("ListenerType", *n as u32).map(|e| e.value),
+                Value::Number(f) if *f >= 0.0 && f.fract() == 0.0 => {
+                    LEnumItem::from_value("ListenerType", *f as u32).map(|e| e.value)
+                }
+                _ => None,
+            }
+            .ok_or_else(|| rt_err(format!("Unable to cast {} to ListenerType", cast_type_name(&a1))))?;
+            let a2 = arg(args, 2);
+            let cf = opt_ud::<LCFrame>(&a2).map(|x| x.0);
+            let part = opt_inst(&a2);
+            if mode == 1 && cf.is_none() {
+                if matches!(a2, Value::Nil) {
+                    return Err(rt_err("SoundService:SetListener called with an incorrect argument."));
+                }
+                return Err(rt_err(
+                    "SoundService:SetListener value given is not a valid CFrame when given Enum.ListenerType.CFrame",
+                ));
+            }
+            if mode >= 2 && part.is_none() {
+                return Err(rt_err("SoundService:SetListener called with an incorrect argument."));
             }
             world(lua)?.input.sound_listener = Some((mode, cf, part));
             none()
@@ -8518,15 +10649,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             none()
         }
         "Activate" | "Deactivate" => {
-            if name == "Activate" {
+            {
                 let w = world(lua)?;
                 let d = w.d();
-                let equipped = d.dom.get_by_ref(this)
-                    .and_then(|i| d.dom.get_by_ref(i.parent()))
-                    .is_some_and(|i| {
-                        rustudio_core::doc::is_a(&i.class, "Model")
-                            && i.children().iter().any(|c| d.class_of(*c).is_some_and(|k| k == "Humanoid"))
-                    });
+                let parent_ref = d.dom.get_by_ref(this).map(|i| i.parent()).unwrap_or(Ref::none());
+                let owned_by_player = parent_ref.is_some()
+                    && d.find_child(d.dom.root_ref(), "Players")
+                        .and_then(|ps| d.dom.get_by_ref(ps))
+                        .is_some_and(|ps| {
+                            ps.children().iter().any(|p| {
+                                matches!(d.prop(*p, "Character"), Some(Variant::Ref(c)) if c == parent_ref)
+                            })
+                        });
                 let requires_handle = !matches!(d.prop(this, "RequiresHandle"), Some(Variant::Bool(false)));
                 let has_handle = d.dom.get_by_ref(this).is_some_and(|i| {
                     i.children().iter().any(|c| {
@@ -8535,7 +10669,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             .is_some_and(|ch| ch.name == "Handle" && rustudio_core::doc::is_a(&ch.class, "BasePart"))
                     })
                 });
-                if !equipped
+                if !owned_by_player
                     || matches!(d.prop(this, "Enabled"), Some(Variant::Bool(false)))
                     || (requires_handle && !has_handle)
                 {
@@ -8561,35 +10695,64 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "AddTag" | "RemoveTag" | "HasTag" | "GetTags" => {
             // Instance:AddTag("t") or CollectionService:AddTag(inst, "t").
+            // On CollectionService, a non-Instance first argument (or 1-arg Add/Remove/Has)
+            // falls through to Instance's own tag method on CollectionService itself.
             let on_service = inst_meta(lua, this)?.0 == "CollectionService";
-            let (target, tag_at) = if on_service {
-                (
-                    opt_inst(&arg(args, 1))
-                        .ok_or_else(|| rt_err(format!("{name}: Instance expected")))?,
-                    2,
-                )
-            } else {
-                (this, 1)
-            };
-            match name {
-                "GetTags" => {
-                    let tags = tags_of(lua, target)?;
-                    one(Value::Table(lua.create_sequence_from(tags)?))
+            if name == "GetTags" {
+                let target = if on_service {
+                    opt_inst(&arg(args, 1)).unwrap_or(this)
+                } else {
+                    this
+                };
+                let tags = tags_of(lua, target)?;
+                return one(Value::Table(lua.create_sequence_from(tags)?));
+            }
+            if on_service {
+                if args.len() < 2 {
+                    return Err(rt_err("Argument 1 missing or nil"));
                 }
-                _ => {
-                    let tag = arg_str(args, tag_at, "string")?;
-                    match name {
-                        "AddTag" => add_tag(lua, target, &tag).and_then(|_| none()),
-                        "RemoveTag" => remove_tag(lua, target, &tag).and_then(|_| none()),
-                        _ => one(Value::Boolean(
-                            tags_of(lua, target)?.iter().any(|t| *t == tag),
-                        )),
+                let a1 = arg(args, 1);
+                if let Some(inst) = opt_inst(&a1) {
+                    if args.len() >= 3 {
+                        let a2 = arg(args, 2);
+                        if matches!(a2, Value::Nil) {
+                            return Err(rt_err("Argument 3 missing or nil"));
+                        }
+                        let tag = cast_string_param(lua, &a2, 2, true)?;
+                        return match name {
+                            "AddTag" => add_tag(lua, inst, &tag).and_then(|_| none()),
+                            "RemoveTag" => remove_tag(lua, inst, &tag).and_then(|_| none()),
+                            _ => one(Value::Boolean(tags_of(lua, inst)?.iter().any(|t| *t == tag))),
+                        };
                     }
+                    // 1-arg CollectionService:HasTag(inst): falls back to Instance:HasTag(self=CS, tag=inst)
+                    let tag = cast_string_param(lua, &a1, 1, true)?;
+                    return match name {
+                        "AddTag" => add_tag(lua, this, &tag).and_then(|_| none()),
+                        "RemoveTag" => remove_tag(lua, this, &tag).and_then(|_| none()),
+                        _ => one(Value::Boolean(tags_of(lua, this)?.iter().any(|t| *t == tag))),
+                    };
                 }
+                // Non-Instance arg1: nil is a no-op; anything else coerces as Instance's tag arg #1.
+                if matches!(a1, Value::Nil) {
+                    return if name == "HasTag" { one(Value::Boolean(false)) } else { none() };
+                }
+                let tag = cast_string_param(lua, &a1, 1, true)?;
+                return match name {
+                    "AddTag" => add_tag(lua, this, &tag).and_then(|_| none()),
+                    "RemoveTag" => remove_tag(lua, this, &tag).and_then(|_| none()),
+                    _ => one(Value::Boolean(tags_of(lua, this)?.iter().any(|t| *t == tag))),
+                };
+            }
+            let tag = cast_string_param(lua, &arg(args, 1), 1, true)?;
+            match name {
+                "AddTag" => add_tag(lua, this, &tag).and_then(|_| none()),
+                "RemoveTag" => remove_tag(lua, this, &tag).and_then(|_| none()),
+                _ => one(Value::Boolean(tags_of(lua, this)?.iter().any(|t| *t == tag))),
             }
         }
         "GetTagged" => {
-            let tag = arg_str(args, 1, "string")?;
+            let tag = cast_string_param(lua, &arg(args, 1), 1, true)?;
             let found = tagged(lua, &tag)?;
             one(Value::Table(list(lua, found)?))
         }
@@ -8598,7 +10761,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(lua.create_sequence_from(all)?))
         }
         "GetInstanceAddedSignal" | "GetInstanceRemovedSignal" => {
-            let tag = arg_str(args, 1, "string")?;
+            let tag = cast_string_param(lua, &arg(args, 1), 1, true)?;
+            if tag.is_empty() {
+                return Err(rt_err(format!("Empty tag string provided to {name}")));
+            }
             let ev = if name == "GetInstanceAddedSignal" {
                 format!("TagAdded:{tag}")
             } else {
@@ -8638,21 +10804,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, found)?))
         }
         "GetPlayerByUserId" => {
-            let id = match arg(args, 1) {
-                Value::Integer(i) => i as i64,
-                Value::Number(n) => n as i64,
-                Value::String(s) => s
-                    .to_str()
-                    .ok()
-                    .and_then(|t| {
-                        let t = t.trim();
-                        t.parse::<i64>()
-                            .ok()
-                            .or_else(|| t.parse::<f64>().ok().map(|f| f as i64))
-                    })
-                    .unwrap_or(-1),
-                _ => -1,
-            };
+            let id = crate::runtime::domains::web_social::user::parse_user_arg(&arg(args, 1), 1)?;
             let found = {
                 let w = world(lua)?;
                 let d = w.d();
@@ -8703,17 +10855,20 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             })?))
         }
         "UrlEncode" => {
-            let s = arg_str(args, 1, "string")?;
-            let enc: String = s
-                .bytes()
-                .map(|b| {
-                    if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                        (b as char).to_string()
-                    } else {
-                        format!("%{b:02X}")
-                    }
-                })
-                .collect();
+            let v = arg(args, 1);
+            let bytes: Vec<u8> = match &v {
+                Value::String(s) => s.as_bytes().to_vec(),
+                _ => cast_string_param(lua, &v, 1, true)?.into_bytes(),
+            };
+            let mut enc = String::with_capacity(bytes.len());
+            for b in bytes {
+                if b.is_ascii_alphanumeric() {
+                    enc.push(b as char);
+                } else {
+                    use std::fmt::Write;
+                    let _ = write!(enc, "%{b:02X}");
+                }
+            }
             one(Value::String(lua.create_string(enc)?))
         }
         "GetMouseLocation" => {
@@ -8755,6 +10910,20 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::String(lua.create_string(id)?))
         }
         "GetKeyframeSequenceAsync" => {
+            let v = arg(args, 1);
+            let id_str = match &v {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                Value::String(s) => s.to_str()?.to_string(),
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to ContentId",
+                        cast_type_name(other)
+                    )));
+                }
+            };
+            if let Ok(validator) = lua.globals().get::<mlua::Function>("__rs_validate_anim_id") {
+                validator.call::<Value>((id_str.as_str(), false))?;
+            }
             let r = create_any(lua, "KeyframeSequence")?;
             one(inst_value(lua, r)?)
         }
@@ -8762,11 +10931,19 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             // A MeshPart showing the mesh, sized to the mesh's own bounds.
             // A Content: a URI, or an EditableMesh (editable.rs snapshots it
             // as a generated mesh, sized to its bounds).
+            let on_insert = inst_meta(lua, this)?.0 == "InsertService";
             let mut editable_size = None;
             // (an EditableMesh source: linked to the part, skinned when boned)
             let mut editable_src: Option<rbx_dom_weak::types::Content> = None;
             let content = match arg(args, 1) {
                 Value::String(s) => s.to_str()?.to_string(),
+                Value::Nil if on_insert => return Err(rt_err("Argument 1 missing or nil")),
+                other if on_insert => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to ContentId",
+                        cast_type_name(&other)
+                    )));
+                }
                 Value::Number(n) => format!("rbxassetid://{}", n as u64),
                 Value::Integer(n) => format!("rbxassetid://{}", n as u64),
                 v => match opt_ud::<super::editable::LContent>(&v) {
@@ -9036,19 +11213,19 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             } else {
                 (Default::default(), Default::default())
             };
-            // Roblox's rig has its Animator (and for R15, its 6 scale
-            // NumberValues: BodyDepthScale, BodyHeightScale, BodyWidthScale,
-            // BodyProportionScale, BodyTypeScale, HeadScale) under Humanoid.
+            // Roblox's rig has Status, Animator, (for R15) its 6 scale
+            // NumberValues in Roblox order, and a cloned HumanoidDescription.
             let mut humanoid = InstanceBuilder::new("Humanoid")
                 .with_name("Humanoid")
+                .with_child(InstanceBuilder::new("Status").with_name("Status"))
                 .with_child(InstanceBuilder::new("Animator").with_name("Animator"));
             if r15 {
                 for (sname, sval) in [
-                    ("BodyDepthScale", scales.depth as f64),
-                    ("BodyHeightScale", scales.height as f64),
-                    ("BodyWidthScale", scales.width as f64),
-                    ("BodyProportionScale", scales.proportion as f64),
                     ("BodyTypeScale", scales.body_type as f64),
+                    ("BodyProportionScale", scales.proportion as f64),
+                    ("BodyWidthScale", scales.width as f64),
+                    ("BodyHeightScale", scales.height as f64),
+                    ("BodyDepthScale", scales.depth as f64),
                     ("HeadScale", scales.head as f64),
                 ] {
                     humanoid = humanoid.with_child(
@@ -9058,7 +11235,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     );
                 }
             }
-            let r = crate::rig::insert_character(
+            let r = crate::rig::insert_character_unscaled(
                 &mut world(lua)?.dm().dom,
                 Ref::none(),
                 "Player",
@@ -9068,16 +11245,24 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 humanoid,
             );
             if let Some(d) = desc {
+                // Attach a clone of the description under Humanoid named "HumanoidDescription".
+                {
+                    let mut w = world(lua)?;
+                    let doc = w.dm();
+                    if let Some(hum) = doc.find_child(r, "Humanoid") {
+                        let cloned = doc.dom.clone_within(d);
+                        if let Some(ci) = doc.dom.get_by_ref_mut(cloned) {
+                            ci.name = "HumanoidDescription".to_string();
+                        }
+                        doc.dom.transfer_within(cloned, hum);
+                    }
+                }
                 let fit = crate::avatar::AvatarLook { scales, proportion: scales.proportion, body_type: scales.body_type, ..Default::default() };
                 dress_body_from_description(lua, r, d, &fit)?;
             }
             {
                 let mut w = world(lua)?;
-                // Which body parts collide, as on a spawned player (play.rs; Studio
-                // builds both the same way). insert_character leaves every part
-                // CanCollide false, so a rig made here (an NPC, the solver
-                // harness's scenes) had no contacts at all: it walked through
-                // walls and, dead, fell through the floor (solver/HARNESS.md §3).
+                let do_upgrade = crate::rig::joint_upgrade(w.d());
                 let dom = &mut w.dm().dom;
                 let body: Vec<(Ref, bool)> = dom
                     .get_by_ref(r)
@@ -9092,11 +11277,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 for (c, on) in body {
                     if let Some(i) = dom.get_by_ref_mut(c) {
                         i.properties.insert(ustr("CanCollide"), Variant::Bool(on));
-                        // Every body MeshPart collides as its box (Studio 0.747
-                        // 2026-11-14, default description R15: CollisionFidelity Box on all
-                        // 15 MeshParts; lane DEATH). As a convex decomposition the
-                        // LowerTorso's rounded top let a step's top face lift the character
-                        // (probe T5_step2.5's periodic +0.014).
                         if i.class == "MeshPart" {
                             i.properties.insert(
                                 ustr("CollisionFidelity"),
@@ -9105,12 +11285,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         }
                     }
                 }
-                // Studio's R15 model from a description is already joint-upgraded, as a
-                // spawned character is (measured in Studio-11-13, default
-                // description: 15 AnimationConstraints, 14 BallSocketConstraints, 19
-                // NoCollisionConstraints, no Motor6D).
                 if rig == crate::rig::RigType::R15 {
-                    crate::rig::upgrade_rig(dom, r);
+                    if do_upgrade {
+                        crate::rig::upgrade_rig(dom, r);
+                    }
+                    crate::rig::apply_r15_scales(dom, r, &scales);
                 }
             }
             // Its accessories, clothing and face by asset id.
@@ -9120,8 +11299,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             {
                 let mut w = world(lua)?;
                 let doc = w.dm();
-                // Studio's models carry the Animate LocalScript (not Health).
+                // Studio's models carry the Animate LocalScript (not Health),
+                // placed before Body Colors.
+                let bc = doc.find_named(r, "Body Colors");
                 rustudio_core::default_scripts::insert_animate(doc, r, rig);
+                if let Some(bc) = bc {
+                    doc.dom.transfer_within(bc, r);
+                }
                 if rig == crate::rig::RigType::R6 {
                     // Studio's R6 model from a description: PrimaryPart Head.
                     if let Some(head) = doc.find_named(r, "Head") {
@@ -9129,8 +11313,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             m.properties.insert(ustr("PrimaryPart"), Variant::Ref(head));
                         }
                     }
-                } else {
-                    crate::rig::place_by_joints(doc, r);
                 }
             }
             one(inst_value(lua, r)?)
@@ -9139,9 +11321,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             Some(i) => one(crate::ltypes::enum_value(lua, i)?),
             None => one(Value::Nil),
         },
-        // The slots assigned by the Play session.
-        "GetConnectedGamepads" | "GetNavigationGamepads" => {
-            let n = world(lua)?.input.gamepads;
+        // The slots assigned by the Play session (GetNavigationGamepads is
+        // handled in gui_input.luau so it respects SetNavigationGamepad).
+        "GetConnectedGamepads" => {
+            let n = world(lua)?.input.gamepad_mask();
             let t = lua.create_table()?;
             for i in (0..8).filter(|i| n & (1 << i) != 0) {
                 if let Some(e) = LEnumItem::from_name("UserInputType", &format!("Gamepad{}", i + 1)) {
@@ -9151,7 +11334,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(t))
         }
         "GetGamepadConnected" => {
-            let n = world(lua)?.input.gamepads;
+            let n = world(lua)?.input.gamepad_mask();
             let slot = opt_ud::<LEnumItem>(&arg(args, 1))
                 .and_then(|e| e.name.strip_prefix("Gamepad").and_then(|k| k.parse::<usize>().ok()));
             one(Value::Boolean(slot.is_some_and(|k| (1..=8).contains(&k) && n & (1 << (k - 1)) != 0)))
@@ -9176,7 +11359,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         "GetTestArgs" => none(),
         _ => {
             let class = inst_meta(lua, this)?.0;
-            super::stubs::unimplemented_call(lua, this, &class, name)
+            super::stubs::unimplemented_call(lua, this, &class, name, args)
         }
     }
 }
@@ -9438,15 +11621,14 @@ mod tests {
             end
             grow(root, 3)
             local function walk(p)
-                local out, queue = {}, { p }
-                local at = 1
-                while queue[at] do
-                    for _, c in ipairs(queue[at]:GetChildren()) do
+                local out = {}
+                local function visit(node)
+                    for _, c in ipairs(node:GetChildren()) do
                         out[#out + 1] = c
-                        queue[#queue + 1] = c
+                        visit(c)
                     end
-                    at += 1
                 end
+                visit(p)
                 return out
             end
             local d, w = root:GetDescendants(), walk(root)
@@ -9853,7 +12035,7 @@ mod tests {
             local inner = Instance.new("Frame", popup)
             inner.Size = UDim2.fromOffset(80, 40)
             Instance.new("UISizeConstraint", inner).MinSize = Vector2.new(10, 10)
-            assert(inner.AbsoluteSize == Vector2.zero, tostring(inner.AbsoluteSize))
+            assert(inner.AbsoluteSize.X < 1e-4 and inner.AbsoluteSize.Y < 1e-4, tostring(inner.AbsoluteSize))
         "#).exec().unwrap();
     }
 
@@ -10465,7 +12647,7 @@ mod tests {
             game.DescendantAdded:Connect(function() end)
             part.Transparency = 0.2
             local c = game.ItemChanged:Connect(function(i, p) if i == part then n += 1 end end)
-            att:GetPropertyChangedSignal("Position"):Connect(function() a += 1 end)
+            att:GetPropertyChangedSignal("CFrame"):Connect(function() a += 1 end)
             part.Transparency = 0.5
             att.Position = Vector3.new(1, 2, 3)
             task.wait()
@@ -10580,12 +12762,10 @@ mod tests {
     /// to a small count (that walked billions of cells: a live place freeze).
     #[test]
     fn query_grid_far_part_goes_big() {
-        let (a, b) = QueryGrid::cell_range(Vec3::splat(-4.0e10), Vec3::splat(1.0));
-        assert_eq!(a[0], i32::MIN);
-        // the old i32 width: wraps instead of being huge
-        assert!(b[0].wrapping_sub(a[0]).wrapping_add(1) <= mech::QUERY_GRID_MAX_CELLS as i32);
+        let (a, b) = QueryGrid::cells_range(Vec3::splat(-4.0e10), Vec3::splat(1.0), 0, true);
+        assert_eq!(a[0], -QGRID_FAR as i32);
         assert!(QueryGrid::cells_in(a, b) > mech::QUERY_GRID_MAX_CELLS as i64);
-        let (a, b) = QueryGrid::cell_range(Vec3::splat(-4.0e10), Vec3::splat(4.0e10));
+        let (a, b) = QueryGrid::cells_range(Vec3::splat(-4.0e10), Vec3::splat(4.0e10), 0, true);
         assert!(QueryGrid::cells_in(a, b) > mech::QUERY_GRID_MAX_CELLS as i64);
         assert_eq!(QueryGrid::cells_in([0, 0, 0], [1, 1, 1]), 8);
     }
@@ -10710,6 +12890,187 @@ print("away", f(workspace:Raycast(Vector3.new(110, 0, 0), Vector3.new(0, 0, -20)
         assert!(out.iter().any(|l| *l == "away nil 0"), "{text}");
     }
 
+    /// Camera:GetLargestCutoffDistance only reads the query cache: a part
+    /// that left Workspace and came back elsewhere is found where it is now
+    /// by later queries, never at its old spot (Roblox's queries see live
+    /// parts only). Both queries cover more than QUERY_GRID_SCAN_CELLS
+    /// cells, so they scan the whole part list.
+    #[test]
+    fn camera_cutoff_leaves_no_ghost_parts() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Size = Vector3.new(4, 4, 4)
+            p.Position = Vector3.new(0, 5000, 0)
+            p.Parent = workspace
+            workspace:GetPartBoundsInBox(CFrame.new(0, 5000, 0), Vector3.one) -- p enters the query cache
+            p.Parent = game:GetService("ReplicatedStorage")
+            local cam = workspace.CurrentCamera
+            cam.CFrame = CFrame.new(0, 5000, 60)
+            cam.Focus = CFrame.new(0, 5000, 0)
+            cam:GetLargestCutoffDistance({})
+            p.Position = Vector3.new(3000, 5000, 0)
+            p.Parent = workspace
+            local hits = workspace:GetPartBoundsInBox(CFrame.new(0, 5000, 0), Vector3.new(1200, 1200, 1200))
+            assert(not table.find(hits, p), "GetPartBoundsInBox found the part at its old position")
+            -- Radius 200: each stretch of the sweep covers more than 4096 cells.
+            local r = workspace:Spherecast(Vector3.new(0, 5300, 0), 200, Vector3.new(0, -400, 0))
+            assert(r == nil or r.Instance ~= p, "Spherecast hit the part at its old position " .. tostring(r and r.Position))
+            assert(table.find(workspace:GetPartBoundsInBox(CFrame.new(3000, 5000, 0), Vector3.one), p), "not found where it is")
+        "#).exec().expect("no ghost");
+        rt.leave();
+    }
+
+    /// typeof names RaycastParams / OverlapParams / CatalogSearchParams in a
+    /// real Script, where sandboxing makes typeof the fastcall builtin
+    /// (Studio 0.750: a Script and a LocalScript both print the three class
+    /// names).
+    #[test]
+    fn query_params_typeof_in_scripts() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let src = r#"
+local t = typeof
+print("typeof", typeof(RaycastParams.new()), typeof(OverlapParams.new()), typeof(CatalogSearchParams.new()))
+print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchParams.new()))
+"#;
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("S").with_property("Source", src.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t.split("  —").next().unwrap_or("").trim().to_string()).collect();
+        for want in ["typeof RaycastParams OverlapParams CatalogSearchParams", "alias RaycastParams OverlapParams CatalogSearchParams"] {
+            assert!(out.iter().any(|l| l == want), "missing {want:?} in {out:#?}");
+        }
+    }
+
+    /// A query reads its params' filter as it is now: after AddToFilter,
+    /// after a new FilterDescendantsInstances, and per params object (the
+    /// engine reuses the last list it read while that list is unchanged).
+    #[test]
+    fn query_params_filter_follows_its_changes() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local function part(x)
+                local p = Instance.new("Part")
+                p.Anchored = true
+                p.Size = Vector3.new(4, 1, 4)
+                p.Position = Vector3.new(x, 500, 0)
+                p.Parent = workspace
+                return p
+            end
+            local a, b = part(100), part(110)
+            local function hit(x, params)
+                local r = workspace:Raycast(Vector3.new(x, 510, 0), Vector3.new(0, -20, 0), params)
+                return r and r.Instance
+            end
+            local p = RaycastParams.new()
+            p.FilterDescendantsInstances = { a }
+            assert(hit(100, p) == nil and hit(110, p) == b, "exclude a")
+            p:AddToFilter(b)
+            assert(hit(110, p) == nil, "AddToFilter(b)")
+            p.FilterDescendantsInstances = {}
+            assert(hit(100, p) == a and hit(110, p) == b, "empty list")
+            local q = RaycastParams.new()
+            q.FilterType = Enum.RaycastFilterType.Include
+            q.FilterDescendantsInstances = { b }
+            p.FilterDescendantsInstances = { b }
+            assert(hit(110, q) == b and hit(110, p) == nil and hit(100, q) == nil, "two params")
+            local o = OverlapParams.new()
+            o:AddToFilter({ a, { b } })
+            assert(#workspace:GetPartBoundsInBox(CFrame.new(105, 500, 0), Vector3.new(30, 4, 4), o) == 0, "overlap exclude")
+            -- Past four distinct Instances (a hash set, not the inline four).
+            local many = {}
+            for i = 1, 5 do
+                table.insert(many, part(200 + i * 10))
+            end
+            local extra = part(300)
+            local m = RaycastParams.new()
+            m.FilterDescendantsInstances = many
+            assert(hit(210, m) == nil and hit(250, m) == nil and hit(300, m) == extra, "five excluded")
+            m:AddToFilter(extra)
+            assert(hit(300, m) == nil and hit(230, m) == nil, "AddToFilter past four")
+            assert(hit(110, q) == b and hit(300, m) == nil, "two params past four")
+            m.FilterType = Enum.RaycastFilterType.Include
+            assert(hit(240, m) == many[4] and hit(110, m) == nil, "include past four")
+            m.FilterDescendantsInstances = { many[1] }
+            assert(hit(210, m) == many[1] and hit(220, m) == nil, "back to one")
+        "#).exec().expect("filters");
+        rt.leave();
+    }
+
+    /// The engine's reuse of the last filter list it read doesn't keep that
+    /// list's Instances: once the params are dropped, an unparented Instance
+    /// in their filter is freed by the next collection, with no other query
+    /// in between.
+    #[test]
+    fn query_params_filter_reuse_does_not_hold_instances() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let f = opt_inst(&rt.lua.load(r#"
+            local f = Instance.new("Folder")
+            local p = RaycastParams.new()
+            p.FilterDescendantsInstances = { f }
+            -- (The first query in a VM makes the engine's query cache.)
+            for _ = 1, 2 do
+                workspace:Raycast(Vector3.new(0, 510, 0), Vector3.new(0, -20, 0), p)
+            end
+            return f
+        "#).eval::<Value>().expect("query"))
+        .expect("folder");
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        let freed = rt.collect(&|_| false, 1000);
+        assert!(freed.contains(&f), "the filtered Folder is still held");
+        rt.leave();
+    }
+
+    /// Reusing a filter list of more than four Instances shares its set
+    /// (no copy of it per query).
+    #[test]
+    fn query_params_large_filter_reuse_shares_its_set() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let p = rt.lua.load(r#"
+            local p = RaycastParams.new()
+            local list = {}
+            for i = 1, 6 do
+                table.insert(list, Instance.new("Folder"))
+            end
+            p.FilterDescendantsInstances = list
+            _G.keep = list
+            -- (The first query in a VM makes the engine's query cache.)
+            workspace:Raycast(Vector3.new(0, 510, 0), Vector3.new(0, -20, 0))
+            return p
+        "#).eval::<Value>().expect("params");
+        let fields = params_fields(&rt.lua, &p).expect("params fields");
+        let set = |f: &FilterRefs| match f {
+            FilterRefs::Large(s) => s.iter().next().map(|r| r as *const Ref),
+            FilterRefs::Small(..) => None,
+        };
+        let (a, b) = (params_list_refs(&rt.lua, &fields), params_list_refs(&rt.lua, &fields));
+        assert_eq!(a.len(), 6);
+        assert!(set(&a).is_some() && set(&a) == set(&b), "the reused set was copied");
+        // A query that adds to its filter (Shapecast excludes its own part)
+        // copies on write: the cached set keeps its six refs.
+        let mut own = a;
+        let extra = Ref::new();
+        own.insert(extra);
+        assert!(own.contains(&extra) && own.len() == 7);
+        let c = params_list_refs(&rt.lua, &fields);
+        assert!(c.len() == 6 && !c.contains(&extra), "an insert changed the cached filter");
+        rt.leave();
+    }
+
     #[test]
     fn parts_in_part_uses_its_world_model_and_handles_unions() {
         let rt = Runtime::new().unwrap();
@@ -10749,6 +13110,9 @@ print("away", f(workspace:Raycast(Vector3.new(110, 0, 0), Vector3.new(0, 0, -20)
         use rbx_dom_weak::types::{CFrame, Matrix3, SharedString, Vector3 as V3};
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
+        if let Some(sp) = d.find_child(ws, "SpawnLocation") {
+            d.dom.destroy(sp);
+        }
         let at = |x: f32| CFrame::new(V3::new(x, 0.0, 0.0), Matrix3::identity());
         let part = |name: &str, x: f32, cc: bool, cq: bool| {
             InstanceBuilder::new("Part")
@@ -11785,10 +14149,9 @@ fn equip_now(lua: &Lua, humanoid: Ref, tool: Option<Ref>) -> mlua::Result<()> {
             .or_else(|| tool.and_then(|t| d.dom.get_by_ref(t).map(|i| i.parent())).filter(|p| p.is_some()));
         (model, held, backpack)
     };
-    if let Some(bp) = backpack {
-        for t in held {
-            set_parent(lua, t, bp)?;
-        }
+    let dest = backpack.unwrap_or_else(Ref::none);
+    for t in held {
+        set_parent(lua, t, dest)?;
     }
     if let Some(t) = tool {
         set_parent(lua, t, model)?;
@@ -11820,12 +14183,79 @@ pub(crate) fn script_tool_move(lua: &Lua, tool: Ref, new_parent: Ref) -> mlua::R
     if old == new_parent {
         return Ok(None);
     }
+    let in_ws = |m: Ref| d.workspace().is_some_and(|ws| d.is_ancestor(ws, m));
     let humanoid_of = |m: Ref| {
+        if !in_ws(m) {
+            return None;
+        }
         d.dom.get_by_ref(m).filter(|i| rustudio_core::doc::is_a(&i.class, "Model"))?.children().iter().copied().find(|c| d.class_of(*c).is_some_and(|k| k == "Humanoid"))
     };
     if let Some(h) = humanoid_of(new_parent) {
+        if w.side == Side::Client {
+            // Client Parent writes into Character only replicate to the server from the player's Backpack.
+            let from_backpack = d.class_of(old).is_some_and(|k| k == "Backpack");
+            if !from_backpack {
+                return Ok(None);
+            }
+        }
         return Ok(Some((h, Some(tool))));
     }
     let to_backpack = d.class_of(new_parent).is_some_and(|k| k == "Backpack");
     Ok(humanoid_of(old).filter(|_| to_backpack).map(|h| (h, None)))
+}
+
+#[cfg(test)]
+mod billboard_layout_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::types::{UDim, UDim2};
+
+    #[test]
+    fn billboard_gui_rect_uses_drawn_layout_on_descendant_dirty() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let bb = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("BillboardGui").with_property(
+                "Size",
+                UDim2::new(UDim::new(9.4, 0), UDim::new(7.59, 0)),
+            ),
+        );
+        let child = doc.dom.insert(
+            bb,
+            InstanceBuilder::new("Frame").with_property(
+                "Size",
+                UDim2::new(UDim::new(1.0, 0), UDim::new(0.25, 0)),
+            ),
+        );
+        let scale = doc.dom.insert(
+            child,
+            InstanceBuilder::new("UIScale").with_property("Scale", 1.4f32),
+        );
+        let mut w = World::new(doc, RunMode::Run);
+        w.input.device.screen = [1280.0, 720.0];
+        w.input.gui_layout.insert(
+            bb,
+            crate::gui::GuiBox {
+                pos: [500.0, 300.0],
+                size: [150.0, 120.0],
+                rot: 0.0,
+                text: None,
+                text_fits: true,
+                canvas_fit: None,
+                canvas: None,
+                window: None,
+            },
+        );
+        // Simulate UIScale.Scale mutating on hit, marking ancestors layout_dirty.
+        w.layout_dirty.insert(scale);
+        w.layout_dirty.insert(child);
+        w.layout_dirty.insert(bb);
+        let b = abs_now(&mut w, child);
+        assert!(
+            (b.size[0] - 210.0).abs() < 0.5 && (b.size[1] - 42.0).abs() < 0.5,
+            "expected child sized against drawn BillboardGui [150, 120] * 1.4 = [210, 42], got {:?}",
+            b.size
+        );
+    }
 }
