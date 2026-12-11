@@ -935,7 +935,7 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
     use mlua::ffi;
     unsafe {
         let Some((r, class)) = self_ref_class(l, 7) else { return -1 };
-        if rustudio_core::bench::call_probes_on() {
+        if rustudio_core::bench::call_probes_on() || security::is_sandboxed_state(l) {
             return -1;
         }
         let key: &str = if atom >= 0 {
@@ -1278,7 +1278,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
     use mlua::ffi;
     unsafe {
         let Some((r, class)) = self_ref_class(l, 7) else { return -1 };
-        if rustudio_core::bench::call_probes_on() {
+        if rustudio_core::bench::call_probes_on() || security::is_sandboxed_state(l) {
             return -1;
         }
         let Some(&key) = ATOMS.names.get(atom as usize) else { return -1 };
@@ -1629,7 +1629,7 @@ unsafe fn fast_namecall(
             return -1;
         }
         let Some((r, inline_class)) = self_ref_class(l, 4) else { return -1 };
-        if rustudio_core::bench::call_probes_on() {
+        if rustudio_core::bench::call_probes_on() || security::is_sandboxed_state(l) {
             return -1;
         }
         let Some(&name) = ATOMS.names.get(atom as usize) else { return -1 };

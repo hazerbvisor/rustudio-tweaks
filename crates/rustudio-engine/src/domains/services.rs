@@ -3221,6 +3221,13 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     Ok(Some(match key {
         "Sandboxed" => Value::Boolean(matches!(world(lua)?.d().prop(r, "Sandboxed"), Some(Variant::Bool(true)))),
+        "Capabilities" => {
+            let bits = match world(lua)?.d().prop(r, "Capabilities") {
+                Some(Variant::SecurityCapabilities(sc)) => sc.bits(),
+                _ => 0,
+            };
+            Value::UserData(lua.create_userdata(reflect::LCaps::from_bits(bits))?)
+        }
         // Not scriptable: Studio has no such member for scripts.
         "IsInSandbox" | "PredictionMode" if is("Instance") => {
             let full = world(lua)?.full_name(r);
@@ -3859,6 +3866,31 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             world(lua)?.dm().dom.get_by_ref_mut(r).map(|i| {
                 i.properties.insert("Sandboxed".into(), Variant::Bool(b));
             });
+            crate::runtime::security::refresh_sandbox_caps(lua);
+            Ok(true)
+        }
+        "Capabilities" if rustudio_core::doc::is_a(class, "Instance") => {
+            let bits = match value {
+                Value::UserData(u) => {
+                    let caps = u.borrow::<reflect::LCaps>().map_err(|_| {
+                        rt_err(format!("Unable to assign property Capabilities. SecurityCapabilities expected, got {}", crate::cmeta::type_name(value)))
+                    })?;
+                    caps.to_bits()
+                }
+                v => {
+                    return Err(rt_err(format!(
+                        "Unable to assign property Capabilities. SecurityCapabilities expected, got {}",
+                        crate::cmeta::type_name(v)
+                    )));
+                }
+            };
+            world(lua)?.dm().dom.get_by_ref_mut(r).map(|i| {
+                i.properties.insert(
+                    "Capabilities".into(),
+                    Variant::SecurityCapabilities(rbx_dom_weak::types::SecurityCapabilities::from_bits(bits)),
+                );
+            });
+            crate::runtime::security::refresh_sandbox_caps(lua);
             Ok(true)
         }
         // settings().Studio.Theme = a StudioTheme (GetAvailableThemes'):
@@ -4011,6 +4043,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
         || crate::runtime::domains::settings_host::is_item_class(class)
         || settings::is_settings_service_class(class)
         || key == "Sandboxed"
+        || key == "Capabilities"
 }
 
 // ------------------------------------------------------------------ install / step

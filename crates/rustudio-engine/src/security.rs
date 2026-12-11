@@ -522,25 +522,77 @@ pub fn member_write_secured(class: &str, name: &str) -> bool {
 /// Per-VM table mapping owning script `Ref`s to compact 1-based slots packed
 /// into the upper bits of Luau's per-thread `threaddata` alongside identity.
 /// This keeps `userthread` allocation-free and portable across 32-bit wasm32
-/// (24-bit slot space = 16M scripts per VM).
+/// (22-bit slot space = 4M scripts per VM; bit 30 = sandboxed; bit 31 = exposed).
 #[derive(Default)]
 struct ScriptOwners {
     by_ref: FxHashMap<Ref, u32>,
     by_slot: Vec<Ref>,
+    /// Effective `SecurityCapabilities` bitmask for sandboxed scripts (`None` = unsandboxed).
+    sandbox_caps: Vec<Option<u64>>,
 }
 
-const SCRIPT_SLOT_MAX: u32 = 0x007F_FFFF;
+const SCRIPT_SLOT_MAX: u32 = 0x003F_FFFF;
 
 fn state_of(th: &Thread) -> *mut ffi::lua_State {
     th.to_pointer() as *mut ffi::lua_State
 }
 
 /// Thread data bit: the thread was handed to a script (`coroutine.running`),
-/// so a reference to it may be kept; packed in bit 31 beside identity
-/// (bits 0..8, `id + 1`) and owning-script slot (bits 8..31) so all three
-/// fit in 32-bit `usize` (wasm32) without overlapping.
-/// A spare handler thread is reused only without it (scene::recycle).
+/// so a reference to it may be kept; packed in bit 31 beside the sandboxed flag
+/// (bit 30), owning-script slot (bits 8..30), and identity (bits 0..8, `id + 1`)
+/// so all four fit in 32-bit `usize` (wasm32) without overlapping.
+/// A spare handler thread is reused only without `EXPOSED` (scene::recycle).
 const EXPOSED: usize = 1 << 31;
+/// Thread data bit: the owning script runs inside an `Instance.Sandboxed = true`
+/// container and must pass runtime `SecurityCapabilities` & sandbox-boundary checks.
+const SANDBOXED_BIT: usize = 1 << 30;
+const SLOT_SHIFT: usize = 8;
+const SLOT_MASK: usize = (SCRIPT_SLOT_MAX as usize) << SLOT_SHIFT;
+
+// Studio wire SecurityCapability bit positions (matching ltypes::SECURITY_CAPABILITY_BITS).
+pub const CAP_RUN_CLIENT_SCRIPT: u64 = 1 << 8;
+pub const CAP_RUN_SERVER_SCRIPT: u64 = 1 << 9;
+pub const CAP_ACCESS_OUTSIDE_WRITE: u64 = 1 << 11;
+pub const CAP_LOAD_STRING: u64 = 1 << 17;
+pub const CAP_CREATE_INSTANCES: u64 = 1 << 19;
+pub const CAP_BASIC: u64 = 1 << 20;
+pub const CAP_CAPABILITY_CONTROL: u64 = 1 << 35;
+
+/// Bitmask of all non-internal capabilities granted to an unsandboxed game script.
+pub const ALL_GAME_SANDBOX_CAPS: u64 = {
+    let mut m = 0u64;
+    let mut i = 0;
+    while i < crate::ltypes::SECURITY_CAPABILITY_BITS.len() {
+        m |= 1u64 << crate::ltypes::SECURITY_CAPABILITY_BITS[i].0;
+        i += 1;
+    }
+    m
+};
+
+/// Maps an API-dump `SecurityCapability` name to its Studio wire bit (`0` if restricted/unknown).
+pub fn cap_name_to_bit(name: &str) -> u64 {
+    let canon = match name {
+        "Avatar" => "AvatarAppearance",
+        "AssetRequire" => "LoadUnownedAsset",
+        other => other,
+    };
+    for &(bit, n) in &crate::ltypes::SECURITY_CAPABILITY_BITS {
+        if n == canon {
+            return 1u64 << bit;
+        }
+    }
+    0
+}
+
+/// First set capability bit name in canonical Studio order.
+fn first_cap_name(bits: u64) -> &'static str {
+    for &(bit, name) in &crate::ltypes::SECURITY_CAPABILITY_BITS {
+        if bits & (1u64 << bit) != 0 {
+            return name;
+        }
+    }
+    "Basic"
+}
 
 unsafe fn ident_of(l: *mut ffi::lua_State) -> u8 {
     match (unsafe { ffi::lua_getthreaddata(l) } as usize) & 0xFF {
@@ -549,7 +601,7 @@ unsafe fn ident_of(l: *mut ffi::lua_State) -> u8 {
     }
 }
 
-/// Changes `l`'s identity, keeping its exposed bit and owning-script slot.
+/// Changes `l`'s identity, keeping its exposed/sandboxed bits and owning-script slot.
 unsafe fn set_ident(l: *mut ffi::lua_State, id: u8) {
     let cur = unsafe { ffi::lua_getthreaddata(l) } as usize;
     let next = (cur & !0xFF) | ((id as usize) + 1);
@@ -557,35 +609,108 @@ unsafe fn set_ident(l: *mut ffi::lua_State, id: u8) {
 }
 
 unsafe fn script_slot_of(l: *mut ffi::lua_State) -> u32 {
-    (((unsafe { ffi::lua_getthreaddata(l) } as usize) & !EXPOSED) >> 8) as u32
+    (((unsafe { ffi::lua_getthreaddata(l) } as usize) & SLOT_MASK) >> SLOT_SHIFT) as u32
 }
 
 unsafe fn set_script_slot(l: *mut ffi::lua_State, slot: u32) {
     let cur = unsafe { ffi::lua_getthreaddata(l) } as usize;
-    let next = (cur & (0xFF | EXPOSED)) | (((slot & SCRIPT_SLOT_MAX) as usize) << 8);
+    let next = (cur & !SLOT_MASK) | (((slot & SCRIPT_SLOT_MAX) as usize) << SLOT_SHIFT);
     unsafe { ffi::lua_setthreaddata(l, next as *mut std::ffi::c_void) }
 }
 
-fn intern_script(lua: &Lua, script: Option<Ref>) -> u32 {
+#[inline(always)]
+pub(crate) unsafe fn is_sandboxed_state(l: *mut ffi::lua_State) -> bool {
+    (unsafe { ffi::lua_getthreaddata(l) } as usize & SANDBOXED_BIT) != 0
+}
+
+#[inline(always)]
+pub fn is_sandboxed(lua: &Lua) -> bool {
+    unsafe { is_sandboxed_state(lua.exec_raw_lua(|raw| raw.state())) }
+}
+
+unsafe fn set_sandboxed_bit(l: *mut ffi::lua_State, on: bool) {
+    let cur = unsafe { ffi::lua_getthreaddata(l) } as usize;
+    let next = if on { cur | SANDBOXED_BIT } else { cur & !SANDBOXED_BIT };
+    unsafe { ffi::lua_setthreaddata(l, next as *mut std::ffi::c_void) }
+}
+
+/// Whether `r` is currently parented under the DataModel root (or is the root itself).
+fn is_in_datamodel(d: &rustudio_core::doc::Document, r: Ref) -> bool {
+    let root = d.dom.root_ref();
+    let mut cur = r;
+    for _ in 0..256 {
+        if cur == root {
+            return true;
+        }
+        let Some(inst) = d.dom.get_by_ref(cur) else {
+            return false;
+        };
+        let p = inst.parent();
+        if p.is_none() || p == cur {
+            return false;
+        }
+        cur = p;
+    }
+    false
+}
+
+/// Walks `r` and its ancestors up to the DataModel root to determine whether
+/// `r` is inside an `Instance.Sandboxed = true` container, returning
+/// `(is_sandboxed, effective_caps)` where `effective_caps` is the intersection
+/// of `Capabilities` across every sandboxed ancestor (and `r` itself).
+pub fn instance_sandbox(d: &rustudio_core::doc::Document, r: Ref) -> (bool, u64) {
+    let mut cur = r;
+    let mut sandboxed = false;
+    let mut caps = ALL_GAME_SANDBOX_CAPS;
+    for _ in 0..256 {
+        let Some(inst) = d.dom.get_by_ref(cur) else {
+            break;
+        };
+        if matches!(inst.properties.get(&rbx_dom_weak::ustr("Sandboxed")), Some(Variant::Bool(true))) {
+            sandboxed = true;
+            let node_caps = match inst.properties.get(&rbx_dom_weak::ustr("Capabilities")) {
+                Some(Variant::SecurityCapabilities(sc)) => sc.bits(),
+                _ => 0,
+            };
+            caps &= node_caps;
+        }
+        let p = inst.parent();
+        if p.is_none() || p == cur {
+            break;
+        }
+        cur = p;
+    }
+    (sandboxed, caps)
+}
+
+fn intern_script(lua: &Lua, script: Option<Ref>) -> (u32, bool) {
     let Some(r) = script else {
-        return 0;
+        return (0, false);
     };
+    let sb = lua
+        .app_data_ref::<World>()
+        .and_then(|w| w.doc.as_ref().map(|d| instance_sandbox(d, r)))
+        .and_then(|(is_sb, caps)| is_sb.then_some(caps));
     if lua.app_data_ref::<ScriptOwners>().is_none() {
         lua.set_app_data(ScriptOwners::default());
     }
     let Some(mut owners) = lua.app_data_mut::<ScriptOwners>() else {
-        return 0;
+        return (0, false);
     };
     if let Some(&slot) = owners.by_ref.get(&r) {
-        return slot;
+        if let Some(entry) = owners.sandbox_caps.get_mut((slot - 1) as usize) {
+            *entry = sb;
+        }
+        return (slot, sb.is_some());
     }
     if owners.by_slot.len() >= SCRIPT_SLOT_MAX as usize {
-        return 0;
+        return (0, false);
     }
     owners.by_slot.push(r);
+    owners.sandbox_caps.push(sb);
     let slot = owners.by_slot.len() as u32;
     owners.by_ref.insert(r, slot);
-    slot
+    (slot, sb.is_some())
 }
 
 fn resolve_script(lua: &Lua, slot: u32) -> Option<Ref> {
@@ -594,6 +719,14 @@ fn resolve_script(lua: &Lua, slot: u32) -> Option<Ref> {
     }
     let owners = lua.app_data_ref::<ScriptOwners>()?;
     owners.by_slot.get((slot - 1) as usize).copied()
+}
+
+fn resolve_sandbox_caps(lua: &Lua, slot: u32) -> Option<u64> {
+    if slot == 0 {
+        return None;
+    }
+    let owners = lua.app_data_ref::<ScriptOwners>()?;
+    owners.sandbox_caps.get((slot - 1) as usize).copied().flatten()
 }
 
 /// `coroutine.running`, as Luau's (`corunning`: the thread, nil on the main
@@ -716,8 +849,44 @@ pub fn of(th: &Thread) -> u8 {
 /// Sets the owning script of `th` (`None` clears it so callbacks from
 /// scriptless callers do not inherit the firing thread's owner).
 pub fn set_script(lua: &Lua, th: &Thread, script: Option<Ref>) {
-    let slot = intern_script(lua, script);
-    unsafe { set_script_slot(state_of(th), slot) }
+    let (slot, is_sb) = intern_script(lua, script);
+    let l = state_of(th);
+    unsafe {
+        set_script_slot(l, slot);
+        set_sandboxed_bit(l, is_sb);
+    }
+}
+
+/// Sets the owning script of a `ModuleScript` thread `th` being `require()`d.
+/// Preserves the caller's sandbox if the caller is sandboxed (intersecting with
+/// the module's own sandbox capabilities if the module is also sandboxed), so a
+/// sandboxed script can never escalate privileges by requiring an unsandboxed module.
+pub fn set_module_script(lua: &Lua, th: &Thread, module: Ref) {
+    let caller_caps = thread_sandbox_caps(lua);
+    let (slot, mod_is_sb) = intern_script(lua, Some(module));
+    let l = state_of(th);
+    if let Some(c_caps) = caller_caps {
+        let effective = if mod_is_sb {
+            let m_caps = resolve_sandbox_caps(lua, slot).unwrap_or(0);
+            c_caps & m_caps
+        } else {
+            c_caps
+        };
+        if let Some(mut owners) = lua.app_data_mut::<ScriptOwners>() {
+            if let Some(entry) = owners.sandbox_caps.get_mut((slot - 1) as usize) {
+                *entry = Some(effective);
+            }
+        }
+        unsafe {
+            set_script_slot(l, slot);
+            set_sandboxed_bit(l, true);
+        }
+    } else {
+        unsafe {
+            set_script_slot(l, slot);
+            set_sandboxed_bit(l, mod_is_sb);
+        }
+    }
 }
 
 /// The owning script of `th`, if any.
@@ -737,18 +906,83 @@ pub fn current_script_slot(lua: &Lua) -> u32 {
 }
 
 /// Sets a thread's raw owning-script slot directly (propagated from a binder).
-pub fn set_thread_script_slot(th: &Thread, slot: u32) {
-    unsafe { set_script_slot(state_of(th), slot) }
+pub fn set_thread_script_slot(lua: &Lua, th: &Thread, slot: u32) {
+    let is_sb = resolve_sandbox_caps(lua, slot).is_some();
+    let l = state_of(th);
+    unsafe {
+        set_script_slot(l, slot);
+        set_sandboxed_bit(l, is_sb);
+    }
 }
 
 /// Interns `script` into a compact slot (`0` for `None`).
 pub fn script_slot(lua: &Lua, script: Option<Ref>) -> u32 {
-    intern_script(lua, script)
+    intern_script(lua, script).0
 }
 
 /// Looks up `script`'s existing slot without allocating one.
 pub fn script_slot_existing(lua: &Lua, script: Ref) -> Option<u32> {
     lua.app_data_ref::<ScriptOwners>()?.by_ref.get(&script).copied()
+}
+
+/// Refreshes cached sandbox capability masks for all interned scripts after
+/// an `Instance.Sandboxed` or `Instance.Capabilities` property changes.
+pub fn refresh_sandbox_caps(lua: &Lua) {
+    let snapshots: Vec<(usize, Ref)> = {
+        let Some(owners) = lua.app_data_ref::<ScriptOwners>() else {
+            return;
+        };
+        if owners.by_slot.is_empty() {
+            return;
+        }
+        owners.by_slot.iter().copied().enumerate().collect()
+    };
+    let updated: Vec<Option<u64>> = {
+        let Ok(w) = world(lua) else { return };
+        let d = w.d();
+        snapshots
+            .iter()
+            .map(|&(_, r)| {
+                let (sb, caps) = instance_sandbox(d, r);
+                sb.then_some(caps)
+            })
+            .collect()
+    };
+    if let Some(mut owners) = lua.app_data_mut::<ScriptOwners>() {
+        for ((idx, _), val) in snapshots.into_iter().zip(updated.into_iter()) {
+            if let Some(entry) = owners.sandbox_caps.get_mut(idx) {
+                *entry = val;
+            }
+        }
+    }
+}
+
+/// Effective `SecurityCapabilities` bitmask for the current thread if it runs
+/// inside an `Instance.Sandboxed = true` container (`None` if unsandboxed).
+pub fn thread_sandbox_caps(lua: &Lua) -> Option<u64> {
+    let l = lua.exec_raw_lua(|raw| raw.state());
+    if !unsafe { is_sandboxed_state(l) } {
+        return None;
+    }
+    let slot = unsafe { script_slot_of(l) };
+    resolve_sandbox_caps(lua, slot)
+}
+
+/// Effective `SecurityCapabilities` bitmask for `SecurityCapabilities.fromCurrent()`.
+pub fn current_capabilities_bits(lua: &Lua) -> u64 {
+    thread_sandbox_caps(lua).unwrap_or(ALL_GAME_SANDBOX_CAPS)
+}
+
+/// Whether `r` (a server or client script) is allowed to execute under its
+/// enclosing sandbox container(s). Returns `true` for unsandboxed scripts.
+pub fn script_allowed_in_sandbox(lua: &Lua, r: Ref, is_server: bool) -> bool {
+    let Ok(w) = world(lua) else { return true };
+    let (sb, caps) = instance_sandbox(w.d(), r);
+    if !sb {
+        return true;
+    }
+    let need = if is_server { CAP_RUN_SERVER_SCRIPT } else { CAP_RUN_CLIENT_SCRIPT };
+    (caps & need) != 0
 }
 
 /// Whether the current Lua thread has RobloxScript / CoreScript permission.
@@ -763,9 +997,11 @@ pub fn set_current_ctx(lua: &Lua, id: u8, slot: u32) -> (u8, u32) {
     let l = state_of(&cur);
     let prev_id = unsafe { ident_of(l) };
     let prev_slot = unsafe { script_slot_of(l) };
+    let is_sb = resolve_sandbox_caps(lua, slot).is_some();
     unsafe {
         set_ident(l, id);
         set_script_slot(l, slot);
+        set_sandboxed_bit(l, is_sb);
     }
     (prev_id, prev_slot)
 }
@@ -774,9 +1010,11 @@ pub fn set_current_ctx(lua: &Lua, id: u8, slot: u32) -> (u8, u32) {
 pub fn restore_current_ctx(lua: &Lua, id: u8, slot: u32) {
     let cur = lua.current_thread();
     let l = state_of(&cur);
+    let is_sb = resolve_sandbox_caps(lua, slot).is_some();
     unsafe {
         set_ident(l, id);
         set_script_slot(l, slot);
+        set_sandboxed_bit(l, is_sb);
     }
 }
 
@@ -979,6 +1217,348 @@ pub fn check_global(lua: &Lua, name: &str) -> mlua::Result<()> {
 /// `The current thread cannot set 'render quality level' (lacking capability RobloxScript)`).
 pub fn check_set_quality(lua: &Lua) -> mlua::Result<()> {
     check(lua, "set", "render quality level", None, Req { legacy: ROBLOX_SCRIPT, sandbox: 0 })
+}
+
+// ------------------------------------------------ Instance.Sandboxed runtime
+
+#[derive(Debug)]
+struct SandboxRule {
+    class: &'static str,
+    kind: MKind,
+    read: u64,
+    write: u64,
+}
+
+struct SandboxRules {
+    by_name: FxHashMap<&'static str, Vec<SandboxRule>>,
+    supers: FxHashMap<&'static str, &'static str>,
+}
+
+fn sandbox_caps_of(list: Option<&serde_json::Value>) -> u64 {
+    let mut out = 0u64;
+    for c in list.and_then(|l| l.as_array()).into_iter().flatten() {
+        if let Some(name) = c.as_str() {
+            out |= cap_name_to_bit(name);
+        }
+    }
+    out
+}
+
+fn parse_sandbox_rules(text: &str) -> Option<SandboxRules> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut out = SandboxRules { by_name: FxHashMap::default(), supers: FxHashMap::default() };
+    let mut names: FxHashMap<String, &'static str> = FxHashMap::default();
+    let mut intern = |s: &str| *names.entry(s.to_string()).or_insert_with(|| leak(s));
+    for c in v.get("Classes")?.as_array()? {
+        let class = intern(c.get("Name")?.as_str()?);
+        if let Some(sup) = c.get("Superclass").and_then(|s| s.as_str()).filter(|s| *s != "<<<ROOT>>>") {
+            let sup = intern(sup);
+            out.supers.insert(class, sup);
+        }
+        for m in c.get("Members").and_then(|m| m.as_array()).into_iter().flatten() {
+            let Some(name) = m.get("Name").and_then(|n| n.as_str()) else { continue };
+            let kind = match m.get("MemberType").and_then(|t| t.as_str()) {
+                Some("Property") => MKind::Property,
+                Some("Function") => MKind::Function,
+                Some("Event") => MKind::Event,
+                Some("Callback") => MKind::Callback,
+                _ => continue,
+            };
+            let (read, write) = match m.get("Capabilities") {
+                Some(serde_json::Value::Object(o)) => (sandbox_caps_of(o.get("Read")), sandbox_caps_of(o.get("Write"))),
+                Some(l) => {
+                    let bits = sandbox_caps_of(Some(l));
+                    (bits, bits)
+                }
+                None => (0, 0),
+            };
+            if read == 0 && write == 0 {
+                continue;
+            }
+            let name = intern(name);
+            out.by_name.entry(name).or_default().push(SandboxRule { class, kind, read, write });
+        }
+    }
+    Some(out)
+}
+
+/// Lazily initialized only on the first sandboxed script check (zero startup
+/// or memory cost for unsandboxed sessions).
+fn sandbox_rules() -> Option<&'static SandboxRules> {
+    static SR: OnceLock<Option<SandboxRules>> = OnceLock::new();
+    SR.get_or_init(|| parse_sandbox_rules(&rustudio_core::api::dump_text()?)).as_ref()
+}
+
+fn sandbox_rule(class: &str, name: &str) -> Option<&'static SandboxRule> {
+    let sr = sandbox_rules()?;
+    let list = sr.by_name.get(name)?;
+    let mut cur: &str = class;
+    for _ in 0..64 {
+        if let Some(x) = list.iter().find(|x| x.class == cur) {
+            return Some(x);
+        }
+        cur = sr.supers.get(cur)?;
+    }
+    None
+}
+
+#[inline]
+fn sandbox_check_cap(my_caps: u64, req: u64, verb: &str, name: &str) -> mlua::Result<()> {
+    let missing = req & !my_caps;
+    if missing != 0 {
+        return Err(denial(verb, name, first_cap_name(missing)));
+    }
+    Ok(())
+}
+
+fn sandbox_target_write_err(verb: &str, member: &str, target_name: &str, target_sb: bool, extra: u64) -> mlua::Error {
+    if !target_sb {
+        return rt_err(format!(
+            "The current thread cannot {verb} '{member}' since '{target_name}' has the Sandboxed property set to false but the calling thread is sandboxed"
+        ));
+    }
+    let first = first_cap_name(extra);
+    let count = extra.count_ones();
+    if count == 1 {
+        rt_err(format!(
+            "The current thread cannot {verb} '{member}' since '{target_name}' has an additional value for the Capabilities property: {first}"
+        ))
+    } else {
+        rt_err(format!(
+            "The current thread cannot {verb} '{member}' since '{target_name}' has additional values for the Capabilities property: {first} (and {} more)",
+            count - 1
+        ))
+    }
+}
+
+fn sandbox_check_target_write(lua: &Lua, my_caps: u64, r: Ref, verb: &str, member: &str) -> mlua::Result<()> {
+    if (my_caps & CAP_ACCESS_OUTSIDE_WRITE) != 0 {
+        return Ok(());
+    }
+    let w = world(lua)?;
+    let d = w.d();
+    let in_dm = is_in_datamodel(d, r);
+    let (target_sb, target_caps) = instance_sandbox(d, r);
+    // Detached instances (Parent == nil, e.g. freshly created via Instance.new)
+    // are writable by the sandboxed script until parented, unless explicitly sandboxed.
+    if !in_dm && !target_sb {
+        return Ok(());
+    }
+    let extra = if target_sb { target_caps & !my_caps } else { 0 };
+    if !target_sb || extra != 0 {
+        let target_name = d.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
+        return Err(sandbox_target_write_err(verb, member, &target_name, target_sb, extra));
+    }
+    Ok(())
+}
+
+/// Checks `Instance.new` / `Instance.fromExisting` `CreateInstances` capability
+/// for sandboxed threads.
+#[inline]
+pub fn sandbox_check_create(lua: &Lua, class: &str) -> mlua::Result<()> {
+    let Some(my_caps) = thread_sandbox_caps(lua) else {
+        return Ok(());
+    };
+    if internal(lua) {
+        return Ok(());
+    }
+    sandbox_check_cap(my_caps, CAP_CREATE_INSTANCES, "create", class)
+}
+
+/// Checks `loadstring()` `LoadString` capability for a raw Luau thread state `l`.
+#[inline]
+pub unsafe fn sandbox_check_loadstring_state(lua: &Lua, l: *mut ffi::lua_State) -> mlua::Result<()> {
+    if !unsafe { is_sandboxed_state(l) } {
+        return Ok(());
+    }
+    let slot = unsafe { script_slot_of(l) };
+    let Some(my_caps) = resolve_sandbox_caps(lua, slot) else {
+        return Ok(());
+    };
+    if caller_is_internal(l) == Some(true) {
+        return Ok(());
+    }
+    sandbox_check_cap(my_caps, CAP_LOAD_STRING, "call", "loadstring")
+}
+
+/// Checks reading a property `class.key` from a sandboxed thread.
+#[inline]
+pub fn sandbox_check_read(lua: &Lua, class: &str, key: &str) -> mlua::Result<()> {
+    let Some(my_caps) = thread_sandbox_caps(lua) else {
+        return Ok(());
+    };
+    if internal(lua) {
+        return Ok(());
+    }
+    if let Some(sr) = sandbox_rule(class, key) {
+        if sr.kind == MKind::Property {
+            sandbox_check_cap(my_caps, sr.read, "read", key)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks calling a method `r:name(...)` from a sandboxed thread.
+#[inline]
+pub fn sandbox_check_call(lua: &Lua, r: Ref, class: &str, name: &str) -> mlua::Result<()> {
+    let Some(my_caps) = thread_sandbox_caps(lua) else {
+        return Ok(());
+    };
+    if internal(lua) {
+        return Ok(());
+    }
+    if let Some(sr) = sandbox_rule(class, name) {
+        if sr.kind == MKind::Function {
+            sandbox_check_cap(my_caps, sr.read, "call", name)?;
+        }
+    }
+    if matches!(name, "SetAttribute" | "AddTag" | "RemoveTag" | "PivotTo") {
+        sandbox_check_target_write(lua, my_caps, r, "call", name)?;
+    }
+    Ok(())
+}
+
+/// Checks connecting/waiting on an event `r.name` from a sandboxed thread.
+#[inline]
+pub fn sandbox_check_event(lua: &Lua, r: Ref, name: &str, verb: &str) -> mlua::Result<()> {
+    let Some(my_caps) = thread_sandbox_caps(lua) else {
+        return Ok(());
+    };
+    if internal(lua) {
+        return Ok(());
+    }
+    let (class, _) = inst_class(lua, r)?;
+    if let Some(sr) = sandbox_rule(class.as_str(), name) {
+        if sr.kind == MKind::Event {
+            sandbox_check_cap(my_caps, sr.read, verb, name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks reparenting `r` to `dest` (`Some(dest)` or `None` for `nil`) from a
+/// sandboxed thread, matching Studio's exact sandbox reparent diagnostics.
+pub fn sandbox_check_reparent(lua: &Lua, r: Ref, dest: Option<Ref>) -> mlua::Result<()> {
+    let Some(my_caps) = thread_sandbox_caps(lua) else {
+        return Ok(());
+    };
+    if internal(lua) || (my_caps & CAP_ACCESS_OUTSIDE_WRITE) != 0 {
+        return Ok(());
+    }
+    let w = world(lua)?;
+    let d = w.d();
+    let src_name = d.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
+    let dest_name = dest
+        .and_then(|dr| d.dom.get_by_ref(dr).map(|i| i.name.clone()))
+        .unwrap_or_else(|| "nil".to_string());
+    // Check source instance if it is attached to DataModel (or explicitly sandboxed).
+    let src_in_dm = is_in_datamodel(d, r);
+    let (src_sb, src_caps) = instance_sandbox(d, r);
+    if src_in_dm || src_sb {
+        if !src_sb {
+            return Err(rt_err(format!(
+                "The current thread cannot reparent '{src_name}' to '{dest_name}' since '{src_name}' has the Sandboxed property set to false but the calling thread is sandboxed"
+            )));
+        }
+        let extra = src_caps & !my_caps;
+        if extra != 0 {
+            let first = first_cap_name(extra);
+            let count = extra.count_ones();
+            return Err(if count == 1 {
+                rt_err(format!(
+                    "The current thread cannot reparent '{src_name}' to '{dest_name}' since '{src_name}' has an additional value for the Capabilities property: {first}"
+                ))
+            } else {
+                rt_err(format!(
+                    "The current thread cannot reparent '{src_name}' to '{dest_name}' since '{src_name}' has additional values for the Capabilities property: {first} (and {} more)",
+                    count - 1
+                ))
+            });
+        }
+    }
+    // Check destination location if non-nil and attached to DataModel (or sandboxed).
+    if let Some(dr) = dest {
+        let dest_in_dm = is_in_datamodel(d, dr);
+        let (dest_sb, dest_caps) = instance_sandbox(d, dr);
+        if dest_in_dm || dest_sb {
+            if !dest_sb {
+                return Err(rt_err(format!(
+                    "The current thread cannot reparent '{src_name}' to '{dest_name}' - target location is not Sandboxed"
+                )));
+            }
+            let extra = dest_caps & !my_caps;
+            if extra != 0 {
+                let first = first_cap_name(extra);
+                let count = extra.count_ones();
+                return Err(if count == 1 {
+                    rt_err(format!(
+                        "The current thread cannot reparent '{src_name}' to '{dest_name}' - target location has access to additional capability: {first}"
+                    ))
+                } else {
+                    rt_err(format!(
+                        "The current thread cannot reparent '{src_name}' to '{dest_name}' - target location has access to additional capabilities: {first} (and {} more)",
+                        count - 1
+                    ))
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks writing a property or callback `r.key = value` from a sandboxed thread.
+pub fn sandbox_check_write(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<()> {
+    let Some(my_caps) = thread_sandbox_caps(lua) else {
+        return Ok(());
+    };
+    if internal(lua) {
+        return Ok(());
+    }
+    if let Some(sr) = sandbox_rule(class, key) {
+        match sr.kind {
+            MKind::Property => {
+                sandbox_check_cap(my_caps, sr.read, "write", key)?;
+                sandbox_check_cap(my_caps, sr.write, "write", key)?;
+            }
+            MKind::Callback => {
+                sandbox_check_cap(my_caps, sr.read, "assign", key)?;
+            }
+            _ => {}
+        }
+    }
+    // Prevent sandboxed scripts from escalating Capabilities beyond their own
+    // or disabling Sandboxed without AccessOutsideWrite.
+    if key == "Capabilities" {
+        if let Value::UserData(u) = value {
+            if let Ok(caps) = u.borrow::<crate::runtime::domains::services::reflect::LCaps>() {
+                let extra = caps.to_bits() & !my_caps;
+                if extra != 0 {
+                    return Err(denial("write", "Capabilities", first_cap_name(extra)));
+                }
+            }
+        }
+    } else if key == "Sandboxed" {
+        if matches!(value, Value::Boolean(false) | Value::Nil) && (my_caps & CAP_ACCESS_OUTSIDE_WRITE) == 0 {
+            return Err(denial("write", "Sandboxed", "AccessOutsideWrite"));
+        }
+    }
+    if key == "Parent" {
+        sandbox_check_reparent(lua, r, opt_inst(value))
+    } else {
+        sandbox_check_target_write(lua, my_caps, r, "write", key)
+    }
+}
+
+/// Checks `Destroy()` on `r` from a sandboxed thread.
+pub fn sandbox_check_destroy(lua: &Lua, r: Ref) -> mlua::Result<()> {
+    let Some(my_caps) = thread_sandbox_caps(lua) else {
+        return Ok(());
+    };
+    if internal(lua) || (my_caps & CAP_ACCESS_OUTSIDE_WRITE) != 0 {
+        return Ok(());
+    }
+    let name = world(lua)?.d().dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
+    sandbox_check_target_write(lua, my_caps, r, "destroy", &name)
 }
 
 // ------------------------------------------------------------------ hooks
@@ -1929,4 +2509,249 @@ mod tests {
         .unwrap();
         assert_eq!(out, "true nil nil 1 nil 0");
     }
+    #[test]
+    fn sandboxed_containers_enforce_capabilities_and_write_boundaries() {
+        let mut d = Document::new_place();
+        let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        // Enable LoadStringEnabled so we can test both server loadstring() and sandbox LoadString gating.
+        d.dom.get_by_ref_mut(sss).unwrap().properties.insert("LoadStringEnabled".into(), Variant::Bool(true));
+
+        let outside = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("OutsidePart"));
+        let remote = d.dom.insert(ws, InstanceBuilder::new("RemoteEvent").with_name("TestRemote"));
+        let gui = d.dom.insert(ws, InstanceBuilder::new("Frame").with_name("TestFrame"));
+
+        // Unsandboxed helper module outside the sandbox (to verify require() never escapes sandbox).
+        let _helper = d.dom.insert(
+            ws,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("OutsideHelper")
+                .with_property("Source", "return function(p) p.Name = 'Escaped' end".to_string()),
+        );
+
+        // Outer sandbox grants RunServerScript | CreateInstances | Basic | DataStore.
+        let outer_caps = CAP_RUN_SERVER_SCRIPT | CAP_CREATE_INSTANCES | CAP_BASIC | cap_name_to_bit("DataStore");
+        let outer = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Folder")
+                .with_name("OuterBox")
+                .with_property("Sandboxed", Variant::Bool(true))
+                .with_property(
+                    "Capabilities",
+                    Variant::SecurityCapabilities(rbx_dom_weak::types::SecurityCapabilities::from_bits(outer_caps)),
+                ),
+        );
+        let _outer_part = d.dom.insert(outer, InstanceBuilder::new("Part").with_name("OuterPart"));
+
+        // Inner sandbox intersects capabilities down to RunServerScript | CreateInstances | Basic (drops DataStore).
+        let inner_caps = CAP_RUN_SERVER_SCRIPT | CAP_CREATE_INSTANCES | CAP_BASIC;
+        let inner = d.dom.insert(
+            outer,
+            InstanceBuilder::new("Folder")
+                .with_name("InnerBox")
+                .with_property("Sandboxed", Variant::Bool(true))
+                .with_property(
+                    "Capabilities",
+                    Variant::SecurityCapabilities(rbx_dom_weak::types::SecurityCapabilities::from_bits(inner_caps)),
+                ),
+        );
+        let _inner_part = d.dom.insert(inner, InstanceBuilder::new("Part").with_name("InnerPart"));
+
+        // Blocked script: container lacks RunServerScript, so it must never execute.
+        let blocked_box = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Folder")
+                .with_name("NoRunBox")
+                .with_property("Sandboxed", Variant::Bool(true))
+                .with_property(
+                    "Capabilities",
+                    Variant::SecurityCapabilities(rbx_dom_weak::types::SecurityCapabilities::from_bits(CAP_BASIC)),
+                ),
+        );
+        let blocked_script = d.dom.insert(
+            blocked_box,
+            InstanceBuilder::new("Script")
+                .with_name("Blocked")
+                .with_property("Source", "shared.blocked_ran = true".to_string()),
+        );
+
+        let sb_script = d.dom.insert(
+            inner,
+            InstanceBuilder::new("Script")
+                .with_name("SandboxedScript")
+                .with_property(
+                    "Source",
+                    r#"
+                    -- SecurityCapabilities.fromCurrent() reflects intersected sandbox caps.
+                    local cur = SecurityCapabilities.fromCurrent()
+                    assert(cur.RunServerScript == true and cur.CreateInstances == true and cur.Basic == true)
+                    assert(cur.DataStore == false and cur.RemoteEvent == false and cur.AccessOutsideWrite == false)
+
+                    -- Can write inside own sandbox.
+                    local innerPart = script.Parent.InnerPart
+                    innerPart.Name = "RenamedInner"
+                    assert(innerPart.Name == "RenamedInner")
+
+                    -- Can create new detached instances (has CreateInstances) and parent into own sandbox.
+                    local created = Instance.new("Part")
+                    created.Name = "CreatedInside"
+                    created.Parent = script.Parent
+                    assert(created.Parent == script.Parent)
+
+                    -- Cannot write to unsandboxed outside instance.
+                    local ok1, err1 = pcall(function() workspace.OutsidePart.Name = "Hacked" end)
+                    assert(not ok1 and tostring(err1):find("has the Sandboxed property set to false but the calling thread is sandboxed", 1, true), tostring(err1))
+
+                    -- Cannot write to outer sandbox that has additional capability (DataStore).
+                    local ok2, err2 = pcall(function() workspace.OuterBox.OuterPart.Name = "Hacked" end)
+                    assert(not ok2 and tostring(err2):find("has an additional value for the Capabilities property: DataStore", 1, true), tostring(err2))
+
+                    -- Cannot reparent into unsandboxed target.
+                    local ok3, err3 = pcall(function() created.Parent = workspace end)
+                    assert(not ok3 and tostring(err3):find("target location is not Sandboxed", 1, true), tostring(err3))
+
+                    -- Cannot reparent into outer sandbox with additional capability.
+                    local ok4, err4 = pcall(function() created.Parent = workspace.OuterBox end)
+                    assert(not ok4 and tostring(err4):find("target location has access to additional capability: DataStore", 1, true), tostring(err4))
+
+                    -- Cannot destroy outside instance.
+                    local ok5, err5 = pcall(function() workspace.OutsidePart:Destroy() end)
+                    assert(not ok5 and tostring(err5):find("Sandboxed property set to false", 1, true), tostring(err5))
+
+                    -- API capability gates: DataStore, RemoteEvent, UI, CapabilityControl, LoadString.
+                    local ok_ds, err_ds = pcall(function() game:GetService("DataStoreService"):GetDataStore("X") end)
+                    assert(not ok_ds and tostring(err_ds):find("lacking capability DataStore", 1, true), tostring(err_ds))
+
+                    local ok_re, err_re = pcall(function() workspace.TestRemote:FireAllClients() end)
+                    assert(not ok_re and tostring(err_re):find("lacking capability RemoteEvent", 1, true), tostring(err_re))
+
+                    local ok_ev, err_ev = pcall(function() workspace.TestRemote.OnServerEvent:Connect(function() end) end)
+                    assert(not ok_ev and tostring(err_ev):find("lacking capability RemoteEvent", 1, true), tostring(err_ev))
+
+                    local ok_ui, err_ui = pcall(function() return workspace.TestFrame.Visible end)
+                    assert(not ok_ui and tostring(err_ui):find("lacking capability UI", 1, true), tostring(err_ui))
+
+                    local ok_cc, err_cc = pcall(function() return script.Parent.Sandboxed end)
+                    assert(not ok_cc and tostring(err_cc):find("lacking capability CapabilityControl", 1, true), tostring(err_cc))
+
+                    local ok_ls, err_ls = pcall(function() return loadstring("return 1 + 2") end)
+                    assert(not ok_ls and tostring(err_ls):find("lacking capability LoadString", 1, true), tostring(err_ls))
+
+                    -- Requiring an unsandboxed ModuleScript cannot escape the sandbox.
+                    local helper = require(workspace.OutsideHelper)
+                    local ok_esc, err_esc = pcall(function() helper(workspace.OutsidePart) end)
+                    assert(not ok_esc and tostring(err_esc):find("Sandboxed property set to false", 1, true), tostring(err_esc))
+
+                    shared.sandbox_ok = true
+                    "#
+                    .to_string(),
+                ),
+        );
+
+        // Unsandboxed server script: full access, loadstring works when LoadStringEnabled = true,
+        // and Instance.Capabilities / Instance.Sandboxed round-trip cleanly.
+        let free_script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("FreeScript")
+                .with_property(
+                    "Source",
+                    r#"
+                    local fn, err = loadstring("return 40 + 2")
+                    assert(type(fn) == "function" and err == nil and fn() == 42, tostring(err))
+                    local bad, serr = loadstring("return (")
+                    assert(bad == nil and type(serr) == "string")
+
+                    local box = workspace.OuterBox
+                    assert(box.Sandboxed == true)
+                    assert(box.Capabilities.DataStore == true and box.Capabilities.RunServerScript == true)
+                    assert(SecurityCapabilities.fromCurrent().DataStore == true)
+                    shared.free_ok = true
+                    "#
+                    .to_string(),
+                ),
+        );
+
+        let _ = (outside, remote, gui);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Run);
+        w.side = Side::Server;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(blocked_script);
+        rt.run_script(sb_script);
+        rt.run_script(free_script);
+        rt.step(0.05);
+
+        let g = rt.lua.globals();
+        let out = rt.world_mut().unwrap().output.clone();
+        let gt: Table = g.get("shared").unwrap();
+        assert_eq!(gt.get::<Option<bool>>("blocked_ran").unwrap(), None, "script without RunServerScript ran: {out:?}");
+        assert_eq!(gt.get::<Option<bool>>("sandbox_ok").unwrap(), Some(true), "sandbox test failed: {out:?}");
+        assert_eq!(gt.get::<Option<bool>>("free_ok").unwrap(), Some(true), "free/loadstring test failed: {out:?}");
+    }
+
+    #[test]
+    fn sandbox_access_outside_write_and_client_loadstring() {
+        let mut d = Document::new_place();
+        let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        d.dom.get_by_ref_mut(sss).unwrap().properties.insert("LoadStringEnabled".into(), Variant::Bool(true));
+        let _outside = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("OutPart"));
+
+        let caps = CAP_RUN_SERVER_SCRIPT | CAP_ACCESS_OUTSIDE_WRITE | CAP_LOAD_STRING;
+        let box_ref = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Folder")
+                .with_name("WriteBox")
+                .with_property("Sandboxed", Variant::Bool(true))
+                .with_property(
+                    "Capabilities",
+                    Variant::SecurityCapabilities(rbx_dom_weak::types::SecurityCapabilities::from_bits(caps)),
+                ),
+        );
+        let s = d.dom.insert(
+            box_ref,
+            InstanceBuilder::new("Script")
+                .with_name("Writer")
+                .with_property(
+                    "Source",
+                    r#"
+                    local p = workspace.OutPart
+                    p.Name = "AllowedOutside"
+                    assert(p.Name == "AllowedOutside")
+                    local ok_new, err_new = pcall(function() return Instance.new("Part") end)
+                    assert(not ok_new and tostring(err_new):find("lacking capability CreateInstances", 1, true), tostring(err_new))
+                    local fn = assert(loadstring("return 7 * 6"))
+                    assert(fn() == 42)
+                    shared.ok = true
+                    "#
+                    .to_string(),
+                ),
+        );
+
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Run);
+        w.side = Side::Server;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(0.05);
+        let out = rt.world_mut().unwrap().output.clone();
+        let gt: Table = rt.lua.globals().get("shared").unwrap();
+        assert_eq!(gt.get::<Option<bool>>("ok").unwrap(), Some(true), "{out:?}");
+
+        // Client always refuses loadstring() even when LoadStringEnabled = true.
+        let (crt, cs) = client(r#"
+            local ok, err = pcall(function() return loadstring("return 1") end)
+            assert(not ok and tostring(err):find("loadstring() is not available", 1, true), tostring(err))
+            shared.client_ok = true
+        "#);
+        crt.run_script(cs);
+        crt.step(0.05);
+        let cout = crt.world_mut().unwrap().output.clone();
+        let cgt: Table = crt.lua.globals().get("shared").unwrap();
+        assert_eq!(cgt.get::<Option<bool>>("client_ok").unwrap(), Some(true), "{cout:?}");
+    }
+
 }

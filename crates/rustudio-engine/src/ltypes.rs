@@ -5395,10 +5395,9 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     )?;
     sc.set(
         "fromCurrent",
-        lua.create_function(|_, ()| {
-            Ok(crate::runtime::domains::services::reflect::LCaps(
-                SECURITY_CAPABILITY_BITS.iter().map(|(_, n)| (*n).to_string()).collect(),
-            ))
+        lua.create_function(|lua, ()| {
+            let bits = crate::runtime::security::current_capabilities_bits(lua);
+            Ok(crate::runtime::domains::services::reflect::LCaps::from_bits(bits))
         })?,
     )?;
     g.set("SecurityCapabilities", sc)?;

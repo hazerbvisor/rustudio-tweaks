@@ -3275,6 +3275,11 @@ fn namecall(lua: &Lua, name: &str, atom: i32, args: MultiValue) -> mlua::Result<
             Err(e) => return checked(lua, Err(e)),
         }
     }
+    if security::is_sandboxed(lua) {
+        if let Err(e) = security::sandbox_check_call(lua, this, class_u.as_str(), name) {
+            return checked(lua, Err(e));
+        }
+    }
     match rt.disp {
         Disp::Method(m, _) => {
             if rt.overridable {
@@ -3467,6 +3472,9 @@ pub(crate) fn index_entry(lua: &Lua, r: Ref, key: &str, atom: i32) -> mlua::Resu
         if let Some(v) = security::index_hook(lua, r, key)? {
             return Ok(v);
         }
+    }
+    if security::is_sandboxed(lua) {
+        security::sandbox_check_read(lua, class_u.as_str(), key)?;
     }
     index_routed(lua, r, key, class_u, parent, &rt)
 }
@@ -4485,6 +4493,9 @@ fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua
     }
     if rt.restricted {
         security::newindex_hook(lua, r, key)?;
+    }
+    if security::is_sandboxed(lua) {
+        security::sandbox_check_write(lua, r, class_u.as_str(), key, &value)?;
     }
     // A plugin writing a script's source asks the store's permission check
     // (Studio's script-injection permission for installed plugins).
@@ -8409,6 +8420,9 @@ fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, i
 /// ancestry handler can inspect the intermediate tree. Otherwise the
 /// descendants are detached in bulk, with fires made only for listeners.
 fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
+    if security::is_sandboxed(lua) {
+        security::sandbox_check_destroy(lua, r)?;
+    }
     if r == world(lua)?.d().dom.root_ref() {
         return Err(rt_err("game cannot be destroyed"));
     }
@@ -9043,6 +9057,9 @@ fn call_method(lua: &Lua, name: &str, args: MultiValue) -> mlua::Result<MultiVal
         ))
     })?;
     let class_u = inst_class(lua, this)?.0;
+    if security::is_sandboxed(lua) {
+        security::sandbox_check_call(lua, this, class_u.as_str(), name)?;
+    }
     let m = routes::method_route(class_u, name);
     call_method_routed(lua, name, args, this, class_u, &m)
 }
@@ -9311,6 +9328,9 @@ fn call_method_routed(
             none()
         }
         "Remove" => {
+            if security::is_sandboxed(lua) {
+                security::sandbox_check_reparent(lua, this, None)?;
+            }
             set_parent(lua, this, Ref::none())?;
             none()
         }
@@ -10891,6 +10911,9 @@ impl Runtime {
                     return Err(rt_err("Unable to create an Instance of type \"NetworkClient\""));
                 }
                 security::check_create(lua, &class)?;
+                if security::is_sandboxed(lua) {
+                    security::sandbox_check_create(lua, &class)?;
+                }
                 if !doc::is_script_creatable(&class) {
                     return Err(rt_err(format!(
                         "Unable to create an Instance of type \"{class}\""
@@ -10952,6 +10975,9 @@ impl Runtime {
                             crate::cmeta::type_name(&parent)
                         )));
                     };
+                    if security::is_sandboxed(lua) {
+                        security::sandbox_check_reparent(lua, r, Some(p))?;
+                    }
                     set_parent(lua, r, p)?;
                 }
                 inst_value(lua, r)
@@ -11007,6 +11033,7 @@ impl Runtime {
                 if n == 1
                     && ty1 == ffi::LUA_TSTRING
                     && !in_simulation()
+                    && !security::is_sandboxed_state(l)
                     && Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.actor_owner.is_none()).unwrap_or(false)
                 {
                     let mut len = 0usize;
@@ -11141,6 +11168,9 @@ impl Runtime {
                 let src = opt_inst(&v).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
                 let class = world(lua)?.d().class_of(src).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
                 security::check_create(lua, &class)?;
+                if security::is_sandboxed(lua) {
+                    security::sandbox_check_create(lua, &class)?;
+                }
                 if !doc::is_script_creatable(&class) {
                     return Err(rt_err(format!("Unable to create an Instance of type \"{class}\"")));
                 }
@@ -11743,6 +11773,9 @@ impl Runtime {
         })?;
         let rs_wait_signal =
             lua.create_function(|lua, (inst, name, th): (LInst, String, Thread)| {
+                if security::is_sandboxed(lua) {
+                    security::sandbox_check_event(lua, inst.0, &name, "wait")?;
+                }
                 let uname = sig_key_name(lua, &name);
                 let (id, item_changed, touch, pending) = {
                     let mut s = signals(lua)?;
@@ -11847,6 +11880,9 @@ impl Runtime {
         )?;
         let rs_connect = lua.create_function(
             |lua, (inst, name, f, once, dead, parallel): (LInst, String, Function, bool, Option<bool>, Option<bool>)| {
+                if security::is_sandboxed(lua) {
+                    security::sandbox_check_event(lua, inst.0, &name, "connect")?;
+                }
                 let dead = dead.unwrap_or(false);
                 let uname = sig_key_name(lua, &name);
                 let (id, pending) = {
@@ -11955,7 +11991,7 @@ impl Runtime {
             let ident = security::current(lua);
             let th = domains::assets_cloud::scene::create_thread(lua, f)?;
             security::set(&th, ident);
-            security::set_script(lua, &th, Some(m.0));
+            security::set_module_script(lua, &th, m.0);
             crate::globals_parity::forget_memory_category(th.state() as usize);
             Ok(th)
         })?;
@@ -12880,7 +12916,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             lua.create_function(|lua, (ident, owner, f, call_args): (u8, u32, Function, MultiValue)| {
                 let th = lua.create_thread(f)?;
                 security::set_thread(&th, ident);
-                security::set_thread_script_slot(&th, owner);
+                security::set_thread_script_slot(lua, &th, owner);
                 match th.resume::<Value>(call_args) {
                     Ok(v) => Ok(MultiValue::from_iter([Value::Boolean(true), v])),
                     Err(e) => Ok(MultiValue::from_iter([
@@ -12931,7 +12967,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 let call_args: Vec<Value> = it.collect();
                 let th = lua.create_thread(f)?;
                 security::set_thread(&th, ident);
-                security::set_thread_script_slot(&th, owner);
+                security::set_thread_script_slot(lua, &th, owner);
                 crate::script_profiler::with_entry(
                     crate::script_profiler::EntryKind::Event,
                     || {
@@ -13266,6 +13302,13 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
         if let Ok(mut w) = world(lua) {
             if !w.started.insert(r) {
+                return;
+            }
+        }
+        // Sandboxed containers gate script execution on RunServerScript / RunClientScript.
+        if ident == security::GAME {
+            let is_server = world(lua).is_ok_and(|w| w.side == Side::Server);
+            if !security::script_allowed_in_sandbox(lua, r, is_server) {
                 return;
             }
         }
@@ -14803,6 +14846,9 @@ pub(crate) unsafe fn connect_signal_fast(
     uname: rbx_dom_weak::Ustr,
     once: bool,
 ) -> bool {
+    if unsafe { security::is_sandboxed_state(l) } {
+        return false;
+    }
     let name = uname.as_str();
     // Fast-accept common unrestricted non-remote signals without touching security/remote tables.
     if !matches!(

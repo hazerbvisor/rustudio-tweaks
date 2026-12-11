@@ -24,6 +24,28 @@ use serde_json::Value as J;
 #[derive(Clone, Debug, PartialEq)]
 pub struct LCaps(pub Vec<String>);
 
+impl LCaps {
+    /// Builds a `SecurityCapabilities` value from Studio wire capability bits.
+    pub fn from_bits(bits: u64) -> Self {
+        let mut out = Vec::new();
+        for &(bit, name) in &crate::ltypes::SECURITY_CAPABILITY_BITS {
+            if bits & (1u64 << bit) != 0 {
+                out.push(name.to_string());
+            }
+        }
+        Self(out)
+    }
+
+    /// Encodes this `SecurityCapabilities` value as Studio wire capability bits.
+    pub fn to_bits(&self) -> u64 {
+        let mut bits = 0u64;
+        for name in &self.0 {
+            bits |= crate::runtime::security::cap_name_to_bit(name);
+        }
+        bits
+    }
+}
+
 fn cap_name(v: &Value) -> mlua::Result<String> {
     match v {
         Value::UserData(u) => {

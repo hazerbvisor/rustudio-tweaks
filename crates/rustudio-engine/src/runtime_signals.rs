@@ -66,7 +66,7 @@ impl SignalMode {
         let Some(inst) = dom.get_by_ref(ws) else {
             return SignalMode::Immediate;
         };
-        let v = ["SignalBehavior", "SignalBehavior2"]
+        let v = ["SignalBehavior", "SignalBehavior2", "SignalBehaviorStorage"]
             .iter()
             .find_map(|k| match inst.properties.get(&ustr(k)) {
                 Some(Variant::Enum(e)) => Some(e.to_u32()),
@@ -1294,6 +1294,24 @@ mod tests {
             "changed5,prop,a,childP,descP,b,bind1,bind2,inner,c",
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn signal_behavior_storage_property_is_recognized() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        d.dom
+            .get_by_ref_mut(ws)
+            .unwrap()
+            .properties
+            .insert("SignalBehaviorStorage".into(), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)));
+        assert_eq!(SignalMode::of(&d), SignalMode::Deferred);
+        d.dom
+            .get_by_ref_mut(ws)
+            .unwrap()
+            .properties
+            .insert("SignalBehaviorStorage".into(), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
+        assert_eq!(SignalMode::of(&d), SignalMode::Immediate);
     }
 
     #[test]

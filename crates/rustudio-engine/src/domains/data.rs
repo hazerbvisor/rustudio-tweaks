@@ -187,6 +187,60 @@ pub fn local_mode_for(universe: u64) -> bool {
         && api_allowed != Some(true)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DATASTORE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_datastore_file(lua: &Lua) -> Option<std::path::PathBuf> {
+    if std::env::var("RUSTUDIO_DATASTORE_MEMORY_ONLY").as_deref() == Ok("1") {
+        return None;
+    }
+    #[cfg(test)]
+    let base_dir = TEST_DATASTORE_DIR.with(|c| c.borrow().clone())?;
+    #[cfg(not(test))]
+    let base_dir = std::env::var_os("RUSTUDIO_LOCAL_DATASTORE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| rustudio_core::paths::state().join("rustudio").join("datastores"));
+
+    let universe = PLAY_UNIVERSE.load(std::sync::atomic::Ordering::Relaxed);
+    let (place_id, doc_path) = lua
+        .app_data_ref::<World>()
+        .and_then(|w| {
+            let d = w.doc.as_ref()?;
+            let pid = match d.prop(d.dom.root_ref(), "PlaceId") {
+                Some(rbx_dom_weak::types::Variant::Int64(n)) if n > 0 => n as u64,
+                Some(rbx_dom_weak::types::Variant::Int32(n)) if n > 0 => n as u64,
+                _ => 0,
+            };
+            Some((pid, d.path.clone()))
+        })
+        .unwrap_or((0, None));
+
+    let filename = if universe != 0 {
+        format!("universe-{universe}.json")
+    } else if place_id != 0 {
+        format!("place-{place_id}.json")
+    } else if let Some(path) = doc_path {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in path.to_string_lossy().as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("local-{h:016x}.json")
+    } else {
+        "scratch.json".to_string()
+    };
+    Some(base_dir.join(filename))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn local_datastore_file(_lua: &Lua) -> Option<std::path::PathBuf> {
+    None
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let universe = PLAY_UNIVERSE.load(std::sync::atomic::Ordering::Relaxed);
     install_mode(lua, local_mode_for(universe))
@@ -202,9 +256,45 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
         lua.app_data_mut::<State>().unwrap().properties.insert(obj.0, props);
         Ok(())
     })?;
+    let encode = lua
+        .load("return function(v) return game:GetService('HttpService'):JSONEncode(v) end")
+        .eval::<mlua::Function>()?;
+    let decode = lua
+        .load("return function(s) return game:GetService('HttpService'):JSONDecode(s) end")
+        .eval::<mlua::Function>()?;
+    let persist_path = local_mode.then(|| local_datastore_file(lua)).flatten();
+    let (io_load, io_save): (Value, Value) = if let Some(path) = persist_path {
+        let load_path = path.clone();
+        let save_path = path;
+        let load_fn = lua.create_function(move |lua, ()| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Ok(text) = std::fs::read_to_string(&load_path) {
+                return Ok(Value::String(lua.create_string(&text)?));
+            }
+            let _ = (&lua, &load_path);
+            Ok(Value::Nil)
+        })?;
+        let save_fn = lua.create_function(move |_, text: String| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if let Some(parent) = save_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = save_path.with_extension(format!("json.tmp.{}", std::process::id()));
+                if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+                    let _ = std::fs::rename(&tmp, &save_path);
+                }
+            }
+            let _ = (&save_path, text);
+            Ok(())
+        })?;
+        (Value::Function(load_fn), Value::Function(save_fn))
+    } else {
+        (Value::Nil, Value::Nil)
+    };
     lua.load(local::SOURCE)
         .set_name("=rustudio.data.local")
-        .call::<()>((local_mode, create.clone(), key_props))?;
+        .call::<()>((local_mode, create.clone(), key_props, io_load, io_save, encode.clone(), decode))?;
     let register =
         lua.create_function(
             |lua,
@@ -219,9 +309,6 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     let now = lua.create_function(|lua, ()| {
         Ok(lua.app_data_ref::<World>().map(|w| w.time).unwrap_or(0.0))
     })?;
-    let encode = lua
-        .load("return function(v) return game:GetService('HttpService'):JSONEncode(v) end")
-        .eval::<mlua::Function>()?;
     lua.load(memory::SOURCE)
         .set_name("=rustudio.data.memory")
         .call::<()>((local_mode, create.clone(), register, now, encode.clone()))?;
@@ -473,5 +560,182 @@ shared.__snapshot_done=true
         });
         assert!(local_mode_for(uid));
         experience_security::clear_security();
+    }
+
+    #[test]
+    fn offline_datastore_disk_persistence_versions_listing_and_all_scopes() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+        use crate::runtime::{RunMode, Runtime};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustudio_ds_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        TEST_DATASTORE_DIR.with(|c| *c.borrow_mut() = Some(tmp_dir.clone()));
+
+        let run_session = |src: &str| {
+            let mut d = Document::new_place();
+            let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+            let script = d.dom.insert(
+                parent,
+                InstanceBuilder::new("Script")
+                    .with_name("DSParity")
+                    .with_property("Source", src.to_string()),
+            );
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            install_mode(&rt.lua, true).unwrap();
+            rt.run_script(script);
+            for _ in 0..30 {
+                rt.step(0.05);
+            }
+            let done = rt
+                .lua
+                .globals()
+                .get::<Table>("shared")
+                .unwrap()
+                .get::<Option<bool>>("ds_ok")
+                .unwrap_or(None);
+            let out = rt.world_mut().unwrap().output.clone();
+            assert_eq!(done, Some(true), "datastore script failed: {out:?}");
+        };
+
+        // Session 1: write across scopes, versions, tombstones, ordered store, and validation checks.
+        run_session(r#"
+            local dss = game:GetService("DataStoreService")
+            local ds = dss:GetDataStore("Players")
+            local ds_alt = dss:GetDataStore("Players", "season2")
+            local ds_other = dss:GetDataStore("Economy")
+
+            local setOpts = Instance.new("DataStoreSetOptions")
+            setOpts:SetMetadata({ tag = "v1" })
+            local v1 = ds:SetAsync("p1", { gold = 10 }, { 101 }, setOpts)
+            assert(type(v1) == "string")
+            local v2 = ds:SetAsync("p1", { gold = 25 }, { 101, 202 })
+            assert(type(v2) == "string" and v2 ~= v1)
+            ds:SetAsync("p2", { gold = 50 })
+            ds:SetAsync("p3", { gold = 75 })
+            ds:RemoveAsync("p3")
+            ds_alt:SetAsync("p1", { gold = 999 })
+            ds_other:SetAsync("rate", 42)
+
+            local incOpts = Instance.new("DataStoreIncrementOptions")
+            incOpts:SetMetadata({ reason = "bonus" })
+            local nv, ninfo = ds_other:IncrementAsync("rate", 8, { 7 }, incOpts)
+            assert(nv == 50 and ninfo ~= nil and ninfo:GetMetadata().reason == "bonus" and ninfo:GetUserIds()[1] == 7)
+
+            -- OrderedDataStore + validation (no doubles allowed)
+            local ods = dss:GetOrderedDataStore("Scores")
+            ods:SetAsync("a", 10)
+            ods:SetAsync("b", 25)
+            ods:SetAsync("c", 50)
+            ods:SetAsync("d", 100)
+            local ok_dbl = pcall(function() ods:SetAsync("bad", 1.5) end)
+            assert(not ok_dbl)
+
+            -- Cyclic table validation
+            local cyc = {}
+            cyc.self = cyc
+            local ok_cyc = pcall(function() ds:SetAsync("cyc", cyc) end)
+            assert(not ok_cyc)
+
+            -- Save versions so Session 2 can inspect them via GetVersionAsync / RemoveVersionAsync.
+            ds_other:SetAsync("v1_id", v1)
+            ds_other:SetAsync("v2_id", v2)
+            shared.ds_ok = true
+        "#);
+
+        // Session 2 (brand new Runtime): verify disk reload, AllScopes, List*, Versions*, Ordered min/max!
+        run_session(r#"
+            local dss = game:GetService("DataStoreService")
+            local ds = dss:GetDataStore("Players")
+            local ds_other = dss:GetDataStore("Economy")
+
+            local p1, p1_info = ds:GetAsync("p1")
+            assert(p1 and p1.gold == 25 and p1_info ~= nil and p1_info:GetUserIds()[2] == 202)
+            assert(ds:GetAsync("p3") == nil)
+            assert(ds_other:GetAsync("rate") == 50)
+
+            -- AllScopes shares backing keys with scoped DataStores.
+            local opts = Instance.new("DataStoreOptions")
+            opts.AllScopes = true
+            local ds_all = dss:GetDataStore("Players", nil, opts)
+            assert(ds_all:GetAsync("global/p1").gold == 25)
+            assert(ds_all:GetAsync("season2/p1").gold == 999)
+
+            -- ListKeysAsync with prefix, pageSize, cursor, and excludeDeleted.
+            local kp = ds:ListKeysAsync("p", 1, nil, true)
+            local first_keys = {}
+            while true do
+                for _, item in ipairs(kp:GetCurrentPage()) do
+                    table.insert(first_keys, item.KeyName)
+                end
+                if kp.IsFinished then break end
+                assert(kp.Cursor ~= "")
+                kp:AdvanceToNextPageAsync()
+            end
+            assert(#first_keys == 2 and first_keys[1] == "p1" and first_keys[2] == "p2")
+
+            -- excludeDeleted = false includes deleted p3.
+            local kp_all = ds:ListKeysAsync("p", 10, nil, false)
+            assert(#kp_all:GetCurrentPage() == 3)
+
+            -- AllScopes ListKeysAsync returns scope-prefixed keys across all scopes.
+            local kp_scopes = ds_all:ListKeysAsync("", 10, nil, true)
+            local seen = {}
+            for _, item in ipairs(kp_scopes:GetCurrentPage()) do seen[item.KeyName] = true end
+            assert(seen["global/p1"] and seen["global/p2"] and seen["season2/p1"] and not seen["global/p3"])
+
+            -- ListDataStoresAsync
+            local sp = dss:ListDataStoresAsync("", 1)
+            local snames = {}
+            while true do
+                for _, info in ipairs(sp:GetCurrentPage()) do
+                    table.insert(snames, info.DataStoreName)
+                    assert(info.CreatedTime > 0 and info.UpdatedTime >= info.CreatedTime)
+                end
+                if sp.IsFinished then break end
+                sp:AdvanceToNextPageAsync()
+            end
+            assert(#snames == 2 and snames[1] == "Economy" and snames[2] == "Players")
+
+            -- GetVersionAsync, GetVersionAtTimeAsync, ListVersionsAsync, RemoveVersionAsync
+            local v1 = ds_other:GetAsync("v1_id")
+            local v2 = ds_other:GetAsync("v2_id")
+            local old_val, old_info = ds:GetVersionAsync("p1", v1)
+            assert(old_val and old_val.gold == 10 and old_info:GetMetadata().tag == "v1")
+            local at_val = ds:GetVersionAtTimeAsync("p1", old_info.UpdatedTime + 100000)
+            assert(at_val and at_val.gold == 25)
+
+            local vp = ds:ListVersionsAsync("p1", Enum.SortDirection.Descending, 0, 0, 10)
+            local vers = vp:GetCurrentPage()
+            assert(#vers == 2 and vers[1].Version == v2 and vers[2].Version == v1 and not vers[1].IsDeleted)
+
+            local vp_del = ds:ListVersionsAsync("p3", Enum.SortDirection.Descending, 0, 0, 10)
+            local dvers = vp_del:GetCurrentPage()
+            assert(#dvers == 2 and dvers[1].IsDeleted == true and dvers[2].IsDeleted == false)
+
+            ds:RemoveVersionAsync("p1", v1)
+            assert(ds:GetVersionAsync("p1", v1) == nil)
+
+            -- OrderedDataStore:GetSortedAsync with minValue / maxValue
+            local ods = dss:GetOrderedDataStore("Scores")
+            local sorted = ods:GetSortedAsync(false, 10, 20, 60)
+            local rows = sorted:GetCurrentPage()
+            assert(#rows == 2 and rows[1].key == "c" and rows[1].value == 50 and rows[2].key == "b" and rows[2].value == 25)
+
+            shared.ds_ok = true
+        "#);
+
+        TEST_DATASTORE_DIR.with(|c| *c.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

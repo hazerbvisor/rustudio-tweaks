@@ -310,6 +310,15 @@ unsafe extern "C-unwind" fn loadstring(l: *mut ffi::lua_State) -> c_int {
             ffi::lua_pushstring(l, c"loadstring() is not available".as_ptr());
             ffi::lua_error(l);
         }
+        if crate::runtime::security::is_sandboxed_state(l) {
+            if let Err(e) = crate::runtime::security::sandbox_check_loadstring_state(&lua, l) {
+                let msg = crate::runtime::error_message(&e);
+                ffi::lua_settop(l, 0);
+                ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
+                drop(msg);
+                ffi::lua_error(l);
+            }
+        }
         let n = ffi::lua_gettop(l);
         if n < 1 {
             ffi::luaL_where(l, 1);
