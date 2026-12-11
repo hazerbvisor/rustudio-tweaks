@@ -2554,10 +2554,10 @@ fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua
 
 
 /// Reflected property metadata for `TweenService:Create` validation.
-pub(crate) fn tween_prop_info(
+pub(crate) fn tween_prop_info<'a>(
     class: &str,
-    key: &str,
-) -> Option<(&'static str, VariantType, bool)> {
+    key: &'a str,
+) -> Option<(&'a str, VariantType, bool)> {
     if prop_hidden_from_scripts(class, key) {
         return None;
     }
