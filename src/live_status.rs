@@ -314,26 +314,44 @@ impl crate::app::Editor {
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
         let screen = ctx.content_rect();
         let compact = mobile && screen.height() > screen.width();
+        let stack_offset = if self.game.is_play_starting() { 42.0 } else { 0.0 };
 
         let area = egui::Area::new(egui::Id::new("tc_connection_banner"))
             .order(egui::Order::Foreground);
         let area = if mobile {
-            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let insets = crate::android_bridge::safe_insets_for(ctx);
             let base_y = if compact { 90.0 } else { 52.0 };
-            let top_y = screen.min.y + insets[1].max(6.0) + base_y;
+            let top_y = screen.min.y + insets[1].max(6.0) + base_y + stack_offset;
             area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
         } else if self.game.viewport_rect.is_positive() && self.game.viewport_rect.width() > 240.0 {
             let vp = self.game.viewport_rect;
-            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 10.0))
+            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 12.0 + stack_offset))
+                .pivot(egui::Align2::CENTER_TOP)
+        } else if let Some(ribbon) = self.hud.ribbon_rect {
+            area.fixed_pos(egui::pos2(screen.center().x, ribbon.max.y + 12.0 + stack_offset))
                 .pivot(egui::Align2::CENTER_TOP)
         } else {
-            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, screen.top() + 56.0 + stack_offset))
+        };
+
+        let pill_frame = |fill: egui::Color32, border: egui::Color32| {
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.25, border))
+                .corner_radius(egui::CornerRadius::same(16))
+                .inner_margin(egui::Margin::symmetric(14, 7))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(140),
+                })
         };
 
         let max_w = if mobile {
             (screen.width() - 24.0).clamp(220.0, 460.0)
         } else {
-            540.0
+            (screen.width() - 32.0).max(260.0)
         };
 
         let mut retry_now = false;
@@ -351,55 +369,57 @@ impl crate::app::Editor {
                 };
                 area.show(ctx, |ui| {
                     ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(42, 33, 18, 242))
-                        .stroke(egui::Stroke::new(1.0, theme::warn()))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(egui::RichText::new("●").color(theme::warn()).size(11.0));
-                                let resp = ui.label(
-                                    egui::RichText::new(label)
-                                        .color(egui::Color32::from_rgb(252, 232, 194))
-                                        .size(12.5)
-                                        .strong(),
-                                );
-                                if let Some(r) = reason {
-                                    resp.on_hover_text(r);
-                                }
-                                if !in_flight {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Retry now")
-                                                    .size(11.5)
-                                                    .color(egui::Color32::WHITE),
-                                            )
-                                            .fill(theme::accent())
-                                            .corner_radius(5.0),
-                                        )
-                                        .clicked()
-                                    {
-                                        retry_now = true;
-                                    }
-                                }
-                                if ui
+                    pill_frame(
+                        egui::Color32::from_rgba_unmultiplied(54, 39, 16, 248),
+                        theme::warn(),
+                    )
+                    .show(ui, |ui| {
+                        let content = |ui: &mut egui::Ui| {
+                            ui.spinner();
+                            let resp = ui.label(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(255, 240, 208))
+                                    .strong(),
+                            );
+                            if let Some(r) = reason {
+                                resp.on_hover_text(r);
+                            }
+                            if !in_flight
+                                && ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Cancel")
+                                            egui::RichText::new("Retry now")
                                                 .size(11.5)
-                                                .color(egui::Color32::from_rgb(235, 215, 185)),
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
                                         )
-                                        .frame(false),
+                                        .fill(theme::accent())
+                                        .corner_radius(10.0),
                                     )
                                     .clicked()
-                                {
-                                    cancel_reconnect = true;
-                                }
-                            });
-                        });
+                            {
+                                retry_now = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Cancel")
+                                            .size(11.5)
+                                            .color(egui::Color32::from_rgb(235, 215, 185)),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                cancel_reconnect = true;
+                            }
+                        };
+                        if compact {
+                            ui.horizontal_wrapped(content);
+                        } else {
+                            ui.horizontal(content);
+                        }
+                    });
                 });
             }
             Banner::Disconnected { universe, place, reason, lost_count } => {
@@ -412,58 +432,60 @@ impl crate::app::Editor {
                 };
                 area.show(ctx, |ui| {
                     ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(48, 22, 24, 245))
-                        .stroke(egui::Stroke::new(1.0, theme::error()))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .color(egui::Color32::from_rgb(252, 218, 220))
-                                        .size(12.5)
-                                        .strong(),
-                                )
-                                .on_hover_text(format!(
-                                    "{reason}. Save a local copy if you have unsynced changes, then reconnect."
-                                ));
-                                if universe > 0 && place > 0 {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Reconnect")
-                                                    .size(11.5)
-                                                    .color(egui::Color32::WHITE)
-                                                    .strong(),
-                                            )
-                                            .fill(theme::accent())
-                                            .corner_radius(5.0),
-                                        )
-                                        .on_hover_text("Rejoin the live Team Create session")
-                                        .clicked()
-                                    {
-                                        manual_reconnect = Some((universe, place));
-                                    }
-                                }
-                                if ui
+                    pill_frame(
+                        egui::Color32::from_rgba_unmultiplied(56, 20, 26, 248),
+                        theme::error(),
+                    )
+                    .show(ui, |ui| {
+                        let content = |ui: &mut egui::Ui| {
+                            ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(255, 232, 234))
+                                    .strong(),
+                            )
+                            .on_hover_text(format!(
+                                "{reason}. Save a local copy if you have unsynced changes, then reconnect."
+                            ));
+                            if universe > 0
+                                && place > 0
+                                && ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("×")
-                                                .size(14.0)
-                                                .color(egui::Color32::from_rgb(230, 185, 188)),
+                                            egui::RichText::new("Reconnect")
+                                                .size(11.5)
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
                                         )
-                                        .frame(false),
+                                        .fill(theme::error())
+                                        .corner_radius(10.0),
                                     )
-                                    .on_hover_text("Dismiss")
+                                    .on_hover_text("Rejoin the live Team Create session")
                                     .clicked()
-                                {
-                                    dismiss_banner = true;
-                                }
-                            });
-                        });
+                            {
+                                manual_reconnect = Some((universe, place));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("×")
+                                            .size(14.0)
+                                            .color(egui::Color32::from_rgb(236, 192, 196)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Dismiss")
+                                .clicked()
+                            {
+                                dismiss_banner = true;
+                            }
+                        };
+                        if compact {
+                            ui.horizontal_wrapped(content);
+                        } else {
+                            ui.horizontal(content);
+                        }
+                    });
                 });
             }
             Banner::Reconnected { opacity, fading, remaining_s } => {
@@ -480,27 +502,24 @@ impl crate::app::Editor {
                 area.interactable(false).show(ctx, |ui| {
                     ui.multiply_opacity(opacity);
                     ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(20, 44, 28, 242))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 195, 114)))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(
-                                    egui::RichText::new("●")
-                                        .color(egui::Color32::from_rgb(90, 215, 128))
-                                        .size(11.0),
-                                );
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .color(egui::Color32::from_rgb(214, 248, 224))
-                                        .size(12.5)
-                                        .strong(),
-                                );
-                            });
+                    pill_frame(
+                        egui::Color32::from_rgba_unmultiplied(18, 48, 28, 246),
+                        egui::Color32::from_rgb(76, 195, 114),
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("●")
+                                    .color(egui::Color32::from_rgb(90, 215, 128))
+                                    .size(11.0),
+                            );
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(220, 252, 228))
+                                    .strong(),
+                            );
                         });
+                    });
                 });
             }
         }

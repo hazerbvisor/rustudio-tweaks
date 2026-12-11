@@ -114,6 +114,9 @@ pub struct PreparedDragJoints {
     /// Pairs already rigidly connected (e.g. `WeldConstraint`, `Motor6D`, or Physical-mode joints)
     /// so Join Surfaces does not create duplicate welds.
     pub already_connected: HashSet<(Ref, Ref)>,
+    /// Cached rigid assembly (`PartMover._rootPartSet`) for Join Surfaces previews during
+    /// this drag so we don't scan the entire DOM on every drag frame.
+    pub same_assembly: Option<std::rc::Rc<HashSet<Ref>>>,
 }
 
 /// One available soft-snap stop along a Move or Scale handle axis (`getSoftSnaps`).
@@ -1468,22 +1471,30 @@ impl Editor {
             .any(|((_, a), (_, b))| (a.pos - b.pos).length() > 1e-4 || !a.rot.abs_diff_eq(b.rot, 1e-6));
         let pivots = d.pivots.clone();
         let already = d.prepared_joints.already_connected.clone();
+        let cached_asm = d.prepared_joints.same_assembly.clone();
         let part_refs: Vec<Ref> = d.parts.iter().map(|(r, _)| *r).collect();
         apply_model_pivots_about(&mut self.game.doc, &pivots, pivot_old, pivot_new, trot);
         for (r, xf) in moves {
             self.game.doc
                 .set_prop_live(r, ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
         }
-        let joint_highlights = if self.join_surfaces {
-            self.compute_joint_preview(&part_refs, &already).highlights
+        let (joint_highlights, computed_asm) = if self.join_surfaces {
+            let asm = cached_asm.unwrap_or_else(|| {
+                std::rc::Rc::new(rigid_assembly(&self.game.doc, &part_refs).into_iter().collect())
+            });
+            let hl = self.compute_joint_preview(&part_refs, &already, Some(&asm)).highlights;
+            (hl, Some(asm))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         if let Some(d) = self.part_drag.as_mut() {
             d.free = free;
             d.terrain_tris = terrain_cache;
             d.soft_snap_lines = soft_snap_lines;
             d.joint_highlights = joint_highlights;
+            if let Some(asm) = computed_asm {
+                d.prepared_joints.same_assembly = Some(asm);
+            }
             d.last = Some((rect, p));
             d.moved |= moved;
         }
@@ -1623,7 +1634,11 @@ impl Editor {
         changes.extend(self.apply_motor6d_fixups(&d.prepared_joints));
         let carried: Vec<Ref> = d.parts.iter().map(|(r, _)| *r).collect();
         let joints = if self.join_surfaces && d.physical.is_none() {
-            let preview = self.compute_joint_preview(&carried, &d.prepared_joints.already_connected);
+            let preview = self.compute_joint_preview(
+                &carried,
+                &d.prepared_joints.already_connected,
+                d.prepared_joints.same_assembly.as_deref(),
+            );
             self.create_preview_joints(&preview)
         } else {
             Vec::new()
@@ -1737,6 +1752,7 @@ impl Editor {
         &mut self,
         moved: &[Ref],
         already_connected: &HashSet<(Ref, Ref)>,
+        cached_same_assembly: Option<&HashSet<Ref>>,
     ) -> JointPreview {
         const FACE_PROPS: [&str; 6] = [
             "RightSurface",
@@ -1768,22 +1784,35 @@ impl Editor {
         let carried: HashSet<Ref> = moved.iter().copied().collect();
         // Same-assembly filter (`PartMover._rootPartSet`): don't weld to parts already
         // rigidly assembled with the dragged parts.
-        let same_assembly: HashSet<Ref> = rigid_assembly(&self.game.doc, moved).into_iter().collect();
+        let owned_assembly;
+        let same_assembly: &HashSet<Ref> = match cached_same_assembly {
+            Some(cached) => cached,
+            None => {
+                owned_assembly = rigid_assembly(&self.game.doc, moved).into_iter().collect();
+                &owned_assembly
+            }
+        };
         self.game.scene.sync(&mut self.game.doc);
 
         for &a in moved {
             let Some(sa) = self.game.scene.get(a).map(|sp| self.solid_of(sp)) else { continue };
             let ra = sa.size.length() / 2.0;
             let a_humanoid = in_humanoid_model(&self.game.doc, a);
-            let others: Vec<(Ref, Solid)> = self
-                .game
-                .scene
-                .parts
-                .iter()
-                .filter(|sp| !carried.contains(&sp.r) && !same_assembly.contains(&sp.r))
-                .filter(|sp| (sp.xf.pos - sa.xf.pos).length() <= ra + sp.size.length() / 2.0 + 0.05)
-                .map(|sp| (sp.r, self.solid_of(sp)))
-                .collect();
+            let h = sa.size.abs() * 0.5;
+            let ext = sa.xf.rot.x_axis.abs() * h.x
+                + sa.xf.rot.y_axis.abs() * h.y
+                + sa.xf.rot.z_axis.abs() * h.z
+                + Vec3::splat(0.06);
+            let mut others: Vec<(Ref, Solid)> = Vec::new();
+            self.game.scene.query_aabb(sa.xf.pos - ext, sa.xf.pos + ext, |_idx, sp| {
+                if !carried.contains(&sp.r)
+                    && !same_assembly.contains(&sp.r)
+                    && (sp.xf.pos - sa.xf.pos).length() <= ra + sp.size.length() / 2.0 + 0.05
+                {
+                    others.push((sp.r, self.solid_of(sp)));
+                }
+                true
+            });
             for (b, sb) in others {
                 if already_connected.contains(&(a, b)) || joined(&self.game.doc, a, b) {
                     continue;
@@ -1874,7 +1903,7 @@ impl Editor {
     /// each moved part to every part it touches face to face (including Terrain).
     #[allow(dead_code)]
     pub(crate) fn surface_joints(&mut self, moved: &[Ref]) -> Vec<(Ref, Ref)> {
-        let preview = self.compute_joint_preview(moved, &HashSet::new());
+        let preview = self.compute_joint_preview(moved, &HashSet::new(), None);
         self.create_preview_joints(&preview)
     }
 
@@ -1931,27 +1960,39 @@ impl Editor {
         let mut raw_snaps: Vec<AxisSoftSnap> = Vec::new();
         let mut seen_dists: Vec<f32> = Vec::new();
 
-        for sp in &self.game.scene.parts {
+        let abs_perp1 = perp1.abs();
+        let abs_perp2 = perp2.abs();
+        let abs_dir = dir.abs();
+        let slab_hits = |lo: Vec3, hi: Vec3| -> bool {
+            let nc = (lo + hi) * 0.5;
+            let nh = (hi - lo) * 0.5;
+            let rel = nc - box_center;
+            rel.dot(perp1).abs() <= p1_half + nh.dot(abs_perp1)
+                && rel.dot(perp2).abs() <= p2_half + nh.dot(abs_perp2)
+                && rel.dot(dir).abs() <= 1023.0 + nh.dot(abs_dir)
+        };
+
+        self.game.scene.query_aabb_pred(slab_hits, |_idx, sp| {
             if carried.contains(&sp.r) {
-                continue;
+                return true;
             }
             if matches!(self.game.doc.prop(sp.r, "CanQuery"), Some(Variant::Bool(false))) {
-                continue;
+                return true;
             }
             // Reject parts whose OBB doesn't overlap our swept slab perpendicular to `dir`.
             let rel = sp.xf.pos - box_center;
             let b_p1 = half_extent(&sp.xf, sp.size, perp1);
             if rel.dot(perp1).abs() > p1_half + b_p1 {
-                continue;
+                return true;
             }
             let b_p2 = half_extent(&sp.xf, sp.size, perp2);
             if rel.dot(perp2).abs() > p2_half + b_p2 {
-                continue;
+                return true;
             }
             let rel_coord = rel.dot(dir);
             let part_half = half_extent(&sp.xf, sp.size, dir);
             if rel_coord.abs() - part_half > 1023.0 {
-                continue;
+                return true;
             }
             // Reject glancing-only parts (e.g. spheres/rotated faces with no face normal
             // within `|n · dir| >= 0.3`, matching Studio `getSoftSnaps.thresholdCast`).
@@ -1962,7 +2003,7 @@ impl Editor {
                 .iter()
                 .any(|f| f.normal.dot(dir).abs() >= 0.3);
             if !has_aligned_face {
-                continue;
+                return true;
             }
 
             // Collect target snap planes along `dir` relative to `box_center`:
@@ -1995,7 +2036,8 @@ impl Editor {
                     raw_snaps.push(AxisSoftSnap { distance: dist, point });
                 }
             }
-        }
+            true
+        });
 
         // Keep the `max_snaps` closest snaps to the starting position.
         raw_snaps.sort_by(|a, b| a.distance.abs().total_cmp(&b.distance.abs()));
@@ -2297,6 +2339,7 @@ impl Editor {
         let terrain = self.game.terrain_drawn.as_ref().filter(|(_, tr, _)| {
             !matches!(self.game.doc.prop(*tr, "CanCollide"), Some(Variant::Bool(false)))
         });
+        let aabb_pad = Vec3::splat((-tol).max(0.0) + 1e-3);
         moved.iter().any(|(r, xf, size)| {
             if terrain.is_some_and(|(_, _, vox)| {
                 obb_overlaps_terrain(vox, xf, *size, tol)
@@ -2306,11 +2349,25 @@ impl Editor {
             let kind = self.game.scene.get(*r).map(|sp| sp.draw.mesh).unwrap_or(MeshKind::Block);
             let a = Solid { xf: *xf, size: *size, kind };
             let ra = size.length() * 0.5;
-            self.game.scene.parts.iter().zip(&self.game.scene.bounds).any(|(sp, bd)| {
-                !skip.contains(&sp.r)
-                    && (bd.truncate() - xf.pos).length() <= ra + bd.w
-                    && solids_overlap(&a, &self.solid_of(sp), tol)
-            })
+            let h = size.abs() * 0.5;
+            let ext = xf.rot.x_axis.abs() * h.x
+                + xf.rot.y_axis.abs() * h.y
+                + xf.rot.z_axis.abs() * h.z
+                + aabb_pad;
+            let mut hit = false;
+            self.game.scene.query_aabb(xf.pos - ext, xf.pos + ext, |idx, sp| {
+                if !skip.contains(&sp.r) {
+                    let bd = self.game.scene.bounds[idx];
+                    if (bd.truncate() - xf.pos).length() <= ra + bd.w
+                        && solids_overlap(&a, &self.solid_of(sp), tol)
+                    {
+                        hit = true;
+                        return false;
+                    }
+                }
+                true
+            });
+            hit
         })
     }
 }

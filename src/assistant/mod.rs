@@ -994,7 +994,8 @@ impl Editor {
         self.assistant.load_store();
         self.assistant.egui_ctx = Some(ctx.clone());
 
-        let panel_open = self.ui.panels_open.contains("AI Assistant");
+        let panel_open = self.ui.panels_open.contains("AI Assistant")
+            || self.mobile_ui.open_drawer == Some(crate::mobile_ui::MobileDrawer::Assistant);
         let signed_in_id = self.game.account.active_id();
 
         // Sync Roblox worker lifecycle with signed-in account.
@@ -1114,7 +1115,11 @@ impl Editor {
 
     pub(crate) fn assistant_start_worker(&mut self, account_id: u64, ctx: egui::Context) {
         let Some(shared) = self.game.account.shared_client() else {
-            self.assistant.conn_state = ConnState::SignedOut;
+            self.assistant.conn_state = if self.game.account.checking() {
+                ConnState::Connecting
+            } else {
+                ConnState::SignedOut
+            };
             return;
         };
         let Ok(client) = client_snapshot(&shared) else {

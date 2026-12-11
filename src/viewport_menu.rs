@@ -60,10 +60,7 @@ impl Editor {
                 let clicked_old_menu = was_open && prev_rect.is_some_and(|r| r.contains(p));
                 if !clicked_old_menu {
                     let hit = self
-                        .ui
-                        .show_gui
-                        .then(|| self.game.gui.object_at(p))
-                        .flatten()
+                        .screen_gui_at(p)
                         .or_else(|| self.pick(response.rect, p, ctx.input(|i| i.modifiers.alt)));
                     match hit {
                         Some(r) if !self.game.doc.selection.contains(&r) => self.select(vec![r]),
@@ -119,7 +116,7 @@ impl Editor {
             };
             item(ui,"Cut","Ctrl+X","cut");
             item(ui,"Copy","Ctrl+C","copy");
-            ui.add_enabled_ui(false, |ui| { ui.menu_button("Copy As", |_| {}); });
+            ui.add_enabled_ui(false, |ui| { ui.menu_button(crate::studio_actions::sub_label("Copy As"), |_| {}); });
             item(ui,"Paste","Ctrl+V","paste");
             item(ui,"Paste Into","Ctrl+Shift+V","paste_into");
             item(ui,"Paste at Original Location","","paste_original");
@@ -134,7 +131,7 @@ impl Editor {
             item(ui,"Intersect","Ctrl+Shift+I","intersect");
             item(ui,"Negate","Ctrl+Shift+N","negate");
             item(ui,"Separate","Ctrl+Shift+U","separate");
-            ui.add_enabled_ui(false, |ui| { ui.menu_button("Generate", |_| {}); });
+            ui.add_enabled_ui(false, |ui| { ui.menu_button(crate::studio_actions::sub_label("Generate"), |_| {}); });
             item(ui,"Select Parent(s)","","parents");
             item(ui,"Select Children","","children");
             item(ui,"Zoom to","F","focus");

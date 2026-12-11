@@ -664,23 +664,15 @@ impl Editor {
         let ray = self.game.cam.ray(rect, p);
         let adorn = self.pick_adorn(&ray, |_| true);
         let mut best: Option<(f32, Ref)> = None;
-        let mut invisible_host: Option<(f32, Ref)> = None;
+        // Studio DraggerSchemaCore.getMouseTarget: Workspace:Raycast with
+        // BruteForceAllSlow = true and CollisionGroup = "StudioSelectable"
+        // hits every unlocked BasePart regardless of Transparency or CanCollide
+        // (parts containing the camera are skipped by `ray_part` / `enter_obb`).
         self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
             if sp.locked {
                 return max_t;
             }
             if let Some((t, _)) = self.ray_part(&ray, sp) {
-                // Invisible FX volumes are editor targets, independent of physics.
-                // Prefer ordinary visible geometry so a large volume cannot
-                // intercept every click on the scene inside it.
-                if sp.draw.alpha < 0.02 {
-                    if rustudio_render::effects::is_emitter_host(&self.game.doc, sp.r)
-                        && invisible_host.is_none_or(|(bt, _)| t < bt)
-                    {
-                        invisible_host = Some((t, sp.r));
-                    }
-                    return max_t;
-                }
                 if t < max_t && best.is_none_or(|(bt, _)| t < bt) {
                     best = Some((t, sp.r));
                     return t;
@@ -693,7 +685,7 @@ impl Editor {
                 return Some(ar);
             }
         }
-        let r = best.or(invisible_host)?.1;
+        let r = best?.1;
         Some(if raw { r } else { self.selection_target(r) })
     }
 
@@ -704,7 +696,7 @@ impl Editor {
         let ray = self.game.cam.ray(rect, p);
         let mut best: Option<(f32, Ref)> = None;
         self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
-            if sp.locked || sp.draw.alpha < 0.02 {
+            if sp.locked {
                 return max_t;
             }
             if let Some((t, _)) = self.ray_part(&ray, sp) {
@@ -728,17 +720,8 @@ impl Editor {
         let _p = rustudio_core::bench::scope("viewport_pick_lock");
         let ray = self.game.cam.ray(rect, p);
         let mut best: Option<(f32, Ref)> = None;
-        let mut invisible_host: Option<(f32, Ref)> = None;
         self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
             if let Some((t, _)) = self.ray_part(&ray, sp) {
-                if sp.draw.alpha < 0.02 {
-                    if rustudio_render::effects::is_emitter_host(&self.game.doc, sp.r)
-                        && invisible_host.is_none_or(|(bt, _)| t < bt)
-                    {
-                        invisible_host = Some((t, sp.r));
-                    }
-                    return max_t;
-                }
                 if t < max_t && best.is_none_or(|(bt, _)| t < bt) {
                     best = Some((t, sp.r));
                     return t;
@@ -746,7 +729,7 @@ impl Editor {
             }
             max_t
         });
-        let r = best.or(invisible_host)?.1;
+        let r = best?.1;
         Some(if raw { r } else { self.selection_target(r) })
     }
 
@@ -1968,10 +1951,18 @@ impl Editor {
                     let local = parent.to_local(&world);
                     self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(local.to_cframe()));
                 }
-                let joint_highlights = if self.join_surfaces {
-                    self.compute_joint_preview(&part_refs, &already_connected).highlights
+                let (joint_highlights, computed_asm) = if self.join_surfaces {
+                    let asm = drag.prepared_joints.same_assembly.clone().unwrap_or_else(|| {
+                        std::rc::Rc::new(
+                            crate::part_drag::rigid_assembly(&self.game.doc, &part_refs)
+                                .into_iter()
+                                .collect(),
+                        )
+                    });
+                    let hl = self.compute_joint_preview(&part_refs, &already_connected, Some(&asm)).highlights;
+                    (hl, Some(asm))
                 } else {
-                    Vec::new()
+                    (Vec::new(), None)
                 };
                 let total_amount = amount_base + achieved_amount;
                 let snapped = match h.tool {
@@ -1986,6 +1977,9 @@ impl Editor {
                     d.amount = total_amount;
                     d.last_good = achieved_amount;
                     d.joint_highlights = joint_highlights;
+                    if let Some(asm) = computed_asm {
+                        d.prepared_joints.same_assembly = Some(asm);
+                    }
                     for (r, orig_cf) in orig_cframes {
                         d.ik_originals
                             .entry(r)
@@ -2075,15 +2069,26 @@ impl Editor {
             let local = parent.to_local(&world);
             self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(local.to_cframe()));
         }
-        let joint_highlights = if self.join_surfaces && !part_refs.is_empty() {
-            self.compute_joint_preview(&part_refs, &already_connected).highlights
+        let (joint_highlights, computed_asm) = if self.join_surfaces && !part_refs.is_empty() {
+            let asm = drag.prepared_joints.same_assembly.clone().unwrap_or_else(|| {
+                std::rc::Rc::new(
+                    crate::part_drag::rigid_assembly(&self.game.doc, &part_refs)
+                        .into_iter()
+                        .collect(),
+                )
+            });
+            let hl = self.compute_joint_preview(&part_refs, &already_connected, Some(&asm)).highlights;
+            (hl, Some(asm))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         if let Some(d) = self.drag.as_mut() {
             d.amount = total_amount;
             d.last_good = amount;
             d.joint_highlights = joint_highlights;
+            if let Some(asm) = computed_asm {
+                d.prepared_joints.same_assembly = Some(asm);
+            }
             d.moved |= amount.abs() > 1e-4 || amount_base.abs() > 1e-4;
         }
     }
@@ -2202,7 +2207,11 @@ impl Editor {
         changes.extend(self.apply_motor6d_fixups(&drag.prepared_joints));
         let part_refs: Vec<Ref> = drag.parts.iter().map(|(r, _, _)| *r).collect();
         let created_joints = if self.join_surfaces && !part_refs.is_empty() {
-            let preview = self.compute_joint_preview(&part_refs, &drag.prepared_joints.already_connected);
+            let preview = self.compute_joint_preview(
+                &part_refs,
+                &drag.prepared_joints.already_connected,
+                drag.prepared_joints.same_assembly.as_deref(),
+            );
             self.create_preview_joints(&preview)
         } else {
             Vec::new()
@@ -2304,7 +2313,7 @@ impl Editor {
             None => if mobile { full } else { panel },
         };
         self.game.viewport_rect = rect;
-        self.game.native_safe_insets = crate::android_bridge::play_safe_insets_dp(ui.ctx().pixels_per_point());
+        self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ui.ctx());
         rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
         let selector = self.view_selector_rect(ui.ctx(), rect);
         let native_view_selector = !immersive
@@ -2391,7 +2400,8 @@ impl Editor {
             || self.pinch_scale.is_some()
             || self.part_drag.is_some()
             || self.marquee.is_some()
-            || self.mobile_ui.look_touch.is_some();
+            || self.mobile_ui.look_touch.is_some()
+            || self.game.look_grab.is_some();
         let over_comment = active_ptr.is_some_and(|p| self.part_comments.hit_test_pin(p));
         let over_ui_layer = ui_popup_open
             || over_comment
@@ -2501,6 +2511,8 @@ impl Editor {
                     self.game.cam.orbit(delta.x, delta.y, &prefs);
                 }
             }
+        } else if self.game.look_grab.is_some() {
+            self.game.release_look_grab(&ctx);
         }
         // WASD / Q / E fly the camera wherever the mouse is (Studio), except
         // while a text field or the script editor has the keyboard, a game
@@ -2684,6 +2696,7 @@ impl Editor {
             && self.weld_place.is_none();
         self.hover = if hover_handle.is_none()
             && self.drag.is_none()
+            && self.part_drag.is_none()
             && self.marquee.is_none()
             && !in_play
             && (!touch_ui || vm_active)
@@ -3937,7 +3950,8 @@ impl Editor {
             if let Some(p) = click_pointer {
                 self.mobile_ui.context_popover = None;
                 self.mobile_ui.open_dropdown = None;
-                // A GUI object under the cursor is picked first, as in Studio.
+                // A ScreenGui object under the cursor is picked first, as in Studio.
+                // SurfaceGuis / BillboardGuis on parts fall through to 3D part selection.
                 // Alt+Click over overlapping ScreenGui objects cycles through the stack.
                 let gui_hit = if self.ui.show_gui {
                     if alt {
@@ -3950,10 +3964,10 @@ impl Editor {
                                 .unwrap_or(stack[0]);
                             Some(next)
                         } else {
-                            self.game.gui.object_at(p)
+                            self.screen_gui_at(p)
                         }
                     } else {
-                        self.game.gui.object_at(p)
+                        self.screen_gui_at(p)
                     }
                 } else {
                     None
@@ -5952,7 +5966,7 @@ impl Editor {
             }
             let screen = ctx.content_rect();
             let portrait = screen.height() > screen.width();
-            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let insets = crate::android_bridge::safe_insets_for(ctx);
             let slide = if !portrait { self.mobile_ui.drawer_slide() } else { 0.0 };
             let drawer_w = if slide > 0.005 {
                 ((screen.width() * 0.38).clamp(250.0, 360.0) + 8.0) * slide
@@ -10024,5 +10038,82 @@ pub(crate) mod gizmo_tests {
             ed.game.gui.layout.get(&frame),
             ed.game.doc.selection,
         );
+    }
+
+    #[test]
+    fn pick_selects_fully_transparent_thin_surface_gui_part() {
+        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, UDim, UDim2, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let (mut app, baseplate, _) =
+            scale_test_editor(Vec3::new(512.0, 16.0, 512.0), Vec3::new(0.0, -8.0, 0.0));
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let model = ed.game.doc.insert(ws, InstanceBuilder::new("Model").with_name("Monk Fennec"));
+        let fennec_cf = CFrame::new(
+            Vector3::new(0.0, 1.5, 0.0),
+            Matrix3::new(
+                Vector3::new(-0.9978205, 0.0, 0.0659859),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(-0.0659859, 0.0, -0.9978206),
+            ),
+        );
+        let part = ed.game.doc.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Fennec")
+                .with_property("Anchored", true)
+                .with_property("CanCollide", false)
+                .with_property("Transparency", 1.0_f32)
+                .with_property("Size", Vector3::new(3.0, 3.0, 0.001))
+                .with_property("CFrame", fennec_cf),
+        );
+        for face in [2u32, 5u32] {
+            let sg = ed.game.doc.insert(
+                part,
+                InstanceBuilder::new("SurfaceGui")
+                    .with_name("SurfaceGui")
+                    .with_property("Face", Enum::from_u32(face))
+                    .with_property("LightInfluence", 1.0_f32),
+            );
+            ed.game.doc.insert(
+                sg,
+                InstanceBuilder::new("ImageLabel")
+                    .with_name("ImageLabel")
+                    .with_property("BackgroundTransparency", 1.0_f32)
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+            );
+        }
+
+        // Camera facing the thin transparent part over the Baseplate behind it.
+        ed.game.cam.pos = Vec3::new(0.0, 1.5, 6.0);
+        ed.game.cam.yaw = 0.0;
+        ed.game.cam.pitch = 0.0;
+        ed.game.scene.sync(&mut ed.game.doc);
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let center = rect.center();
+
+        // Clicking a SurfaceGui must not be intercepted as a 2D ScreenGui click.
+        assert_eq!(ed.screen_gui_at(center), None);
+
+        // Normal viewport pick selects the parent Model (Monk Fennec), not the Baseplate behind it.
+        assert_eq!(ed.pick(rect, center, false), Some(model));
+        assert_ne!(ed.pick(rect, center, false), Some(baseplate));
+
+        // Alt+Click (raw) selects the transparent thin Part itself.
+        assert_eq!(ed.pick(rect, center, true), Some(part));
+
+        // Hit-distance pick and Lock-tool pick also hit the transparent Part.
+        let (hit_ref, hit_pos) = ed.pick_with_hit(rect, center, false).expect("should hit Monk Fennec");
+        assert_eq!(hit_ref, model);
+        assert!(hit_pos.z.abs() < 0.05, "expected hit near z=0, got {hit_pos:?}");
+        assert_eq!(ed.pick_lock_target(rect, center, true), Some(part));
+
+        // Respecting Locked = true skips the part (Studio DraggerSchemaCore.getSelectableWithCache).
+        ed.game.doc.set_prop_live(part, rbx_dom_weak::ustr("Locked"), Variant::Bool(true));
+        ed.game.scene.sync(&mut ed.game.doc);
+        assert_ne!(ed.pick(rect, center, false), Some(model));
+        assert_eq!(ed.pick_lock_target(rect, center, true), Some(part));
     }
 }

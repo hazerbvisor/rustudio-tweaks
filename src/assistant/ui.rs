@@ -471,7 +471,9 @@ fn render_message_actions(ui: &mut egui::Ui, msg_key: &str, text: &str, align_ri
         }
     };
     if align_right {
-        ui.with_layout(Layout::right_to_left(Align::Center), draw_btns);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), draw_btns);
+        });
     } else {
         ui.horizontal(draw_btns);
     }
@@ -535,13 +537,11 @@ impl Editor {
                 (theme::warn(), format!("{prov}: API key needed"))
             };
         }
-        match &self.assistant.conn_state {
-            ConnState::Connected => (OK_GREEN, "Connected to Roblox Assistant".into()),
-            ConnState::Connecting => (theme::warn(), "Connecting to Roblox Realtime…".into()),
-            ConnState::SignedOut => (theme::text_dim(), "Sign in to Roblox or add an API key".into()),
-            ConnState::Disconnected => (theme::warn(), "Disconnected (reconnecting…)".into()),
-            ConnState::Error(e) => (theme::error(), format!("Connection error: {e}")),
-        }
+        roblox_conn_status_dot(
+            &self.assistant.conn_state,
+            self.game.account.signed_in(),
+            self.game.account.checking() || self.game.account.active_id().is_some(),
+        )
     }
 
     /// Measured width of [`Self::assistant_top_button`].
@@ -892,13 +892,18 @@ impl Editor {
         if transcript_h >= 24.0 {
         egui::ScrollArea::vertical()
             .id_salt("assistant_transcript_scroll")
+            .min_scrolled_height(transcript_h)
             .max_height(transcript_h)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.set_min_height((transcript_h - 4.0).max(0.0));
                 Frame::new()
-                    .inner_margin(Margin::symmetric(16, 14))
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 12,
+                        bottom: 4,
+                    })
                     .show(ui, |ui| {
                         let content_w = ui.available_width().max(120.0);
                         ui.set_width(content_w);
@@ -960,6 +965,7 @@ impl Editor {
                                 let expanded_groups = &mut self.assistant.expanded_activity_groups;
 
                                 for (si, seg) in segments.iter().enumerate() {
+                                    let is_last = si + 1 == segments.len();
                                     let next_is_activity = matches!(
                                         segments.get(si + 1),
                                         Some(TranscriptSegment::ActivityGroup { .. })
@@ -974,7 +980,9 @@ impl Editor {
                                                 render_user_bubble(ui, msg_text, content_w);
                                                 render_message_actions(ui, &msg_key, msg_text, true);
                                             }
-                                            ui.add_space(10.0);
+                                            if !is_last {
+                                                ui.add_space(10.0);
+                                            }
                                         }
                                         TranscriptSegment::AssistantText { msg_idx } => {
                                             let msg_key = format!("a:{}:{}", thread.id, msg_idx);
@@ -987,7 +995,9 @@ impl Editor {
                                                     render_message_actions(ui, &msg_key, msg_text, false);
                                                 }
                                             }
-                                            ui.add_space(if next_is_activity { 8.0 } else { 12.0 });
+                                            if !is_last {
+                                                ui.add_space(if next_is_activity { 8.0 } else { 12.0 });
+                                            }
                                         }
                                         TranscriptSegment::AssistantWaiting => {
                                             ui.horizontal(|ui| {
@@ -999,7 +1009,9 @@ impl Editor {
                                                         .color(text_muted()),
                                                 );
                                             });
-                                            ui.add_space(12.0);
+                                            if !is_last {
+                                                ui.add_space(12.0);
+                                            }
                                         }
                                         TranscriptSegment::ActivityGroup {
                                             key,
@@ -1016,7 +1028,9 @@ impl Editor {
                                             ) {
                                                 tool_decision = Some(dec);
                                             }
-                                            ui.add_space(10.0);
+                                            if !is_last {
+                                                ui.add_space(10.0);
+                                            }
                                         }
                                     }
                                 }
@@ -1025,6 +1039,7 @@ impl Editor {
                             // Interactive Ask Questions card
                             if let Some(active) = &mut self.assistant.active_tool {
                                 if let ActiveToolKind::Questions { questions } = &mut active.kind {
+                                    ui.add_space(10.0);
                                     Frame::new()
                                         .fill(composer_bg())
                                         .corner_radius(CornerRadius::same(10))
@@ -1115,9 +1130,11 @@ impl Editor {
                                 });
                             }
                         }
-                        // Bottom breathing room inside scroll content so the last message
-                        // can scroll cleanly above the floating selection/context strip.
-                        ui.add_space(28.0);
+                        // Reserve clearance only when a floating selection chip sits on the
+                        // left above the composer so Copy/Select stays clickable above it.
+                        if !compact_ime && !self.game.doc.selection.is_empty() {
+                            ui.add_space(20.0);
+                        }
                     });
                 if self.assistant.scroll_to_bottom {
                     ui.scroll_to_cursor(Some(Align::BOTTOM));
@@ -3401,7 +3418,7 @@ fn friendly_error_text(raw: &str) -> String {
 /// bullet/numbered/task lists with hanging indents, blockquotes, horizontal
 /// rules, and inline bold/italic/bold-italic/strikethrough/code/links.
 fn render_markdown(ui: &mut egui::Ui, text: &str) {
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text.trim_end().lines().collect();
     let mut i = 0usize;
     let mut block_idx = 0usize;
 
@@ -4454,6 +4471,80 @@ mod tests {
         assert!(a.is_busy());
         a.cancel_active();
         assert!(!a.is_busy());
+    }
+
+    #[test]
+    fn roblox_status_omits_sign_in_when_signed_in_and_omits_api_key_copy() {
+        let (_, signed_out_msg) = roblox_conn_status_dot(&ConnState::SignedOut, false, false);
+        assert_eq!(signed_out_msg, "Sign in to Roblox");
+        assert!(!signed_out_msg.to_ascii_lowercase().contains("api key"));
+
+        let (_, signed_in_msg) = roblox_conn_status_dot(&ConnState::SignedOut, true, true);
+        assert!(!signed_in_msg.to_ascii_lowercase().contains("sign in"));
+
+        let (_, checking_msg) = roblox_conn_status_dot(&ConnState::SignedOut, false, true);
+        assert!(!checking_msg.to_ascii_lowercase().contains("sign in"));
+    }
+
+    #[test]
+    fn message_actions_row_is_compact_for_both_user_and_assistant_in_tall_scroll_area() {
+        let ctx = egui::Context::default();
+        let mut user_actions_h = 0.0f32;
+        let mut assistant_actions_h = 0.0f32;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(360.0);
+            egui::ScrollArea::vertical()
+                .min_scrolled_height(420.0)
+                .max_height(420.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // Even if an ancestor has tall available height, neither right-aligned
+                    // (user) nor left-aligned (assistant) action rows may expand vertically.
+                    ui.set_min_height(416.0);
+                    render_user_bubble(ui, "Inspect the current place.", 320.0);
+                    let y0 = ui.cursor().min.y;
+                    render_message_actions(ui, "u:t1:0", "Inspect the current place.", true);
+                    let y1 = ui.cursor().min.y;
+                    user_actions_h = y1 - y0;
+
+                    render_markdown(ui, "All done.\n\n\n");
+                    let y2 = ui.cursor().min.y;
+                    render_message_actions(ui, "a:t1:1", "All done.", false);
+                    let y3 = ui.cursor().min.y;
+                    assistant_actions_h = y3 - y2;
+                });
+        });
+        out.textures_delta.clear();
+        assert!(
+            user_actions_h > 0.0 && user_actions_h < 36.0,
+            "user actions row expanded vertically: {user_actions_h}dp"
+        );
+        assert!(
+            assistant_actions_h > 0.0 && assistant_actions_h < 36.0,
+            "assistant actions row expanded vertically: {assistant_actions_h}dp"
+        );
+    }
+}
+
+fn roblox_conn_status_dot(
+    conn_state: &ConnState,
+    signed_in: bool,
+    checking_or_active: bool,
+) -> (Color32, String) {
+    match conn_state {
+        ConnState::Connected => (OK_GREEN, "Connected to Roblox Assistant".into()),
+        ConnState::Connecting => (theme::warn(), "Connecting to Roblox Realtime…".into()),
+        ConnState::SignedOut => {
+            if signed_in {
+                (theme::text_dim(), "Roblox Assistant".into())
+            } else if checking_or_active {
+                (theme::warn(), "Connecting to Roblox Realtime…".into())
+            } else {
+                (theme::text_dim(), "Sign in to Roblox".into())
+            }
+        }
+        ConnState::Disconnected => (theme::warn(), "Disconnected (reconnecting…)".into()),
+        ConnState::Error(e) => (theme::error(), format!("Connection error: {e}")),
     }
 }
 

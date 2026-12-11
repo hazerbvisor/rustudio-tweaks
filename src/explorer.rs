@@ -803,7 +803,7 @@ impl Editor {
             for i in range {
                 let (r, depth) = rows[i];
                 let top = ui.cursor().min.y;
-                self.explorer_row(ui, r, depth, &mut actions);
+                self.explorer_row(ui, r, depth, row_h, &mut actions);
                 drawn.push((r, Rect::from_min_max(egui::pos2(ui.min_rect().min.x, top), egui::pos2(ui.max_rect().max.x, top + row_h))));
                 self.hud.explorer_rows += 1;
             }
@@ -1044,7 +1044,7 @@ impl Editor {
         }
     }
 
-    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, actions: &mut Vec<RowAction>) {
+    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_h: f32, actions: &mut Vec<RowAction>) {
         let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
             return;
         };
@@ -1064,7 +1064,6 @@ impl Editor {
         let touch_multi = !mobile
             && (cfg!(any(target_os = "ios", target_os = "android"))
                 || rustudio_core::rustudio_settings::touch_device());
-        let row_h = if mobile { MOBILE_ROW_H } else { ROW_H };
         let row_sense = if mobile {
             Sense::click()
         } else {
@@ -1613,11 +1612,12 @@ impl Editor {
             .close_behavior(close_behavior)
             .at_pointer_fixed()
             .show(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.set_min_width(if touch { 180.0 } else { 200.0 });
             if !selected {
                 actions.push(RowAction::Click(r, false, false));
             }
-            let item = |ui: &mut egui::Ui, label: &str, enabled: bool| ui.add_enabled(enabled, egui::Button::new(label).frame(false)).clicked();
+            let item = |ui: &mut egui::Ui, label: &str, enabled: bool| ui.add_enabled(enabled, egui::Button::new(label)).clicked();
             if item(ui, "Cut", true) {
                 actions.push(RowAction::Action("cut"));
                 ui.close();
@@ -2173,5 +2173,235 @@ mod tests {
         assert!(contrast_ratio(dark_fg, dark_sel_bg) >= 7.0);
         let dark_caret = selection_dim_fg_for(dark_sel_bg, Color32::WHITE, theme::defaults::TEXT, theme::defaults::TEXT_DIM);
         assert!(contrast_ratio(dark_caret, dark_sel_bg) >= 4.5);
+    }
+
+    #[test]
+    fn touch_desktop_rows_match_show_rows_stride_without_bottom_gap() {
+        struct RestoreUiMode {
+            prev_mobile: bool,
+            prev_touch: bool,
+        }
+        impl std::ops::Drop for RestoreUiMode {
+            fn drop(&mut self) {
+                rustudio_core::rustudio_settings::set_mobile_ui_session(self.prev_mobile);
+                rustudio_core::rustudio_settings::set_touch_device(self.prev_touch);
+            }
+        }
+        let _restore = RestoreUiMode {
+            prev_mobile: rustudio_core::rustudio_settings::mobile_ui(),
+            prev_touch: rustudio_core::rustudio_settings::touch_device(),
+        };
+        rustudio_core::rustudio_settings::set_mobile_ui_session(false);
+        rustudio_core::rustudio_settings::set_touch_device(true);
+        assert_eq!(explorer_row_h(), TOUCH_DESKTOP_ROW_H);
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = Document::new_place();
+        let sg = ed
+            .game
+            .doc
+            .find_child(ed.game.doc.dom.root_ref(), "StarterGui")
+            .expect("StarterGui exists");
+        for i in 0..8 {
+            ed.game.doc.insert(
+                sg,
+                InstanceBuilder::new("ScreenGui").with_name(format!("Gui{i}")),
+            );
+        }
+        ed.explorer.expanded.insert(sg);
+
+        let panel_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 240.0));
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(panel_rect),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ed.explorer_ui(ui);
+                    });
+            })
+            .textures_delta
+            .clear();
+        }
+
+        let rects = &ed.explorer.row_rects;
+        assert!(rects.len() >= 4, "expected several drawn rows, got {}", rects.len());
+        for pair in rects.windows(2) {
+            let stride = pair[1].1.min.y - pair[0].1.min.y;
+            assert!(
+                (stride - TOUCH_DESKTOP_ROW_H).abs() < 0.01,
+                "row stride {stride} must match TOUCH_DESKTOP_ROW_H ({TOUCH_DESKTOP_ROW_H})"
+            );
+        }
+        let first_top = rects.first().unwrap().1.min.y;
+        let last_bottom = rects.last().unwrap().1.max.y;
+        assert!(
+            last_bottom - first_top >= ed.explorer.view_h - 1.0,
+            "drawn rows ({}..{}) must fill viewport height {} without a blank bottom gap",
+            first_top,
+            last_bottom,
+            ed.explorer.view_h
+        );
+    }
+
+    #[test]
+    fn context_menu_items_show_hover_and_align_with_submenus() {
+        struct RestoreUiMode {
+            prev_mobile: bool,
+            prev_touch: bool,
+        }
+        impl std::ops::Drop for RestoreUiMode {
+            fn drop(&mut self) {
+                rustudio_core::rustudio_settings::set_mobile_ui_session(self.prev_mobile);
+                rustudio_core::rustudio_settings::set_touch_device(self.prev_touch);
+            }
+        }
+        let _restore = RestoreUiMode {
+            prev_mobile: rustudio_core::rustudio_settings::mobile_ui(),
+            prev_touch: rustudio_core::rustudio_settings::touch_device(),
+        };
+        rustudio_core::rustudio_settings::set_mobile_ui_session(false);
+        rustudio_core::rustudio_settings::set_touch_device(false);
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = Document::new_place();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 640.0));
+        let run = |ed: &mut Editor, events: Vec<egui::Event>, time: f64| -> Vec<egui::epaint::ClippedShape> {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ed.explorer_ui(ui);
+                    });
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        let mut t = 0.0;
+        let _ = run(ed, Vec::new(), t);
+        let row_pos = ed
+            .explorer
+            .row_rects
+            .first()
+            .expect("at least one Explorer row")
+            .1
+            .center();
+
+        // Right-click the row to open its context menu.
+        t += 0.05;
+        let _ = run(
+            ed,
+            vec![
+                egui::Event::PointerMoved(row_pos),
+                egui::Event::PointerButton {
+                    pos: row_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            t,
+        );
+        t += 0.05;
+        let _ = run(
+            ed,
+            vec![
+                egui::Event::PointerMoved(row_pos),
+                egui::Event::PointerButton {
+                    pos: row_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            t,
+        );
+        t += 0.05;
+        let shapes = run(ed, vec![egui::Event::PointerMoved(row_pos)], t);
+
+        fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Rect> {
+            fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<Rect> {
+                match shape {
+                    egui::epaint::Shape::Text(ts) if ts.galley.text() == needle => {
+                        Some(ts.galley.rect.translate(ts.pos.to_vec2()))
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        fn has_fill_covering(shapes: &[egui::epaint::ClippedShape], pt: Pos2, color: Color32) -> bool {
+            fn walk(shape: &egui::epaint::Shape, pt: Pos2, color: Color32) -> bool {
+                match shape {
+                    egui::epaint::Shape::Rect(rs) => {
+                        rs.fill == color && rs.rect.contains(pt)
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().any(|s| walk(s, pt, color)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|cs| walk(&cs.shape, pt, color))
+        }
+
+        let cut_rect = find_text_rect(&shapes, "Cut").expect("Cut item rendered");
+        let copy_as_rect = find_text_rect(&shapes, "Copy As").expect("Copy As submenu rendered");
+        let disabled_rect = find_text_rect(&shapes, "Show Orientation Indicator")
+            .expect("disabled item rendered");
+
+        // Regular items and submenu buttons must share the same left alignment.
+        assert!(
+            (cut_rect.min.x - copy_as_rect.min.x).abs() < 0.5,
+            "Cut (x={}) and Copy As (x={}) must align horizontally",
+            cut_rect.min.x,
+            copy_as_rect.min.x
+        );
+
+        // Hovering an enabled item ("Cut") paints the hover highlight background.
+        let cut_center = cut_rect.center();
+        t += 0.05;
+        let _ = run(ed, vec![egui::Event::PointerMoved(cut_center)], t);
+        t += 0.05;
+        let hovered_shapes = run(ed, vec![egui::Event::PointerMoved(cut_center)], t);
+        assert!(
+            has_fill_covering(&hovered_shapes, cut_center, theme::hover_bg()),
+            "hovering Cut at {cut_center:?} must paint hover_bg {:?}",
+            theme::hover_bg()
+        );
+
+        // Hovering a disabled item must NOT paint the hover highlight background.
+        let disabled_center = disabled_rect.center();
+        t += 0.05;
+        let _ = run(ed, vec![egui::Event::PointerMoved(disabled_center)], t);
+        t += 0.05;
+        let disabled_shapes = run(ed, vec![egui::Event::PointerMoved(disabled_center)], t);
+        assert!(
+            !has_fill_covering(&disabled_shapes, disabled_center, theme::hover_bg()),
+            "hovering disabled item must not paint hover_bg"
+        );
     }
 }
