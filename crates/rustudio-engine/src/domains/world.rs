@@ -165,6 +165,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("ClearVoxelsAsync_beta", "Terrain"),
     ("ApplyTransform", "TerrainRegion"),
     ("ApplyTransformSubregion", "TerrainRegion"),
+    ("GetBlock", "TerrainWriteOperation"),
+    ("CommitBlock", "TerrainWriteOperation"),
+    ("CommitBlock", "TerrainModifyOperation"),
+    ("CommitBlock", "TerrainIterateOperation"),
     // Misc
     ("SetTextureOffset", "Beam"),
     ("Clear", "Trail"),
@@ -224,6 +228,11 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("Equipped", "SkateboardPlatform"),
     ("equipped", "SkateboardPlatform"),
     ("GridBackendReloadRequired", "Terrain"),
+    // world_terrain_ops.rs: the voxel operations' blocks, a frame after
+    // they are made.
+    ("Ready", "TerrainReadOperation"),
+    ("Ready", "TerrainModifyOperation"),
+    ("Ready", "TerrainIterateOperation"),
 ];
 
 pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
@@ -294,6 +303,7 @@ pub fn on_enter(lua: &Lua) {
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     camera::step(lua, dt)?;
+    terrain::step(lua)?;
     if world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
         return Ok(());
     }
