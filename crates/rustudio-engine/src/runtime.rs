@@ -12712,10 +12712,21 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 store_prop(lua, inst.0, canon, v)
             })?,
         )?;
+        // RaycastParams / OverlapParams / CatalogSearchParams (library.luau):
+        // a plain userdata with the library's metatable. typeof reads its
+        // `__type`, also as the fastcall builtin in sandboxed scripts; a
+        // newproxy's it ignores (Luau's luaT_objtypename).
+        let rs_params_object = lua.create_function(|lua, mt: Table| unsafe {
+            lua.exec_raw::<Value>(mt, |l| {
+                mlua::ffi::lua_newuserdata(l, 0);
+                mlua::ffi::lua_insert(l, 1);
+                mlua::ffi::lua_setmetatable(l, 1);
+            })
+        })?;
         let stop_lua_signals: Option<Function> = lua
             .load(include_str!("library.luau"))
             .set_name("=rustudio.library")
-            .call((rs_create, rs_fire))?;
+            .call((rs_create, rs_fire, rs_params_object))?;
         if let Some(stop_fn) = stop_lua_signals {
             lua.set_named_registry_value("rs_stop_lua_signals", stop_fn)?;
         }
@@ -13733,6 +13744,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 ix.by_parent.remove(r);
             }
         }
+        domains::world::forget_collected(lua, &freed);
         freed
     }
 

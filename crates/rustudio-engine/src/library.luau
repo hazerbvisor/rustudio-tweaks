@@ -1,6 +1,6 @@
 -- rustudio engine library: services and members written in Luau, following
 -- the public Roblox docs. Loaded once per runtime after the prelude.
-local create, fire = ...
+local create, fire, rs_params_object = ...
 local M = __rs_lua_methods
 -- The running thread's identity (src/security.rs; the globals go after load).
 local rs_identity = __rs_identity
@@ -2543,16 +2543,6 @@ function M.__rs_install_params()
         OverlapParams = setmetatable({}, { __mode = "k" }),
         CatalogSearchParams = setmetatable({}, { __mode = "k" }),
     }
-    local orig_typeof = typeof
-    typeof = function(v)
-        local t = orig_typeof(v)
-        if t == "userdata" then
-            if params_data.RaycastParams[v] ~= nil then return "RaycastParams" end
-            if params_data.OverlapParams[v] ~= nil then return "OverlapParams" end
-            if params_data.CatalogSearchParams[v] ~= nil then return "CatalogSearchParams" end
-        end
-        return t
-    end
     local filter_lists = {
         FilterDescendantsInstances = true,
         ExcludeInstances = true,
@@ -2778,8 +2768,8 @@ function M.__rs_install_params()
                     local cast = params_casts[key]
                     data[key] = if cast then cast(val) else val
                 end
-                local obj = newproxy(true)
-                local mt = getmetatable(obj)
+                local mt = {}
+                local obj = rs_params_object(mt)
                 mt.__type = type_name
                 mt.__metatable = "The metatable is locked"
                 mt.__index = idx_fn
@@ -2890,8 +2880,8 @@ function M.__rs_install_params()
                 local cast = catalog_casts[key]
                 data[key] = if cast then cast(val) else val
             end
-            local obj = newproxy(true)
-            local mt = getmetatable(obj)
+            local mt = {}
+            local obj = rs_params_object(mt)
             mt.__type = "CatalogSearchParams"
             mt.__metatable = "The metatable is locked"
             mt.__index = idx_fn

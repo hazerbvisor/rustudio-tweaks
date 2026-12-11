@@ -258,20 +258,11 @@ impl Camera {
             .as_mat4()
     }
 
-    /// Half the orthographic view's width and height (studs): Studio sizes
-    /// the height (Vertical), width (Horizontal), diagonal or larger side
-    /// (MaxAxis) by OrthographicSize; ViewStretch widens it.
+    /// Half the orthographic view's width and height (studs), see
+    /// [`ortho_half_extents`].
     pub(crate) fn ortho_half(&self, aspect: f32) -> Option<(f32, f32)> {
         let (size, mode) = self.ortho?;
-        let a = aspect.max(0.01);
-        let s = size * 0.5;
-        let h = match mode {
-            1 => s / a,
-            2 => s / (1.0 + a * a).sqrt(),
-            3 if a >= 1.0 => s / a,
-            _ => s,
-        };
-        Some((h * a * self.stretch.max(1e-3), h))
+        Some(ortho_half_extents(size, mode, aspect, self.stretch))
     }
 
     fn apply_ndc_offset(&self, proj: Mat4) -> Mat4 {
@@ -513,6 +504,23 @@ impl Camera {
         let dist = ((at.as_dvec3() - self.pos_d()).dot(self.forward().as_dvec3())).max(0.1) as f32;
         2.0 * dist * (self.fov_deg.to_radians() * 0.5).tan() / rect.height().max(1.0)
     }
+}
+
+/// Half an orthographic view's width and height (studs): Studio sizes the
+/// height (Vertical), width (Horizontal), diagonal or larger side (MaxAxis)
+/// by OrthographicSize; ViewStretch widens it. `mode` is OrthographicMode's
+/// api-dump value (0 Vertical, 1 Horizontal, 2 Diagonal, 3 MaxAxis); the
+/// engine's Camera:WorldToViewportPoint / ViewportPointToRay use it too.
+pub fn ortho_half_extents(size: f32, mode: u32, aspect: f32, stretch: f32) -> (f32, f32) {
+    let a = aspect.max(0.01);
+    let s = size * 0.5;
+    let h = match mode {
+        1 => s / a,
+        2 => s / (1.0 + a * a).sqrt(),
+        3 if a >= 1.0 => s / a,
+        _ => s,
+    };
+    (h * a * stretch.max(1e-3), h)
 }
 
 #[cfg(test)]
