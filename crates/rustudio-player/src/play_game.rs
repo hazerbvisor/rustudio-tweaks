@@ -104,6 +104,7 @@ fn tool_has_required_handle(d: &Document, tool: Ref) -> bool {
 struct Walk {
     target: Vec3,
     since: f64,
+    side: Side,
 }
 
 struct Track {
@@ -1258,6 +1259,7 @@ impl Game {
         self.with_side(Side::Client, |rt, _, _| {
             let m = rt.begin_tool_mouse();
             rt.fire(ct, "Equipped", vec![m]);
+            rt.dispatch();
         });
     }
 
@@ -1351,16 +1353,26 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     s.game.move_target = Some(target);
                 }
-            } else if side == Side::Server {
+            } else {
                 let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
                 if let Some(s) = self.play.as_mut() {
-                    s.game.walks.insert(h, Walk { target, since: now });
+                    s.game.walks.insert(h, Walk { target, since: now, side });
                 }
             }
         }
         // (Server Authority: the client's Humanoid.Jump moves nothing; the
         // server's Jump comes from the player's ControlState.)
-        for h in reqs.jumps {
+        // ChangeState(Jumping) on a Humanoid no player owns (an NPC) jumps it
+        // as Humanoid.Jump does (Studio 0.750: a grounded server NPC rises
+        // and goes to Freefall); a player's goes to its controller with the
+        // other ChangeState requests below.
+        let npc_jumps: Vec<Ref> = reqs
+            .change_state
+            .iter()
+            .filter(|(h, state)| state == "Jumping" && target_client_for(*h, self).is_none())
+            .map(|(h, _)| *h)
+            .collect();
+        for h in reqs.jumps.into_iter().chain(npc_jumps) {
             if let Some(idx) = target_client_for(h, self) {
                 if side == Side::Client && server_authority {
                     continue;
@@ -1406,7 +1418,15 @@ impl Game {
                 }
             }
             let tool = match (side, tool) {
-                (Side::Client, Some(t)) => self.server_of(t),
+                (Side::Client, Some(t)) => {
+                    let st = self.server_of(t);
+                    // Client may only replicate equipping tools from its own Backpack or Workspace directly.
+                    let allowed = st.is_some_and(|st| {
+                        let p = self.doc.dom.get_by_ref(st).map(|i| i.parent());
+                        p == self.backpack() || p == self.doc.workspace()
+                    });
+                    if allowed { st } else { continue }
+                }
                 (_, t) => t,
             };
             match tool {
@@ -1437,6 +1457,10 @@ impl Game {
                         s.game.forced_state = Some(state);
                     }
                 }
+            } else if side == Side::Server {
+                if let Some(s) = self.play.as_mut() {
+                    s.npcs.forced.insert(h, state);
+                }
             }
         }
         for (seat, h) in reqs.sits {
@@ -1463,6 +1487,15 @@ impl Game {
                         } else {
                             s.game.states_off.insert(state);
                         }
+                    }
+                }
+            } else if side == Side::Server {
+                if let Some(s) = self.play.as_mut() {
+                    let entry = s.npcs.states_off.entry(h).or_default();
+                    if on {
+                        entry.remove(&state);
+                    } else {
+                        entry.insert(state);
                     }
                 }
             }
@@ -1527,6 +1560,10 @@ impl Game {
         }
         self.unequip_tool();
         self.with_side(Side::Server, |rt, _, _| rt.apply_parent(tool, model));
+        let in_ws = self.doc.workspace().is_some_and(|ws| self.doc.is_ancestor(ws, model));
+        if !in_ws {
+            return;
+        }
         let handle = tool_handle(&self.doc, tool);
         let parts: Vec<Ref> = self
             .doc
@@ -1556,7 +1593,8 @@ impl Game {
             });
         }
         self.with_side(Side::Server, |rt, _, _| {
-            rt.fire(tool, "Equipped", vec![Value::Nil])
+            let m = rt.begin_tool_mouse();
+            rt.fire(tool, "Equipped", vec![m]);
         });
     }
 
@@ -1731,11 +1769,24 @@ impl Game {
             return;
         }
         if held_server && !held_client {
+            let dropped_to_ws = s
+                .other_doc
+                .as_ref()
+                .and_then(|cd| {
+                    let ct = s.map.s2c.get(&e.tool).copied()?;
+                    let cws = cd.workspace()?;
+                    Some(cd.dom.get_by_ref(ct)?.parent() == cws)
+                })
+                .unwrap_or(false)
+                && !matches!(self.doc.prop(e.tool, "CanBeDropped"), Some(Variant::Bool(false)));
+            if dropped_to_ws {
+                self.drop_held_tool();
+                return;
+            }
             self.release_server_tool();
             self.end_client_tool_mouse();
             return;
         }
-        self.release_server_tool();
         let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.take()) else {
             return;
         };
@@ -3004,37 +3055,122 @@ impl Game {
         let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
 
         // NPC Humanoid:MoveTo.
-        let walks: Vec<(Ref, Vec3, f64)> = self
+        let walks: Vec<(Ref, Vec3, f64, Side)> = self
             .play
             .as_ref()
             .map(|s| {
                 s.game
                     .walks
                     .iter()
-                    .map(|(h, w)| (*h, w.target, w.since))
+                    .map(|(h, w)| (*h, w.target, w.since, w.side))
                     .collect()
             })
             .unwrap_or_default();
-        let mut finished: Vec<(Ref, bool)> = Vec::new();
-        for (h, target, since) in walks {
-            let Some(root) = self.npc_root(h) else {
-                finished.push((h, false));
+        let mut finished: Vec<(Ref, bool, Side)> = Vec::new();
+        for (h, target, since, side) in walks {
+            let (root_opt, pos_opt, live_target, speed) = if side == Side::Client {
+                self.with_side(Side::Client, |rt, _, _| {
+                    let Ok(w) = rustudio_engine::runtime::world(&rt.lua) else {
+                        return (None, None, None, mech::WALK_SPEED);
+                    };
+                    let doc = w.d();
+                    let parent = doc.dom.get_by_ref(h).map(|i| i.parent()).unwrap_or_else(Ref::none);
+                    let root = doc.dom.get_by_ref(parent).and_then(|p| {
+                        p.children().iter().copied().find(|c| {
+                            doc.dom.get_by_ref(*c).is_some_and(|i| {
+                                (i.name == "HumanoidRootPart" || i.name == "Torso" || i.name == "UpperTorso")
+                                    && rustudio_core::doc::is_a(&i.class, "BasePart")
+                            })
+                        })
+                    });
+                    let pos = root.and_then(|r| rustudio_render::scene::xform_of(doc, r).map(|x| x.pos));
+                    let spd = f32_prop(doc, h, "WalkSpeed", mech::WALK_SPEED);
+                    let wp = match doc.prop(h, "WalkToPart") {
+                        Some(Variant::Ref(pr)) if !pr.is_none() => Some(pr),
+                        _ => None,
+                    };
+                    let lt = match wp {
+                        Some(pr) => {
+                            let in_ws = doc.workspace().is_some_and(|ws| {
+                                let mut c = pr;
+                                while let Some(i) = doc.dom.get_by_ref(c) {
+                                    if c == ws { return true; }
+                                    c = i.parent();
+                                }
+                                false
+                            });
+                            if !doc.exists(pr) || !in_ws {
+                                None
+                            } else if let Some(xf) = rustudio_render::scene::xform_of(doc, pr) {
+                                let lp = rustudio_render::scene::vec3_of(doc.prop(h, "WalkToPoint")).unwrap_or(Vec3::ZERO);
+                                Some(xf.pos + xf.rot * lp)
+                            } else {
+                                Some(target)
+                            }
+                        }
+                        None => Some(target),
+                    };
+                    (root, pos, lt, spd)
+                })
+                .unwrap_or((None, None, None, mech::WALK_SPEED))
+            } else {
+                let root = self.npc_root(h);
+                let pos = root.and_then(|r| rustudio_render::scene::xform_of(&self.doc, r).map(|x| x.pos));
+                let spd = f32_prop(&self.doc, h, "WalkSpeed", mech::WALK_SPEED);
+                let wp = match self.doc.prop(h, "WalkToPart") {
+                    Some(Variant::Ref(pr)) if !pr.is_none() => Some(pr),
+                    _ => None,
+                };
+                let lt = match wp {
+                    Some(pr) => {
+                        let in_ws = self.doc.workspace().is_some_and(|ws| {
+                            let mut c = pr;
+                            while let Some(i) = self.doc.dom.get_by_ref(c) {
+                                if c == ws { return true; }
+                                c = i.parent();
+                            }
+                            false
+                        });
+                        if !self.doc.exists(pr) || !in_ws {
+                            None
+                        } else if let Some(xf) = rustudio_render::scene::xform_of(&self.doc, pr) {
+                            let lp = rustudio_render::scene::vec3_of(self.doc.prop(h, "WalkToPoint")).unwrap_or(Vec3::ZERO);
+                            Some(xf.pos + xf.rot * lp)
+                        } else {
+                            Some(target)
+                        }
+                    }
+                    None => Some(target),
+                };
+                (root, pos, lt, spd)
+            };
+            let Some(root) = root_opt else {
+                finished.push((h, true, side));
                 continue;
             };
-            let Some(pos) = rustudio_render::scene::xform_of(&self.doc, root).map(|x| x.pos) else {
+            let Some(live_target) = live_target else {
+                finished.push((h, true, side));
                 continue;
             };
-            let mut to = target - pos;
+            let Some(pos) = pos_opt else {
+                continue;
+            };
+            let mut to = live_target - pos;
             to.y = 0.0;
-            let speed = f32_prop(&self.doc, h, "WalkSpeed", mech::WALK_SPEED);
-            let reached = to.length() < mech::MOVE_TO_REACHED;
+            let reached = to.length() < 1.0;
             let timed_out = now - since > mech::MOVE_TO_TIMEOUT_S as f64;
+            if side == Side::Client {
+                if reached || timed_out {
+                    finished.push((h, reached, side));
+                }
+                continue;
+            }
             let Some(s) = self.play.as_mut() else { break };
             // A Humanoid the controller drives walks there itself
             // (play_npc.rs reads the target); only the end is told here.
             if s.npcs.has_humanoid(h) {
                 if reached || timed_out {
-                    finished.push((h, reached));
+                    finished.push((h, reached, side));
                 }
                 continue;
             }
@@ -3046,18 +3182,18 @@ impl Game {
                 .unwrap_or(Vec3::ZERO);
             if reached || timed_out {
                 s.physics.set_velocity(root, Vec3::new(0.0, v.y, 0.0));
-                finished.push((h, reached));
+                finished.push((h, reached, side));
             } else {
                 let dir = to.normalize();
                 s.physics
                     .set_velocity(root, Vec3::new(dir.x * speed, v.y, dir.z * speed));
             }
         }
-        for (h, reached) in finished {
+        for (h, reached, side) in finished {
             if let Some(s) = self.play.as_mut() {
                 s.game.walks.remove(&h);
             }
-            self.with_side(Side::Server, |rt, _, _| {
+            self.with_side(side, |rt, _, _| {
                 rt.fire(h, "MoveToFinished", vec![Value::Boolean(reached)])
             });
         }

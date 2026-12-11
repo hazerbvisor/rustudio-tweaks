@@ -209,6 +209,19 @@ pub struct Automatic {
     backoff: u16,
     last_up: bool,
     step_hill: [f32; 21],
+    gpu_key: Option<String>,
+}
+
+const AUTO_QUALITY_KEY: &str = "auto_quality_level";
+
+fn max_auto_level() -> u8 {
+    if cfg!(target_arch = "wasm32") {
+        if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 13 }
+    } else if cfg!(any(target_os = "ios", target_os = "android")) {
+        10
+    } else {
+        MAX_LEVEL
+    }
 }
 
 /// Weak-GPU mode's first level: the lowest, with HBAO, sun and light
@@ -230,11 +243,33 @@ impl Default for Automatic {
             backoff: 1,
             last_up: false,
             step_hill: [1.0; 21],
+            gpu_key: None,
         }
     }
 }
 
 impl Automatic {
+    /// Creates an automatic quality ladder keyed to `gpu_name`, restoring the
+    /// last settled level for that GPU if saved in `rustudio_settings`.
+    pub fn for_gpu(gpu_name: &str) -> Self {
+        let mut me = Self::default();
+        if gpu_name.is_empty() {
+            return me;
+        }
+        let max_level = max_auto_level();
+        if let Some(saved) = rustudio_core::rustudio_settings::saved_value(AUTO_QUALITY_KEY) {
+            let saved_gpu = saved.get("gpu").and_then(|v| v.as_str());
+            let saved_level = saved.get("level").and_then(|v| v.as_u64()).and_then(|v| u8::try_from(v).ok());
+            if saved_gpu == Some(gpu_name) {
+                if let Some(level) = saved_level.filter(|l| (1..=MAX_LEVEL).contains(l)) {
+                    me.level = level.clamp(1, max_level);
+                }
+            }
+        }
+        me.gpu_key = Some(gpu_name.to_owned());
+        me
+    }
+
     pub fn profile(&self) -> Profile {
         static FIXED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
         let fixed = FIXED.get_or_init(|| {
@@ -284,13 +319,7 @@ impl Automatic {
         {
             return;
         }
-        let max_level = if cfg!(target_arch = "wasm32") {
-            if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 13 }
-        } else if cfg!(any(target_os = "ios", target_os = "android")) {
-            10
-        } else {
-            MAX_LEVEL
-        };
+        let max_level = max_auto_level();
         let target_ms = if cfg!(any(target_os = "ios", target_os = "android")) {
             TARGET_MS[row].min(20.0)
         } else {
@@ -343,6 +372,14 @@ impl Automatic {
             }
         }
         self.last_up = up;
+        if self.level != previous {
+            if let Some(gpu) = self.gpu_key.as_deref() {
+                rustudio_core::rustudio_settings::set(
+                    AUTO_QUALITY_KEY,
+                    Some(serde_json::json!({ "gpu": gpu, "level": self.level })),
+                );
+            }
+        }
     }
 }
 
@@ -443,5 +480,28 @@ mod tests {
         }
         assert!(prev <= 160.0, "L21 overdraw budget should stay bounded: {prev}");
         assert!(default_particle_overdraw_budget() >= Profile::at(1).particle_overdraw_budget());
+    }
+
+    #[test]
+    fn automatic_persists_and_restores_learned_level_per_gpu() {
+        rustudio_core::rustudio_settings::set(AUTO_QUALITY_KEY, None);
+        let mut first = Automatic::for_gpu("TestGPU-Alpha");
+        assert_eq!(first.level, START_LEVEL);
+        // Trigger a fast downshift so the ladder learns START_LEVEL - 1.
+        for _ in 0..5 {
+            first.observe(80.0, None);
+        }
+        assert_eq!(first.level, START_LEVEL - 1);
+
+        // Next session on the same GPU starts at the learned level.
+        let restored = Automatic::for_gpu("TestGPU-Alpha");
+        assert_eq!(restored.level, START_LEVEL - 1);
+
+        // A different GPU ignores the saved level and starts at the default.
+        let other = Automatic::for_gpu("TestGPU-Beta");
+        assert_eq!(other.level, START_LEVEL);
+
+        // Clean up global in-memory setting.
+        rustudio_core::rustudio_settings::set(AUTO_QUALITY_KEY, None);
     }
 }

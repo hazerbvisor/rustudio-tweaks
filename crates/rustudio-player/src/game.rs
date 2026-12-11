@@ -219,6 +219,7 @@ pub struct Game {
     /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack, …)
     /// is shown (View > Show Core UI; off by default in `--headless` runs).
     pub show_core_gui: bool,
+    pub show_wireframe: bool,
     #[cfg(test)]
     pub(crate) force_native_touch: bool,
 }
@@ -416,17 +417,23 @@ impl Game {
     }
 
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
+        let mut gpu_name: Option<String> = None;
         let renderer = render_state.as_ref().map(|rs| {
             rustudio_render::gpu_health::watch(&rs.adapter, &rs.device);
             // Weak-GPU mode and the renderer's binding set (gpu_caps.rs),
             // before automatic_quality below takes its first level.
             let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&rs.adapter, &rs.device);
+            gpu_name = Some(caps.name.clone());
             rustudio_core::rustudio_settings::set_weak_gpu(rustudio_render::gpu_caps::decide_lowend(&caps));
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
             Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps)
         });
+        let automatic_quality = match gpu_name.as_deref() {
+            Some(name) => rustudio_render::quality::Automatic::for_gpu(name),
+            None => Default::default(),
+        };
         Self {
             phys: Default::default(),
             fullscreen: false,
@@ -488,7 +495,7 @@ impl Game {
             right_pan: false,
             render_state,
             renderer,
-            automatic_quality: Default::default(),
+            automatic_quality,
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
             highlight_index: None,
@@ -534,6 +541,7 @@ impl Game {
             extra_adorn: Vec::new(),
             extra_highlights: Vec::new(),
             show_core_gui: true,
+            show_wireframe: false,
             #[cfg(test)]
             force_native_touch: false,
         }

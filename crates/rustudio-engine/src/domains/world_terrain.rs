@@ -20,10 +20,11 @@
 //!   terrain's MaterialColors), 23…63 empty; slots 0 / 1 (Air, Water) can't
 //!   be set or reset; others take a terrain material, a variant name and a
 //!   colour. Messages are Studio's.
-//! - Read / Write / Modify / Iterate / ClearVoxelsAsync_beta: Studio
-//!   refuses them all ("Beta is not enabled", before any argument check),
-//!   so their operation objects (TerrainIterate/Modify/WriteOperation) are
-//!   never reached by a script.
+//! - Read / Write / Modify / Iterate / ClearVoxelsAsync_beta and their
+//!   operation objects live in `world_terrain_ops.rs`. Studio refuses them
+//!   all by default ("Beta is not enabled", before any argument check), and
+//!   so does rustudio unless `RUSTUDIO_TERRAIN_ASYNC_BETA=1` switches the
+//!   beta on.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -35,6 +36,10 @@ use super::util::*;
 use crate::ltypes::*;
 use crate::runtime::*;
 use rustudio_core::terrain::{self, Voxels};
+
+#[path = "world_terrain_ops.rs"]
+mod ops;
+pub(super) use ops::step;
 
 const CELL_TO_SMOOTH: &[(&str, &str)] = &[
     ("Empty", "Air"),
@@ -133,7 +138,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         };
     }
     if class != "Terrain" {
-        return None;
+        return ops::op_call(lua, name, this, class, args);
+    }
+    if let Some(r) = ops::terrain_call(lua, name, this, args) {
+        return Some(r);
     }
     Some(match name {
         "GetCell" => (|| {
@@ -244,8 +252,6 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             fill_slot_call(lua, name, this, args)
         }
         "SmoothRegion" | "SmoothRegionMaterialSlots" => smooth_region_call(lua, name, this, args),
-        "ReadVoxelsAsync_beta" | "WriteVoxelsAsync_beta" | "ModifyVoxelsAsync_beta" | "IterateVoxelsAsync_beta"
-        | "ClearVoxelsAsync_beta" => Err(rt_err("Beta is not enabled")),
         _ => return None,
     })
 }

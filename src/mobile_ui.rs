@@ -12366,6 +12366,10 @@ impl Editor {
                                             self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
+                                        let wf_t = if self.show_wireframe { 1.0 } else { 0.0 };
+                                        if menu_toggle(ui, inner_w, "Show Wireframe Rendering", &mut self.show_wireframe, wf_t) {
+                                            android_bridge::haptic(HapticKind::Tick);
+                                        }
                                         let mut bb_on = crate::studio_settings::flag("RenderSettings", "ShowBoundingBoxes", false);
                                         let bb_t = if bb_on { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Show Bounding Boxes", &mut bb_on, bb_t) {

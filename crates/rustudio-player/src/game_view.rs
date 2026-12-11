@@ -1534,8 +1534,11 @@ impl Game {
                     });
                     let mut mesh = (!has_mesh).then_some(box_mesh);
                     // R15 body MeshParts: their own UVs into their cell of
-                    // the composited atlas (assets::r15_composite), as Studio.
-                    let r15 = sp.r15_look.filter(|_| has_mesh);
+                    // the composited atlas (assets::r15_composite) when
+                    // Studio's composit meshes are available; otherwise fall
+                    // back to box-projected classic template UVs so R15
+                    // clothing still renders without a Studio install.
+                    let r15 = sp.r15_look.filter(|_| has_mesh && rustudio_core::assets::has_r15_composit_meshes());
                     // (made on the asset workers: `waiting` until uploaded,
                     // the part drawn without its clothing meanwhile)
                     if let (Some(_), Some(asset)) = (r15, &sp.mesh_asset) {
@@ -1625,8 +1628,10 @@ impl Game {
                         waiting |= t.pending();
                         t.index()
                     });
-                    // (a mesh body part's clothing UVs come with its clothing mesh)
-                    if tex.is_none() || (mesh.is_none() && has_mesh) {
+                    // (a mesh body part's clothing UVs come with its clothing mesh;
+                    // once all inputs are settled, a limb with no clothing layer or
+                    // a permanently failed image must not keep waiting every frame)
+                    if (!settled && tex.is_none()) || (mesh.is_none() && has_mesh) {
                         waiting = true;
                     }
                     if let (Some(tex), true) = (tex, mesh.is_some() || !has_mesh) {
@@ -3157,6 +3162,7 @@ impl Game {
         // technologies' 128 px indoor reflection cube. Skipped on wasm32/iOS
         // where 6-face probe rendering + CPU raycasts stall frame times.
         let probe = (!bg_server
+            && !self.show_wireframe
             && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && quality.is_none_or(|p| p.detail() >= 2.0)
             && globals.env_spec[2] > 0.5
@@ -3188,8 +3194,8 @@ impl Game {
                         quality,
                         cull_view_proj: self.cam.view_proj(rrect),
                         fov_y: self.cam.fov_deg.to_radians(),
-                        lights: &lights,
-                        shadows,
+                        lights: if self.show_wireframe { &[] } else { &lights },
+                        shadows: shadows && !self.show_wireframe,
                         immediate_shadows: self.play.is_none(),
                         sun_cascades,
                         lines: &lines,
@@ -3201,6 +3207,7 @@ impl Game {
                         clouds: quality.is_none_or(|p| p.clouds())
                             .then(|| rustudio_render::clouds::look(&self.doc)).flatten(),
                         probe,
+                        wireframe: self.show_wireframe,
                     },
                 )
             }
@@ -3655,7 +3662,7 @@ impl Game {
             if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                 let _g = rustudio_core::bench::scope("gui_world_pass");
                 // The same tone curve rule as the 3D view (lighting::tone_curve_on).
-                let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
+                let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
                 r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, self.effects.drawn(), curve);
                 // ForceField energy bubbles in linear HDR before post-processing (forcefield.rs).
                 r.draw_forcefields(
@@ -5769,6 +5776,7 @@ impl Game {
                             },
                             clouds,
                             probe: None,
+                            wireframe: self.show_wireframe,
                         },
                     )
                 }
@@ -5916,7 +5924,7 @@ impl Game {
                 self.forcefield_clock += fx_step_dt.clamp(0.0, 0.1);
             }
             let hl = if hi_q { self.highlight_draws() } else { Vec::new() };
-            let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
+            let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
             if swapped_fx {
                 self.swap_client_window_scene(idx);
             }

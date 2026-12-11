@@ -5,20 +5,67 @@
 local create, fire, setbin = ...
 local A = {}
 
+local function is_array_tbl(t)
+    local n = 0
+    for k in t do
+        if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then return false end
+        n += 1
+    end
+    return n == #t
+end
 local function cast_name(v)
     local t = typeof(v)
-    if t == "number" then return "double" elseif t == "boolean" then return "bool" end
+    if t == "number" then return "double"
+    elseif t == "boolean" then return "bool"
+    elseif t == "table" then return if is_array_tbl(v) then "Array" else "Dictionary"
+    elseif t == "EnumItem" then return tostring(v.EnumType)
+    elseif t == "RotationCurveKey" then return "null"
+    end
     return t
 end
-local function toint(v, what)
-    if type(v) == "number" then return if v >= 0 then math.floor(v) else math.ceil(v) end
+local function toint(v, what, pos)
+    if v == nil then error("Argument " .. tostring(pos or 1) .. " missing or nil", 0) end
+    if type(v) == "number" then
+        if v ~= v then return 0 end
+        return if v >= 0 then math.floor(v) else math.ceil(v)
+    end
+    if type(v) == "boolean" then return if v then 1 else 0 end
     if type(v) == "string" and tonumber(v) then return math.floor(tonumber(v)) end
     error("Unable to cast " .. cast_name(v) .. " to " .. (what or "int"), 0)
 end
-local function tofloat(v)
+local function tofloat(v, pos)
+    if v == nil then error("Argument " .. tostring(pos or 1) .. " missing or nil", 0) end
     if type(v) == "number" then return v end
+    if type(v) == "boolean" then return if v then 1 else 0 end
     if type(v) == "string" and tonumber(v) then return tonumber(v) end
     error("Unable to cast " .. cast_name(v) .. " to float", 0)
+end
+local function check_key_interp_mode(v)
+    if v == nil then return Enum.KeyInterpolationMode.Cubic end
+    local t = typeof(v)
+    if t == "EnumItem" then
+        if tostring(v.EnumType) == "KeyInterpolationMode" then return v end
+        error("Unable to cast " .. tostring(v.EnumType) .. " to KeyInterpolationMode", 0)
+    elseif t == "string" then
+        local ok, item = pcall(function() return (Enum.KeyInterpolationMode :: any)[v] end)
+        if ok and item then return item end
+        error("Unable to cast string to KeyInterpolationMode", 0)
+    elseif t == "number" then
+        if v == v and v >= 0 and v < 3 then
+            local iv = math.floor(v)
+            local name = ({ [0] = "Constant", "Linear", "Cubic" })[iv]
+            if name then return (Enum.KeyInterpolationMode :: any)[name] end
+        end
+        error("Unable to cast double to KeyInterpolationMode", 0)
+    end
+    error("Unable to cast " .. cast_name(v) .. " to KeyInterpolationMode", 0)
+end
+local function check_content_id(v, pos)
+    if v == nil then error("Argument " .. tostring(pos or 1) .. " missing or nil", 0) end
+    if type(v) ~= "string" then
+        error("Unable to cast " .. cast_name(v) .. " to ContentId", 0)
+    end
+    return v
 end
 local function is_inst(v, class) return typeof(v) == "Instance" and (class == nil or v:IsA(class)) end
 
@@ -331,19 +378,36 @@ end
 -- 0, GetValueAtTime nil, GetKeyAtIndex out of range).
 local VC = {}
 function VC.GetKeys() return {} end
-function VC.GetKeyAtIndex(self, index) toint(index); error("ValueCurve index is out of range", 0) end
-function VC.GetKeyIndicesAtTime(self, t) tofloat(t); return { 0, 0 } end
-function VC.GetValueAtTime(self, t) tofloat(t); return nil end
-function VC.InsertKey() return {} end
-function VC.InsertKeyValue(self, t) tofloat(t); return {} end
+function VC.GetKeyAtIndex(self, index)
+    toint(index, "int", 1)
+    return ValueCurveKey.new(0, nil, Enum.KeyInterpolationMode.Constant)
+end
+function VC.GetKeyIndicesAtTime(self, t) tofloat(t, 1); return {} end
+function VC.GetValueAtTime(self, t) tofloat(t, 1); return nil end
+function VC.InsertKey(self, key)
+    if key == nil then error("Argument 1 missing or nil", 0) end
+    if typeof(key) ~= "ValueCurveKey" then
+        error("Unable to cast " .. cast_name(key) .. " to ValueCurveKey", 0)
+    end
+    return {}
+end
+function VC.InsertKeyValue(self, t, val, mode)
+    check_key_interp_mode(mode)
+    if val == nil then error("Argument 2 missing or nil", 0) end
+    tofloat(t, 1)
+    return {}
+end
 function VC.RemoveKeyAtIndex(self, start, count)
-    start = toint(start); count = if count == nil then 1 else toint(count)
-    if start < 1 then error("Invalid argument provided: startingIndex.", 0) end
-    if count < 0 then error("Invalid argument provided: count.", 0) end
+    toint(start, "int", 1)
+    if count ~= nil then toint(count, "int", 2) end
     return 0
 end
-function VC.SetKeys() return 0 end
-
+function VC.SetKeys(self, list)
+    if list == nil then error("Argument 1 missing or nil", 0) end
+    if type(list) ~= "table" then error("Unable to cast " .. cast_name(list) .. " to Array", 0) end
+    if not is_array_tbl(list) then error("Unable to cast Dictionary to Array", 0) end
+    return 0
+end
 -- MarkerCurve.ValuesAndTimes: u32 2 (1 in older clips), u32 n, n
 -- NUL-terminated strings, u32 1, u32 n, n × i32 time in 1/2400 s.
 local function mc_read(curve)
@@ -477,6 +541,12 @@ end
 ------------------------------------------------------------- providers
 local active_seq = 0
 local function provider_reg(self, clip, active)
+    if not game:GetService("RunService"):IsStudio() then
+        if active then
+            error("Usage error: RegisterActiveKeyframeSequence can only be used in Solo mode.", 0)
+        end
+        error("Usage error: RegisterAnimationClip can only be called in Studio.", 0)
+    end
     if not is_inst(clip, "AnimationClip") then
         error("Invalid AnimationClip instance passed to registerAnimationClip", 0)
     end
@@ -489,16 +559,19 @@ local function provider_reg(self, clip, active)
     return __rs_lua_methods.RegisterAnimationClip(self, clip)
 end
 local function user_check(self, user)
-    local id = tonumber(user)
-    if not id or id <= 0 then
-        error(self.ClassName .. ":GetAnimations userId is not a positive number!", 0)
+    if user == nil then error("Argument 1 missing or nil", 0) end
+    local t = type(user)
+    if t == "boolean" then return if user then 1 else 0 end
+    if t == "number" then return math.floor(user) end
+    if t == "string" then
+        local n = tonumber(user)
+        if n then return math.floor(n) end
     end
-    return id
+    error("Unable to cast " .. cast_name(user) .. " to User", 0)
 end
 local ACP = {}
 function ACP.RegisterAnimationClip(self, clip) return provider_reg(self, clip, false) end
 function ACP.RegisterActiveAnimationClip(self, clip) return provider_reg(self, clip, true) end
--- The clip behind an AnimationId: a registered one as it is, an asset
 -- through InsertService (Studio: "Animation failed to load, assetId: …").
 function ACP.GetAnimationClipAsync(self, id)
     if id == nil then error("Argument 1 missing or nil", 0) end
@@ -513,7 +586,7 @@ function ACP.GetAnimationClipAsync(self, id)
     end
     local clip = __rs_anim_registered(id)
     if clip then return clip end
-    local n = tonumber(string.match(id, "(%d+)%s*$"))
+    local n = __rs_validate_anim_id(id, false)
     local fail = "Animation failed to load, assetId: https://assetdelivery.roblox.com/v1/asset?id=" .. tostring(n or id) .. "&serverplaceid=0"
     if not n then error(fail, 0) end
     local state = __rs_asset_ready(n)
@@ -536,21 +609,24 @@ function ACP.GetAnimationClipAsync(self, id)
     end
     error(fail, 0)
 end
-function ACP.GetClipEvaluatorAsync() error("AnimationClipProvider:GetClipEvaluatorAsync is not currently enabled", 0) end
--- GetAnimations(Async)(userId): an InventoryPages over the user's animations
--- (asset type 24), Studio's request through the login session: GET
--- inventory.roblox.com/v2/users/{id}/inventory/24?limit=50&cursor=<cursor>
--- (the format string in Studio 0.746's exe; the offline Studio's log shows the empty
--- cursor= on the first page). Each page is the reply's "data" entries as
--- their JSON fields (assetId, name, assetType, created, ...), the next page
--- by nextPageCursor. A failed request raises Studio's "HTTP <code> (<text>)".
--- The Pages is the shared one (src/domains/pages.rs).
+function ACP.GetClipEvaluatorAsync(self, id)
+    check_content_id(id, 1)
+    error("AnimationClipProvider:GetClipEvaluatorAsync is not currently enabled", 0)
+end
 function ACP.GetAnimationsAsync(self, user)
     local id = user_check(self, user)
     local base = string.format("https://inventory.roblox.com/v2/users/%d/inventory/24?limit=50&cursor=", id)
     local cursor
     return __rs_pages_new("InventoryPages", function()
-        local r = __rs_avatar_get(base .. (cursor and game:GetService("HttpService"):UrlEncode(cursor) or "")) or {}
+        local ok, r = pcall(__rs_avatar_get, base .. (cursor and game:GetService("HttpService"):UrlEncode(cursor) or ""))
+        if not ok then
+            local msg = tostring(r)
+            if string.find(msg, "HTTP 401", 1, true) then
+                error("HTTP 403", 0)
+            end
+            error(msg, 0)
+        end
+        r = r or {}
         local page = {}
         for _, it in r.data or {} do table.insert(page, it) end
         cursor = r.nextPageCursor
@@ -559,15 +635,21 @@ function ACP.GetAnimationsAsync(self, user)
 end
 ACP.GetAnimations = ACP.GetAnimationsAsync
 local KSP = { GetAnimationsAsync = ACP.GetAnimationsAsync, GetAnimations = ACP.GetAnimationsAsync }
-
 ------------------------------------------------------------- Animator
 local ANIM = {}
 -- The track for an AnimationId among the tracks this Animator has played
 -- and not yet let go (a loaded track that never played isn't found).
 function ANIM.GetTrackByAnimationId(self, id)
-    return __rs_track_by_id(self, tostring(id))
+    check_content_id(id, 1)
+    return __rs_track_by_id(self, id)
 end
-function ANIM.RegisterEvaluationParallelCallback() error("RegisterEvaluationParallelCallback is not enabled!", 0) end
+function ANIM.RegisterEvaluationParallelCallback(self, fn)
+    if fn == nil then error("Argument 1 missing or nil", 0) end
+    if type(fn) ~= "function" then
+        error("Unable to cast " .. cast_name(fn) .. " to Function", 0)
+    end
+    error("RegisterEvaluationParallelCallback is not enabled!", 0)
+end
 -- AnimationController:GetPlayingAnimationTracks (deprecated): its Animator's.
 local AC = {}
 function AC.GetPlayingAnimationTracks(self)
@@ -579,9 +661,24 @@ end
 -------------------------------------------------------- AnimationTrack
 local params = setmetatable({}, { __mode = "k" })
 local TRACK = {}
-function TRACK.GetParameter(self, key) local p = params[self]; return p and p[tostring(key)] end
-function TRACK.SetParameter(self, key, value)
+function TRACK.GetParameter(self, key)
+    if key == nil then error("Argument 1 missing or nil", 0) end
+    local p = params[self]
+    if not p then return nil end
+    return p[tostring(key)]
+end
+function TRACK.SetParameter(self, key, ...)
+    if key == nil then error("Argument 1 missing or nil", 0) end
+    if select("#", ...) == 0 then error("Argument 2 missing or nil", 0) end
+    local value = ...
+    if value == nil then error("Argument 2 missing or nil", 0) end
     local p = params[self]; if not p then p = {}; params[self] = p end
+    local t = typeof(value)
+    if (t == "number" and value ~= value)
+        or t == "Vector3int16" or t == "buffer" or t == "table" or t == "Instance" or t == "function"
+    then
+        value = 0
+    end
     p[tostring(key)] = value
 end
 function TRACK.GetParameterDefaults() return {} end
@@ -596,10 +693,12 @@ local pins = setmetatable({}, { __mode = "k" })
 local function pin_list(self) local l = pins[self]; if not l then l = {}; pins[self] = l end; return l end
 local NODE = {}
 function NODE.AddInputPin(self, pin)
+    if pin == nil then error("Argument 1 missing or nil", 0) end
     table.insert(pin_list(self), tostring(pin))
     fire(self, "InputPinsChanged")
 end
 function NODE.RemoveInputPin(self, pin)
+    if pin == nil then error("Argument 1 missing or nil", 0) end
     local l = pin_list(self)
     local i = table.find(l, tostring(pin))
     if i then table.remove(l, i) end
@@ -607,13 +706,17 @@ function NODE.RemoveInputPin(self, pin)
 end
 function NODE.GetOrderedInputPinNames(self) return table.clone(pin_list(self)) end
 function NODE.SetOrderedInputPinNames(self, list)
+    if list == nil then error("Argument 1 missing or nil", 0) end
     if type(list) ~= "table" then error("Unable to cast " .. cast_name(list) .. " to Array", 0) end
+    if not is_array_tbl(list) then error("Unable to cast Dictionary to Array", 0) end
     local l = {}
-    for _, v in list do table.insert(l, tostring(v)) end
+    for _, v in list do
+        if type(v) ~= "string" then return end
+        table.insert(l, v)
+    end
     pins[self] = l
     fire(self, "InputPinsChanged")
 end
-
 ---------------------------------------------------------- AnimationRigData
 -- LoadFromModel: false for anything but a Model, and for a Model whose
 -- Humanoid has no HumanoidRootPart; true otherwise (the rig data itself

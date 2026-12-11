@@ -288,6 +288,75 @@ mod tests {
         rt.leave();
     }
 
+    /// On a Server Authority client a copy made by Clone inside a callback is
+    /// speculative, so it takes any write until parented: a Humanoid's copy
+    /// as well as a Part's (the engine's rule for every Clone; Roblox's
+    /// Humanoid case not measured).
+    #[test]
+    fn a_humanoid_cloned_on_the_client_is_speculative() {
+        let mut doc = Document::new_place();
+        rustudio_core::authority::set_server(&mut doc);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Run);
+        w.sim.fixed = true;
+        w.side = crate::runtime::Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        script(&rt, r#"
+            local p = Instance.new("Part") p.Name = "P" p.Anchored = true p.Parent = workspace
+            local m = Instance.new("Model") m.Name = "M" m.Parent = workspace
+            Instance.new("Humanoid").Parent = m
+        "#);
+        let got = in_callback(&rt, r#"
+            R("Humanoid", function() local c = workspace.M.Humanoid:Clone() c.Name = "Copy" end)
+            R("Part", function() local c = workspace.P:Clone() c.Name = "Copy" end)
+        "#);
+        assert_eq!(got, "Humanoid=ok; Part=ok");
+        rt.leave();
+    }
+
+    /// A Humanoid copy that resimulation recycles (the rolled-back
+    /// speculative one, same Ref) starts like a fresh Clone: none of the
+    /// discarded prediction's SetStateEnabled or ChangeState carries over.
+    #[test]
+    fn a_recycled_humanoid_clone_starts_fresh() {
+        let mut doc = Document::new_place();
+        rustudio_core::authority::set_server(&mut doc);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Run);
+        w.sim.fixed = true;
+        w.side = crate::runtime::Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        script(&rt, r#"
+            local m = Instance.new("Model") m.Name = "M" m.Parent = workspace
+            local h = Instance.new("Humanoid") h.EvaluateStateMachine = false h.Parent = m
+            _G.copies = {}
+            game:GetService("RunService"):BindToSimulation(function()
+                table.insert(_G.copies, workspace.M.Humanoid:Clone())
+            end, Enum.StepFrequency.Hz60)
+        "#);
+        rt.sim_binds(BindKind::Simulation, 5);
+        script(&rt, r#"
+            local c = _G.copies[1]
+            c:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+            c:ChangeState(Enum.HumanoidStateType.Running)
+            assert(not c:GetStateEnabled(Enum.HumanoidStateType.Jumping) and c:GetState() == Enum.HumanoidStateType.Running)
+        "#);
+        let gone = rt.world_mut().unwrap().stitch.rollback_to(5);
+        assert_eq!(gone.len(), 1);
+        rt.sim_binds(BindKind::Simulation, 5);
+        script(&rt, r#"
+            local old, c = _G.copies[1], _G.copies[2]
+            assert(c == old, "not recycled")
+            local fresh = workspace.M.Humanoid:Clone()
+            local J = Enum.HumanoidStateType.Jumping
+            assert(c:GetStateEnabled(J) == fresh:GetStateEnabled(J), "GetStateEnabled(Jumping) kept: " .. tostring(c:GetStateEnabled(J)))
+            assert(c:GetState() == fresh:GetState(), "GetState kept: " .. tostring(c:GetState()))
+        "#);
+        rt.leave();
+    }
+
     /// Studio 0.749: a callback may yield (the rest runs later, unchecked); a
     /// task.spawn thread runs inside it and is checked, a task.defer thread
     /// runs later and isn't.

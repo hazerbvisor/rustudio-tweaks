@@ -157,8 +157,16 @@ M.ReadCapturesFromGalleryAsync=function(self,filters,allExperiences)
     }
     return Enum.ReadCapturesFromGalleryResult.Success, pages
 end
-M.CaptureScreenshot=function(self,callback) capture(self,callback,false) end
-M.TakeScreenshotCaptureAsync=function(self,callback,params) capture(self,callback,true) end
+M.CaptureScreenshot=function(self,callback)
+    local ok,rs=pcall(function() return game:GetService('RunService') end)
+    if ok and rs and rs:IsServer() and not rs:IsClient() then error('CaptureScreenshot can only be called on the client',0) end
+    capture(self,callback,false)
+end
+M.TakeScreenshotCaptureAsync=function(self,callback,params)
+    local ok,rs=pcall(function() return game:GetService('RunService') end)
+    if ok and rs and rs:IsServer() and not rs:IsClient() then error('TakeScreenshotCaptureAsync can only be called on the client',0) end
+    capture(self,callback,true)
+end
 "#).set_name("=rustudio.assets_cloud.capture").exec()
 }
 pub fn prop_get(lua:&Lua,r:Ref,class:&str,key:&str)->mlua::Result<Option<Value>> {

@@ -157,6 +157,11 @@ unsafe fn check_key(l: *mut ffi::lua_State, allow_number: bool) {
     }
 }
 
+/// Sentinel error string signaling that the actual Lua error object (which may
+/// be a non-string such as a table or nil) has been stashed in the Lua registry
+/// under `"__rs_raw_err"` and should be raised directly without stringification.
+pub const RAW_ERROR: &str = "\x02raw";
+
 /// Raises the failure on top of the stack as a string. `errtext` is the
 /// stack index of the error-to-string function.
 unsafe fn fail(l: *mut ffi::lua_State, errtext: c_int) -> ! {
@@ -171,6 +176,13 @@ unsafe fn fail(l: *mut ffi::lua_State, errtext: c_int) -> ! {
         }
         let mut len = 0usize;
         let s = ffi::lua_tolstring(l, -1, &mut len);
+        if len == RAW_ERROR.len() && std::slice::from_raw_parts(s as *const u8, len) == RAW_ERROR.as_bytes() {
+            ffi::lua_pop(l, 1);
+            ffi::lua_getfield(l, ffi::LUA_REGISTRYINDEX, c"__rs_raw_err".as_ptr());
+            ffi::lua_pushnil(l);
+            ffi::lua_setfield(l, ffi::LUA_REGISTRYINDEX, c"__rs_raw_err".as_ptr());
+            ffi::lua_error(l);
+        }
         if len > 0 && *s == LOCATED as u8 as c_char {
             ffi::lua_pushlstring(l, s.add(1), len - 1);
             ffi::luaL_where(l, 1);
@@ -471,6 +483,9 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
             lua_hostcall(l, -1);
             if results > 0 {
                 return results;
+            }
+            if results == -3 {
+                return 0;
             }
             handled = results == 0;
         }

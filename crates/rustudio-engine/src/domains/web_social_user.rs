@@ -150,11 +150,17 @@ pub fn parse_user_arg(v: &Value, index: usize) -> mlua::Result<i64> {
         Value::UserData(u) if crate::ltypes::cframe_of(u).is_some() => {
             return Err(rt_err("Unable to cast CoordinateFrame to User"));
         }
+        Value::Thread(_) => return Err(rt_err("Unable to cast null to User")),
         other => {
-            return Err(rt_err(format!(
-                "Unable to cast {} to User",
-                crate::cmeta::type_name(other)
-            )));
+            let raw = crate::cmeta::type_name(other);
+            let ty = match raw.as_str() {
+                "userdata" | "Enum" | "Enums" => "null",
+                "Rect" => "Rect2D",
+                "RBXScriptSignal" => "EventInstance",
+                "InstanceHandle" => "InstanceRef",
+                t => t,
+            };
+            return Err(rt_err(format!("Unable to cast {ty} to User")));
         }
     };
     if !number.is_finite() {
@@ -313,20 +319,7 @@ pub fn install_service(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     ctx.set("poll", lua.globals().get::<mlua::Function>("__ws_poll")?)?;
-    ctx.set(
-        "value",
-        lua.create_function(|lua, (id, domain): (String, u64)| {
-            let id = id
-                .parse::<i64>()
-                .map_err(|_| rt_err("UserService: User not found"))?;
-            lua.create_userdata(DomainUser {
-                id,
-                kind: EXPERIENCE,
-                domain: domain as i64,
-                user_id: if id <= LAST_USER_ID { id } else { 0 },
-            })
-        })?,
-    )?;
+    ctx.set("value", lua.create_function(private_user)?)?;
     let f: mlua::Function = lua
         .load(SERVICE)
         .set_name("=rustudio.web_social.user")
@@ -336,30 +329,162 @@ pub fn install_service(lua: &Lua) -> mlua::Result<()> {
         .set("GetUserFromGlobalUserIdAsync", f)
 }
 
+/// The User for a private user id: the account layer's decimal string of
+/// any u64, kept bit for bit in the int64 Id (as before #147).
+#[cfg(not(target_arch = "wasm32"))]
+fn private_user(lua: &Lua, (id, domain): (String, u64)) -> mlua::Result<mlua::AnyUserData> {
+    let id = id
+        .parse::<u64>()
+        .map_err(|_| rt_err("UserService: User not found"))?;
+    lua.create_userdata(DomainUser {
+        id: id as i64,
+        kind: EXPERIENCE,
+        domain: domain as i64,
+        user_id: if id <= LAST_USER_ID as u64 { id as i64 } else { 0 },
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 const SERVICE: &str = r#"
 local ctx=...;local cache={};local window=0;local count=0
-local function resolve(self,global,universe)
-    global=tonumber(global);if not global then error('Unable to cast value to int64',0)end
-    universe=tonumber(universe);if not universe then error('Unable to cast value to int64',0)end
-    local key=tostring(global)..':'..tostring(universe)
-    local now=os.clock()
-    if cache[key] and cache[key].exp>now then return cache[key].val end
+local function server()return ctx.server and ctx.server()or(not ctx.server and game:GetService('RunService'):IsServer())end
+return function(s,id)
+    if id==nil then error('Argument 1 missing or nil',0)end
+    id=tonumber(id);if not id then error('Unable to cast value to int64',0)end
+    id=id<0 and math.ceil(id)or math.floor(id)
+    if not server()then error('UserService: GetUserFromGlobalUserIdAsync can only be called from the server',0)end
+    if not(id>0 and id<2^63)then error('UserService: Invalid userId',0)end
+    if cache[id]then return cache[id]end
+    local universe=ctx.universe and ctx.universe()or game.GameId
+    if universe<=0 then error('UserService: GetUserFromGlobalUserIdAsync requires a valid universeId',0)end
+    local now=ctx.now and ctx.now()or os.clock()
     if now-window>60 then window=now;count=0 end
-    if count>=60 then error('UserService: Too many requests',0)end
-    count=count+1
-    local h=ctx.begin(global,universe)
-    while true do
-        local st,res=ctx.poll(h)
-        if st=='ok' then
-            local u=ctx.value(res,universe)
-            cache[key]={val=u,exp=os.clock()+300}
-            return u
-        elseif st=='err' then
-            error('UserService: '..tostring(res),0)
+    count+=1
+    if count>100 then error('UserService: GetUserFromGlobalUserIdAsync is throttled. Limit: 100 requests per minute',0)end
+    local private
+    if ctx.request then private=ctx.request(id,universe)else
+        local token=ctx.begin(id,universe)
+        while true do
+            local done,body,err=ctx.poll(token)
+            if done then if err then error(err,0)end;private=game:GetService('HttpService'):JSONDecode(body).privateUserId;break end
+            task.wait()
         end
-        task.wait()
     end
+    local user=ctx.value(private,universe);cache[id]=user;return user
 end
-return resolve
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Roblox's GetUserFromGlobalUserIdAsync(userId: int64) (API dump) is
+    /// server-only, rejects a userId outside 1..2^63 and an unpublished place
+    /// before any request, caches per id and throttles at 100 a minute
+    /// (error texts as before #147).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn private_user_guards_cache_and_window_match_native() -> mlua::Result<()> {
+        let lua = Lua::new();
+        install(&lua)?;
+        let ctx = lua.create_table()?;
+        lua.globals().set("ctx", ctx.clone())?;
+        ctx.set("value", lua.create_function(private_user)?)?;
+        lua.load(r#"local n=0;ctx.server=function()return true end;ctx.universe=function()return 0 end;ctx.now=function()return 0 end;ctx.request=function(id,universe)assert(universe==7);n+=1;return tostring(id+100)end;ctx.calls=function()return n end"#).exec()?;
+        let f: mlua::Function = lua.load(SERVICE).call(ctx)?;
+        lua.globals().set("resolve", f)?;
+        lua.load(r#"
+local function fails(id,text)local ok,e=pcall(resolve,{},id);assert(not ok and tostring(e):find(text,1,true),tostring(e))end
+fails(0,'UserService: Invalid userId');fails(1,'requires a valid universeId')
+ctx.server=function()return false end;fails(1,'can only be called from the server');ctx.server=function()return true end
+ctx.universe=function()return 7 end
+for _,id in {2^63,2^64,math.huge,0/0}do fails(id,'UserService: Invalid userId')end;assert(ctx.calls()==0)
+local u=resolve({},1);assert(u.Id==101 and u.DomainId==7);assert(resolve({},1)==u and ctx.calls()==1)
+for i=2,100 do resolve({},i)end
+fails(101,'is throttled. Limit: 100 requests per minute');assert(resolve({},1)==u and ctx.calls()==100)
+ctx.now=function()return 60.001 end;assert(resolve({},101).Id==201 and ctx.calls()==101)
+"#).exec()
+    }
+    /// The request is a web job: `__ws_poll` gives false while it runs, then
+    /// (true, body, nil) or (true, nil, err) once and forgets the job. The
+    /// call waits for it with the place's universe, ignores extra arguments,
+    /// and decodes `privateUserId` (all 64 bits, as the account layer sends
+    /// it) from the body or raises the job's error.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn private_user_request_waits_for_the_web_job() -> mlua::Result<()> {
+        let lua = Lua::new();
+        install(&lua)?;
+        let ctx = lua.create_table()?;
+        lua.globals().set("ctx", ctx.clone())?;
+        ctx.set("value", lua.create_function(private_user)?)?;
+        lua.load(r#"
+waits=0;jobs={};began=nil
+task={wait=function()waits+=1 end}
+game={GetService=function(_,name)assert(name=='HttpService');return{JSONDecode=function(_,body)return{privateUserId=body:match('"privateUserId":"(%d+)"')}end}end}
+ctx.server=function()return true end;ctx.universe=function()return 7 end
+ctx.begin=function(id,universe)began={id,universe};table.insert(jobs,{id=id,polls=0});return #jobs end
+ctx.poll=function(h)local job=jobs[h];if not job then error('Unknown web request',0)end;job.polls+=1;if job.polls<3 then return false end;jobs[h]=nil
+ if job.id==2 then return true,nil,'HTTP 500' end;return true,'{"privateUserId":"18446744073709551615"}',nil end
+"#).exec()?;
+        let f: mlua::Function = lua.load(SERVICE).call(ctx)?;
+        lua.globals().set("resolve", f)?;
+        lua.load(r#"
+u=resolve({},1,'x');assert(began[1]==1 and began[2]==7 and waits==2 and next(jobs)==nil);assert(u.Id==-1 and u.DomainId==7)
+waits=0;local ok,e=pcall(resolve,{},2);assert(not ok and e=='HTTP 500' and waits==2 and next(jobs)==nil,tostring(e))
+resolve({},2^63-1024);assert(began[1]==2^63-1024)
+ctx.server=function()return false end;began=nil
+local ok,e=pcall(resolve,{},3);assert(not ok and e:find('can only be called from the server',1,true) and began==nil,tostring(e))
+"#).exec()?;
+        let u = lua.globals().get::<mlua::AnyUserData>("u")?;
+        let u = *u.borrow::<DomainUser>()?;
+        assert_eq!((u.id, u.domain, u.user_id), (-1, 7, 0));
+        Ok(())
+    }
+    /// User values print and parse as Roblox's `U1.` base64 strings and are
+    /// read-only (measured with User.fromId/fromString in Studio).
+    #[test]
+    fn native_user_values_serialize_compare_and_reject_writes() -> mlua::Result<()> {
+        let lua = Lua::new();
+        install(&lua)?;
+        lua.load(r#"
+assert(tostring(User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs='))=='U1.AQAAAAAAAAAAAAAAAAAAAHs')
+assert(User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs')==User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs='))
+local u=User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs');assert(u.Id==123 and u.DomainId==0 and tostring(u.DomainType)=='Enum.DomainType.EXPERIENCE'and u:ToString()==tostring(u))
+for _,field in {'Id','DomainId','DomainType'}do local ok,e=pcall(function()u[field]=1 end);assert(not ok and tostring(e):find(field..' member of User is read-only and cannot be assigned to',1,true))end
+local ok,e=pcall(function()return u.Unknown end);assert(not ok and tostring(e):find('Unknown is not a valid member of User',1,true))
+for _,entry in {{'bad','User string is missing required prefix'},{'U2.AQAAAAAAAAAAAAAAAAAAAHs','User string is missing required prefix'},{'U1.AQ','User string has invalid payload length'},{'U1.!!!!','User string has invalid payload length'},{'U1.AgAAAAAAAAAAAAAAAAAAAHs','User string has invalid domain type'}}do
+ local ok,e=pcall(User.fromString,entry[1]);assert(not ok and tostring(e):find(entry[2],1,true))
+end
+"#).exec()?;
+        for (id, text) in [
+            (0, "U1.AQAAAAAAAAAAAAAAAAAAAAA"),
+            (1, "U1.AQAAAAAAAAAAAAAAAAAAAAE"),
+            (-1, "U1.AQAAAAAAAAAA__________8"),
+        ] {
+            let u = DomainUser {
+                id,
+                kind: EXPERIENCE,
+                domain: 0,
+                user_id: 0,
+            };
+            assert_eq!(u.encode(), text);
+        }
+        let u = DomainUser {
+            id: 123,
+            kind: EXPERIENCE,
+            domain: 7,
+            user_id: 0,
+        };
+        assert_eq!(u.encode(), "U1.AQAAAAAAAAAHAAAAAAAAAHs");
+        assert_eq!(DomainUser::decode_bytes(u.encode().as_bytes())?, u);
+        let u = DomainUser {
+            id: 123,
+            kind: OAUTH,
+            domain: 8,
+            user_id: 0,
+        };
+        assert_eq!(u.encode(), "U1.AwAAAAAAAAAIAAAAAAAAAHs");
+        assert_eq!(DomainUser::decode_bytes(u.encode().as_bytes())?, u);
+        Ok(())
+    }
+}

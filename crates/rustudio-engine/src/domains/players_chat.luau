@@ -33,12 +33,87 @@ local function is_a(v, class)
 	return typeof(v) == "Instance" and v:IsA(class)
 end
 
+local function cast_type_name(v)
+	local t = typeof(v)
+	if t == "table" then
+		local n = 0
+		for k in pairs(v) do
+			n += 1
+			if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then
+				return "Dictionary"
+			end
+		end
+		return "Array"
+	elseif t == "function" then
+		return "Function"
+	elseif t == "EnumItem" then
+		return tostring(v.EnumType)
+	elseif t == "boolean" then
+		return "bool"
+	elseif t == "number" then
+		return "double"
+	elseif t == "thread" then
+		return "thread"
+	end
+	return t
+end
+
+-- Exact signed 64-bit decimal string range check ("9223372036854775807" / "-9223372036854775808").
+local function parse_int64_str(s)
+	local trimmed = string.match(s, "^%s*(.-)%s*$")
+	local neg, digits = string.match(trimmed, "^(%-?)(%d+)$")
+	if not digits then return nil end
+	local stripped = string.gsub(digits, "^0+", "")
+	if stripped == "" then return 0, "0" end
+	local limit = if neg == "-" then "9223372036854775808" else "9223372036854775807"
+	if #stripped > #limit or (#stripped == #limit and stripped > limit) then
+		return nil
+	end
+	local n = tonumber(neg .. stripped)
+	if n == nil then return nil end
+	return n, tostring(n)
+end
+
+local function cast_int64(v, ty_name, mode)
+	-- mode == "group": round half away from zero, nan/inf/-inf -> 0, >= 2^63 -> -2^63
+	-- mode == "user": truncate toward zero, nan/inf/-inf/>= 2^63 -> negative (out-of-range)
+	-- mode == "int": round half away from zero
+	if v == nil then fail("Argument 1 missing or nil") end
+	local tv = type(v)
+	if tv == "boolean" then
+		local n = if v then 1 else 0
+		return n, tostring(n), false
+	elseif tv == "number" then
+		if v ~= v or v == math.huge or v == -math.huge then
+			if mode == "user" then
+				return -9223372036854775808, "-9223372036854775808", true
+			end
+			return 0, "0", false
+		end
+		if v >= 9223372036854775808 or v < -9223372036854775808 then
+			return -9223372036854775808, "-9223372036854775808", (mode == "user")
+		end
+		local r
+		if mode == "user" then
+			r = if v >= 0 then math.floor(v) else math.ceil(v)
+		else
+			r = if v >= 0 then math.floor(v + 0.5) else math.ceil(v - 0.5)
+		end
+		if r == 0 then r = 0 end
+		return r, tostring(r), false
+	elseif tv == "string" then
+		local n, k = parse_int64_str(v)
+		if n == nil then fail("Unable to cast string to " .. ty_name) end
+		return n, k, false
+	end
+	fail("Unable to cast " .. cast_type_name(v) .. " to " .. ty_name)
+end
+
 local function user_id_arg(v, what)
 	local n = tonumber(v)
 	if n == nil then fail("Argument " .. (what or 1) .. " missing or nil") end
 	return math.floor(n)
 end
-
 -------------------------------------------------------------- property store
 -- TextChat objects keep their engine state here (players_chat.rs reads it
 -- through __rs_pc_get / writes through __rs_pc_set).
@@ -61,70 +136,228 @@ end
 
 ---------------------------------------------------------------- Player
 
--- Group membership through the session (groups roles list, as Studio's
--- engine asks the groups API), cached per user like Studio.
+-- Group membership cached per (player, group_id) to match Roblox Studio's
+-- per-group caching and yielding behavior.
+local GROUP_CACHE = setmetatable({}, { __mode = "k" })
 local function group_row(player, group, what)
-	if not is_a(player, "Player") then fail("Player:" .. what .. " error: Player not in datamodel") end
-	local gid = user_id_arg(group)
-	local rows, err = web("groups", player.UserId)
-	if rows == nil then fail("Player:" .. what .. " failed because " .. tostring(err)) end
-	for _, r in rows do
-		if r.id == gid then return r end
+	if not is_a(player, "Player") then
+		fail("Expected ':' not '.' calling member function " .. what)
 	end
-	return nil
+	local gid, gkey = cast_int64(group, "int64", "group")
+	local cache = GROUP_CACHE[player]
+	if not cache then
+		cache = {}
+		GROUP_CACHE[player] = cache
+	end
+	local entry = cache[gkey]
+	if entry ~= nil then
+		return entry.row
+	end
+	if not coroutine.isyieldable() then
+		fail("thread is not yieldable")
+	end
+	-- Always yield on first lookup of an uncached group id (matches Roblox).
+	task.wait()
+	local rows, err = web("groups", player.UserId)
+	if rows == nil then
+		if string.find(tostring(err), "HTTP 401", 1, true) then
+			rows = {}
+		else
+			fail("Player:" .. what .. " failed because " .. tostring(err))
+		end
+	end
+	local found = nil
+	for _, r in rows do
+		if r.id == gid then
+			found = r
+			break
+		end
+	end
+	cache[gkey] = { row = found }
+	return found
 end
-local function in_group(self, group) return group_row(self, group, "IsInGroup") ~= nil end
-local function rank_in_group(self, group)
-	local r = group_row(self, group, "GetRankInGroup")
-	return r and r.rank or 0
+local function make_group_fn(what, kind)
+	return function(self, group)
+		local r = group_row(self, group, what)
+		if kind == "in" then return r ~= nil end
+		if kind == "rank" then return r and r.rank or 0 end
+		return r and r.role or "Guest"
+	end
 end
-local function role_in_group(self, group)
-	local r = group_row(self, group, "GetRoleInGroup")
-	return r and r.role or "Guest"
-end
-M.IsInGroup, M.IsInGroupAsync = in_group, in_group
-M.GetRankInGroup, M.GetRankInGroupAsync = rank_in_group, rank_in_group
-M.GetRoleInGroup, M.GetRoleInGroupAsync = role_in_group, role_in_group
+M.IsInGroup = make_group_fn("IsInGroup", "in")
+M.IsInGroupAsync = make_group_fn("IsInGroupAsync", "in")
+M.GetRankInGroup = make_group_fn("GetRankInGroup", "rank")
+M.GetRankInGroupAsync = make_group_fn("GetRankInGroupAsync", "rank")
+M.GetRoleInGroup = make_group_fn("GetRoleInGroup", "role")
+M.GetRoleInGroupAsync = make_group_fn("GetRoleInGroupAsync", "role")
 
-local function friends_with(self, other)
-	local uid = user_id_arg(other)
-	if uid == self.UserId then return false end
-	local v, err = web("friend", self.UserId, uid)
-	if v == nil then fail(tostring(err)) end
-	return v
+local function norm_http_err(err)
+	local s = tostring(err)
+	if string.find(s, "HTTP 401", 1, true) then return "HTTP 401" end
+	return s
 end
-M.IsFriendsWith, M.IsFriendsWithAsync = friends_with, friends_with
+
+-- Per-player friends list cache (shared across IsFriendsWith*, GetFriendsInServerAsync).
+local FRIEND_LIST_CACHE = setmetatable({}, { __mode = "k" })
+local function ensure_friend_list(player, probe_uid)
+	local st = FRIEND_LIST_CACHE[player]
+	if st and st.done then
+		return st.rows, st.err
+	end
+	if not st then
+		st = { done = false, started = false, rows = nil, err = nil }
+		FRIEND_LIST_CACHE[player] = st
+	end
+	if not st.started then
+		st.started = true
+		R.web("friend", player.UserId, probe_uid or 1)
+	end
+	if not coroutine.isyieldable() then
+		fail("thread is not yieldable")
+	end
+	if not st.done then
+		local v, err = web("friend", player.UserId, probe_uid or 1)
+		if v == nil then
+			st.err = norm_http_err(err)
+		else
+			st.rows = {}
+		end
+		st.done = true
+	end
+	return st.rows, st.err
+end
+
+local function make_friends_with(what)
+	return function(self, other)
+		if not is_a(self, "Player") then
+			fail("Expected ':' not '.' calling member function " .. what)
+		end
+		local uid, _, bad = cast_int64(other, "User", "user")
+		if bad or uid < 0 or uid == self.UserId then
+			return false
+		end
+		local rows, err = ensure_friend_list(self, if uid == 0 then 1 else uid)
+		if err ~= nil then fail(err) end
+		if uid == 0 then return false end
+		local v, e2 = web("friend", self.UserId, uid)
+		if v == nil then fail(norm_http_err(e2)) end
+		return v
+	end
+end
+M.IsFriendsWith = make_friends_with("IsFriendsWith")
+M.IsFriendsWithAsync = make_friends_with("IsFriendsWithAsync")
 -- Roblox retired best friends: the friends lookup runs (its errors come
 -- through, as in Studio) and nobody is a best friend.
 M.IsBestFriendsWith = function(self, other)
-	friends_with(self, other)
+	M.IsFriendsWith(self, other)
 	return false
 end
 
-local function friends_online(self, max)
-	max = tonumber(max) or 200
-	if max < 0 then fail("maxFriends argument can not be negative") end
-	local rows, err = web("friends_online", self.UserId)
-	if rows == nil then fail(tostring(err)) end
-	local out = {}
-	for i, r in rows do
-		if i > max then break end
-		out[i] = table.clone(r)
+local ONLINE_CACHE = setmetatable({}, { __mode = "k" })
+local function make_friends_online(what)
+	return function(self, max)
+		if not is_a(self, "Player") then
+			fail("Expected ':' not '.' calling member function " .. what)
+		end
+		local limit = 200
+		if max ~= nil then
+			local n = cast_int64(max, "int", "int")
+			limit = n
+		end
+		if limit > 200 then
+			warn("GetFriendsOnline only returns a maximum of 200 friends")
+			limit = 200
+		end
+		local lp = svc.Players.LocalPlayer
+		if side() ~= "Client" or self ~= lp then
+			fail("GetFriendsOnline must be invoked on the Local Player")
+		end
+		if limit < 0 then
+			fail("GetFriendsOnline maxFriends argument can not be negative")
+		end
+		local st = ONLINE_CACHE[self]
+		if st and st.done then
+			if st.err ~= nil then fail(st.err) end
+			local out = {}
+			for i, r in st.rows do
+				if i > limit then break end
+				out[i] = table.clone(r)
+			end
+			return out
+		end
+		if not st then
+			st = { done = false, started = false, rows = nil, err = nil }
+			ONLINE_CACHE[self] = st
+		end
+		if not st.started then
+			st.started = true
+			R.web("friends_online", self.UserId)
+		end
+		if not coroutine.isyieldable() then
+			fail("thread is not yieldable")
+		end
+		local rows, err = web("friends_online", self.UserId)
+		if rows == nil then
+			st.err = norm_http_err(err)
+			st.done = true
+			fail(st.err)
+		end
+		st.rows = rows
+		st.done = true
+		local out = {}
+		for i, r in rows do
+			if i > limit then break end
+			out[i] = table.clone(r)
+		end
+		return out
 	end
-	return out
 end
-M.GetFriendsOnline, M.GetFriendsOnlineAsync = friends_online, friends_online
+M.GetFriendsOnline = make_friends_online("GetFriendsOnline")
+M.GetFriendsOnlineAsync = make_friends_online("GetFriendsOnlineAsync")
 
--- Friends in this server: Studio answers "Not Implemented".
-M.GetFriendsInServerAsync = function(self) fail("Not Implemented") end
--- An unpublished / local place has no universe: no friend is in it or
--- played it (the lookups need the universe id).
+M.GetFriendsInServerAsync = function(self)
+	if not is_a(self, "Player") then
+		fail("Expected ':' not '.' calling member function GetFriendsInServerAsync")
+	end
+	local _, err = ensure_friend_list(self, 1)
+	if err ~= nil then fail(err) end
+	return {}
+end
 M.GetFriendsInUniverseAsync = function(self)
-	local rows = friends_online(self, 200)
+	if not is_a(self, "Player") then
+		fail("Expected ':' not '.' calling member function GetFriendsInUniverseAsync")
+	end
+	local lp = svc.Players.LocalPlayer
+	if side() ~= "Client" or self ~= lp then
+		fail("GetFriendsInUniverse must be invoked on the Local Player")
+	end
+	local st = ONLINE_CACHE[self]
+	if not (st and st.done) then
+		if not st then
+			st = { done = false, started = false, rows = nil, err = nil }
+			ONLINE_CACHE[self] = st
+		end
+		if not st.started then
+			st.started = true
+			R.web("friends_online", self.UserId)
+		end
+		if not coroutine.isyieldable() then
+			fail("thread is not yieldable")
+		end
+		local rows, err = web("friends_online", self.UserId)
+		if rows == nil then
+			st.err = norm_http_err(err)
+			st.done = true
+			fail(st.err)
+		end
+		st.rows = rows
+		st.done = true
+	end
+	if st.err ~= nil then fail(st.err) end
 	local out = {}
 	local gid = game.GameId
 	if gid ~= 0 then
-		for _, r in rows do
+		for _, r in st.rows do
 			if r.GameId ~= nil and r.PlaceId == game.PlaceId then table.insert(out, r) end
 		end
 	end
@@ -267,12 +500,31 @@ end
 ---------------------------------------------------------------- legacy Chat
 
 local chat_callbacks = {}
+local SERVER_CHAT_CALLBACKS = { OnServerReceivingMessage = true }
 M.RegisterChatCallback = function(self, kind, fn)
-	if typeof(kind) ~= "EnumItem" or not tostring(kind):find("^Enum%.ChatCallbackType%.") then
+	local kname
+	if typeof(kind) == "EnumItem" and tostring(kind):find("^Enum%.ChatCallbackType%.") then
+		kname = kind.Name
+	elseif type(kind) == "string" then
+		local ok, item = pcall(function() return Enum.ChatCallbackType[kind] end)
+		if ok and item then kname = item.Name end
+	elseif type(kind) == "number" then
+		for _, item in Enum.ChatCallbackType:GetEnumItems() do
+			if item.Value == kind then kname = item.Name; break end
+		end
+	end
+	if not kname then
 		fail("Unable to cast value to Enum.ChatCallbackType")
 	end
+	local is_srv_cb = SERVER_CHAT_CALLBACKS[kname] == true
+	local s = side()
+	if is_srv_cb and s == "Client" then
+		fail("Chat server callbacks can only be set from a server script.")
+	elseif not is_srv_cb and s == "Server" then
+		fail("Chat client callbacks can only be set from a local script.")
+	end
 	if fn ~= nil and type(fn) ~= "function" then fail("Unable to cast value to function") end
-	chat_callbacks[kind.Name] = fn
+	chat_callbacks[kname] = fn
 end
 M.InvokeChatCallback = function(self, kind, ...)
 	if typeof(kind) ~= "EnumItem" or not tostring(kind):find("^Enum%.ChatCallbackType%.") then
@@ -313,8 +565,36 @@ M.FilterStringForBroadcast = function(self, text, from)
 end
 -- A Studio Play test's player may chat (Roblox's own settings allow the
 -- signed-in account to chat in its own test session).
-local function can_chat(self, a) user_id_arg(a); task.wait(); return true end
-local function can_chat2(self, a, b) user_id_arg(a); user_id_arg(b, 2); task.wait(); return true end
+local function can_chat(self, a)
+	user_id_arg(a)
+	local s = side()
+	if s == "Client" then
+		local lp = svc.Players.LocalPlayer
+		if not lp or lp.UserId ~= a then
+			fail("Must only be called for the local user from local scripts")
+		end
+	elseif s == "Server" then
+		if not svc.Players:GetPlayerByUserId(a) then
+			fail("The user must be connected to the current server")
+		end
+	end
+	task.wait()
+	return true
+end
+local function can_chat2(self, a, b)
+	user_id_arg(a)
+	user_id_arg(b, 2)
+	local s = side()
+	if s == "Client" then
+		fail("Must only be called from server scripts")
+	elseif s == "Server" then
+		if not svc.Players:GetPlayerByUserId(a) or not svc.Players:GetPlayerByUserId(b) then
+			fail("Both users must be connected to the current server")
+		end
+	end
+	task.wait()
+	return true
+end
 M.CanUserChatAsync = can_chat
 M.CanUsersChatAsync = can_chat2
 
@@ -421,12 +701,14 @@ local function resolve_adornee(part)
 end
 
 M.SetBubbleChatSettings = function(self, settings)
+	if side() == "Server" then
+		fail("SetBubbleChatSettings can only be called from the client")
+	end
 	if type(settings) ~= "table" then
 		fail("Bad settings object passed to Chat:SetBubbleChatSettings:\ninside consolidated BubbleChat table expected, got " .. typeof(settings))
 	end
 	bubble_settings = settings
 	R.fire(self, "BubbleChatSettingsChanged", settings)
-	-- TextChatService's bubbles take the settings, as ExpChat maps them.
 	local cfg = svc.TextChatService:FindFirstChildOfClass("BubbleChatConfiguration")
 	if cfg then
 		for k, v in settings do
@@ -1027,6 +1309,16 @@ end
 M.CanUsersDirectChatAsync = function(self, requester, ids)
 	user_id_arg(requester)
 	if type(ids) ~= "table" then fail("Unable to cast value to std::vector<int64>") end
+	if #ids == 0 then fail("At least one user ID must be provided") end
+	if #ids > 10 then fail("The number of provided user IDs exceeds the maximum allowed") end
+	local s = side()
+	if s == "Client" then
+		fail("This method can only be called on the server")
+	elseif s == "Server" then
+		if not svc.Players:GetPlayerByUserId(requester) then
+			fail("Requester must be in the server")
+		end
+	end
 	task.wait()
 	local out = {}
 	for _, id in ids do

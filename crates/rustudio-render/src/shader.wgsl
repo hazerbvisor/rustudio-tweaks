@@ -3470,6 +3470,12 @@ struct ShadowCutoutOut {
     @location(1) alpha: f32,
 };
 
+// Whether an instance stays out of the sun's shadow: CastShadow false
+// (render.rs NO_SHADOW_BIT), or part alpha below SHADOW_CASTER_MIN_ALPHA.
+fn no_sun_cast(v: PartIn) -> bool {
+    return ((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u || v.color.a < SHADOW_CASTER_MIN_ALPHA;
+}
+
 @vertex
 fn vs_shadow(v: PartIn) -> ShadowOut {
     var o: ShadowOut;
@@ -3477,9 +3483,8 @@ fn vs_shadow(v: PartIn) -> ShadowOut {
     if (!SHADOW_DEPTH_CLAMP) {
         o.clip.z = max(o.clip.z, 0.0);
     }
-    // CastShadow false (render.rs NO_SHADOW_BIT): outside the clip box,
-    // so the part casts nothing.
-    if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
+    // Not a caster: outside the clip box, so the part casts nothing.
+    if (no_sun_cast(v)) {
         o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
     return o;
@@ -3493,7 +3498,7 @@ fn vs_shadow_cutout(v: PartIn) -> ShadowCutoutOut {
         o.clip.z = max(o.clip.z, 0.0);
     }
     o.uv = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
-    o.alpha = select(1.0, -v.vcol.a - 1.0, v.vcol.a < -0.5);
+    o.alpha = select(1.0, -v.vcol.a - 1.0, v.vcol.a < -0.5) * v.color.a;
     if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
         o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
@@ -3502,8 +3507,8 @@ fn vs_shadow_cutout(v: PartIn) -> ShadowCutoutOut {
 
 @fragment
 fn fs_shadow_cutout(i: ShadowCutoutOut) {
-    // Studio DefaultSurfaceAppearanceDitheredDepthFS: discard below 0.5 alpha.
-    if (textureSample(shadow_tex, shadow_tex_sampler, i.uv).a * i.alpha < 0.5) {
+    // Discard where texture alpha * part alpha < SHADOW_CASTER_MIN_ALPHA.
+    if (textureSample(shadow_tex, shadow_tex_sampler, i.uv).a * i.alpha < SHADOW_CASTER_MIN_ALPHA) {
         discard;
     }
 }
@@ -3555,6 +3560,44 @@ fn fs_line(in: LineOut) -> LineFrag {
     }
     o.color = vec4<f32>(scene_enc(sq(in.color.rgb)), a * fade);
     return o;
+}
+
+struct WireOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_part_wireframe(v: PartIn) -> WireOut {
+    var o: WireOut;
+    let rel = part_rel(v, g.cam_pos.xyz);
+    o.clip = g.view_proj * vec4<f32>(rel, 1.0);
+    o.clip.z = o.clip.z * (1.0 + v.size.w);
+    var col = v.color;
+    if (v.vcol.a > 0.5) {
+        col = vec4<f32>(sq(v.vcol.rgb), v.color.a);
+    } else if (v.vcol.a < -0.5) {
+        col = vec4<f32>(col.rgb * sq(v.vcol.rgb), v.color.a * (-v.vcol.a - 1.0));
+    }
+    o.color = col;
+    return o;
+}
+
+@vertex
+fn vs_terrain_wireframe(v: TerrainIn) -> WireOut {
+    var o: WireOut;
+    o.clip = g.view_proj * vec4<f32>(v.pos - g.cam_pos.xyz, 1.0);
+    let col = tp.p[v.palette.x * 4u + 3u].rgb;
+    o.color = vec4<f32>(sq(col), 1.0);
+    return o;
+}
+
+@fragment
+fn fs_wireframe(in: WireOut) -> @location(0) vec4<f32> {
+    if (in.color.a <= 0.001) {
+        discard;
+    }
+    return vec4<f32>(scene_enc(in.color.rgb), clamp(in.color.a, 0.2, 1.0));
 }
 
 // ------------------------------------------------------- final image
