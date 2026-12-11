@@ -186,6 +186,9 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
         // Explosion setter clamps (BlastRadius, DestroyJointRadiusPercent, LocalTransparencyModifier).
         ("Explosion", "BlastRadius") => v.clamp(0.0, EXPLOSION_BLAST_RADIUS_MAX),
         ("Explosion", "DestroyJointRadiusPercent") => v.clamp(0.0, 1.0),
+        // Humanoid.MaxHealth: below 0 or NaN stores 0 (Studio 0.750, measured:
+        // -1 and 0/0 both read back 0).
+        ("Humanoid", "MaxHealth") => v.max(0.0),
         ("Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
             v.clamp(0.0, 1.0)
         }

@@ -1212,6 +1212,63 @@ mod tests {
         );
     }
 
+    /// Humanoid:ChangeState(Jumping) on a grounded server NPC jumps it, as
+    /// Humanoid.Jump does (Studio 0.750, unanchored server-owned NPC: the
+    /// root rose from 3.0 to 10.26 and the state went to Freefall).
+    #[test]
+    fn change_state_jumping_makes_an_npc_jump() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        assert!(game.is_playing());
+        let setup = r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(100, 1, 100)
+            floor.CFrame = CFrame.new(5000, 500, 5000)
+            floor.Parent = workspace
+            local m = Instance.new("Model")
+            m.Name = "ChangeStateJumpNpc"
+            local root = Instance.new("Part")
+            root.Name = "HumanoidRootPart"
+            root.Size = Vector3.new(2, 2, 1)
+            root.CFrame = CFrame.new(5000, 503.5, 5000)
+            root.Parent = m
+            local h = Instance.new("Humanoid")
+            h.HipHeight = 2.5
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            _G.cs = { h = h, root = root, jumped = false }
+            h.StateChanged:Connect(function(_, new)
+                if new == Enum.HumanoidStateType.Jumping then _G.cs.jumped = true end
+            end)
+            game:GetService("RunService").Heartbeat:Connect(function()
+                local y = root.Position.Y
+                if _G.cs.peak and y > _G.cs.peak then _G.cs.peak = y end
+            end)
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 120);
+        assert_eq!(
+            game.run_luau(Side::Server, "_G.cs.y0 = _G.cs.root.Position.Y; _G.cs.peak = _G.cs.y0; _G.cs.h:ChangeState(Enum.HumanoidStateType.Jumping)"),
+            None
+        );
+        tick(&mut game, 60);
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                "local c = _G.cs; assert(c.jumped, 'no Jumping state'); assert(c.peak - c.y0 > 1, 'root rose ' .. (c.peak - c.y0))"
+            ),
+            None
+        );
+    }
+
     #[test]
     fn npc_death_breaks_joints_and_reports_dead_state() {
         let mut game = Game::new(None);

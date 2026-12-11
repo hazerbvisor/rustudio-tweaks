@@ -125,7 +125,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("ChangeState", "Humanoid"),
     ("TakeDamage", "Humanoid"),
     ("MoveTo", "Humanoid"),
-    ("Clone", "Humanoid"),
     // Animator / AnimationController / AnimationTrack
     ("GetTrackByAnimationId", "Animator"),
     ("StepAnimations", "Animator"),
@@ -306,6 +305,17 @@ pub fn set_physics_humanoids(lua: &Lua, hums: impl IntoIterator<Item = Ref>) {
         st.physics_hums.extend(hums);
     });
 }
+
+/// Drops the state machine data of Humanoids the collector freed
+/// (`Runtime::collect`).
+pub fn forget_freed(lua: &Lua, freed: &[Ref]) {
+    if let Some(mut st) = lua.app_data_mut::<HumStore>() {
+        for r in freed {
+            st.kept.remove(r);
+        }
+    }
+}
+
 fn with_hums<R>(lua: &Lua, f: impl FnOnce(&mut HumStore) -> R) -> mlua::Result<R> {
     let doc_id = world(lua)?.d().id;
     if lua.app_data_ref::<HumStore>().is_none() {
@@ -411,10 +421,12 @@ fn hum_health(d: &rustudio_core::doc::Document, hum: Ref) -> f32 {
     }
 }
 
+/// Never below 0 or NaN (as Studio stores it: mech::setter_clamp), so it
+/// can bound a clamp.
 fn hum_max_health(d: &rustudio_core::doc::Document, hum: Ref) -> f32 {
     match d.prop(hum, "MaxHealth") {
-        Some(Variant::Float32(m)) => m,
-        Some(Variant::Float64(m)) => m as f32,
+        Some(Variant::Float32(m)) => m.max(0.0),
+        Some(Variant::Float64(m)) => (m as f32).max(0.0),
         _ => 100.0,
     }
 }
@@ -832,47 +844,30 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Drops a Humanoid's per-Ref runtime state (SetStateEnabled, the state
+/// machine's data): a copy Instance:Clone recycles from a rolled-back
+/// prediction (runtime.rs) keeps its Ref but starts like a fresh copy.
+pub fn forget_recycled(lua: &Lua, hum: Ref) {
+    if let Ok(mut w) = world(lua) {
+        w.states_disabled.remove(&hum);
+        w.humanoid_states.remove(&hum);
+    }
+    let _ = with_hums(lua, |st| st.kept.remove(&hum));
+}
+
+/// Non-serialized runtime Humanoid properties reset on Clone (Studio
+/// parity): Instance:Clone (runtime.rs) calls this on the copy.
+pub fn reset_cloned_humanoid(inst: &mut rbx_dom_weak::Instance) {
+    if inst.class != "Humanoid" {
+        return;
+    }
+    for k in ["WalkToPoint", "WalkToPart", "PlatformStand", "Sit", "Jump", "CameraOffset", "TargetPoint"] {
+        inst.properties.remove(&rbx_dom_weak::ustr(k));
+    }
+}
+
 fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
-        "Clone" => {
-            if matches!(
-                world(lua)?.d().prop(this, "Archivable"),
-                Some(Variant::Bool(false))
-            ) {
-                return Ok(MultiValue::from_iter([Value::Nil]));
-            }
-            let r = world(lua)?.dm().dom.clone_within(this);
-            {
-                let mut w = world(lua)?;
-                let skip: Vec<Ref> = w
-                    .d()
-                    .dom
-                    .descendants_of(r)
-                    .filter(|i| {
-                        i.referent() != r
-                            && matches!(
-                                i.properties.get(&rbx_dom_weak::ustr("Archivable")),
-                                Some(Variant::Bool(false))
-                            )
-                    })
-                    .map(|i| i.referent())
-                    .collect();
-                for x in skip {
-                    if w.d().dom.get_by_ref(x).is_some() {
-                        w.dm().dom.destroy(x);
-                    }
-                }
-                // Non-serialized runtime Humanoid properties reset on Clone (Studio parity).
-                if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
-                    for k in ["WalkToPoint", "WalkToPart", "PlatformStand", "Sit", "Jump", "CameraOffset", "TargetPoint"] {
-                        inst.properties.remove(&rbx_dom_weak::ustr(k));
-                    }
-                }
-                w.structure_changed = true;
-            }
-            crate::runtime::domains::assets_cloud::scene::track_instance(lua, r)?;
-            Ok(MultiValue::from_iter([inst_value(lua, r)?]))
-        }
         "GetState" => {
             let state_name = {
                 let w = world(lua)?;
@@ -1286,9 +1281,16 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 _ => 0.0,
             };
             let clamped = if n.is_nan() { 0.0 } else { n.max(0.0) };
+            // (Compared with the stored value, not hum_max_health's: a place
+            // file's -1 or NaN reads as 0 there but must still be replaced.)
             let (old_m, cur_h) = {
                 let w = world(lua)?;
-                (hum_max_health(w.d(), r), hum_health(w.d(), r))
+                let stored = match w.d().prop(r, "MaxHealth") {
+                    Some(Variant::Float32(m)) => m,
+                    Some(Variant::Float64(m)) => m as f32,
+                    _ => 100.0,
+                };
+                (stored, hum_health(w.d(), r))
             };
             if clamped != old_m {
                 store_prop(lua, r, "MaxHealth", Variant::Float32(clamped))?;
@@ -1766,6 +1768,122 @@ mod tests {
         }
         let output = rt.leave().output;
         assert!(output.iter().any(|(_, s)| s.contains("anim-pass")), "{output:?}");
+    }
+
+    /// Studio 0.750 (server Script in Play): MaxHealth = -1 and MaxHealth =
+    /// 0/0 both store 0 and leave Health at 100; a later Health = 5 then
+    /// reads 0. Before, a negative or NaN MaxHealth set on a rootless
+    /// Humanoid panicked in f32::clamp on the next Health write or TakeDamage.
+    #[test]
+    fn negative_or_nan_max_health_stores_zero() {
+        run(r#"
+local function eq(a, b, what) assert(a == b, what .. ": " .. tostring(a) .. " ~= " .. tostring(b)) end
+for _, bad in {-1, 0/0} do
+    local h = Instance.new("Humanoid")
+    h.MaxHealth = bad
+    eq(h.MaxHealth, 0, "rootless MaxHealth")
+    eq(h.Health, 100, "rootless Health")
+    h:TakeDamage(1)
+    local m = Instance.new("Model")
+    local root = Instance.new("Part") root.Name = "HumanoidRootPart" root.Anchored = true root.Parent = m
+    local r = Instance.new("Humanoid")
+    r.MaxHealth = bad
+    r.Parent = m
+    m.Parent = workspace
+    r.Health = 5
+    eq(r.Health, 0, "rooted Health after MaxHealth " .. tostring(bad))
+    r.MaxHealth = bad
+    eq(r.MaxHealth, 0, "rooted MaxHealth")
+end
+print("anim-pass")
+"#, 1);
+    }
+
+    /// A place file can hold MaxHealth = -1 or NaN; writing 0 to a rooted
+    /// Humanoid's MaxHealth then stores 0 (the setter compares with what is
+    /// stored, not with the value read as >= 0).
+    #[test]
+    fn max_health_zero_replaces_a_loaded_invalid_value() {
+        run_with(
+            r#"
+for _, name in {"Negative", "NaN"} do
+    local h = workspace[name].Humanoid
+    h.MaxHealth = 0
+    assert(h.MaxHealth == 0, name .. " MaxHealth reads " .. tostring(h.MaxHealth))
+end
+print("anim-pass")
+"#,
+            1,
+            |d| {
+                let ws = d.workspace().unwrap();
+                for (name, bad) in [("Negative", -1.0f32), ("NaN", f32::NAN)] {
+                    let m = d.dom.insert(ws, InstanceBuilder::new("Model").with_name(name));
+                    d.dom.insert(
+                        m,
+                        InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("Anchored", true),
+                    );
+                    d.dom.insert(m, InstanceBuilder::new("Humanoid").with_name("Humanoid").with_property("MaxHealth", bad));
+                }
+            },
+        );
+    }
+
+    /// Humanoid:Clone leaves out the properties that are not saved (Jump,
+    /// Sit, WalkToPoint and the like), as #147 made it; Clone itself is
+    /// Instance:Clone now (runtime.rs).
+    #[test]
+    fn humanoid_clone_resets_unsaved_properties() {
+        run(r#"
+local h = Instance.new("Humanoid")
+h.Jump = true
+h.Sit = true
+h.WalkToPoint = Vector3.new(1, 2, 3)
+h.CameraOffset = Vector3.new(0, 1, 0)
+local c = h:Clone()
+assert(c.Jump == false and c.Sit == false, "Jump / Sit copied")
+assert(c.WalkToPoint == Vector3.zero, "WalkToPoint copied: " .. tostring(c.WalkToPoint))
+assert(c.CameraOffset == Vector3.zero, "CameraOffset copied")
+print("anim-pass")
+"#, 1);
+    }
+
+    /// A Humanoid's state machine data goes with it once the collector
+    /// frees it (an NPC spawner kept every Humanoid it ever made).
+    #[test]
+    fn freed_humanoids_leave_no_state_machine_data() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+for i = 1, 20 do
+    local m = Instance.new("Model")
+    local root = Instance.new("Part") root.Name = "HumanoidRootPart" root.Parent = m
+    local h = Instance.new("Humanoid") h.Parent = m
+    m.Parent = workspace
+    h.Health = 50
+    m:Destroy()
+end
+"#,
+            )
+            .set_name("@ServerScriptService.Script")
+            .exec()
+            .unwrap();
+        rt.dispatch();
+        let kept = |rt: &Runtime| rt.lua.app_data_ref::<super::HumStore>().map_or(0, |s| s.kept.len());
+        assert_eq!(kept(&rt), 20, "the Health writes should have made state machine data");
+        for _ in 0..100 {
+            let _ = rt.lua.gc_collect();
+            let _ = rt.lua.gc_collect();
+            rt.collect(&|_| false, usize::MAX);
+            if rt.world_mut().is_some_and(|w| w.orphans.is_empty()) {
+                break;
+            }
+        }
+        assert!(rt.world_mut().is_some_and(|w| w.orphans.is_empty()), "the destroyed models were not freed");
+        assert_eq!(kept(&rt), 0, "freed Humanoids still have state machine data");
+        rt.leave();
     }
 
     #[test]
