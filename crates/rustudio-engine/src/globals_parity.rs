@@ -640,22 +640,30 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
     )?;
     let utf8: Table = g.raw_get("utf8")?;
     let graphemes = lua.create_function(|lua, (s, i, j): (mlua::LuaString, Option<i64>, Option<i64>)| {
-        let bytes = s.as_bytes().to_vec();
+        let bytes = s.as_bytes();
         let len = bytes.len() as i64;
-        let norm = |v: i64| if v < 0 { (len + v + 1).max(1) } else { v };
-        let start = norm(i.unwrap_or(1)).max(1) as usize;
-        let end = (norm(j.unwrap_or(len)).min(len)) as usize;
-        let text = String::from_utf8_lossy(&bytes[(start - 1).min(bytes.len())..end.max(start - 1)]).into_owned();
+        let norm = |v: i64| if v < 0 { len + v + 1 } else { v };
+        let start = norm(i.unwrap_or(1));
+        // j = 0 clamps up to the first byte, as in Lua: Studio returns the
+        // first cluster for utf8.graphemes(s, 1, 0).
+        let end = norm(j.unwrap_or(len)).min(len).max(if len > 0 { 1 } else { 0 });
         let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (off, c) in text.char_indices() {
-            let a = start + off;
-            let b = a + c.len_utf8() - 1;
-            match spans.last_mut() {
-                Some(last) if extends(c) || text[..off].ends_with('\u{200D}') => last.1 = b,
-                _ => spans.push((a, b)),
+        if start >= 0 && end >= 1 && start <= end {
+            // Studio returns whole clusters intersecting the byte range.
+            // Segment before applying it: a bound can cut a code point
+            // or fall inside a cluster without creating a new boundary.
+            let text = String::from_utf8_lossy(&bytes);
+            for (off, c) in text.char_indices() {
+                let a = off + 1;
+                let b = off + c.len_utf8();
+                match spans.last_mut() {
+                    Some(last) if extends(c) || text[..off].ends_with('\u{200D}') => last.1 = b,
+                    _ if a as i64 > end => break,
+                    _ => spans.push((a, b)),
+                }
             }
         }
-        let mut it = spans.into_iter();
+        let mut it = spans.into_iter().skip_while(move |&(_, b)| (b as i64) < start);
         lua.create_function_mut(move |_, ()| {
             Ok(match it.next() {
                 Some((a, b)) => (Some(a as i64), Some(b as i64)),
@@ -1350,6 +1358,31 @@ mod tests {
                     "false debug.dumprefs is not enabled.",
                     "false debug.tracerefs is not enabled.",
                 ]
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_grapheme_region_keeps_clusters_at_both_boundaries() {
+        let src = r#"
+            local text = "a\u{0301}bc"
+            local function spans(i, j)
+                local out = {}
+                for a, b in utf8.graphemes(text, i, j) do
+                    table.insert(out, a .. ":" .. b)
+                end
+                return table.concat(out, ",")
+            end
+            print("end", spans(1, 2))
+            print("start", spans(3, 4))
+            print("negative", spans(-4, -3))
+            print("empty", spans(4, 3) == "", spans(6, 6) == "", spans(-99, 2) == "")
+            print("zero", spans(1, 0), spans(0, 0))
+        "#;
+        for side in [Side::Server, Side::Client] {
+            assert_eq!(
+                run(side, &[("T", src)], &[]),
+                ["end 1:3", "start 1:3,4:4", "negative 1:3", "empty true true true", "zero 1:3 1:3"]
             );
         }
     }
