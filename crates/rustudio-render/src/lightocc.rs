@@ -41,10 +41,31 @@ pub fn voxel_size(soft: bool) -> f32 {
 /// are mostly in front of it), snapped to LIGHTOCC_SNAP voxels so small
 /// camera moves keep the same grid.
 pub fn origin_for(cam: Vec3, forward: Vec3, voxel: f32) -> [i32; 3] {
+    origin_for_with_prev(None, cam, forward, voxel)
+}
+
+/// Like [`origin_for`], keeping `prev` while the target centre remains within
+/// a small hysteresis deadband around `prev`'s centre so turning left/right
+/// across a snap boundary does not thrash the occupancy grid every frame.
+pub fn origin_for_with_prev(prev: Option<[i32; 3]>, cam: Vec3, forward: Vec3, voxel: f32) -> [i32; 3] {
     let d = dims();
     let half = d[0] as f32 * voxel * 0.5;
     let centre = cam + forward.normalize_or_zero() * half * mech::LIGHTOCC_AHEAD;
     let s = mech::LIGHTOCC_SNAP;
+    if let Some(po) = prev {
+        let margin = s as f32 * 0.85;
+        let mut inside = true;
+        for i in 0..3 {
+            let prev_mid = (po[i] + d[i] as i32 / 2) as f32 + s as f32 * 0.5;
+            if (centre[i] / voxel - prev_mid).abs() > margin {
+                inside = false;
+                break;
+            }
+        }
+        if inside {
+            return po;
+        }
+    }
     let mut o = [0; 3];
     for i in 0..3 {
         let v = (centre[i] / voxel).floor() as i32;

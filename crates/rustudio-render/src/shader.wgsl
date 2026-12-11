@@ -1479,7 +1479,10 @@ fn light_shadow(slot: i32, world: vec3<f32>) -> f32 {
     // yz its block of 3 × 2 faces in the atlas, w a face's side: lshadow.rs)
     let t = lshadow_slots[slot].tile;
     let cell = vec2<f32>(f32(f % 3u), f32(f / 3u));
-    let uv = t.yz + (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * t.w;
+    let half_texel = 0.5 / vec2<f32>(textureDimensions(lshadow_tex));
+    let face_min = t.yz + cell * t.w + half_texel;
+    let face_max = t.yz + (cell + vec2<f32>(1.0)) * t.w - half_texel;
+    let uv = clamp(t.yz + (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * t.w, face_min, face_max);
     let m = textureSampleLevel(lshadow_tex, lshadow_sampler, uv, 0.0);
     return mix(1.0, evsm_visibility(m, 2.0 * (w * abs(pos.w)) - 1.0), t.x);
 //#else
@@ -1538,22 +1541,16 @@ fn vs_light_shadow_cutout(v: PartIn) -> LShadowCutoutOut {
 }
 
 @fragment
-fn fs_light_shadow(i: LShadowOut) -> @location(0) vec4<f32> {
-    let z = 2.0 * clamp(i.lin, 0.0, 1.0) - 1.0;
-    let ep = exp(EVSM_POS_EXP * z);
-    let en = -exp(-EVSM_NEG_EXP * z);
-    return vec4<f32>(ep, ep * ep, en, en * en);
+fn fs_light_shadow(i: LShadowOut) -> @location(0) f32 {
+    return clamp(i.lin, 0.0, 1.0);
 }
 
 @fragment
-fn fs_light_shadow_cutout(i: LShadowCutoutOut) -> @location(0) vec4<f32> {
+fn fs_light_shadow_cutout(i: LShadowCutoutOut) -> @location(0) f32 {
     if (textureSample(shadow_tex, shadow_tex_sampler, i.uv).a * i.alpha < 0.5) {
         discard;
     }
-    let z = 2.0 * clamp(i.lin, 0.0, 1.0) - 1.0;
-    let ep = exp(EVSM_POS_EXP * z);
-    let en = -exp(-EVSM_NEG_EXP * z);
-    return vec4<f32>(ep, ep * ep, en, en * en);
+    return clamp(i.lin, 0.0, 1.0);
 }
 
 struct SurfaceSample {

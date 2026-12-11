@@ -386,16 +386,7 @@ impl Game {
             return None;
         };
         if !secondary_down || modal_open {
-            let (start, confined) = (grab.start, grab.confined);
-            self.look_grab = None;
-            self.look_grab_ended = true;
-            // (a Locked cursor never moved; a Confined one goes back after
-            // the release: mouse_lock::release)
-            self.cursor_cmd(ctx, V::CursorGrab(CursorGrab::None), "grab:none");
-            if confined {
-                self.cursor_cmd(ctx, V::CursorPosition(start), "restore-position");
-            }
-            self.cursor_cmd(ctx, V::CursorVisible(true), "show");
+            self.release_look_grab(ctx);
             return None;
         }
         grab.frames += 1;
@@ -675,6 +666,24 @@ impl Game {
                 .play
                 .as_ref()
                 .is_some_and(|s| s.mouse_behavior == 1)
+    }
+
+    /// Lets go of an editor right-drag look grab if one is active (e.g. when a
+    /// popup opens, UI intercepts the pointer, or Play starts mid-drag) so
+    /// cursor grab and visibility (`CursorVisible(true)`) never leak stuck.
+    pub fn release_look_grab(&mut self, ctx: &egui::Context) {
+        use egui::viewport::CursorGrab;
+        use egui::ViewportCommand as V;
+        if let Some(grab) = self.look_grab.take() {
+            self.look_grab_ended = true;
+            // (a Locked cursor never moved; a Confined one goes back after
+            // the release: mouse_lock::release)
+            self.cursor_cmd(ctx, V::CursorGrab(CursorGrab::None), "grab:none");
+            if grab.confined {
+                self.cursor_cmd(ctx, V::CursorPosition(grab.start), "restore-position");
+            }
+            self.cursor_cmd(ctx, V::CursorVisible(true), "show");
+        }
     }
 
     /// Lets go of a game cursor grab (after Stop).
@@ -3859,7 +3868,9 @@ pub struct LightingState {
     lightgrid_terrain: Option<([i32; 3], Option<std::sync::Arc<Vec<u8>>>)>,
     /// The last full build's inputs (its key and terrain plane), to skip a
     /// rebuild that would come out the same.
-    lightgrid_inputs: Option<(Vec<u32>, Option<std::sync::Arc<Vec<u8>>>)>,
+    lightgrid_inputs: Option<((u64, u64, usize), Option<std::sync::Arc<Vec<u8>>>)>,
+    /// Reusable scratch buffer for BVH-gathered part indices in `sync_lightgrid`.
+    lightgrid_gather_scratch: Vec<usize>,
     lightgrid_lights: Vec<rustudio_render::render::LightRaw>,
     #[allow(clippy::type_complexity)]
     lightgrid_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::GridBuild, Option<rustudio_render::lightgrid_gpu::GridUpload>, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool)>>,
@@ -4280,17 +4291,10 @@ impl Game {
         // toward the looked-at surface) when outside so Soft local lights stay
         // lit at Studio-comparable zoom distances.
         let mut anchor = self.cam.pos;
-        let (mut wy_min, mut wy_max) = (f32::INFINITY, f32::NEG_INFINITY);
-        for sp in &self.scene.parts {
-            let xf = &sp.draw.xf;
-            let s = sp.draw.size.abs();
-            let hy = (xf.rot.x_axis.y.abs() * s.x
-                + xf.rot.y_axis.y.abs() * s.y
-                + xf.rot.z_axis.y.abs() * s.z)
-                * 0.5;
-            wy_min = wy_min.min(xf.pos.y - hy);
-            wy_max = wy_max.max(xf.pos.y + hy);
-        }
+        let (mut wy_min, mut wy_max) = self
+            .scene
+            .world_y_bounds()
+            .unwrap_or((f32::INFINITY, f32::NEG_INFINITY));
         for l in &st.lightgrid_lights {
             let r = l.pos_range[3].max(0.0);
             wy_min = wy_min.min(l.pos_range[1] - r);
@@ -4387,77 +4391,98 @@ impl Game {
             // many new meshes) before it builds, so the grid is the same.
             let mut unresolved: Vec<(usize, String, u32, Vec3)> = Vec::new();
             let mut index = 0usize;
-            let prims: Vec<_> = self
-                .scene
-                .parts
-                .iter()
-                .zip(&self.scene.bounds)
-                .filter(|(_, b)| {
-                    b.x + b.w >= lo.x
-                        && b.y + b.w >= lo.y
-                        && b.z + b.w >= lo.z
-                        && b.x - b.w <= hi.x
-                        && b.y - b.w <= hi.y
-                        && b.z - b.w <= hi.z
-                })
-                .filter_map(|(sp, _)| {
-                    let p = sp.light?;
-                    let mut boxes = None;
-                    if !cfg!(target_arch = "wasm32") && p.kind == rustudio_render::lightgrid::Kind::Mesh {
-                        let fid = *fids.entry(sp.r).or_insert_with(|| {
-                            rustudio_render::scene::enum_u32(self.doc.prop_key(sp.r, fid_key))
-                                .unwrap_or(rustudio_physics::collision::FIDELITY_DEFAULT)
-                        });
-                        if fid != rustudio_physics::collision::FIDELITY_BOX {
-                            if let Some(mesh) = &sp.mesh_asset {
-                                let scale = |unit: &Vec<(Vec3, Vec3)>| {
-                                    // Hull points scale per axis by Size, so their
-                                    // unit-size bounds do too (Size is positive).
-                                    unit.iter().map(|(lo, hi)| (*lo * sp.size, *hi * sp.size)).collect::<Vec<_>>()
-                                };
-                                if let Some(unit) = hull_boxes.get(&(mesh.id.clone(), fid)) {
-                                    boxes = Some(scale(unit));
-                                // Don't poison the physics cache with a missing download.
-                                } else if self.meshes.state(&mesh.id).is_some_and(|s| s.is_ok()) {
-                                    unresolved.push((index, mesh.id.clone(), fid, sp.size));
-                                }
+            let mut gather = std::mem::take(&mut st.lightgrid_gather_scratch);
+            gather.clear();
+            self.scene.query_aabb(lo, hi, |idx, _| {
+                gather.push(idx);
+                true
+            });
+            gather.sort_unstable();
+            let mut prims = Vec::with_capacity(gather.len());
+            for &idx in &gather {
+                let sp = &self.scene.parts[idx];
+                let Some(p) = sp.light else { continue };
+                let mut boxes = None;
+                if !cfg!(target_arch = "wasm32") && p.kind == rustudio_render::lightgrid::Kind::Mesh {
+                    let fid = *fids.entry(sp.r).or_insert_with(|| {
+                        rustudio_render::scene::enum_u32(self.doc.prop_key(sp.r, fid_key))
+                            .unwrap_or(rustudio_physics::collision::FIDELITY_DEFAULT)
+                    });
+                    if fid != rustudio_physics::collision::FIDELITY_BOX {
+                        if let Some(mesh) = &sp.mesh_asset {
+                            let scale = |unit: &Vec<(Vec3, Vec3)>| {
+                                // Hull points scale per axis by Size, so their
+                                // unit-size bounds do too (Size is positive).
+                                unit.iter().map(|(lo, hi)| (*lo * sp.size, *hi * sp.size)).collect::<Vec<_>>()
+                            };
+                            if let Some(unit) = hull_boxes.get(&(mesh.id.clone(), fid)) {
+                                boxes = Some(scale(unit));
+                            // Don't poison the physics cache with a missing download.
+                            } else if self.meshes.state(&mesh.id).is_some_and(|s| s.is_ok()) {
+                                unresolved.push((index, mesh.id.clone(), fid, sp.size));
                             }
                         }
                     }
-                    index += 1;
-                    Some((p, boxes))
-                })
-                .collect();
+                }
+                index += 1;
+                prims.push((p, boxes));
+            }
+            gather.clear();
+            st.lightgrid_gather_scratch = gather;
             // Everything the build below reads, bit for bit: the same inputs
             // give the same grid, so a part change that left them alone (a
             // recolour, a script touching a lamp) rebuilds nothing. The
             // local lights are kept up by their own path either way.
             drop(scope);
             let scope = rustudio_core::bench::scope("lg_inputs");
-            let mut inputs: Vec<u32> = Vec::with_capacity(prims.len() * 18 + 8);
-            inputs.extend(origin.map(|v| v as u32));
-            inputs.push(u32::from(shadows));
-            inputs.extend(sun_key.map(|v| v as u32));
-            for (i, (p, boxes)) in prims.iter().enumerate() {
-                if unresolved.binary_search_by_key(&i, |u| u.0).is_ok() {
-                    // (not known yet: never the same as a build that knew it)
-                    inputs.push(u32::MAX - 1);
+            let inputs_sig = {
+                use std::hash::{Hash, Hasher};
+                let mut h1 = std::collections::hash_map::DefaultHasher::new();
+                let mut h2 = rustc_hash::FxHasher::default();
+                let mut feed = |v: u32| {
+                    v.hash(&mut h1);
+                    v.hash(&mut h2);
+                };
+                for v in origin {
+                    feed(v as u32);
                 }
-                inputs.push(p.kind as u32);
-                inputs.extend(p.size.to_array().map(f32::to_bits));
-                inputs.extend(p.rot.map(f32::to_bits));
-                inputs.extend(p.pos.to_array().map(f32::to_bits));
-                inputs.push(p.transparency.to_bits());
-                match boxes {
-                    None => inputs.push(u32::MAX),
-                    Some(b) => {
-                        inputs.push(b.len() as u32);
-                        for (lo, hi) in b {
-                            inputs.extend(lo.to_array().into_iter().chain(hi.to_array()).map(f32::to_bits));
+                feed(u32::from(shadows));
+                for v in sun_key {
+                    feed(v as u32);
+                }
+                for (i, (p, boxes)) in prims.iter().enumerate() {
+                    if unresolved.binary_search_by_key(&i, |u| u.0).is_ok() {
+                        // (not known yet: never the same as a build that knew it)
+                        feed(u32::MAX - 1);
+                    }
+                    feed(p.kind as u32);
+                    for v in p.size.to_array() {
+                        feed(v.to_bits());
+                    }
+                    for v in p.rot {
+                        feed(v.to_bits());
+                    }
+                    for v in p.pos.to_array() {
+                        feed(v.to_bits());
+                    }
+                    feed(p.transparency.to_bits());
+                    match boxes {
+                        None => feed(u32::MAX),
+                        Some(b) => {
+                            feed(b.len() as u32);
+                            for (lo, hi) in b {
+                                for v in lo.to_array() {
+                                    feed(v.to_bits());
+                                }
+                                for v in hi.to_array() {
+                                    feed(v.to_bits());
+                                }
+                            }
                         }
                     }
                 }
-            }
+                (h1.finish(), h2.finish(), prims.len())
+            };
             let same_terrain = match (&terrain, &st.lightgrid_inputs) {
                 (None, Some((_, None))) => true,
                 (Some(a), Some((_, Some(b)))) => std::sync::Arc::ptr_eq(a, b),
@@ -4465,7 +4490,7 @@ impl Game {
             };
             drop(scope);
             'build: {
-            if unresolved.is_empty() && same_terrain && st.lightgrid_inputs.as_ref().is_some_and(|(k, _)| *k == inputs) && st.lightgrid_shown == Some(origin) {
+            if unresolved.is_empty() && same_terrain && st.lightgrid_inputs.as_ref().is_some_and(|(k, _)| *k == inputs_sig) && st.lightgrid_shown == Some(origin) {
                 rustudio_core::bench::add("lightgrid_unchanged", 0.0, 1);
                 st.lightgrid_key = Some(key);
                 st.lightgrid_at = Some(rustudio_core::sim_clock::now());
@@ -4473,9 +4498,7 @@ impl Game {
                 st.lightgrid_moves = false;
                 break 'build;
             }
-            if let Some(old_inputs) = st.lightgrid_inputs.replace((inputs, terrain.clone())) {
-                egui_wgpu::prewarm::drop_later(old_inputs);
-            }
+            st.lightgrid_inputs = Some((inputs_sig, terrain.clone()));
             let local_lights = lights.to_vec();
             // The last build's state, occupancy and local lights go to the
             // job (no local job runs alongside one, so nothing else needs
@@ -4627,7 +4650,11 @@ impl Game {
             }
         }
         let voxel = rustudio_render::lightocc::voxel_size(rustudio_render::lighting::soft_style(&self.doc));
-        let origin = rustudio_render::lightocc::origin_for(self.cam.pos, self.cam.forward(), voxel);
+        let prev_origin = st
+            .lightocc_origin
+            .filter(|&(_, v, id)| v == voxel && id == self.doc.id)
+            .map(|(o, _, _)| o);
+        let origin = rustudio_render::lightocc::origin_for_with_prev(prev_origin, self.cam.pos, self.cam.forward(), voxel);
         let key = (origin, voxel, self.doc.id);
         let moved = st.lightocc_origin != Some(key);
         let occ_refresh_s = if cfg!(target_arch = "wasm32") {
@@ -4651,29 +4678,23 @@ impl Game {
             let hosts = st.lights.hosts(&mut self.doc);
             let (lo, hi) = rustudio_render::lightocc::Gathered::bounds(origin, voxel);
             let mut solids = Vec::new();
-            for (sp, b) in self.scene.parts.iter().zip(&self.scene.bounds) {
-                if sp.draw.alpha < mech::LIGHTOCC_MIN_ALPHA
-                    || b.x + b.w < lo.x
-                    || b.y + b.w < lo.y
-                    || b.z + b.w < lo.z
-                    || b.x - b.w > hi.x
-                    || b.y - b.w > hi.y
-                    || b.z - b.w > hi.z
-                    || hosts.contains(&sp.r)
+            self.scene.query_aabb(lo, hi, |_, sp| {
+                if sp.draw.alpha >= mech::LIGHTOCC_MIN_ALPHA
+                    && !hosts.contains(&sp.r)
                     // MeshParts and unions don't block: their box is no guide
                     // to their shape (Place A's chapel went dark behind its meshes).
-                    || sp.mesh_asset.is_some()
-                    || sp.draw.custom_mesh.is_some()
+                    && sp.mesh_asset.is_none()
+                    && sp.draw.custom_mesh.is_none()
                 {
-                    continue;
+                    solids.push(rustudio_render::lightocc::Solid {
+                        pos: sp.draw.xf.pos,
+                        rot: sp.draw.xf.rot,
+                        half: sp.draw.size * 0.5,
+                        fill: rustudio_render::lightocc::fill_of(sp.draw.mesh),
+                    });
                 }
-                solids.push(rustudio_render::lightocc::Solid {
-                    pos: sp.draw.xf.pos,
-                    rot: sp.draw.xf.rot,
-                    half: sp.draw.size * 0.5,
-                    fill: rustudio_render::lightocc::fill_of(sp.draw.mesh),
-                });
-            }
+                true
+            });
             let gathered = rustudio_render::lightocc::Gathered { origin, voxel, solids };
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = rustudio_core::task::spawn_named("lightgrid-build", move || {

@@ -2917,6 +2917,8 @@ pub struct Effects {
     /// Reusable per-frame particle candidate buffer for frustum culling and
     /// frame-wide screen-area overdraw budgeting.
     cands: Vec<ParticleCand>,
+    /// Reusable per-frame emitter sort buffer (`fx_loop` / `fx_pdraw`).
+    scratch_emitters: Vec<(f32, usize, Ref, Xform, Vec3)>,
 }
 
 fn is_effect(d: &Document, r: Ref) -> bool {
@@ -2980,27 +2982,36 @@ impl Effects {
                 .collect();
         }
         let fwd = cam.forward();
-        let mut out: Vec<Glass> = self
-            .glass_parts
-            .iter()
-            .filter_map(|&i| {
-                let (p, b) = (scene.parts.get(i)?, scene.bounds.get(i)?);
-                let centre = Vec3::new(b.x, b.y, b.z);
-                let rel = centre - cam.pos;
-                let dist = rel.length();
-                (dist - b.w < mech::FX_GLASS_MAX_DIST && rel.dot(fwd) > -b.w).then_some(Glass {
-                    xf: p.draw.xf,
-                    half: p.draw.size * 0.5,
-                    alpha: p.draw.alpha,
-                    centre,
-                    radius: b.w,
-                    dist,
-                    part: p.r,
-                })
-            })
-            .collect();
+        let cam_pos = cam.pos;
+        let max_dist = mech::FX_GLASS_MAX_DIST;
+        let mut out: Vec<Glass> = Vec::with_capacity(mech::FX_GLASS_MAX.min(self.glass_parts.len()));
+        for &i in &self.glass_parts {
+            let (Some(p), Some(b)) = (scene.parts.get(i), scene.bounds.get(i)) else { continue };
+            let centre = Vec3::new(b.x, b.y, b.z);
+            let rel = centre - cam_pos;
+            if rel.dot(fwd) <= -b.w {
+                continue;
+            }
+            let limit = max_dist + b.w;
+            let dist_sq = rel.length_squared();
+            if dist_sq >= limit * limit {
+                continue;
+            }
+            out.push(Glass {
+                xf: p.draw.xf,
+                half: p.draw.size * 0.5,
+                alpha: p.draw.alpha,
+                centre,
+                radius: b.w,
+                dist: dist_sq.sqrt(),
+                part: p.r,
+            });
+        }
+        if out.len() > mech::FX_GLASS_MAX {
+            out.select_nth_unstable_by(mech::FX_GLASS_MAX, |a, b| a.dist.total_cmp(&b.dist));
+            out.truncate(mech::FX_GLASS_MAX);
+        }
         out.sort_by(|a, b| a.dist.total_cmp(&b.dist));
-        out.truncate(mech::FX_GLASS_MAX);
         out
     }
 
@@ -3364,7 +3375,8 @@ impl Effects {
         let _l = rustudio_core::bench::scope("fx_loop");
         let (mut n_beams, mut n_kept) = (0u64, 0u64);
         // Emitters nearest first get the particle budget (stable order tie-break).
-        let mut emitters: Vec<(f32, usize, Ref, Xform, Vec3)> = Vec::new();
+        let mut emitters = std::mem::take(&mut self.scratch_emitters);
+        emitters.clear();
         let fixed_clock = rustudio_core::sim_clock::on();
         let studio_forcefield = crate::forcefield::style() == crate::forcefield::ForceFieldStyle::Studio;
         for (index, &r) in self.list.iter().enumerate() {
@@ -3679,7 +3691,7 @@ impl Effects {
         self.cands.clear();
         let mut batches: Vec<PreparedBatch> = Vec::with_capacity(emitters.len() + self.explosion_bursts.len() * 5);
         let mut total_area = 0.0f32;
-        for (_, index, r, xf, _) in emitters {
+        for (_, index, r, xf, _) in emitters.drain(..) {
             match self.cfg.get(&r) {
                 Some(Cfg::Emitter(c)) => {
                     let Some(st) = self.emitters.get(&r) else { continue };
@@ -3752,6 +3764,7 @@ impl Effects {
                 _ => continue,
             }
         }
+        self.scratch_emitters = emitters;
         if !self.explosion_bursts.is_empty() {
             let base_order = self.list.len().saturating_mul(4) + 1024;
             for (b_idx, (&r, (layers, states, xf))) in self.explosion_bursts.iter().enumerate() {

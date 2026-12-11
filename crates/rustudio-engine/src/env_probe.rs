@@ -295,19 +295,21 @@ pub fn world_ray(d: &rustudio_core::doc::Document, scene: &rustudio_render::scen
     use rbx_dom_weak::types::Variant;
     let ray = rustudio_core::math::Ray { origin: o, dir };
     let mut best: Option<f32> = None;
-    for (sp, b) in scene.parts.iter().zip(&scene.bounds) {
-        let oc = b.truncate() - o;
-        let along = oc.dot(dir);
-        if oc.length_squared() - along * along > b.w * b.w || along < -b.w || along - b.w > best.unwrap_or(len) {
-            continue;
+    scene.raycast_candidates(o, dir, len, |idx, sp, cur_max_t| {
+        if let Some(b) = scene.bounds.get(idx) {
+            let oc = b.truncate() - o;
+            let along = oc.dot(dir);
+            if oc.length_squared() - along * along > b.w * b.w || along < -b.w || along - b.w > cur_max_t {
+                return cur_max_t;
+            }
         }
         let collide = !matches!(d.prop(sp.r, "CanCollide"), Some(Variant::Bool(false)));
         let query = !matches!(d.prop(sp.r, "CanQuery"), Some(Variant::Bool(false)));
         if !query && !collide {
-            continue;
+            return cur_max_t;
         }
-        let Some(class) = d.class_of(sp.r) else { continue };
-        let Some(xf) = rustudio_render::scene::xform_of(d, sp.r) else { continue };
+        let Some(class) = d.class_of(sp.r) else { return cur_max_t };
+        let Some(xf) = rustudio_render::scene::xform_of(d, sp.r) else { return cur_max_t };
         let size = sp.size;
         let mesh_class = class == "MeshPart" || rustudio_core::doc::is_a(&class, "PartOperation");
         let t = if mesh_class {
@@ -323,7 +325,7 @@ pub fn world_ray(d: &rustudio_core::doc::Document, scene: &rustudio_render::scen
                     .unwrap_or(size);
                 let scale = rustudio_physics::physics_mesh::scale(initial, size);
                 if ray.hit_obb(&xf, size).is_none() {
-                    continue;
+                    return cur_max_t;
                 }
                 rustudio_physics::physics_mesh::pieces(id).and_then(|p| rustudio_physics::physics_mesh::ray(&p, &xf, scale, o, dir, len)).map(|h| h.0)
             } else {
@@ -340,7 +342,7 @@ pub fn world_ray(d: &rustudio_core::doc::Document, scene: &rustudio_render::scen
                     ray.enter_obb(&gxf, size)
                 } else {
                     if ray.hit_obb(&gxf, size).is_none() {
-                        continue;
+                        return cur_max_t;
                     }
                     match id.as_deref().filter(|i| !i.is_empty()).and_then(rustudio_core::mesh_bvh::for_mesh) {
                         Some(bvh) => {
@@ -360,12 +362,14 @@ pub fn world_ray(d: &rustudio_core::doc::Document, scene: &rustudio_render::scen
                 rustudio_physics::query_shapes::ray_part(&xf, size, kind, o, dir).map(|h| h.0)
             }
         };
-        if let Some(t) = t.filter(|t| *t >= 0.0 && *t <= len) {
+        if let Some(t) = t.filter(|t| *t >= 0.0 && *t <= cur_max_t) {
             if best.is_none_or(|b| t < b) {
                 best = Some(t);
             }
+            return t;
         }
-    }
+        cur_max_t
+    });
     best
 }
 

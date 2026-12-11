@@ -1174,9 +1174,7 @@ impl Walk<'_, '_> {
             font_tex_size,
             vec![],
         );
-        let mut pixels = vec![Color32::TRANSPARENT; bw * bh];
-        let mut font_img_cache: Option<egui::ColorImage> = None;
-
+        let mut meshes: Vec<Mesh> = Vec::with_capacity(sub_items.len());
         for it in &sub_items {
             let clip_r = it.clip.intersect(rect);
             if clip_r.width() <= 0.0 || clip_r.height() <= 0.0 {
@@ -1193,27 +1191,157 @@ impl Walk<'_, '_> {
                         v.pos = it.aff.apply(v.pos);
                     }
                 }
-                let m = clip_mesh(m, clip_r);
-                if m.indices.is_empty() {
-                    continue;
+                let mut m = clip_mesh(m, clip_r);
+                if let Some(planes) = &it.rot_clips {
+                    m = clip_mesh_planes(m, planes);
                 }
-                let is_font = m.texture_id == egui::TextureId::Managed(0);
-                let img_ref: Option<&egui::ColorImage> = if is_font {
-                    let has_non_white = m.vertices.iter().any(|v| v.uv != egui::epaint::WHITE_UV);
-                    if has_non_white {
-                        Some(font_img_cache.get_or_insert_with(|| self.ctx.fonts(|f| f.image())))
-                    } else {
-                        None
-                    }
-                } else {
-                    self.gui
-                        .tex_to_id
-                        .get(&m.texture_id)
-                        .and_then(|id| self.gui.images_cpu.get(id))
-                        .map(|arc| arc.as_ref())
-                };
-                rasterize_mesh_premul(&m, rect.min, sx, sy, bw, bh, img_ref, &mut pixels);
+                if !m.indices.is_empty() {
+                    meshes.push(m);
+                }
             }
+        }
+
+        let a = (1.0 - group_t).clamp(0.0, 1.0) * me.alpha;
+        let tint = [
+            group_color[0] * me.tint[0],
+            group_color[1] * me.tint[1],
+            group_color[2] * me.tint[2],
+        ];
+
+        // True GPU offscreen compositing for ScreenGui CanvasGroups whenever a
+        // wgpu RenderState is available: handles ViewportFrame, VideoFrame,
+        // nested CanvasGroups, UICorner SDF masking, and up to 4096 px targets
+        // with atomic group-alpha blending and zero CPU rasterization.
+        if self.screen.is_some() {
+            if let Some(rs) = self.input.render_state {
+                if let Some(old) = self.gui.canvas_groups.remove(&r) {
+                    self.gui.canvas_group_cpu.remove(&old.id());
+                }
+                let max_dim = rs.device.limits().max_texture_dimension_2d.min(4096) as f32;
+                let gw = (rect.width() * ppp).ceil().clamp(1.0, max_dim) as u32;
+                let gh = (rect.height() * ppp).ceil().clamp(1.0, max_dim) as u32;
+                let clamped = clamp_corner_radii(rect, corner);
+                let dynamic = meshes.iter().any(|m| match m.texture_id {
+                    egui::TextureId::User(_) => self
+                        .gui
+                        .gpu_canvas_by_tex
+                        .get(&m.texture_id)
+                        .and_then(|c| self.gui.gpu_canvas_groups.get(c))
+                        .map_or(true, |t| t.job.dynamic),
+                    _ => false,
+                });
+                let arc_meshes: Vec<Arc<Mesh>> = meshes.into_iter().map(Arc::new).collect();
+                let tex_id = match self.gui.gpu_canvas_groups.get_mut(&r) {
+                    Some(t) if t.size == [gw, gh] => {
+                        t.update_job(rect, clamped, arc_meshes, dynamic);
+                        t.tex_id
+                    }
+                    _ => {
+                        if let Some(old) = self.gui.gpu_canvas_groups.remove(&r) {
+                            self.gui.gpu_canvas_by_tex.remove(&old.tex_id);
+                        }
+                        let target = super::canvas_gpu::GpuCanvasTarget::new(
+                            rs,
+                            [gw, gh],
+                            rect,
+                            clamped,
+                            arc_meshes,
+                            dynamic,
+                        );
+                        let id = target.tex_id;
+                        self.gui.gpu_canvas_groups.insert(r, target);
+                        self.gui.gpu_canvas_by_tex.insert(id, r);
+                        id
+                    }
+                };
+                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                let mesh = match gradient {
+                    Some(g) => {
+                        let gr = Grad::new(d, g, rect);
+                        let col_fn = |p: Pos2| {
+                            let (gc, gt) = gr.at(p);
+                            rgba([tint[0] * gc[0], tint[1] * gc[1], tint[2] * gc[2]], a * (1.0 - gt))
+                        };
+                        gr.mesh(quad_mesh(rect, uv, tex_id, &|_| Color32::WHITE, 1), &col_fn)
+                    }
+                    None => quad_mesh(rect, uv, tex_id, &|_| rgba(tint, a), 1),
+                };
+                self.push_item(Shape::Mesh(mesh.into()), me);
+                return;
+            }
+        }
+
+        // GPU-only textures (e.g. live `ViewportFrame` targets registered via
+        // `TextureId::User`) have no CPU pixel mirror and update in-place on
+        // the GPU without re-walking the GUI. Emit the clipped meshes directly
+        // with the group's corner mask, tint, transparency, and UIGradient so
+        // live GPU textures stay animated and transparent instead of turning
+        // into solid colour quads.
+        let has_gpu_only_tex = meshes.iter().any(|m| {
+            m.texture_id != egui::TextureId::Managed(0)
+                && !self
+                    .gui
+                    .tex_to_id
+                    .get(&m.texture_id)
+                    .is_some_and(|id| self.gui.images_cpu.contains_key(id))
+                && !self.gui.canvas_group_cpu.contains_key(&m.texture_id)
+        });
+        if has_gpu_only_tex {
+            if let Some(old) = self.gui.canvas_groups.remove(&r) {
+                self.gui.canvas_group_cpu.remove(&old.id());
+            }
+            if a <= 1e-4 {
+                return;
+            }
+            let has_corner = corner.iter().any(|&rad| rad >= 0.5);
+            let grad = gradient.map(|g| Grad::new(d, g, rect));
+            for mut m in meshes {
+                if has_corner {
+                    m = clip_mesh_rounded(m, rect, corner);
+                    if m.indices.is_empty() {
+                        continue;
+                    }
+                }
+                let m = match &grad {
+                    Some(gr) => gr.modulate_mesh(m, tint, a),
+                    None => {
+                        for v in &mut m.vertices {
+                            v.color = Color32::from_rgba_premultiplied(
+                                (v.color.r() as f32 * tint[0] * a).round().clamp(0.0, 255.0) as u8,
+                                (v.color.g() as f32 * tint[1] * a).round().clamp(0.0, 255.0) as u8,
+                                (v.color.b() as f32 * tint[2] * a).round().clamp(0.0, 255.0) as u8,
+                                (v.color.a() as f32 * a).round().clamp(0.0, 255.0) as u8,
+                            );
+                        }
+                        m
+                    }
+                };
+                self.push_item(Shape::Mesh(m.into()), me);
+            }
+            return;
+        }
+
+        let mut pixels = vec![Color32::TRANSPARENT; bw * bh];
+        let mut font_img_cache: Option<egui::ColorImage> = None;
+
+        for m in &meshes {
+            let is_font = m.texture_id == egui::TextureId::Managed(0);
+            let img_ref: Option<&egui::ColorImage> = if is_font {
+                let has_non_white = m.vertices.iter().any(|v| v.uv != egui::epaint::WHITE_UV);
+                if has_non_white {
+                    Some(font_img_cache.get_or_insert_with(|| self.ctx.fonts(|f| f.image())))
+                } else {
+                    None
+                }
+            } else {
+                self.gui
+                    .tex_to_id
+                    .get(&m.texture_id)
+                    .and_then(|id| self.gui.images_cpu.get(id))
+                    .or_else(|| self.gui.canvas_group_cpu.get(&m.texture_id))
+                    .map(|arc| arc.as_ref())
+            };
+            rasterize_mesh_premul(m, rect.min, sx, sy, bw, bh, img_ref, &mut pixels);
         }
 
         // Apply per-pixel anti-aliased UICorner SDF mask to the composited buffer.
@@ -1242,6 +1370,7 @@ impl Walk<'_, '_> {
         }
 
         let img = egui::ColorImage::new([bw, bh], pixels);
+        let cpu_img = Arc::new(img.clone());
         let tex_id = match self.gui.canvas_groups.get_mut(&r) {
             Some(h) => {
                 h.set(img, egui::TextureOptions::LINEAR);
@@ -1258,13 +1387,8 @@ impl Walk<'_, '_> {
                 id
             }
         };
+        self.gui.canvas_group_cpu.insert(tex_id, cpu_img);
 
-        let a = (1.0 - group_t).clamp(0.0, 1.0) * me.alpha;
-        let tint = [
-            group_color[0] * me.tint[0],
-            group_color[1] * me.tint[1],
-            group_color[2] * me.tint[2],
-        ];
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let mesh = match gradient {
             Some(g) => {

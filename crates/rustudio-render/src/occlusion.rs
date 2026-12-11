@@ -491,9 +491,106 @@ impl OcclusionBuffer {
     }
 
     /// Convenience predicate for single-instance occlusion tests.
+    /// Skips `Visible`-vs-`Partial` classification and exits as soon as any
+    /// covered tile proves unoccluded (`tile_max <= biased_near`).
     #[inline]
     pub fn is_occluded(&self, lo: Vec3, hi: Vec3) -> bool {
-        self.test_aabb(lo, hi) == Visibility::Occluded
+        if !self.active {
+            return false;
+        }
+        let vp = self.view_proj;
+        let c0 = vp * (lo - self.cam).extend(1.0);
+        let dx = vp.x_axis * (hi.x - lo.x);
+        let dy = vp.y_axis * (hi.y - lo.y);
+        let dz = vp.z_axis * (hi.z - lo.z);
+
+        let min_w = c0.w + dx.w.min(0.0) + dy.w.min(0.0) + dz.w.min(0.0);
+        if min_w <= NEAR_CLIP_W {
+            return false;
+        }
+        let biased_near = (1.0 / min_w) * DEPTH_BIAS;
+
+        let c1 = c0 + dx;
+        let c2 = c0 + dy;
+        let c3 = c1 + dy;
+        let c4 = c0 + dz;
+        let c5 = c1 + dz;
+        let c6 = c2 + dz;
+        let c7 = c3 + dz;
+
+        let corners = [c0, c1, c2, c3, c4, c5, c6, c7];
+        let mut ndc_min_x = f32::INFINITY;
+        let mut ndc_max_x = f32::NEG_INFINITY;
+        let mut ndc_min_y = f32::INFINITY;
+        let mut ndc_max_y = f32::NEG_INFINITY;
+        for c in corners {
+            let iw = 1.0 / c.w;
+            let nx = c.x * iw;
+            let ny = c.y * iw;
+            ndc_min_x = ndc_min_x.min(nx);
+            ndc_max_x = ndc_max_x.max(nx);
+            ndc_min_y = ndc_min_y.min(ny);
+            ndc_max_y = ndc_max_y.max(ny);
+        }
+
+        if ndc_max_x < -1.0 || ndc_min_x > 1.0 || ndc_max_y < -1.0 || ndc_min_y > 1.0 {
+            return false;
+        }
+
+        let min_x = (ndc_min_x * 0.5 + 0.5) * WIDTH as f32;
+        let max_x = (ndc_max_x * 0.5 + 0.5) * WIDTH as f32;
+        let min_y = (0.5 - ndc_max_y * 0.5) * HEIGHT as f32;
+        let max_y = (0.5 - ndc_min_y * 0.5) * HEIGHT as f32;
+
+        let px0 = (min_x.floor() as i32).clamp(0, WIDTH as i32 - 1) as usize;
+        let px1 = (max_x.ceil() as i32).clamp(0, WIDTH as i32 - 1) as usize;
+        let py0 = (min_y.floor() as i32).clamp(0, HEIGHT as i32 - 1) as usize;
+        let py1 = (max_y.ceil() as i32).clamp(0, HEIGHT as i32 - 1) as usize;
+
+        let tx0 = px0 / TILE;
+        let tx1 = px1 / TILE;
+        let ty0 = py0 / TILE;
+        let ty1 = py1 / TILE;
+
+        let mut all_tiles_occlude = true;
+        for ty in ty0..=ty1 {
+            let row = ty * TILES_X;
+            for tx in tx0..=tx1 {
+                let tidx = row + tx;
+                if self.tile_max[tidx] <= biased_near {
+                    // Entire tile is farther than the box's nearest point: definitely visible.
+                    return false;
+                }
+                if self.tile_min[tidx] <= biased_near {
+                    all_tiles_occlude = false;
+                }
+            }
+        }
+        if all_tiles_occlude {
+            return true;
+        }
+
+        for ty in ty0..=ty1 {
+            let row_tile = ty * TILES_X;
+            let y_lo = py0.max(ty * TILE);
+            let y_hi = py1.min(ty * TILE + TILE - 1);
+            for tx in tx0..=tx1 {
+                if self.tile_min[row_tile + tx] > biased_near {
+                    continue;
+                }
+                let x_lo = px0.max(tx * TILE);
+                let x_hi = px1.min(tx * TILE + TILE - 1);
+                for py in y_lo..=y_hi {
+                    let row = &self.depth[py * WIDTH..py * WIDTH + WIDTH];
+                    for &d in &row[x_lo..=x_hi] {
+                        if d <= biased_near {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Rasterizes the 1..=3 front-facing faces of an OBB into `self.depth`.

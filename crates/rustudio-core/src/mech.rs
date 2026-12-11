@@ -812,6 +812,7 @@ pub const GUI_BUTTON_PRESS_LIGHTEN: f32 = 0.3; // AutoButtonColor: background li
 pub const GUI_SELECTION_RGB: [u8; 3] = [0, 162, 255]; // GuiService.SelectedObject outline (estimated)
 pub const GUI_VIEWPORT_MAX_TRIS: usize = 3000; // ViewportFrame meshes are thinned to about this many triangles
 pub const GUI_SURFACE_LIFT: f32 = 0.01; // SurfaceGuis sit this far off the face (studs, estimated)
+pub const GUI_LIGHT_CAP: f32 = 100.0; // indirect light cap (local + ambient + sky ambient * skylight) on lit world GUIs
 pub const GUI_SURFACE_AFFINE_ERR_PX: f32 = 0.5; // AlwaysOnTop SurfaceGui triangles (world ones are projected by the GPU) whose colour / texture varies are split until screen-space (affine) interpolation is within this many pixels of perspective-correct; flat-colour ones never (projection keeps their edges exact). Round 20: the old fixed 40 px split made 2.1M triangles per Place B frame
 pub const GUI_SCROLL_PX_PER_POINT: f32 = 1.0; // ScrollingFrame: CanvasPosition pixels per pixel of the scroll event
 pub const GUI_SCROLL_EASE_PULL: f32 = 0.21; // ScrollingFrame wheel glide, per 60 Hz frame: the speed wanted is this share of the distance left …

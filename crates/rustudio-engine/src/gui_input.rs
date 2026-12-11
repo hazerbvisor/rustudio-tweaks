@@ -256,8 +256,8 @@ struct Root {
     sub_layer: u8,
     /// Secondary Z order (e.g. `ZOffset` for BillboardGuis promoted to their parent ScreenGui's layer).
     sub_order: i64,
-    /// LightInfluence / Brightness: the colour factor (gamma space).
-    light: f32,
+    /// `[sqrt(LightInfluence), Brightness]`.
+    light_look: [f32; 2],
     order: i64,
     dist: f32,
     gui: Ref,
@@ -1009,6 +1009,9 @@ impl Gui {
                 root(&mut canvas.output, s);
             }
         }
+        for t in self.gpu_canvas_groups.values_mut() {
+            t.rescale_font_uvs(s);
+        }
         self.memo.retain(|_, memo| {
             memo.segs.iter_mut().all(|seg| {
                 let walk::Seg::Own { items, .. } = seg else { return true };
@@ -1062,6 +1065,9 @@ impl Gui {
                         }
                     }
                 }
+            }
+            for t in self.gpu_canvas_groups.values_mut() {
+                t.rescale_font_uvs(s);
             }
             for part in world_parts.iter_mut() {
                 if let WorldPart::Batches(batches) = part {
@@ -1347,7 +1353,20 @@ impl Gui {
         self.memo_frames += 1;
         if self.memo_frames % 600 == 0 {
             self.memo.retain(|r, _| d.exists(*r));
-            self.canvas_groups.retain(|r, _| d.exists(*r));
+            self.canvas_groups.retain(|r, h| {
+                let keep = d.exists(*r);
+                if !keep {
+                    self.canvas_group_cpu.remove(&h.id());
+                }
+                keep
+            });
+            self.gpu_canvas_groups.retain(|r, t| {
+                let keep = d.exists(*r);
+                if !keep {
+                    self.gpu_canvas_by_tex.remove(&t.tex_id);
+                }
+                keep
+            });
             self.text_fit.retain_drawn(|r| d.exists(r));
         }
         // egui's atlas only grew taller (it doubles): the kept triangles'
@@ -1580,7 +1599,7 @@ impl Gui {
                             layer: 2,
                             sub_layer: 0,
                             sub_order: 0,
-                            light: 1.0,
+                            light_look: [0.0, 1.0],
                             order: parent_order,
                             dist: 0.0,
                             gui: g,
@@ -1664,7 +1683,7 @@ impl Gui {
                                 layer: 3,
                                 sub_layer: 0,
                                 sub_order: 0,
-                                light: 1.0,
+                                light_look: [0.0, 1.0],
                                 order: num(d, g, "DisplayOrder", 0.0) as i64,
                                 dist: 0.0,
                                 gui: g,
@@ -1698,7 +1717,7 @@ impl Gui {
                         layer: 2,
                         sub_layer: 0,
                         sub_order: 0,
-                        light: 1.0,
+                        light_look: [0.0, 1.0],
                         order: 0,
                         dist: 0.0,
                         gui: w,
@@ -1725,7 +1744,7 @@ impl Gui {
                                     layer: 2,
                                     sub_layer: 0,
                                     sub_order: 0,
-                                    light: 1.0,
+                                    light_look: [0.0, 1.0],
                                     order: num(d, g, "DisplayOrder", 0.0) as i64,
                                     dist: 0.0,
                                     gui: g,
@@ -1769,8 +1788,6 @@ impl Gui {
         // ScreenGui clips cover its notch too, and its pixels are its scale.
         let rect = screen;
         let view_proj = inp.cam.view_proj(rect);
-        let mut billboard_light = None;
-        let mut light_terms = None;
         for (i, (g, parent_screen)) in layered.into_iter().enumerate() {
             if let Some(lp) = local_player {
                 if d.class_of(g).as_deref() == Some("BillboardGui")
@@ -1804,16 +1821,12 @@ impl Gui {
                 }),
             };
             if let Some(((target, canvas, dist), on_top, light_props, z_offset)) = placed {
-                let light = if on_top {
-                    1.0
+                // AlwaysOnTop disables lighting (0.0);
+                // otherwise `[sqrt(LightInfluence), Brightness]`.
+                let light_look = if on_top {
+                    [0.0, 1.0]
                 } else {
-                    world_gui_light(light_props, || {
-                        let terms = *light_terms.get_or_insert_with(|| SceneLight::of(d));
-                        match target {
-                            Target::Surface { tl, tr, bl, .. } => terms.on(Some((bl - tl).cross(tr - tl).normalize_or_zero())),
-                            _ => *billboard_light.get_or_insert_with(|| terms.on(Some(-inp.cam.forward()))),
-                        }
-                    })
+                    [light_props[0].sqrt(), light_props[1]]
                 };
                 // An `AlwaysOnTop` BillboardGui/SurfaceGui parented under a
                 // ScreenGui (such as `PlayerGui.ProximityPrompts`) renders and
@@ -1830,7 +1843,7 @@ impl Gui {
                     layer,
                     sub_layer,
                     sub_order,
-                    light,
+                    light_look,
                     order,
                     dist,
                     gui: g,
@@ -2075,7 +2088,7 @@ impl Gui {
             // ScreenGuis to egui over the view (Studio draws AlwaysOnTop
             // colours as they are: tools/fidelity gui-depth).
             let world = !matches!(target, Target::Screen(_)) && !root.on_top;
-            let light = root.light;
+            let light_look = root.light_look;
             // A canvas point's reverse-Z depth (SurfaceGui: its world point;
             // BillboardGui: its anchor's).
             // (and its distance from the camera, for fog).
@@ -2111,13 +2124,33 @@ impl Gui {
                 }
                 Some(tl + (tr - tl) * u + (bl - tl) * v)
             };
-            let depth_of = |p: Pos2| -> (f32, f32) {
-                let w = match target {
-                    Target::Surface { .. } => surface_point(p).expect("a surface"),
-                    Target::Billboard(_, at) => at,
-                    Target::Screen(_) => return (1.0, 0.0),
-                };
-                depth_at(w)
+            // A world point, outward normal, reverse-Z depth, and distance for
+            // BillboardGui / curved SurfaceGui `GuiVertex` submission.
+            let billboard_normal = (-inp.cam.forward()).normalize_or_zero();
+            let world_and_normal = |p: Pos2| -> (Vec3, Vec3) {
+                match target {
+                    Target::Surface { tl, tr, bl, curvature_deg } => {
+                        let w = surface_point(p).expect("a surface");
+                        let right_vec = tr - tl;
+                        let n_hat = (bl - tl).cross(right_vec).normalize_or_zero();
+                        let n = if curvature_deg.abs() > 0.1 {
+                            let w_studs = right_vec.length();
+                            if w_studs > 1e-4 {
+                                let u = p.x / canvas[0].max(1.0);
+                                let alpha = (u - 0.5) * curvature_deg.to_radians();
+                                let r_hat = right_vec / w_studs;
+                                (n_hat * alpha.cos() - r_hat * alpha.sin()).normalize_or_zero()
+                            } else {
+                                n_hat
+                            }
+                        } else {
+                            n_hat
+                        };
+                        (w, n)
+                    }
+                    Target::Billboard(_, at) => (at, billboard_normal),
+                    Target::Screen(_) => (Vec3::ZERO, Vec3::Z),
+                }
             };
             // A world point's screen position and clip-space w.
             let project_w = |world: Vec3| -> Option<(Pos2, f32)> {
@@ -2430,8 +2463,8 @@ impl Gui {
             let mut last_texture = None;
             let mut n_in = 0;
             let mut n_out = 0;
-            let billboard_depth = match target {
-                Target::Billboard(..) if world => Some(depth_of(Pos2::ZERO)),
+            let billboard_info = match target {
+                Target::Billboard(_, at) if world => Some((at, billboard_normal, depth_at(at))),
                 _ => None,
             };
             let mut world_part: Vec<rustudio_render::world_gui::GuiBatch> = Vec::new();
@@ -2441,7 +2474,7 @@ impl Gui {
             let surface_items: &[(Rect, Arc<Mesh>)] = if let (true, true, Target::Surface { tl, tr, bl, curvature_deg }) = (perspective, world, target) {
                 if curvature_deg.abs() <= 0.1 {
                     world_parts.push(WorldPart::Job(surface_jobs.len()));
-                    surface_jobs.push(SurfaceJob { root: g, tl, tr, bl, canvas, light, items: citems.clone() });
+                    surface_jobs.push(SurfaceJob { root: g, tl, tr, bl, canvas, light_look, items: citems.clone() });
                     &[]
                 } else {
                     &citems
@@ -2480,7 +2513,7 @@ impl Gui {
                 if world {
                     let width = rect.width().max(1.0);
                     let height = rect.height().max(1.0);
-                    let vertex = |v: &Vertex, p: Pos2, (depth, dist)| rustudio_render::world_gui::GuiVertex {
+                    let vertex = |v: &Vertex, p: Pos2, w: Vec3, n: Vec3, (depth, dist)| rustudio_render::world_gui::GuiVertex {
                         ndc: [
                             (p.x - rect.min.x) / width * 2.0 - 1.0,
                             1.0 - (p.y - rect.min.y) / height * 2.0,
@@ -2488,19 +2521,19 @@ impl Gui {
                         depth,
                         uv: [v.uv.x, v.uv.y],
                         color: v.color.to_array(),
-                        light: [light; 3],
+                        world: w.to_array(),
                         dist,
-                        alpha_mul: 1.0,
-                        ..Default::default()
+                        normal: n.to_array(),
+                        look: light_look,
                     };
-                    if let Some(depth) = billboard_depth {
+                    if let Some((at, n, depth)) = billboard_info {
                         // All triangles share the billboard's translation, optional scale, and depth.
                         let verts = mesh.vertices.iter().map(|v| {
                             let p = Pos2::new(
                                 billboard_origin.x + v.pos.x * bb_scale.x,
                                 billboard_origin.y + v.pos.y * bb_scale.y,
                             );
-                            vertex(v, p, depth)
+                            vertex(v, p, at, n, depth)
                         });
                         rustudio_render::world_gui::push_pooled(
                             &mut world_part,
@@ -2515,7 +2548,8 @@ impl Gui {
                                 Some(p) => p[i],
                                 None => map(v.pos)?,
                             };
-                            Some(vertex(v, p, depth_of(v.pos)))
+                            let (w, n) = world_and_normal(v.pos);
+                            Some(vertex(v, p, w, n, depth_at(w)))
                         }).collect();
                         if let Some(verts) = verts {
                             rustudio_render::world_gui::push_pooled(
@@ -2732,7 +2766,7 @@ impl Gui {
             for b in &self.world_batches {
                 b.texture.hash(&mut h);
                 for v in &b.vertices {
-                    for f in v.ndc.iter().chain([&v.depth]).chain(&v.uv).chain(&v.light).chain([&v.dist]) {
+                    for f in v.ndc.iter().chain([&v.depth]).chain(&v.uv).chain(&v.world).chain([&v.dist]).chain(&v.normal).chain(&v.look) {
                         f.to_bits().hash(&mut h);
                     }
                     v.color.hash(&mut h);
@@ -2818,6 +2852,50 @@ impl Gui {
         // captures without the 3D view's frame-to-frame differences)
         if debug_env(DebugEnv::BlackBg) {
             clipped.rect_filled(screen, 0.0, Color32::BLACK);
+        }
+        if !self.gpu_canvas_groups.is_empty() {
+            let mut visited: HashSet<egui::TextureId> = HashSet::new();
+            let mut passes: Vec<Arc<super::canvas_gpu::GpuCanvasJob>> = Vec::new();
+            fn visit_gpu_canvas(
+                tex_id: egui::TextureId,
+                by_tex: &HashMap<egui::TextureId, Ref>,
+                targets: &HashMap<Ref, super::canvas_gpu::GpuCanvasTarget>,
+                visited: &mut HashSet<egui::TextureId>,
+                passes: &mut Vec<Arc<super::canvas_gpu::GpuCanvasJob>>,
+            ) {
+                let Some(&cg_ref) = by_tex.get(&tex_id) else {
+                    return;
+                };
+                if !visited.insert(tex_id) {
+                    return;
+                }
+                let Some(target) = targets.get(&cg_ref) else {
+                    return;
+                };
+                for m in &target.job.meshes {
+                    if by_tex.contains_key(&m.texture_id) {
+                        visit_gpu_canvas(m.texture_id, by_tex, targets, visited, passes);
+                    }
+                }
+                passes.push(target.job.clone());
+            }
+            for shape in &out {
+                if let Shape::Mesh(m) = shape {
+                    visit_gpu_canvas(
+                        m.texture_id,
+                        &self.gpu_canvas_by_tex,
+                        &self.gpu_canvas_groups,
+                        &mut visited,
+                        &mut passes,
+                    );
+                }
+            }
+            if !passes.is_empty() {
+                clipped.add(egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(
+                    screen,
+                    super::canvas_gpu::GpuCanvasBatch { passes },
+                )));
+            }
         }
         if self.defer_screen_shapes {
             if let Some(at) = screen_out_start {
@@ -5703,23 +5781,10 @@ fn place_3d(
     Some((Target::Billboard(c, p), canvas, dist))
 }
 
-/// A SurfaceGui / BillboardGui's light (round 23, linear): Brightness where
-/// LightInfluence is 0, the light on its face where it is 1, between in
-/// between. The light: Ambient, OutdoorAmbient and the sun on the face
-/// (0.5 × Lighting.Brightness × N·L), unshadowed and without local lights
-/// (an estimate). The world GUI pass then tone-maps it with the scene.
-/// (tools/fidelity gui-depth: Studio shows LightInfluence 0 colours through
-/// its tone curve: red 255 → 224, Brightness 2 grey 0.4 → 148.)
-fn world_gui_light([li, bright]: [f32; 2], scene_light: impl FnOnce() -> f32) -> f32 {
-    if li <= 0.0 {
-        return bright;
-    }
-    bright * (1.0 - li) + scene_light() * li
-}
-
-/// A world GUI's LightInfluence (0..1) and Brightness (≥ 0).
+/// A world GUI's LightInfluence (0..1, default 0.0)
+/// and Brightness (≥ 0, default 1.0).
 fn light_props(d: &Document, g: Ref) -> [f32; 2] {
-    [num(d, g, "LightInfluence", 1.0).clamp(0.0, 1.0), num(d, g, "Brightness", 1.0).max(0.0)]
+    [num(d, g, "LightInfluence", 0.0).clamp(0.0, 1.0), num(d, g, "Brightness", 1.0).max(0.0)]
 }
 
 /// Shortest Euclidean distance from `point` to the rectangular SurfaceGui face
@@ -5792,7 +5857,7 @@ impl SurfaceSpec {
             canvas_size: vec2(d, g, "CanvasSize", [800.0, 600.0]),
             curvature_deg,
             on_top,
-            light_props: if on_top { [0.0; 2] } else { light_props(d, g) },
+            light_props: if on_top { [0.0, 1.0] } else { light_props(d, g) },
             z_offset: num(d, g, "ZOffset", 0.0) as i64,
         })
     }
@@ -5891,7 +5956,7 @@ struct SurfaceJob {
     tr: Vec3,
     bl: Vec3,
     canvas: [f32; 2],
-    light: f32,
+    light_look: [f32; 2],
     items: Vec<(Rect, Arc<Mesh>)>,
 }
 
@@ -5953,7 +6018,11 @@ impl SurfaceView {
         let m = self.view_proj_rz;
         rustudio_render::world_gui::SurfacePlace {
             clip: [(m * ux.extend(0.0)).to_array(), (m * vy.extend(0.0)).to_array(), (m * j.tl.extend(1.0)).to_array()],
-            rel: [ux.extend(0.0).to_array(), vy.extend(0.0).to_array(), (j.tl - self.cam_pos).extend(j.light).to_array()],
+            rel: [
+                ux.extend(j.light_look[0]).to_array(),
+                vy.extend(j.light_look[1]).to_array(),
+                (j.tl - self.cam_pos).extend(0.0).to_array(),
+            ],
         }
     }
 
@@ -6046,53 +6115,6 @@ pub(crate) fn surface_face_axes(face: u32) -> (Vec3, Vec3, Vec3) {
         _ => (-Vec3::Z, -Vec3::X, Vec3::Y),
     }
 }
-
-/// The light `world_gui_light` mixes in: Ambient, OutdoorAmbient and the sun
-/// on a face with this normal, or, with no normal, the whole sun (Studio's
-/// particle and trail shaders light without N·L, round 25). The Lighting
-/// terms are read once for a frame's world GUIs.
-#[derive(Clone, Copy)]
-struct SceneLight {
-    ambient: f32,
-    /// The sun's irradiance (0 below the horizon) and its direction.
-    sun: Option<(f32, Vec3)>,
-}
-
-impl SceneLight {
-    fn of(d: &Document) -> SceneLight {
-        let root = d.dom.root_ref();
-        let lighting = d.find_child(root, "Lighting");
-        let get = |k: &str| lighting.and_then(|l| d.prop(l, k));
-        let rgb = |k: &str, dflt: [u8; 3]| -> [u8; 3] {
-            match get(k) {
-                Some(Variant::Color3(c)) => [c.r, c.g, c.b].map(|x| (x.clamp(0.0, 1.0) * 255.0) as u8),
-                Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
-                _ => dflt,
-            }
-        };
-        let luma = |v: Vec3| v.x * 0.299 + v.y * 0.587 + v.z * 0.114;
-        let amb = rustudio_render::lighting::sq(rgb("Ambient", mech::AMBIENT));
-        let out = rustudio_render::lighting::sq(rgb("OutdoorAmbient", mech::OUTDOOR_AMBIENT));
-        let ambient = luma(amb) + (luma(out) - luma(amb)).max(0.0);
-        let clock = rustudio_render::lighting::clock_hours(get("ClockTime"), get("TimeOfDay"));
-        let lat = f32_of(get("GeographicLatitude")).unwrap_or(mech::GEOGRAPHIC_LATITUDE);
-        let sun = rustudio_render::lighting::sun_direction(clock, lat);
-        let brightness = f32_of(get("Brightness")).unwrap_or(mech::LIGHT_BRIGHTNESS);
-        SceneLight {
-            ambient,
-            sun: (sun.y > 0.0).then(|| (mech::SUN_IRRADIANCE_PER_BRIGHTNESS * brightness, sun)),
-        }
-    }
-
-    fn on(&self, normal: Option<Vec3>) -> f32 {
-        let sun_light = match self.sun {
-            Some((irradiance, sun)) => irradiance * normal.map_or(1.0, |n| n.dot(sun).max(0.0)),
-            None => 0.0,
-        };
-        (self.ambient + sun_light).max(0.0)
-    }
-}
-
 
 /// The Scale of a UIScale directly under a LayerCollector (1 without one).
 fn root_ui_scale(d: &Document, g: Ref) -> f32 {
@@ -6221,6 +6243,68 @@ mod surface_spec_tests {
         let back = corners(2, Vec3::new(0.0, 0.0, 10.0));
         assert!(near(back, [Vec3::new(-2.0, 1.0, 3.0 + l), Vec3::new(2.0, 1.0, 3.0 + l), Vec3::new(-2.0, -1.0, 3.0 + l)]), "{back:?}");
     }
+
+    /// SurfaceGui defaults (LightInfluence = 0, Brightness = 1),
+    /// AlwaysOnTop forcing sqrt(LightInfluence) = 0, and GPU normal
+    /// reconstruction cross(normalize(bl - tl), normalize(tr - tl)) == xf.rot * n
+    /// across every Enum.NormalId face.
+    #[test]
+    fn surface_light_props_and_gpu_normal_match_studio() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let rot = glam::Mat3::from_rotation_y(2.7) * glam::Mat3::from_rotation_x(0.4);
+        let cf = CFrame::new(
+            Vector3::new(1.0, 2.0, -3.0),
+            Matrix3::new(
+                Vector3::new(rot.x_axis.x, rot.y_axis.x, rot.z_axis.x),
+                Vector3::new(rot.x_axis.y, rot.y_axis.y, rot.z_axis.y),
+                Vector3::new(rot.x_axis.z, rot.y_axis.z, rot.z_axis.z),
+            ),
+        );
+        let part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(3.0, 2.0, 0.001))
+                .with_property("CFrame", cf),
+        );
+        let sg_default = d.insert(part, InstanceBuilder::new("SurfaceGui"));
+        let spec_default = SurfaceSpec::read(&d, sg_default).unwrap();
+        assert_eq!(spec_default.light_props, [0.0, 1.0]);
+
+        let sg_top = d.insert(
+            part,
+            InstanceBuilder::new("SurfaceGui")
+                .with_property("AlwaysOnTop", true)
+                .with_property("LightInfluence", 1.0_f32)
+                .with_property("Brightness", 3.0_f32),
+        );
+        let spec_top = SurfaceSpec::read(&d, sg_top).unwrap();
+        assert_eq!(spec_top.light_props, [0.0, 1.0]);
+
+        for face in 0u32..6 {
+            let (local_n, _, _) = surface_face_axes(face);
+            let world_n = (rot * local_n).normalize();
+            let sg = d.insert(
+                part,
+                InstanceBuilder::new("SurfaceGui")
+                    .with_property("Face", rbx_dom_weak::types::Enum::from_u32(face)),
+            );
+            let spec = SurfaceSpec::read(&d, sg).unwrap();
+            let mut cam = Camera::default();
+            cam.pos = Vec3::new(1.0, 2.0, -3.0) + world_n * 10.0;
+            let Some((Target::Surface { tl, tr, bl, .. }, _, _)) = spec.place(&d, &cam) else {
+                panic!("face {face} not visible");
+            };
+            let u_dir = (tr - tl).normalize();
+            let v_dir = (bl - tl).normalize();
+            let gpu_n = v_dir.cross(u_dir).normalize();
+            assert!(
+                (gpu_n - world_n).length() < 1e-3,
+                "face {face}: gpu normal {gpu_n:?} != expected {world_n:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6275,11 +6359,12 @@ mod surface_job_tests {
                 tr: o + cam.right() * 8.0 + cam.forward() * (6.0 * rnd() - 3.0),
                 bl: o - cam.up() * 6.0 + cam.forward() * (30.0 * rnd() - 15.0),
                 canvas: [800.0, 600.0],
-                light: 0.5 + rnd(),
+                light_look: [rnd().sqrt(), 0.5 + rnd()],
                 items: Vec::new(),
             };
             let place = view.place(&j);
-            assert_eq!(place.rel[2][3], j.light);
+            assert_eq!(place.rel[0][3], j.light_look[0]);
+            assert_eq!(place.rel[1][3], j.light_look[1]);
             for _ in 0..50 {
                 let p = Pos2::new(rnd() * 800.0, rnd() * 600.0);
                 let at = |c: [[f32; 4]; 3]| glam::Vec4::from(c[0]) * p.x + glam::Vec4::from(c[1]) * p.y + glam::Vec4::from(c[2]);
@@ -6322,7 +6407,7 @@ mod surface_job_tests {
         let (r1, r2) = (roots.insert(roots.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui")), roots.insert(roots.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui")));
         // A canvas 10 studs ahead, 40 wide: its right end is out of view.
         let o = cam.pos + cam.forward() * 10.0 - cam.right() * 2.0;
-        let job = |root, items| SurfaceJob { root, tl: o, tr: o + cam.right() * 40.0, bl: o - cam.up() * 2.0, canvas: [4000.0, 200.0], light: 1.0, items };
+        let job = |root, items| SurfaceJob { root, tl: o, tr: o + cam.right() * 40.0, bl: o - cam.up() * 2.0, canvas: [4000.0, 200.0], light_look: [1.0, 1.0], items };
         let jobs = [
             job(r1, vec![quad(10.0, 10.0, 50.0, a), quad(70.0, 10.0, 50.0, a), quad(3900.0, 10.0, 50.0, a), quad(130.0, 10.0, 50.0, b), quad(190.0, 10.0, 50.0, a)]),
             job(r2, vec![quad(10.0, 100.0, 50.0, a)]),

@@ -82,6 +82,24 @@ impl Callback {
 /// Order within command buffers returned by [`CallbackTrait::prepare`] is dependent
 /// on the order the respective [`epaint::Shape::Callback`]s were submitted in.
 ///
+/// Read-only view of egui-wgpu's uploaded texture bind groups during callback prepare.
+pub struct TextureLookup<'a> {
+    textures: &'a HashMap<epaint::TextureId, Texture>,
+    layout: &'a wgpu::BindGroupLayout,
+}
+
+impl<'a> TextureLookup<'a> {
+    #[inline]
+    pub fn bind_group(&self, id: &epaint::TextureId) -> Option<&wgpu::BindGroup> {
+        self.textures.get(id).map(|t| &t.bind_group)
+    }
+
+    #[inline]
+    pub fn layout(&self) -> &wgpu::BindGroupLayout {
+        self.layout
+    }
+}
+
 /// # Example
 ///
 /// See the [`custom3d_wgpu`](https://github.com/emilk/egui/blob/main/crates/egui_demo_app/src/apps/custom3d_wgpu.rs) demo source for a detailed usage example.
@@ -95,6 +113,25 @@ pub trait CallbackTrait: Send + Sync {
         _callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         Vec::new()
+    }
+
+    /// Like [`Self::prepare`], with read-only access to egui's uploaded texture bind groups.
+    fn prepare_with_textures(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        screen_descriptor: &ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut CallbackResources,
+        _textures: &TextureLookup<'_>,
+    ) -> Vec<wgpu::CommandBuffer> {
+        self.prepare(
+            device,
+            queue,
+            screen_descriptor,
+            egui_encoder,
+            callback_resources,
+        )
     }
 
     /// Called after all [`CallbackTrait::prepare`] calls are done.
@@ -1466,13 +1503,18 @@ impl Renderer {
         let mut user_cmd_bufs = Vec::new();
         {
             profiling::scope!("prepare callbacks");
+            let tex_lookup = TextureLookup {
+                textures: &self.textures,
+                layout: &self.texture_bind_group_layout,
+            };
             for callback in &callbacks {
-                user_cmd_bufs.extend(callback.prepare(
+                user_cmd_bufs.extend(callback.prepare_with_textures(
                     device,
                     queue,
                     screen_descriptor,
                     encoder,
                     &mut self.callback_resources,
+                    &tex_lookup,
                 ));
             }
         }

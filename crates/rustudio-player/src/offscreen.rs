@@ -317,7 +317,27 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
             // driver before WARP, its only DX12 adapter. The vendored
             // egui-wgpu tries the next one when a device can't be made.
             setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
-                rustudio_render::gpu_caps::rank_adapters(adapters, surface)
+                let ranked = rustudio_render::gpu_caps::rank_adapters(adapters, surface);
+                #[cfg(target_os = "android")]
+                if egui_wgpu::wgpu::Backends::from_env().is_none() {
+                    let mut skipped: Option<(String, &'static str)> = None;
+                    for adapter in ranked {
+                        let info = adapter.get_info();
+                        if let Some(reason) = rustudio_render::gpu_caps::android_vulkan_blocklist_reason(&info) {
+                            skipped.get_or_insert((info.name, reason));
+                            continue;
+                        }
+                        return Ok(adapter);
+                    }
+                    if let Some((name, reason)) = skipped {
+                        return Err(format!("skipping Vulkan on {name}: {reason}"));
+                    }
+                    return Err(format!(
+                        "no graphics adapter can draw to this window ({} found)",
+                        adapters.len()
+                    ));
+                }
+                ranked
                     .into_iter()
                     .next()
                     .ok_or_else(|| format!("no graphics adapter can draw to this window ({} found)", adapters.len()))

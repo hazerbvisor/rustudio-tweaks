@@ -50,6 +50,55 @@ pub fn is_powervr_rogue_gpu(name: &str) -> bool {
         || lower.contains("sgx")
 }
 
+/// Extracts the 3-digit Qualcomm Adreno model number from an adapter name
+/// (e.g. `"Adreno (TM) 505"` -> `Some(505)`, `"Adreno (TM) 642L"` -> `Some(642)`),
+/// returning `None` for non-Adreno GPUs and X-series laptop GPUs (`"Adreno X1-85"`).
+pub fn adreno_model_number(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    let idx = lower.find("adreno")?;
+    let after = &lower[idx + "adreno".len()..];
+    for tok in after.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()) {
+        if matches!(tok, "tm" | "r" | "qualcomm" | "gpu") {
+            continue;
+        }
+        let digits: String = tok.bytes().take_while(u8::is_ascii_digit).map(char::from).collect();
+        if !digits.is_empty() {
+            return digits.parse::<u32>().ok();
+        }
+        return None;
+    }
+    None
+}
+
+/// Returns a human-readable reason when an Android Vulkan adapter should be
+/// skipped in favor of the OpenGL ES fallback (`winit.rs` Vulkan -> GLES path).
+///
+/// Qualcomm's proprietary Adreno 5xx/4xx/3xx Vulkan drivers (`qglinternal`,
+/// e.g. Adreno 505 on vivo 1906, Adreno 506 on SM-A207M / Vsmart Joy 3)
+/// exhibit severe flashing/jittering on presentation and `SIGSEGV` inside
+/// `qglinternal::vkCmdDraw` / `vkCmdDrawIndexed`, whereas their OpenGL ES 3.2
+/// drivers work cleanly. Open-source Mesa Turnip/Freedreno drivers are excluded.
+pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
+    if info.backend != wgpu::Backend::Vulkan {
+        return None;
+    }
+    let name_l = info.name.to_ascii_lowercase();
+    let driver_l = info.driver.to_ascii_lowercase();
+    if name_l.contains("turnip")
+        || name_l.contains("freedreno")
+        || name_l.contains("mesa")
+        || driver_l.contains("turnip")
+        || driver_l.contains("freedreno")
+        || driver_l.contains("mesa")
+    {
+        return None;
+    }
+    if adreno_model_number(&info.name).is_some_and(|n| (300..600).contains(&n)) {
+        return Some("legacy Adreno 5xx/4xx/3xx Vulkan driver has broken presentation and vkCmdDraw crashes");
+    }
+    None
+}
+
 /// True when requesting `wgpu::Features::PIPELINE_CACHE` risks crashing the
 /// driver on launch (PowerVR Vulkan drivers, or any adapter whose previous
 /// launch crashed during pipeline-cache initialization).
@@ -1416,5 +1465,58 @@ mod tests {
             ..pvr_vk_caps
         };
         assert!(low_vk_caps.tight_bindings());
+    }
+
+    #[test]
+    fn android_vulkan_blocklist_skips_legacy_adreno_5xx_only() {
+        use wgpu::{Backend as B, DeviceType as D};
+        assert_eq!(adreno_model_number("Adreno (TM) 504"), Some(504));
+        assert_eq!(adreno_model_number("Adreno (TM) 505"), Some(505));
+        assert_eq!(adreno_model_number("Adreno (TM) 506"), Some(506));
+        assert_eq!(adreno_model_number("Adreno (TM) 509"), Some(509));
+        assert_eq!(adreno_model_number("Adreno (TM) 540"), Some(540));
+        assert_eq!(adreno_model_number("Adreno(TM) 430"), Some(430));
+        assert_eq!(adreno_model_number("Adreno (TM) 610"), Some(610));
+        assert_eq!(adreno_model_number("Adreno (TM) 642L"), Some(642));
+        assert_eq!(adreno_model_number("Adreno (TM) 740"), Some(740));
+        assert_eq!(adreno_model_number("Adreno (TM) 830"), Some(830));
+        assert_eq!(adreno_model_number("Qualcomm(R) Adreno(TM) X1-85 GPU"), None);
+        assert_eq!(adreno_model_number("Mali-G52 MC2"), None);
+
+        for name in ["Adreno (TM) 504", "Adreno (TM) 505", "Adreno (TM) 506", "Adreno (TM) 509", "Adreno (TM) 540", "Adreno (TM) 430"] {
+            let mut vk = info(name, B::Vulkan, D::IntegratedGpu);
+            vk.driver = "Qualcomm Technologies Inc. Adreno Vulkan Driver".into();
+            assert!(
+                android_vulkan_blocklist_reason(&vk).is_some(),
+                "{name} on Qualcomm Vulkan should fall back to GLES"
+            );
+            let gl = info(name, B::Gl, D::IntegratedGpu);
+            assert!(
+                android_vulkan_blocklist_reason(&gl).is_none(),
+                "{name} on GLES must not be blocklisted"
+            );
+        }
+
+        // Open-source Turnip/Mesa drivers are not affected by Qualcomm's qglinternal bug.
+        let mut turnip = info("Turnip Adreno (TM) 530", B::Vulkan, D::IntegratedGpu);
+        turnip.driver = "turnip".into();
+        assert!(android_vulkan_blocklist_reason(&turnip).is_none());
+
+        // Adreno 6xx/7xx/8xx, X-series, Mali, and PowerVR stay on Vulkan.
+        for name in [
+            "Adreno (TM) 610",
+            "Adreno (TM) 642L",
+            "Adreno (TM) 740",
+            "Adreno (TM) 830",
+            "Qualcomm(R) Adreno(TM) X1-85 GPU",
+            "Mali-G52 MC2",
+            "PowerVR DXT-48-1536",
+        ] {
+            let vk = info(name, B::Vulkan, D::IntegratedGpu);
+            assert!(
+                android_vulkan_blocklist_reason(&vk).is_none(),
+                "{name} should remain on Vulkan"
+            );
+        }
     }
 }

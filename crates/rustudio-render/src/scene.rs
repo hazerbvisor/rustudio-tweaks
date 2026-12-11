@@ -558,6 +558,9 @@ struct RiggedModels {
 }
 const BVH_LEAF_MAX: usize = 8;
 const BVH_SAH_BINS: usize = 8;
+const BVH_DYNAMIC_MINI_THRESHOLD: usize = 32;
+/// Sentinel bounds for non-finite parts (`lo.x > hi.x`, no NaN/Inf).
+const INVALID_AABB: (Vec3, Vec3) = (Vec3::ONE, Vec3::NEG_ONE);
 
 #[derive(Clone, Copy, Debug)]
 struct BvhNode {
@@ -572,10 +575,32 @@ struct BvhNode {
 
 #[derive(Default)]
 struct PartBvhCache {
-    dirty: bool,
+    /// True once the static BVH and `part_bounds` / `dynamic_pos` mirror `Scene::parts`.
+    built: bool,
+    /// Static SAH BVH over parts present at the last full build. Leaves may still
+    /// reference indices that have since moved to `dynamic` (`dynamic_pos[i] != u32::MAX`)
+    /// or been removed (`i >= part_bounds.len()`).
     nodes: Vec<BvhNode>,
     order: Vec<u32>,
+    /// Current padded AABB for every part `0..scene.parts.len()`.
     part_bounds: Vec<(Vec3, Vec3)>,
+    /// Parallel to `part_bounds`: `u32::MAX` if part `i` is accurately indexed in the
+    /// static BVH, else its slot inside `dynamic`.
+    dynamic_pos: Vec<u32>,
+    /// Compact list of part indices served by the dynamic overlay instead of static leaves.
+    dynamic: Vec<u32>,
+    /// True when `dynamic` or any dynamic part's bounds changed since `dynamic_aabb` /
+    /// `dynamic_nodes` were last refreshed.
+    dynamic_dirty: bool,
+    /// Conservative AABB over `dynamic` when `dynamic.len() <= BVH_DYNAMIC_MINI_THRESHOLD`.
+    dynamic_aabb: Option<(Vec3, Vec3)>,
+    /// Mini-BVH over `dynamic` when `dynamic.len() > BVH_DYNAMIC_MINI_THRESHOLD`.
+    dynamic_nodes: Vec<BvhNode>,
+    dynamic_order: Vec<u32>,
+    /// Count of removals since the last full build (caps stale leaf accumulation).
+    removed_since_build: usize,
+    /// Number of full static BVH rebuilds performed (for diagnostics/tests).
+    rebuild_count: u64,
 }
 
 fn obb_aabb(xf: &Xform, size: Vec3) -> (Vec3, Vec3) {
@@ -592,6 +617,35 @@ fn part_aabb(p: &ScenePart) -> (Vec3, Vec3) {
         let (dlo, dhi) = obb_aabb(&p.draw.xf, p.draw.size);
         (lo.min(dlo), hi.max(dhi))
     }
+}
+
+#[inline]
+fn padded_part_aabb(p: &ScenePart) -> (Vec3, Vec3) {
+    let (lo, hi) = part_aabb(p);
+    if lo.is_finite() && hi.is_finite() {
+        // Scale padding with coordinate magnitude so it stays > 1 ULP
+        // even far from the origin (fixed 1e-4 vanishes above 2,048 studs).
+        let mag = lo.abs().max(hi.abs()).max_element();
+        let pad = Vec3::splat(1e-4_f32.max(mag * 4e-6));
+        (lo - pad, hi + pad)
+    } else {
+        INVALID_AABB
+    }
+}
+
+#[inline]
+fn aabb_valid(lo: Vec3, hi: Vec3) -> bool {
+    lo.x <= hi.x
+}
+
+#[inline]
+fn aabb_overlaps(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
+    a_min.x <= b_max.x
+        && a_max.x >= b_min.x
+        && a_min.y <= b_max.y
+        && a_max.y >= b_min.y
+        && a_min.z <= b_max.z
+        && a_max.z >= b_min.z
 }
 
 #[inline]
@@ -624,27 +678,105 @@ fn ray_aabb_t(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> 
 }
 
 impl PartBvhCache {
+    fn mark_dirty(&mut self) {
+        self.built = false;
+    }
+
+    fn remove_from_dynamic(&mut self, slot: usize) {
+        let pos = self.dynamic_pos[slot];
+        if pos != u32::MAX {
+            self.dynamic_pos[slot] = u32::MAX;
+            let pos = pos as usize;
+            self.dynamic.swap_remove(pos);
+            if let Some(&moved_slot) = self.dynamic.get(pos) {
+                self.dynamic_pos[moved_slot as usize] = pos as u32;
+            }
+            self.dynamic_dirty = true;
+        }
+    }
+
+    fn mark_updated(&mut self, idx: usize, p: &ScenePart) {
+        if !self.built {
+            return;
+        }
+        if idx >= self.part_bounds.len() {
+            self.built = false;
+            return;
+        }
+        let new_bounds = padded_part_aabb(p);
+        if self.part_bounds[idx] == new_bounds {
+            return;
+        }
+        self.part_bounds[idx] = new_bounds;
+        if self.dynamic_pos[idx] == u32::MAX {
+            self.dynamic_pos[idx] = self.dynamic.len() as u32;
+            self.dynamic.push(idx as u32);
+        }
+        self.dynamic_dirty = true;
+    }
+
+    fn mark_pushed(&mut self, idx: usize, p: &ScenePart) {
+        if !self.built {
+            return;
+        }
+        if idx != self.part_bounds.len() {
+            self.built = false;
+            return;
+        }
+        self.part_bounds.push(padded_part_aabb(p));
+        self.dynamic_pos.push(self.dynamic.len() as u32);
+        self.dynamic.push(idx as u32);
+        self.dynamic_dirty = true;
+    }
+
+    fn mark_swap_removed(&mut self, idx: usize) {
+        if !self.built {
+            return;
+        }
+        let old_len = self.part_bounds.len();
+        if idx >= old_len {
+            self.built = false;
+            return;
+        }
+        let old_last = old_len - 1;
+        self.remove_from_dynamic(old_last);
+        let last_bounds = self.part_bounds.pop().unwrap();
+        self.dynamic_pos.pop().unwrap();
+        if idx < old_last {
+            self.part_bounds[idx] = last_bounds;
+            if self.dynamic_pos[idx] == u32::MAX {
+                self.dynamic_pos[idx] = self.dynamic.len() as u32;
+                self.dynamic.push(idx as u32);
+            }
+            self.dynamic_dirty = true;
+        }
+        self.removed_since_build += 1;
+    }
+
     fn rebuild(&mut self, parts: &[ScenePart]) {
-        self.dirty = false;
+        self.built = true;
+        self.rebuild_count = self.rebuild_count.wrapping_add(1);
         self.nodes.clear();
         self.order.clear();
         self.part_bounds.clear();
+        self.dynamic_pos.clear();
+        self.dynamic.clear();
+        self.dynamic_nodes.clear();
+        self.dynamic_order.clear();
+        self.dynamic_aabb = None;
+        self.dynamic_dirty = false;
+        self.removed_since_build = 0;
         if parts.is_empty() {
             return;
         }
         self.part_bounds.reserve(parts.len());
+        self.dynamic_pos.resize(parts.len(), u32::MAX);
         self.order.reserve(parts.len());
         for (i, p) in parts.iter().enumerate() {
-            let (lo, hi) = part_aabb(p);
-            if lo.is_finite() && hi.is_finite() {
-                // Scale padding with coordinate magnitude so it stays > 1 ULP
-                // even far from the origin (fixed 1e-4 vanishes above 2,048 studs).
-                let mag = lo.abs().max(hi.abs()).max_element();
-                let pad = Vec3::splat(1e-4_f32.max(mag * 4e-6));
-                self.part_bounds.push((lo - pad, hi + pad));
+            let b = padded_part_aabb(p);
+            self.part_bounds.push(b);
+            if aabb_valid(b.0, b.1) {
                 self.order.push(i as u32);
-            } else {
-                self.part_bounds.push((Vec3::ZERO, Vec3::ZERO));
             }
         }
         let n = self.order.len();
@@ -653,6 +785,45 @@ impl PartBvhCache {
         }
         self.nodes.reserve(n * 2);
         Self::build_node(&mut self.nodes, &mut self.order, &self.part_bounds, 0, n);
+    }
+
+    fn refresh_dynamic(&mut self) {
+        self.dynamic_dirty = false;
+        self.dynamic_nodes.clear();
+        self.dynamic_order.clear();
+        self.dynamic_aabb = None;
+        if self.dynamic.is_empty() {
+            return;
+        }
+        if self.dynamic.len() <= BVH_DYNAMIC_MINI_THRESHOLD {
+            let mut dmin = Vec3::splat(f32::INFINITY);
+            let mut dmax = Vec3::splat(f32::NEG_INFINITY);
+            let mut any = false;
+            for &idx in &self.dynamic {
+                let (lo, hi) = self.part_bounds[idx as usize];
+                if aabb_valid(lo, hi) {
+                    dmin = dmin.min(lo);
+                    dmax = dmax.max(hi);
+                    any = true;
+                }
+            }
+            if any {
+                self.dynamic_aabb = Some((dmin, dmax));
+            }
+        } else {
+            self.dynamic_order.reserve(self.dynamic.len());
+            for &idx in &self.dynamic {
+                let (lo, hi) = self.part_bounds[idx as usize];
+                if aabb_valid(lo, hi) {
+                    self.dynamic_order.push(idx);
+                }
+            }
+            let n = self.dynamic_order.len();
+            if n > 0 {
+                self.dynamic_nodes.reserve(n * 2);
+                Self::build_node(&mut self.dynamic_nodes, &mut self.dynamic_order, &self.part_bounds, 0, n);
+            }
+        }
     }
 
     fn build_node(
@@ -686,53 +857,79 @@ impl PartBvhCache {
             return node_idx;
         }
 
-        // Binned SAH across all three axes.
+        // Single-pass binned SAH across all three axes simultaneously (avoids
+        // 3x random passes over `part_bounds` at every tree level).
+        let span = cmax - cmin;
+        let active = [span.x > 1e-6, span.y > 1e-6, span.z > 1e-6];
+        let scales = Vec3::new(
+            if active[0] { BVH_SAH_BINS as f32 / span.x } else { 0.0 },
+            if active[1] { BVH_SAH_BINS as f32 / span.y } else { 0.0 },
+            if active[2] { BVH_SAH_BINS as f32 / span.z } else { 0.0 },
+        );
         let mut best_cost = f32::INFINITY;
         let mut best_axis = None;
         let mut best_split = 0usize;
-        for axis in 0..3 {
-            let span = cmax[axis] - cmin[axis];
-            if span <= 1e-6 {
-                continue;
-            }
-            let scale = BVH_SAH_BINS as f32 / span;
-            let mut bin_min = [Vec3::splat(f32::INFINITY); BVH_SAH_BINS];
-            let mut bin_max = [Vec3::splat(f32::NEG_INFINITY); BVH_SAH_BINS];
-            let mut bin_cnt = [0u32; BVH_SAH_BINS];
+        if active[0] || active[1] || active[2] {
+            let mut bin_min = [[Vec3::splat(f32::INFINITY); BVH_SAH_BINS]; 3];
+            let mut bin_max = [[Vec3::splat(f32::NEG_INFINITY); BVH_SAH_BINS]; 3];
+            let mut bin_cnt = [[0u32; BVH_SAH_BINS]; 3];
             for &idx in &order[start..end] {
                 let (lo, hi) = part_bounds[idx as usize];
-                let c = 0.5 * (lo[axis] + hi[axis]);
-                let b = (((c - cmin[axis]) * scale) as usize).min(BVH_SAH_BINS - 1);
-                bin_min[b] = bin_min[b].min(lo);
-                bin_max[b] = bin_max[b].max(hi);
-                bin_cnt[b] += 1;
-            }
-            let mut left_area = [0.0f32; BVH_SAH_BINS - 1];
-            let mut left_cnt = [0u32; BVH_SAH_BINS - 1];
-            let (mut lmin, mut lmax, mut lsum) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
-            for i in 0..BVH_SAH_BINS - 1 {
-                if bin_cnt[i] > 0 {
-                    lmin = lmin.min(bin_min[i]);
-                    lmax = lmax.max(bin_max[i]);
-                    lsum += bin_cnt[i];
+                let c = (lo + hi) * 0.5;
+                let norm = (c - cmin) * scales;
+                if active[0] {
+                    let b = (norm.x as usize).min(BVH_SAH_BINS - 1);
+                    bin_min[0][b] = bin_min[0][b].min(lo);
+                    bin_max[0][b] = bin_max[0][b].max(hi);
+                    bin_cnt[0][b] += 1;
                 }
-                left_area[i] = if lsum > 0 { aabb_half_area(lmin, lmax) } else { 0.0 };
-                left_cnt[i] = lsum;
-            }
-            let (mut rmin, mut rmax, mut rsum) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
-            for i in (0..BVH_SAH_BINS - 1).rev() {
-                let j = i + 1;
-                if bin_cnt[j] > 0 {
-                    rmin = rmin.min(bin_min[j]);
-                    rmax = rmax.max(bin_max[j]);
-                    rsum += bin_cnt[j];
+                if active[1] {
+                    let b = (norm.y as usize).min(BVH_SAH_BINS - 1);
+                    bin_min[1][b] = bin_min[1][b].min(lo);
+                    bin_max[1][b] = bin_max[1][b].max(hi);
+                    bin_cnt[1][b] += 1;
                 }
-                if left_cnt[i] > 0 && rsum > 0 {
-                    let cost = left_area[i] * left_cnt[i] as f32 + aabb_half_area(rmin, rmax) * rsum as f32;
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_axis = Some(axis);
-                        best_split = i + 1;
+                if active[2] {
+                    let b = (norm.z as usize).min(BVH_SAH_BINS - 1);
+                    bin_min[2][b] = bin_min[2][b].min(lo);
+                    bin_max[2][b] = bin_max[2][b].max(hi);
+                    bin_cnt[2][b] += 1;
+                }
+            }
+            for axis in 0..3 {
+                if !active[axis] {
+                    continue;
+                }
+                let mut left_area = [0.0f32; BVH_SAH_BINS - 1];
+                let mut left_cnt = [0u32; BVH_SAH_BINS - 1];
+                let (mut lmin, mut lmax, mut lsum) =
+                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
+                for i in 0..BVH_SAH_BINS - 1 {
+                    if bin_cnt[axis][i] > 0 {
+                        lmin = lmin.min(bin_min[axis][i]);
+                        lmax = lmax.max(bin_max[axis][i]);
+                        lsum += bin_cnt[axis][i];
+                    }
+                    left_area[i] = if lsum > 0 { aabb_half_area(lmin, lmax) } else { 0.0 };
+                    left_cnt[i] = lsum;
+                }
+                let (mut rmin, mut rmax, mut rsum) =
+                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
+                for i in (0..BVH_SAH_BINS - 1).rev() {
+                    let j = i + 1;
+                    if bin_cnt[axis][j] > 0 {
+                        rmin = rmin.min(bin_min[axis][j]);
+                        rmax = rmax.max(bin_max[axis][j]);
+                        rsum += bin_cnt[axis][j];
+                    }
+                    if left_cnt[i] > 0 && rsum > 0 {
+                        let cost = left_area[i] * left_cnt[i] as f32
+                            + aabb_half_area(rmin, rmax) * rsum as f32;
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_axis = Some(axis);
+                            best_split = i + 1;
+                        }
                     }
                 }
             }
@@ -970,47 +1167,42 @@ impl Scene {
     }
 
     fn invalidate_bvh(&mut self) {
-        self.bvh.get_mut().dirty = true;
+        self.bvh.get_mut().mark_dirty();
+    }
+
+    #[cfg(test)]
+    pub fn bvh_rebuild_count(&self) -> u64 {
+        self.bvh.borrow().rebuild_count
     }
 
     fn ensure_bvh(&self) {
-        let needs_rebuild = {
-            let bvh = self.bvh.borrow();
-            bvh.dirty
-                || bvh.part_bounds.len() != self.parts.len()
-                || (bvh.nodes.is_empty() && !self.parts.is_empty())
-        };
-        if needs_rebuild {
-            self.bvh.borrow_mut().rebuild(&self.parts);
+        let mut bvh = self.bvh.borrow_mut();
+        let full_rebuild = !bvh.built
+            || bvh.part_bounds.len() != self.parts.len()
+            || bvh.dynamic.len() > (self.parts.len() / 4).max(2048)
+            || bvh.removed_since_build > (self.parts.len() / 4).max(1024);
+        if full_rebuild {
+            bvh.rebuild(&self.parts);
+        } else if bvh.dynamic_dirty {
+            bvh.refresh_dynamic();
         }
     }
 
-    /// Visits parts whose world-space AABB intersects the ray `origin + dir * t`
-    /// for `t in [0, max_t]`, traversing BVH children front-to-back and pruning
-    /// nodes beyond the tightest `max_t` returned by `visit`.
-    pub fn raycast_candidates(
+    fn traverse_ray_tree(
         &self,
+        nodes: &[BvhNode],
+        order: &[u32],
+        part_bounds: &[(Vec3, Vec3)],
+        dynamic_pos: Option<&[u32]>,
         origin: Vec3,
-        dir: Vec3,
-        max_t: f32,
-        mut visit: impl FnMut(usize, &ScenePart, f32) -> f32,
+        inv_dir: Vec3,
+        cur_max_t: &mut f32,
+        visit: &mut impl FnMut(usize, &ScenePart, f32) -> f32,
     ) {
-        if self.parts.is_empty()
-            || !origin.is_finite()
-            || !dir.is_finite()
-            || dir == Vec3::ZERO
-            || !(max_t >= 0.0)
-        {
+        if nodes.is_empty() {
             return;
         }
-        self.ensure_bvh();
-        let bvh = self.bvh.borrow();
-        if bvh.nodes.is_empty() {
-            return;
-        }
-        let inv_dir = Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
-        let mut cur_max_t = max_t;
-        let Some(root_t) = ray_aabb_t(origin, inv_dir, bvh.nodes[0].min, bvh.nodes[0].max, cur_max_t) else {
+        let Some(root_t) = ray_aabb_t(origin, inv_dir, nodes[0].min, nodes[0].max, *cur_max_t) else {
             return;
         };
         let mut stack = [(0u32, 0.0f32); 128];
@@ -1026,30 +1218,35 @@ impl Scene {
                 sp -= 1;
                 stack[sp]
             };
-            if node_t > cur_max_t {
+            if node_t > *cur_max_t {
                 continue;
             }
-            let node = bvh.nodes[node_idx as usize];
+            let node = nodes[node_idx as usize];
             if node.count > 0 {
                 let start = node.first_or_right as usize;
                 let end = start + node.count as usize;
-                for &part_idx in &bvh.order[start..end] {
+                for &part_idx in &order[start..end] {
                     let i = part_idx as usize;
-                    let (lo, hi) = bvh.part_bounds[i];
-                    if ray_aabb_t(origin, inv_dir, lo, hi, cur_max_t).is_some() {
-                        let next = visit(i, &self.parts[i], cur_max_t);
-                        if next < cur_max_t {
-                            cur_max_t = next;
+                    if let Some(dpos) = dynamic_pos {
+                        if i >= part_bounds.len() || dpos[i] != u32::MAX {
+                            continue;
+                        }
+                    }
+                    let (lo, hi) = part_bounds[i];
+                    if ray_aabb_t(origin, inv_dir, lo, hi, *cur_max_t).is_some() {
+                        let next = visit(i, &self.parts[i], *cur_max_t);
+                        if next < *cur_max_t {
+                            *cur_max_t = next;
                         }
                     }
                 }
             } else {
                 let left_idx = node_idx + 1;
                 let right_idx = node.first_or_right;
-                let left = bvh.nodes[left_idx as usize];
-                let right = bvh.nodes[right_idx as usize];
-                let lt = ray_aabb_t(origin, inv_dir, left.min, left.max, cur_max_t);
-                let rt = ray_aabb_t(origin, inv_dir, right.min, right.max, cur_max_t);
+                let left = nodes[left_idx as usize];
+                let right = nodes[right_idx as usize];
+                let lt = ray_aabb_t(origin, inv_dir, left.min, left.max, *cur_max_t);
+                let rt = ray_aabb_t(origin, inv_dir, right.min, right.max, *cur_max_t);
                 let mut push = |item: (u32, f32)| {
                     if sp < stack.len() {
                         stack[sp] = item;
@@ -1074,6 +1271,233 @@ impl Scene {
                 }
             }
         }
+    }
+
+    fn traverse_aabb_tree(
+        &self,
+        nodes: &[BvhNode],
+        order: &[u32],
+        part_bounds: &[(Vec3, Vec3)],
+        dynamic_pos: Option<&[u32]>,
+        aabb_hits: &mut impl FnMut(Vec3, Vec3) -> bool,
+        visit: &mut impl FnMut(usize, &ScenePart) -> bool,
+    ) -> bool {
+        if nodes.is_empty() || !aabb_hits(nodes[0].min, nodes[0].max) {
+            return true;
+        }
+        let mut stack = [0u32; 128];
+        let mut sp = 0usize;
+        let mut overflow: Vec<u32> = Vec::new();
+        stack[sp] = 0;
+        sp += 1;
+
+        while sp > 0 || !overflow.is_empty() {
+            let node_idx = if let Some(item) = overflow.pop() {
+                item
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            let node = nodes[node_idx as usize];
+            if node.count > 0 {
+                let start = node.first_or_right as usize;
+                let end = start + node.count as usize;
+                for &part_idx in &order[start..end] {
+                    let i = part_idx as usize;
+                    if let Some(dpos) = dynamic_pos {
+                        if i >= part_bounds.len() || dpos[i] != u32::MAX {
+                            continue;
+                        }
+                    }
+                    let (lo, hi) = part_bounds[i];
+                    if aabb_hits(lo, hi) && !visit(i, &self.parts[i]) {
+                        return false;
+                    }
+                }
+            } else {
+                let left_idx = node_idx + 1;
+                let right_idx = node.first_or_right;
+                let left = nodes[left_idx as usize];
+                let right = nodes[right_idx as usize];
+                let mut push = |item: u32| {
+                    if sp < stack.len() {
+                        stack[sp] = item;
+                        sp += 1;
+                    } else {
+                        overflow.push(item);
+                    }
+                };
+                if aabb_hits(right.min, right.max) {
+                    push(right_idx);
+                }
+                if aabb_hits(left.min, left.max) {
+                    push(left_idx);
+                }
+            }
+        }
+        true
+    }
+
+    /// Visits parts whose world-space AABB intersects the ray `origin + dir * t`
+    /// for `t in [0, max_t]`, traversing BVH children front-to-back and pruning
+    /// nodes beyond the tightest `max_t` returned by `visit`.
+    pub fn raycast_candidates(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        mut visit: impl FnMut(usize, &ScenePart, f32) -> f32,
+    ) {
+        if self.parts.is_empty()
+            || !origin.is_finite()
+            || !dir.is_finite()
+            || dir == Vec3::ZERO
+            || !(max_t >= 0.0)
+        {
+            return;
+        }
+        self.ensure_bvh();
+        let bvh = self.bvh.borrow();
+        let inv_dir = Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
+        let mut cur_max_t = max_t;
+
+        // 1. Dynamic overlay (moved / inserted / swapped parts since last full build).
+        if !bvh.dynamic_nodes.is_empty() {
+            self.traverse_ray_tree(
+                &bvh.dynamic_nodes,
+                &bvh.dynamic_order,
+                &bvh.part_bounds,
+                None,
+                origin,
+                inv_dir,
+                &mut cur_max_t,
+                &mut visit,
+            );
+        } else if let Some((dmin, dmax)) = bvh.dynamic_aabb {
+            if ray_aabb_t(origin, inv_dir, dmin, dmax, cur_max_t).is_some() {
+                for &part_idx in &bvh.dynamic {
+                    let i = part_idx as usize;
+                    let (lo, hi) = bvh.part_bounds[i];
+                    if aabb_valid(lo, hi) && ray_aabb_t(origin, inv_dir, lo, hi, cur_max_t).is_some() {
+                        let next = visit(i, &self.parts[i], cur_max_t);
+                        if next < cur_max_t {
+                            cur_max_t = next;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Static BVH (skipping any parts currently served by `dynamic` or removed).
+        self.traverse_ray_tree(
+            &bvh.nodes,
+            &bvh.order,
+            &bvh.part_bounds,
+            Some(&bvh.dynamic_pos),
+            origin,
+            inv_dir,
+            &mut cur_max_t,
+            &mut visit,
+        );
+    }
+
+    /// Visits every finite part whose world-space AABB satisfies `aabb_hits(lo, hi)`,
+    /// pruning any BVH subtree whose node AABB fails `aabb_hits`. Returning `false`
+    /// from `visit` stops traversal early.
+    ///
+    /// Note: `aabb_hits` must be monotone with respect to AABB containment (if it is
+    /// true for a box `B`, it must also be true for any box `A` containing `B`).
+    pub fn query_aabb_pred(
+        &self,
+        mut aabb_hits: impl FnMut(Vec3, Vec3) -> bool,
+        mut visit: impl FnMut(usize, &ScenePart) -> bool,
+    ) {
+        if self.parts.is_empty() {
+            return;
+        }
+        self.ensure_bvh();
+        let bvh = self.bvh.borrow();
+
+        if !bvh.dynamic_nodes.is_empty() {
+            if !self.traverse_aabb_tree(
+                &bvh.dynamic_nodes,
+                &bvh.dynamic_order,
+                &bvh.part_bounds,
+                None,
+                &mut aabb_hits,
+                &mut visit,
+            ) {
+                return;
+            }
+        } else if let Some((dmin, dmax)) = bvh.dynamic_aabb {
+            if aabb_hits(dmin, dmax) {
+                for &part_idx in &bvh.dynamic {
+                    let i = part_idx as usize;
+                    let (lo, hi) = bvh.part_bounds[i];
+                    if aabb_valid(lo, hi) && aabb_hits(lo, hi) && !visit(i, &self.parts[i]) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        self.traverse_aabb_tree(
+            &bvh.nodes,
+            &bvh.order,
+            &bvh.part_bounds,
+            Some(&bvh.dynamic_pos),
+            &mut aabb_hits,
+            &mut visit,
+        );
+    }
+
+    /// Visits every finite part whose world-space AABB overlaps `[min, max]`.
+    /// Returning `false` from `visit` stops traversal early.
+    pub fn query_aabb(
+        &self,
+        min: Vec3,
+        max: Vec3,
+        visit: impl FnMut(usize, &ScenePart) -> bool,
+    ) {
+        if self.parts.is_empty()
+            || !min.is_finite()
+            || !max.is_finite()
+            || min.x > max.x
+            || min.y > max.y
+            || min.z > max.z
+        {
+            return;
+        }
+        self.query_aabb_pred(|lo, hi| aabb_overlaps(min, max, lo, hi), visit);
+    }
+
+    /// Conservative world-space vertical span `(min_y, max_y)` of all finite
+    /// parts in `self`, read in O(1) from the cached BVH root and dynamic overlay.
+    pub fn world_y_bounds(&self) -> Option<(f32, f32)> {
+        if self.parts.is_empty() {
+            return None;
+        }
+        self.ensure_bvh();
+        let bvh = self.bvh.borrow();
+        let (mut lo_y, mut hi_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        if let Some(root) = bvh.nodes.first() {
+            if aabb_valid(root.min, root.max) {
+                lo_y = lo_y.min(root.min.y);
+                hi_y = hi_y.max(root.max.y);
+            }
+        }
+        if let Some(root) = bvh.dynamic_nodes.first() {
+            if aabb_valid(root.min, root.max) {
+                lo_y = lo_y.min(root.min.y);
+                hi_y = hi_y.max(root.max.y);
+            }
+        } else if let Some((dmin, dmax)) = bvh.dynamic_aabb {
+            if aabb_valid(dmin, dmax) {
+                lo_y = lo_y.min(dmin.y);
+                hi_y = hi_y.max(dmax.y);
+            }
+        }
+        (lo_y <= hi_y).then_some((lo_y, hi_y))
     }
 
     fn rebuild(&mut self, doc: &Document) {
@@ -1481,14 +1905,16 @@ impl Scene {
                 }
                 self.parts[i] = p;
                 self.bounds[i] = b;
+                self.bvh.get_mut().mark_updated(i, &self.parts[i]);
             }
             None => {
-                self.index.insert(p.r, self.parts.len());
+                let i = self.parts.len();
+                self.index.insert(p.r, i);
                 self.parts.push(p);
                 self.bounds.push(b);
+                self.bvh.get_mut().mark_pushed(i, &self.parts[i]);
             }
         }
-        self.invalidate_bvh();
     }
 
     fn remove(&mut self, r: Ref) -> bool {
@@ -1502,7 +1928,7 @@ impl Scene {
         if let Some(moved) = self.parts.get(i) {
             self.index.insert(moved.r, i);
         }
-        self.invalidate_bvh();
+        self.bvh.get_mut().mark_swap_removed(i);
         true
     }
 
@@ -1832,7 +2258,6 @@ fn affects_parent_draw(class: &str) -> bool {
                 self.changes.restyled.push(r);
             }
         }
-        let mut moved_any = false;
         for r in moved.drain() {
             if full.contains(&r) {
                 continue;
@@ -1850,11 +2275,8 @@ fn affects_parent_draw(class: &str) -> bool {
                 *lp = crate::lightgrid::Prim::new(lp.kind, lp.size, &xf, lp.transparency);
             }
             self.bounds[i] = bound_of(p);
+            self.bvh.get_mut().mark_updated(i, &self.parts[i]);
             self.changes.moved.push(r);
-            moved_any = true;
-        }
-        if moved_any {
-            self.invalidate_bvh();
         }
         for r in reposed {
             if !full.contains(&r) && self.index.contains_key(&r) {
@@ -3565,5 +3987,166 @@ mod tests {
         for (a, b) in lp1.rot.iter().zip(&want.rot) {
             assert!((a - b).abs() < 1e-4, "light prim rot stayed stale: {:?} vs {:?}", lp1.rot, want.rot);
         }
+    }
+
+    #[test]
+    fn incremental_bvh_avoids_rebuild_and_matches_linear_scan_under_moves_inserts_and_removes() {
+        use rbx_dom_weak::types::{CFrame, Color3, Matrix3, Vector3};
+        use rustudio_core::math::Ray;
+
+        let mut seed = 0xfeed_face_cafe_babeu64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let mut next_f32 = || next_u32() as f32 / (u32::MAX as f32);
+        let mut range = |lo: f32, hi: f32| lo + (hi - lo) * next_f32();
+        let make_cf = |pos: Vec3, yaw: f32, pitch: f32, roll: f32| {
+            let rot = Mat3::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll);
+            Variant::CFrame(CFrame::new(
+                Vector3::new(pos.x, pos.y, pos.z),
+                Matrix3::new(
+                    Vector3::new(rot.x_axis.x, rot.y_axis.x, rot.z_axis.x),
+                    Vector3::new(rot.x_axis.y, rot.y_axis.y, rot.z_axis.y),
+                    Vector3::new(rot.x_axis.z, rot.y_axis.z, rot.z_axis.z),
+                ),
+            ))
+        };
+
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let mut refs: Vec<Ref> = Vec::with_capacity(400);
+        for _ in 0..400 {
+            let pos = Vec3::new(range(-80.0, 80.0), range(-40.0, 40.0), range(-80.0, 80.0));
+            let size = Vec3::new(range(0.5, 10.0), range(0.5, 10.0), range(0.5, 10.0));
+            let r = doc.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                    .with_property("CFrame", make_cf(pos, range(0.0, 6.28), range(-1.4, 1.4), range(0.0, 6.28))),
+            );
+            refs.push(r);
+        }
+
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+
+        let verify = |scene: &Scene, tag: &str, seed_val: u64| {
+            let mut s = seed_val;
+            let mut nu = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 32) as u32
+            };
+            let mut rf = |lo: f32, hi: f32| lo + (hi - lo) * (nu() as f32 / u32::MAX as f32);
+
+            // 1. Verify raycast_candidates against linear scan + no duplicate visits.
+            for _ in 0..80 {
+                let origin = Vec3::new(rf(-95.0, 95.0), rf(-45.0, 45.0), rf(-95.0, 95.0));
+                let target = Vec3::new(rf(-55.0, 55.0), rf(-25.0, 25.0), rf(-55.0, 55.0));
+                let dir = (target - origin).normalize_or(Vec3::Z);
+                let ray = Ray { origin, dir };
+                let mut lin_best: Option<(f32, Ref)> = None;
+                for sp in &scene.parts {
+                    if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+                        if t >= 0.0 && lin_best.is_none_or(|(bt, _)| t < bt) {
+                            lin_best = Some((t, sp.r));
+                        }
+                    }
+                }
+                let mut bvh_best: Option<(f32, Ref)> = None;
+                let mut seen: HashSet<usize> = HashSet::new();
+                scene.raycast_candidates(origin, dir, f32::INFINITY, |idx, sp, cur_max| {
+                    assert!(seen.insert(idx), "{tag}: duplicate ray visit idx={idx}");
+                    assert_eq!(scene.parts[idx].r, sp.r);
+                    if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+                        if t >= 0.0 && t <= cur_max && bvh_best.is_none_or(|(bt, _)| t < bt) {
+                            bvh_best = Some((t, sp.r));
+                            return t;
+                        }
+                    }
+                    cur_max
+                });
+                match (lin_best, bvh_best) {
+                    (None, None) => {}
+                    (Some((lt, _)), Some((bt, _))) => {
+                        assert!((lt - bt).abs() < 1e-4, "{tag}: ray t mismatch linear={lt} bvh={bt}");
+                    }
+                    (l, b) => panic!("{tag}: ray hit mismatch linear={l:?} bvh={b:?}"),
+                }
+            }
+
+            // 2. Verify query_aabb against linear scan + no duplicate visits.
+            for _ in 0..60 {
+                let c = Vec3::new(rf(-70.0, 70.0), rf(-35.0, 35.0), rf(-70.0, 70.0));
+                let h = Vec3::new(rf(1.0, 20.0), rf(1.0, 15.0), rf(1.0, 20.0));
+                let (qmin, qmax) = (c - h, c + h);
+                let mut linear_hits: HashSet<Ref> = HashSet::new();
+                for sp in &scene.parts {
+                    let (lo, hi) = padded_part_aabb(sp);
+                    if aabb_valid(lo, hi) && aabb_overlaps(qmin, qmax, lo, hi) {
+                        linear_hits.insert(sp.r);
+                    }
+                }
+                let mut bvh_hits: HashSet<Ref> = HashSet::new();
+                scene.query_aabb(qmin, qmax, |idx, sp| {
+                    assert_eq!(scene.parts[idx].r, sp.r);
+                    assert!(bvh_hits.insert(sp.r), "{tag}: duplicate aabb visit {:?}", sp.r);
+                    true
+                });
+                assert_eq!(bvh_hits, linear_hits, "{tag}: query_aabb mismatch");
+            }
+        };
+
+        // Initial build.
+        verify(&scene, "initial", 1);
+        assert_eq!(scene.bvh_rebuild_count(), 1);
+
+        // Phase 1: Repeatedly move 12 parts (<= BVH_DYNAMIC_MINI_THRESHOLD) — like dragging a rig!
+        for step in 0..5 {
+            for &r in &refs[..12] {
+                let pos = Vec3::new(range(-70.0, 70.0), range(-30.0, 30.0), range(-70.0, 70.0));
+                doc.set_prop_live(r, rbx_dom_weak::ustr("CFrame"), make_cf(pos, range(0.0, 6.28), 0.0, 0.0));
+            }
+            scene.sync(&mut doc);
+            verify(&scene, "small_drag", 100 + step);
+            assert_eq!(scene.bvh_rebuild_count(), 1, "dragging 12 parts must not rebuild static BVH");
+        }
+
+        // Phase 2: Move 60 parts (> BVH_DYNAMIC_MINI_THRESHOLD) to exercise the mini-BVH overlay.
+        for &r in &refs[..60] {
+            let pos = Vec3::new(range(-70.0, 70.0), range(-30.0, 30.0), range(-70.0, 70.0));
+            doc.set_prop_live(r, rbx_dom_weak::ustr("CFrame"), make_cf(pos, 0.5, 0.2, 0.1));
+        }
+        scene.sync(&mut doc);
+        verify(&scene, "large_drag_mini_bvh", 200);
+        assert_eq!(scene.bvh_rebuild_count(), 1, "moving 60 parts must not rebuild static BVH");
+
+        // Phase 3: Color-only update (no AABB change), size update, swap-removes (middle + last + dynamic),
+        // and inserting brand-new parts into freed tail slots.
+        doc.set_prop_live(refs[200], rbx_dom_weak::ustr("Color"), Variant::Color3(Color3::new(1.0, 0.2, 0.3)));
+        doc.set_prop_live(refs[201], rbx_dom_weak::ustr("Size"), Variant::Vector3(Vector3::new(18.0, 3.0, 9.0)));
+        let to_remove = vec![refs[5], refs[150], refs[399], refs[398], refs[10]];
+        assert_eq!(doc.remove(&to_remove), to_remove.len());
+        scene.sync(&mut doc);
+        verify(&scene, "after_mixed_removes", 300);
+        assert_eq!(scene.bvh_rebuild_count(), 1);
+
+        // Push brand-new parts (reusing indices that previously belonged to removed static parts).
+        for _ in 0..10 {
+            let pos = Vec3::new(range(-60.0, 60.0), range(-20.0, 20.0), range(-60.0, 60.0));
+            doc.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                    .with_property("CFrame", make_cf(pos, 0.0, 0.0, 0.0)),
+            );
+        }
+        scene.sync(&mut doc);
+        verify(&scene, "after_repush", 400);
+        assert_eq!(scene.bvh_rebuild_count(), 1);
     }
 }

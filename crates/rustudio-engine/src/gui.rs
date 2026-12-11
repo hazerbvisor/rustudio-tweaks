@@ -43,6 +43,8 @@ mod walk;
 pub(crate) use walk::padded as read_padding;
 #[path = "gui_fx.rs"]
 mod fx;
+#[path = "gui_canvas_gpu.rs"]
+mod canvas_gpu;
 #[path = "gui_adorn.rs"]
 mod adorn;
 #[path = "gui_textbox.rs"]
@@ -850,8 +852,14 @@ pub struct Gui {
     images_cpu: HashMap<String, Arc<egui::ColorImage>>,
     /// TextureId → image id reverse lookup for `CanvasGroup` CPU rasterization.
     tex_to_id: HashMap<egui::TextureId, String>,
-    /// Cached offscreen composited textures for `CanvasGroup` instances.
+    /// Cached offscreen composited textures for `CanvasGroup` instances (CPU fallback / world GUIs).
     canvas_groups: HashMap<Ref, TextureHandle>,
+    /// CPU pixel mirrors of composited `CanvasGroup` textures (for nested CPU `CanvasGroup`s).
+    canvas_group_cpu: HashMap<egui::TextureId, Arc<egui::ColorImage>>,
+    /// Persistent GPU offscreen render targets for ScreenGui `CanvasGroup` instances.
+    gpu_canvas_groups: HashMap<Ref, canvas_gpu::GpuCanvasTarget>,
+    /// Reverse lookup `TextureId -> CanvasGroup Ref` for bottom-up GPU pass scheduling.
+    gpu_canvas_by_tex: HashMap<egui::TextureId, Ref>,
     /// Images being decoded off the main thread (`texture`), the channel
     /// their pixels come back on, and decoded ones waiting for their upload.
     images_decoding: HashSet<String>,
@@ -1592,8 +1600,7 @@ impl Grad {
     /// of blurring across the whole triangle, and a narrow peak between
     /// two vertices isn't lost.
     fn mesh(&self, m: Mesh, col: &dyn Fn(Pos2) -> Color32) -> Mesh {
-        let mut out = Mesh::with_texture(m.texture_id);
-        let paint = |v: &Vertex| {
+        self.mesh_with(m, |v| {
             let c = col(v.pos);
             let k = v.color.a() as f32 / 255.0;
             let s = |x: u8| (x as f32 * k).round() as u8;
@@ -1602,7 +1609,29 @@ impl Grad {
                 uv: v.uv,
                 color: Color32::from_rgba_premultiplied(s(c.r()), s(c.g()), s(c.b()), s(c.a())),
             }
-        };
+        })
+    }
+    /// Modulates an already-coloured premultiplied mesh by `tint`, `alpha`,
+    /// and this gradient, cutting triangles at gradient keypoints so steps
+    /// stay sharp while preserving each vertex's own RGB and alpha (e.g. a
+    /// black silhouette `ViewportFrame` inside a `CanvasGroup`).
+    fn modulate_mesh(&self, m: Mesh, tint: [f32; 3], alpha: f32) -> Mesh {
+        self.mesh_with(m, |v| {
+            let (gc, gt) = self.at(v.pos);
+            let a = (alpha * (1.0 - gt)).clamp(0.0, 1.0);
+            let r = (v.color.r() as f32 * tint[0] * gc[0] * a).round().clamp(0.0, 255.0) as u8;
+            let g = (v.color.g() as f32 * tint[1] * gc[1] * a).round().clamp(0.0, 255.0) as u8;
+            let b = (v.color.b() as f32 * tint[2] * gc[2] * a).round().clamp(0.0, 255.0) as u8;
+            let ca = (v.color.a() as f32 * a).round().clamp(0.0, 255.0) as u8;
+            Vertex {
+                pos: v.pos,
+                uv: v.uv,
+                color: Color32::from_rgba_premultiplied(r, g, b, ca),
+            }
+        })
+    }
+    fn mesh_with(&self, m: Mesh, paint: impl Fn(&Vertex) -> Vertex) -> Mesh {
+        let mut out = Mesh::with_texture(m.texture_id);
         // Most triangles cross no cut: they keep their shared vertices,
         // each coloured once.
         let ts: Vec<f32> = m.vertices.iter().map(|v| self.t(v.pos)).collect();
@@ -1672,7 +1701,7 @@ impl Grad {
             }
             for poly in &pieces {
                 let base = out.vertices.len() as u32;
-                out.vertices.extend(poly.iter().map(paint));
+                out.vertices.extend(poly.iter().map(&paint));
                 for k in 1..poly.len() as u32 - 1 {
                     out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
                 }

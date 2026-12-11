@@ -11,9 +11,10 @@
 
 use egui_wgpu::wgpu;
 
-/// One vertex: NDC position, reverse-Z depth, egui's UV and colour, and
-/// the light it takes (linear RGB
-/// factor: Brightness × (1 − LightInfluence) + LightInfluence × the light).
+/// One world-GUI vertex (`BillboardGui` or curved `SurfaceGui`): NDC position,
+/// reverse-Z depth, egui's UV and colour, plus world position, distance, outward
+/// surface normal, and `[sqrt(LightInfluence), Brightness]` so the GPU runs
+/// the full lit-and-fogged world GUI lighting pipeline.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GuiVertex {
@@ -21,15 +22,31 @@ pub struct GuiVertex {
     pub depth: f32,
     pub uv: [f32; 2],
     pub color: [u8; 4],
-    pub light: [f32; 3],
-    /// Studs from the camera (fog).
+    /// World position (for 3D LightGrid, LocalGrid, and EVSM shadow cascades).
+    pub world: [f32; 3],
+    /// Studs from the camera (fog and shadow cascade handoff).
     pub dist: f32,
-    /// Particles, beams and trails (round 25, crates/rustudio-render/src/effects.rs): the clip-space
-    /// w, with `ndc` and `depth` holding clip x, y and z, so the GPU clips at
-    /// the near plane and interpolates perspective-correctly. 0 for GUIs.
-    pub clip_w: f32,
-    /// What alpha is scaled by (1 for GUIs).
-    pub alpha_mul: f32,
+    /// Outward unit face normal (for Lamp0/Lamp1 N·L and 6-stud LightGrid offset).
+    pub normal: [f32; 3],
+    /// `[sqrt(LightInfluence), Brightness]`.
+    pub look: [f32; 2],
+}
+
+/// Frame-wide lighting terms consumed by the world GUI pass (read from `Renderer`'s `Globals`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GuiLighting {
+    /// Camera world position (`Globals::cam_pos`).
+    pub cam_pos: [f32; 3],
+    /// Studio `CB0[13]` (`AmbientColor`): `Ambient² + s · mean(indoor_irr)`.
+    pub ambient: [f32; 3],
+    /// Studio `CB0[14]` (`SkyAmbient`): `max(OutdoorAmbient² − Ambient², 0) + ½s(c0² + c1²)·mean(sky_irr) − s·mean(indoor_irr)`.
+    pub sky_ambient: [f32; 3],
+    /// Studio `CB0[15]` (`Lamp0Color`): `sun_color · sun_dir.w`.
+    pub lamp0: [f32; 3],
+    /// Studio `CB0[17]` (`Lamp1Color`): back-side fill light.
+    pub lamp1: [f32; 3],
+    /// Studio `−CB0[16]` (`−Lamp0Dir`): unit direction toward active sun/moon.
+    pub sun_dir: [f32; 3],
 }
 
 /// How an effect is lit, per vertex / particle: x Brightness × (1 − w),
@@ -273,9 +290,11 @@ pub struct SurfaceRun {
 }
 
 /// Where a SurfaceGui's canvas is this frame: canvas (x, y) to reverse-Z
-/// clip space, x · clip[0] + y · clip[1] + clip[2], and to its world point
-/// less the camera's (fog distance), x · rel[0] + y · rel[1] + rel[2]
-/// (xyz); rel[2].w is the GUI's light factor.
+/// clip space, `x · clip[0] + y · clip[1] + clip[2]`, and to its world point
+/// less the camera's, `x · rel[0].xyz + y · rel[1].xyz + rel[2].xyz`.
+/// `rel[0].w` holds `sqrt(LightInfluence)` (`CB1[5].z`) and `rel[1].w` holds
+/// `Brightness` (`CB1[5].w`); the outward face normal is derived on the GPU as
+/// `normalize(cross(normalize(rel[1].xyz), normalize(rel[0].xyz)))`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SurfacePlace {
@@ -554,10 +573,10 @@ struct VIn {
     @location(1) depth: f32,
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
-    @location(4) light: vec3<f32>,
+    @location(4) world: vec3<f32>,
     @location(5) dist: f32,
-    @location(6) clip_w: f32,
-    @location(7) alpha_mul: f32,
+    @location(6) normal: vec3<f32>,
+    @location(7) look: vec2<f32>,
 };
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -590,8 +609,12 @@ const SOFT_DEPTH_MAX: f32 = 500.0;
 // Effects (FxFrame): vp the reverse-Z view-projection, cam the camera (w 1:
 // light check), amb (w: local lights), outdoor, lamp (the sun), env:
 // effects::SceneLight's terms.
+// World GUIs (Studio CB0[13..17] + CB0[21].w): gui_amb (rgb AmbientColor,
+// w LightConfig0.w cap), gui_sky (SkyAmbient), gui_lamp0 (Lamp0Color),
+// gui_lamp1 (Lamp1Color), gui_sun_dir (-Lamp0Dir).
 struct Tone { curve: vec4<f32>, e_on: vec4<f32>, fog: vec4<f32>, fog_rgb: vec4<f32>, casc: array<mat4x4<f32>, 4>, sphere: array<vec4<f32>, 4>, rect: array<vec4<f32>, 4>, grid: vec4<f32>, sun: vec4<f32>,
-    vp: mat4x4<f32>, cam: vec4<f32>, amb: vec4<f32>, outdoor: vec4<f32>, lamp: vec4<f32>, env: vec4<f32>, right: vec4<f32>, cam_back: vec4<f32> };
+    vp: mat4x4<f32>, cam: vec4<f32>, amb: vec4<f32>, outdoor: vec4<f32>, lamp: vec4<f32>, env: vec4<f32>, right: vec4<f32>, cam_back: vec4<f32>,
+    gui_amb: vec4<f32>, gui_sky: vec4<f32>, gui_lamp0: vec4<f32>, gui_lamp1: vec4<f32>, gui_sun_dir: vec4<f32> };
 // render.rs LightRaw / shader.wgsl Light.
 struct Light { pos_range: vec4<f32>, color: vec4<f32>, dir: vec4<f32>, extra: vec4<f32>, surface_u: vec4<f32>, surface_v: vec4<f32> };
 @group(0) @binding(0) var scene_depth: texture_depth_multisampled_2d;
@@ -609,31 +632,34 @@ struct Glass { x: vec4<f32>, y: vec4<f32>, z: vec4<f32>, pos: vec4<f32> };
 // SurfaceGuis' placements this frame (SurfacePlace), by slot.
 struct Place { clip: array<vec4<f32>, 3>, rel: array<vec4<f32>, 3> };
 @group(0) @binding(8) var<storage, read> places: array<Place>;
+// Studio LightMapTexture (s6): 3D voxel local light radiance (rgb * a * 120).
+@group(0) @binding(9) var local_grid: texture_3d<f32>;
 
 @vertex
 fn vs(v: VIn) -> VOut {
     var o: VOut;
     o.pos = vec4<f32>(v.ndc, 0.5, 1.0);
     o.fx = 0.0;
-    o.alpha_mul = v.alpha_mul;
+    o.alpha_mul = 1.0;
     o.uv2 = v.uv;
     o.blend = 0.0;
-    o.soft = vec2<f32>(0.0);
+    o.soft = v.look;
     o.vw = 0.0;
     o.uv = v.uv;
     o.color = v.color;
     o.depth = v.depth;
-    o.light = v.light;
-    o.beam_sun = vec3<f32>(0.0);
-    o.beam_grid = 0.0;
-    o.world = vec3<f32>(0.0);
+    let ndotl = dot(v.normal, tone.gui_sun_dir.xyz);
+    o.light = tone.gui_lamp0.rgb * clamp(ndotl, 0.0, 1.0) + tone.gui_lamp1.rgb * clamp(-ndotl, 0.0, 1.0);
+    o.beam_sun = v.world + v.normal * 6.0;
+    o.beam_grid = ndotl;
+    o.world = v.world;
     o.dist = v.dist;
     return o;
 }
 
 // A SurfaceGui's kept canvas vertex (SurfaceVertex), projected by its
 // GUI's placement: clipped at the near plane and interpolated
-// perspective-correctly by the GPU.
+// perspective-correctly by the GPU (Studio UITransformedLitFogVSShadowed).
 struct SurfaceIn {
     @location(0) pos: vec2<f32>,
     @location(1) uv: vec2<f32>,
@@ -646,12 +672,29 @@ fn vs_surface(v: SurfaceIn) -> VOut {
     let s = places[v.slot];
     o.pos = s.clip[0] * v.pos.x + s.clip[1] * v.pos.y + s.clip[2];
     o.vw = o.pos.w;
+    o.fx = 0.0;
     o.alpha_mul = 1.0;
     o.uv = v.uv;
     o.uv2 = v.uv;
+    o.blend = 0.0;
     o.color = v.color;
-    o.light = vec3<f32>(s.rel[2].w);
-    o.dist = length(s.rel[0].xyz * v.pos.x + s.rel[1].xyz * v.pos.y + s.rel[2].xyz);
+    o.depth = 0.0;
+    let rel_pos = s.rel[0].xyz * v.pos.x + s.rel[1].xyz * v.pos.y + s.rel[2].xyz;
+    let world = tone.cam.xyz + rel_pos;
+    let u_len = length(s.rel[0].xyz);
+    let v_len = length(s.rel[1].xyz);
+    let u_dir = select(vec3<f32>(1.0, 0.0, 0.0), s.rel[0].xyz / u_len, u_len > 1e-8);
+    let v_dir = select(vec3<f32>(0.0, -1.0, 0.0), s.rel[1].xyz / v_len, v_len > 1e-8);
+    let n_raw = cross(v_dir, u_dir);
+    let n_len = length(n_raw);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), n_raw / n_len, n_len > 1e-8);
+    let ndotl = dot(n, tone.gui_sun_dir.xyz);
+    o.soft = vec2<f32>(s.rel[0].w, s.rel[1].w);
+    o.light = tone.gui_lamp0.rgb * clamp(ndotl, 0.0, 1.0) + tone.gui_lamp1.rgb * clamp(-ndotl, 0.0, 1.0);
+    o.beam_sun = world + n * 6.0;
+    o.beam_grid = ndotl;
+    o.world = world;
+    o.dist = length(rel_pos);
     return o;
 }
 
@@ -945,6 +988,9 @@ fn gui_depth(in: VOut) -> f32 {
 // shader.wgsl fog_amount: Lighting's FogStart / FogEnd fog (exp2, not linear),
 // under water Studio's exp2, or Atmosphere's exp2 (fog.z 3).
 fn fog_amount(d: f32) -> f32 {
+    if (tone.fog.z < 0.5) {
+        return 0.0;
+    }
     if (tone.fog.z > 2.5) {
         return 1.0 - clamp(exp2(tone.fog.x - tone.fog.y * d), 0.0, 1.0);
     }
@@ -966,6 +1012,73 @@ fn tonemap(x: vec3<f32>) -> vec3<f32> {
     return sqrt(clamp(y, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
 
+// EVSM shadow cascade visibility at `world`; returns < 0.0 if outside all tiles.
+fn evsm_shadow(world: vec3<f32>) -> f32 {
+    let d0 = world - tone.sphere[0].xyz;
+    let d1 = world - tone.sphere[1].xyz;
+    let d2 = world - tone.sphere[2].xyz;
+    var i = 3;
+    if (dot(d0, d0) < tone.sphere[0].w) {
+        i = 0;
+    } else if (dot(d1, d1) < tone.sphere[1].w) {
+        i = 1;
+    } else if (dot(d2, d2) < tone.sphere[2].w) {
+        i = 2;
+    }
+    let p = tone.casc[i] * vec4<f32>(world - tone.sphere[i].xyz, 1.0);
+    if (all(p.xy > vec2<f32>(0.0)) && all(p.xy < vec2<f32>(1.0))) {
+        let r = tone.rect[i];
+        let m = textureSampleLevel(sun_atlas, sun_sampler, r.xy + p.xy * r.zw, 0.0);
+        let z = 2.0 * p.z - 1.0;
+        let ep = exp(EVSM_POS_EXP * z);
+        let en = -exp(-EVSM_NEG_EXP * z);
+        let mv = vec2<f32>(EVSM_POS_EXP, EVSM_NEG_EXP) * EVSM_SHADOW_BIAS * vec2<f32>(ep, en);
+        let vp = max(m.y - m.x * m.x, mv.x * mv.x);
+        let dp = ep - m.x;
+        let vn = max(m.w - m.z * m.z, mv.y * mv.y);
+        let dn = en - m.z;
+        let pp = select(clamp((vp / (vp + dp * dp) - EVSM_BLEED_CUT) / (1.0 - EVSM_BLEED_CUT), 0.0, 1.0), 1.0, ep <= m.x);
+        let pn = select(clamp((vn / (vn + dn * dn) - EVSM_BLEED_CUT) / (1.0 - EVSM_BLEED_CUT), 0.0, 1.0), 1.0, en <= m.z);
+        return min(pp, pn);
+    }
+    return -1.0;
+}
+
+// Per-fragment world GUI lighting:
+// - in.soft.x    = sqrt(LightInfluence)
+// - in.soft.y    = Brightness
+// - in.light     = Lamp0Color * max(NdotL, 0) + Lamp1Color * max(-NdotL, 0) (VARYING2)
+// - in.beam_sun  = world + Normal * 6.0 (VARYING3 source)
+// - in.world     = world (VARYING4.xyz)
+// - in.beam_grid = NdotL (VARYING4.w)
+fn gui_lit_color(in: VOut, albedo_lin: vec3<f32>) -> vec3<f32> {
+    let sqrt_li = in.soft.x;
+    let unlit = albedo_lin * in.soft.y;
+    if (sqrt_li <= 0.0) {
+        return unlit;
+    }
+    var sky = vec2<f32>(1.0);
+    var local_light = vec3<f32>(0.0);
+    if (tone.grid.w > 0.0) {
+        let q = (in.beam_sun * 0.25 - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(sun_grid));
+        if (all(abs(q - vec3<f32>(0.5)) < vec3<f32>(FX_GRID_BORDER))) {
+            sky = textureSampleLevel(sun_grid, sun_sampler, q, 0.0).rg;
+            let lm = textureSampleLevel(local_grid, sun_sampler, q, 0.0);
+            local_light = lm.rgb * (lm.a * 120.0);
+        }
+    }
+    var sun_vis = sky.y;
+    if (in.beam_grid * tone.sun.w > 0.0) {
+        let mapped = evsm_shadow(in.world);
+        if (mapped >= 0.0) {
+            sun_vis = mix(mapped, sky.y, clamp((in.dist - tone.sun.y) * tone.sun.z, 0.0, 1.0));
+        }
+    }
+    let indirect = min(local_light + tone.gui_amb.rgb + tone.gui_sky.rgb * sky.x, vec3<f32>(tone.gui_amb.w));
+    let lit = (indirect + in.light * sun_vis) * albedo_lin;
+    return mix(unlit, lit, sqrt_li);
+}
+
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
     // (sampled first: textureSample needs uniform control flow)
@@ -978,8 +1091,9 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     // the GUI's light factor, through the tone curve, back to display.
     var c = g;
     if (g.a > 0.0) {
-        var lin = (g.rgb / g.a) * (g.rgb / g.a) * in.light;
+        let albedo_lin = (g.rgb / g.a) * (g.rgb / g.a);
         if (in.fx > 0.5) {
+            let lin = albedo_lin * in.light;
             // Studio's ParticleCustomFS / TrailFSLight (round 25): fog fades
             // the effect out (alpha × the fog factor) instead of tinting it,
             // and LightEmission scales only the alpha.
@@ -998,10 +1112,10 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             // 166 in Studio, 126 as tone(c) × a).
             c = vec4<f32>(tonemap(lin * a * a), a * in.alpha_mul);
         } else {
-            // As Studio's lit GUI shader: fogged like the
-            // scene, after the light and before the exposure.
+            // World GUI: lit, fogged, then exposed & tone-mapped.
+            var lin = gui_lit_color(in, albedo_lin);
             lin = mix(lin, tone.fog_rgb.rgb, fog_amount(in.dist));
-            c = vec4<f32>(tonemap(lin) * g.a, g.a);
+            c = vec4<f32>(tonemap(lin * (tone.fog_rgb.w * 4.0)) * g.a, g.a);
         }
     }
     // (effects: their own clip z / w)
@@ -1030,33 +1144,7 @@ fn beam_light(in: VOut) -> vec3<f32> {
     if (!any(in.beam_sun > vec3<f32>(0.0))) { return in.light; }
     var visible = -1.0;
     if (tone.sun.w > 0.5) {
-        let d0 = in.world - tone.sphere[0].xyz;
-        let d1 = in.world - tone.sphere[1].xyz;
-        let d2 = in.world - tone.sphere[2].xyz;
-        var i = 3;
-        if (dot(d0, d0) < tone.sphere[0].w) {
-            i = 0;
-        } else if (dot(d1, d1) < tone.sphere[1].w) {
-            i = 1;
-        } else if (dot(d2, d2) < tone.sphere[2].w) {
-            i = 2;
-        }
-        let p = tone.casc[i] * vec4<f32>(in.world - tone.sphere[i].xyz, 1.0);
-        if (all(p.xy > vec2<f32>(0.0)) && all(p.xy < vec2<f32>(1.0))) {
-            let r = tone.rect[i];
-            let m = textureSampleLevel(sun_atlas, sun_sampler, r.xy + p.xy * r.zw, 0.0);
-            let z = 2.0 * p.z - 1.0;
-            let ep = exp(EVSM_POS_EXP * z);
-            let en = -exp(-EVSM_NEG_EXP * z);
-            let mv = vec2<f32>(EVSM_POS_EXP, EVSM_NEG_EXP) * EVSM_SHADOW_BIAS * vec2<f32>(ep, en);
-            let vp = max(m.y - m.x * m.x, mv.x * mv.x);
-            let dp = ep - m.x;
-            let vn = max(m.w - m.z * m.z, mv.y * mv.y);
-            let dn = en - m.z;
-            let pp = select(clamp((vp / (vp + dp * dp) - EVSM_BLEED_CUT) / (1.0 - EVSM_BLEED_CUT), 0.0, 1.0), 1.0, ep <= m.x);
-            let pn = select(clamp((vn / (vn + dn * dn) - EVSM_BLEED_CUT) / (1.0 - EVSM_BLEED_CUT), 0.0, 1.0), 1.0, en <= m.z);
-            visible = min(pp, pn);
-        }
+        visible = evsm_shadow(in.world);
     }
     var voxel = 1.0;
     let q = (in.world * 0.25 - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(sun_grid));
@@ -1084,8 +1172,10 @@ fn fs_fx_gui(in: VOut) -> @location(0) vec4<f32> {
     if (g.a <= 0.0 || gui_depth(in) < s * (1.0 - 0.0015)) {
         discard;
     }
-    // UILitFogFS: premultiplied egui texture -> linear light -> fog -> scene encoding.
-    var lin = (g.rgb / g.a) * (g.rgb / g.a) * in.light;
+    // Premultiplied egui texture -> linear albedo ->
+    // LightGrid/LocalGrid/EVSM/Lamp0+Lamp1/Brightness/sqrt(LightInfluence) ->
+    // fog -> R10G10B10A2 sqrt scene encoding (before Bloom & Tonemap).
+    var lin = gui_lit_color(in, (g.rgb / g.a) * (g.rgb / g.a));
     lin = mix(lin, tone.fog_rgb.rgb, fog_amount(in.dist));
     let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
     return vec4<f32>(enc * g.a, g.a);
@@ -1254,7 +1344,7 @@ fn fs_hdr_gui(in: VOut) -> @location(0) vec4<f32> {
     if (g.a <= 0.0 || gui_depth(in) < s * (1.0 - 0.0015)) {
         discard;
     }
-    var lin = (g.rgb / g.a) * (g.rgb / g.a) * in.light;
+    var lin = gui_lit_color(in, (g.rgb / g.a) * (g.rgb / g.a));
     lin = mix(lin, tone.fog_rgb.rgb, fog_amount(in.dist));
     let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
     let out_c = clamp(lin, vec3<f32>(0.0), vec3<f32>(cap));
@@ -1421,9 +1511,11 @@ pub struct WorldGuiPass {
     pub sun_atlas: wgpu::TextureView,
     sun_sampler: wgpu::Sampler,
     pub sun_grid: wgpu::TextureView,
+    pub local_grid: wgpu::TextureView,
     pub lightgrid: [f32; 4],
     pub sun_params: [f32; 4],
     pub sun_cascades: SunCascades,
+    pub gui_lighting: GuiLighting,
     pipeline: wgpu::RenderPipeline,
     depth_bgl: wgpu::BindGroupLayout,
     depth_binding: Option<DepthBinding>,
@@ -1525,7 +1617,7 @@ fn ensure_fixed_uniform_buf(device: &wgpu::Device, slot: &mut Option<wgpu::Buffe
 }
 
 struct DepthBinding {
-    views: [wgpu::TextureView; 3],
+    views: [wgpu::TextureView; 4],
     buffers: [wgpu::Buffer; 4],
     group: wgpu::BindGroup,
 }
@@ -1926,6 +2018,11 @@ impl WorldGuiPass {
                     binding: 8, visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
                 },
+                // Studio LightMapTexture (s6): 3D voxel local light radiance.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
+                },
             ],
         });
         let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1954,7 +2051,7 @@ impl WorldGuiPass {
             bind_group_layouts: &[Some(&depth_bgl), Some(&tex_bgl)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32x3, 5 => Float32, 6 => Float32, 7 => Float32];
+        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32x3, 5 => Float32, 6 => Float32x3, 7 => Float32x2];
         let strip_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Unorm8x4, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3, 7 => Uint32x2, 8 => Float32x4, 9 => Float32];
         let particle_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x3, 5 => Float32, 6 => Float32x2, 7 => Float32x2, 8 => Float32x2, 9 => Unorm8x4, 11 => Float32x4, 12 => Float32x3, 13 => Uint32x2];
         let surface_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32];
@@ -2019,7 +2116,7 @@ impl WorldGuiPass {
         });
         let tone_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world gui tone"),
-            size: 656,
+            size: 736,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2220,9 +2317,15 @@ impl WorldGuiPass {
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
                 format: wgpu::TextureFormat::Rg8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
             }).create_view(&Default::default()),
+            local_grid: device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("unlit local grid fallback"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+            }).create_view(&Default::default()),
             lightgrid: [0.0; 4],
             sun_params: [0.0, 580.0, 0.05, 0.0],
             sun_cascades: Default::default(),
+            gui_lighting: Default::default(),
             tone_buf,
             staging: wgpu::util::StagingBelt::new(device.clone(), 64 << 10),
             pipeline,
@@ -2445,7 +2548,17 @@ impl WorldGuiPass {
         let empty = FxFrame::default();
         let f = fx.unwrap_or(&empty);
         u.extend(f.vp.iter().flatten().copied());
-        u.extend(f.cam);
+        let cam = if fx.is_some() && self.gui_lighting.cam_pos == [0.0; 3] {
+            f.cam
+        } else {
+            [
+                self.gui_lighting.cam_pos[0],
+                self.gui_lighting.cam_pos[1],
+                self.gui_lighting.cam_pos[2],
+                f.cam[3],
+            ]
+        };
+        u.extend(cam);
         let mut amb = f.light[0];
         amb[3] = if self.storage_buffers {
             self.n_lights as f32
@@ -2458,6 +2571,36 @@ impl WorldGuiPass {
         u.extend(f.light[3]);
         u.extend(f.right);
         u.extend(f.cam_back);
+        u.extend([
+            self.gui_lighting.ambient[0],
+            self.gui_lighting.ambient[1],
+            self.gui_lighting.ambient[2],
+            rustudio_core::mech::GUI_LIGHT_CAP,
+        ]);
+        u.extend([
+            self.gui_lighting.sky_ambient[0],
+            self.gui_lighting.sky_ambient[1],
+            self.gui_lighting.sky_ambient[2],
+            0.0,
+        ]);
+        u.extend([
+            self.gui_lighting.lamp0[0],
+            self.gui_lighting.lamp0[1],
+            self.gui_lighting.lamp0[2],
+            0.0,
+        ]);
+        u.extend([
+            self.gui_lighting.lamp1[0],
+            self.gui_lighting.lamp1[1],
+            self.gui_lighting.lamp1[2],
+            0.0,
+        ]);
+        u.extend([
+            self.gui_lighting.sun_dir[0],
+            self.gui_lighting.sun_dir[1],
+            self.gui_lighting.sun_dir[2],
+            0.0,
+        ]);
         let texture_groups = rustudio_core::bench::scope("fx_texture_groups");
         // A bind group per egui texture (and sampler).
         self.frame += 1;
@@ -2841,7 +2984,7 @@ impl WorldGuiPass {
             stage(&mut self.staging, queue, direct_queue, g1, encoder, glass_idx_bytes);
         }
         drop(glass_upload);
-        let views = [depth, &self.sun_atlas, &self.sun_grid];
+        let views = [depth, &self.sun_atlas, &self.sun_grid, &self.local_grid];
         let buffers = [&self.lights, g0, g1, &self.places];
         let depth_bg = {
             let _bind = rustudio_core::bench::scope("fx_depth_binding");
@@ -2864,6 +3007,7 @@ impl WorldGuiPass {
                             wgpu::BindGroupEntry { binding: 6, resource: g0.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 7, resource: g1.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 8, resource: self.places.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.local_grid) },
                         ],
                     }),
                 });
@@ -3264,6 +3408,58 @@ mod tests {
         assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_curve_crazy"));
         assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_curve_modulate"));
         assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_curve_modulate"));
+        assert!(module.entry_points.iter().any(|e| e.name == "vs_surface"));
+        assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_gui"));
+        assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_gui"));
+    }
+
+    #[test]
+    fn uniform_fallback_shader_validates_and_layouts_match() {
+        use egui_wgpu::wgpu;
+        assert_eq!(std::mem::size_of::<super::SurfacePlace>(), 96);
+        assert_eq!(std::mem::size_of::<super::GuiVertex>(), 60);
+        // Mirror WorldGuiPass::new's non-storage-buffer (WebGL2 / OpenGL 4.0) rewrite.
+        let base = super::SHADER
+            .replace("texture_depth_multisampled_2d", "texture_depth_2d")
+            .replace(
+                "@group(0) @binding(5) var<storage, read> lights: array<Light>;",
+                "@group(0) @binding(5) var<uniform> lights: array<Light, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(6) var<storage, read> glass: array<Glass>;",
+                "@group(0) @binding(6) var<uniform> glass: array<Glass, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(7) var<storage, read> glass_idx: array<u32>;",
+                "@group(0) @binding(7) var<uniform> glass_idx: array<vec4<u32>, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(8) var<storage, read> places: array<Place>;",
+                &format!(
+                    "@group(0) @binding(8) var<uniform> places: array<Place, {}>;",
+                    super::UNIFORM_MAX_PLACES
+                ),
+            )
+            .replace(
+                "let g = glass[glass_idx[list.x + i]];",
+                "let slot = list.x + i; if (slot >= 256u) { break; } let gi = glass_idx[slot >> 2u][slot & 3u]; if (gi >= 64u) { continue; } let g = glass[gi];",
+            );
+        let src = format!(
+            "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_SHADOW_BIAS: f32 = {:?};\nconst EVSM_BLEED_CUT: f32 = {:?};\n{}{base}",
+            rustudio_core::mech::EVSM_POS_EXP,
+            rustudio_core::mech::EVSM_NEG_EXP,
+            rustudio_core::mech::EVSM_SHADOW_BIAS,
+            rustudio_core::mech::EVSM_BLEED_CUT,
+            super::fx_constants(),
+        );
+        let module = wgpu::naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("world_gui uniform WGSL parse failed: {}", e.emit_to_string(&src)));
+        let _info = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("world_gui uniform WGSL validation failed");
     }
 
     /// The world GUI pass and the main view (`postfx.wgsl` `apply_tonemap`,

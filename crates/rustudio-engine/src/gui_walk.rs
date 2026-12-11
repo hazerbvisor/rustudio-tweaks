@@ -2845,14 +2845,18 @@ impl Walk<'_, '_> {
         let corner_arr = corner.unwrap_or([0.0; 4]);
         let has_corner = corner_arr.iter().any(|&rad| rad >= 0.5);
         let gradient = child_of_class(d, r, "UIGradient");
+        let has_tint = (group_c[0] - 1.0).abs() > 1e-3
+            || (group_c[1] - 1.0).abs() > 1e-3
+            || (group_c[2] - 1.0).abs() > 1e-3;
         // CanvasGroup offscreen compositing: composite background + children at
-        // full opacity into a single buffer when GroupTransparency > 0, UICorner
-        // clips children, or a UIGradient tints the group as a whole.
+        // full opacity into a single buffer when GroupTransparency > 0,
+        // GroupColor3 tints the group, UICorner clips children, or a UIGradient
+        // tints/fades the group as a whole.
         let offscreen_canvas = is_canvas_group
             && !culled
             && rect.width() > 0.0
             && rect.height() > 0.0
-            && (group_t > 1e-3 || has_corner || gradient.is_some());
+            && (group_t > 1e-3 || has_tint || has_corner || gradient.is_some());
         if is_canvas_group && !offscreen_canvas {
             me.alpha *= 1.0 - group_t;
             me.tint = [me.tint[0] * group_c[0], me.tint[1] * group_c[1], me.tint[2] * group_c[2]];
@@ -6337,6 +6341,188 @@ mod layout_tests {
         // Frame 2: replays cached memo cleanly.
         draw_once(&mut gui, &doc);
         assert!(gui.canvas_groups.contains_key(&cg));
+    }
+
+    #[test]
+    fn canvas_group_with_viewport_frame_preserves_live_texture_silhouette_and_gradient() {
+        use rbx_dom_weak::types::{Color3, NumberSequence, NumberSequenceKeypoint};
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let cg = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 200)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("GroupTransparency", 0.0f32),
+        );
+        doc.dom.insert(
+            cg,
+            InstanceBuilder::new("UIGradient")
+                .with_property("Rotation", 90.0f32)
+                .with_property(
+                    "Transparency",
+                    NumberSequence {
+                        keypoints: vec![
+                            NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                            NumberSequenceKeypoint::new(0.8, 0.0, 0.0),
+                            NumberSequenceKeypoint::new(1.0, 1.0, 0.0),
+                        ],
+                    },
+                ),
+        );
+        let vf = doc.dom.insert(
+            cg,
+            InstanceBuilder::new("ViewportFrame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("ImageColor3", Color3::new(0.0, 0.0, 0.0)),
+        );
+        doc.dom.insert(vf, InstanceBuilder::new("WorldModel"));
+
+        let vf_tex_id = egui::TextureId::User(42);
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        gui.vf_tex.insert(vf, (vf_tex_id, [200, 200]));
+
+        let ctx = egui::Context::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut input = DrawIn {
+            render_state: None,
+            doc: &doc,
+            cam: &cam,
+            rect,
+            store: &mut store,
+            doc_dir: None,
+            playing: false,
+            fixed_step: true,
+            roots: Default::default(),
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk {
+                gui: &mut gui,
+                ctx: ui.ctx(),
+                input: &mut input,
+                items: Vec::new(),
+                hits: Vec::new(),
+                seq: 0,
+                boxes: Vec::new(),
+                global_z: false,
+                abs_offset: [0.0; 2],
+                screen: None,
+                fullscreen_ext: None,
+                cur: Ref::none(),
+                rec: Vec::new(),
+                replaying: 0,
+                table_cells: HashMap::new(),
+            };
+            walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            // Must NOT bake the GPU ViewportFrame into a CPU CanvasGroup texture (which turned it into a solid black box).
+            assert!(!walk.gui.canvas_groups.contains_key(&cg));
+            let vf_meshes: Vec<&Mesh> = walk
+                .items
+                .iter()
+                .filter_map(|it| match &it.shape {
+                    Shape::Mesh(m) if m.texture_id == vf_tex_id => Some(m.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(vf_meshes.len(), 1, "expected live ViewportFrame mesh to pass through with User texture id");
+            let m = vf_meshes[0];
+            assert!(!m.vertices.is_empty());
+            // Black silhouette RGB must stay (0, 0, 0), never overwritten to white by the gradient.
+            for v in &m.vertices {
+                assert_eq!((v.color.r(), v.color.g(), v.color.b()), (0, 0, 0), "silhouette RGB corrupted: {:?}", v.color);
+            }
+            // Top of the portrait is opaque (alpha=255); bottom edge fades to transparent (alpha=0).
+            let top_a = m.vertices.iter().filter(|v| v.pos.y < 1.0).map(|v| v.color.a()).max().unwrap();
+            let bot_a = m.vertices.iter().filter(|v| v.pos.y > 199.0).map(|v| v.color.a()).max().unwrap();
+            assert_eq!(top_a, 255, "top should be opaque");
+            assert_eq!(bot_a, 0, "bottom edge should fade to transparent");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn nested_canvas_group_preserves_inner_pixels() {
+        use rbx_dom_weak::types::Color3;
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let outer = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 120)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("GroupTransparency", 0.5f32),
+        );
+        let inner = doc.dom.insert(
+            outer,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 60), UDim::new(0.0, 60)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("GroupTransparency", 0.5f32),
+        );
+        doc.dom.insert(
+            inner,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                .with_property("BackgroundColor3", Color3::new(1.0, 0.0, 0.0)),
+        );
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        draw_once(&mut gui, &doc);
+        assert!(gui.canvas_groups.contains_key(&inner));
+        assert!(gui.canvas_groups.contains_key(&outer));
+        let outer_id = gui.canvas_groups[&outer].id();
+        let outer_img = gui.canvas_group_cpu.get(&outer_id).expect("outer CPU mirror");
+        let px = outer_img.pixels[10 * outer_img.size[0] + 10];
+        // Red frame at 50% inner GroupTransparency should remain red (g=0, b=0) with ~50% alpha, not white.
+        assert!(px.r() > 100 && px.g() == 0 && px.b() == 0 && px.a() > 100 && px.a() < 150, "unexpected pixel: {px:?}");
+    }
+
+    #[test]
+    fn canvas_group_color_only_tinting_and_rotated_clips_descendants() {
+        use rbx_dom_weak::types::Color3;
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        // GroupColor3-only tinting (GroupTransparency=0, no UICorner, no UIGradient) must still composite offscreen.
+        let cg = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 120)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("GroupTransparency", 0.0f32)
+                .with_property("GroupColor3", Color3::new(0.5, 0.5, 0.5)),
+        );
+        // Rotated ClipsDescendants frame inside the CanvasGroup.
+        let clip_frame = doc.dom.insert(
+            cg,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 30), UDim::new(0.0, 30)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 40), UDim::new(0.0, 40)))
+                .with_property("Rotation", 45.0f32)
+                .with_property("ClipsDescendants", true)
+                .with_property("BackgroundTransparency", 1.0f32),
+        );
+        doc.dom.insert(
+            clip_frame,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, -40), UDim::new(0.0, -40)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 120)))
+                .with_property("BackgroundColor3", Color3::new(1.0, 1.0, 1.0)),
+        );
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        draw_once(&mut gui, &doc);
+        assert!(gui.canvas_groups.contains_key(&cg), "GroupColor3-only CanvasGroup must composite offscreen");
+        let id = gui.canvas_groups[&cg].id();
+        let img = gui.canvas_group_cpu.get(&id).expect("CPU mirror");
+        let w = img.size[0];
+        // Center of the rotated 40x40 clip frame at (50, 50) is filled white.
+        assert_eq!(img.pixels[50 * w + 50].a(), 255, "center inside rotated ClipsDescendants should be opaque");
+        // Point at (5, 5) is inside the oversized child frame but outside the rotated clip frame -> must be clipped!
+        assert_eq!(img.pixels[5 * w + 5].a(), 0, "outside rotated ClipsDescendants inside CanvasGroup must be clipped");
     }
 
     #[test]
