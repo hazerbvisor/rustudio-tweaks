@@ -107,8 +107,13 @@ impl Xform {
     }
 
     pub fn from_orientation_deg(pos: Vec3, deg: Vec3) -> Self {
-        let rad = |a: f32| a * std::f32::consts::PI / 180.0;
-        let rot = cf32::mat3_of(cf32::from_euler("YXZ", rad(deg.x), rad(deg.y), rad(deg.z)));
+        let (sx, cx, sy, cy, sz, cz) = cf32::sines_deg(deg);
+        let (a01, a02, a21, a22) = (sy * sx, sy * cx, cy * sx, cy * cx);
+        let rot = cf32::mat3_of([
+            [cy * cz + a01 * sz, cy * -sz + a01 * cz, a02],
+            [cx * sz, cx * cz, -sx],
+            [-sy * cz + a21 * sz, -sy * -sz + a21 * cz, a22],
+        ]);
         Xform { pos, rot }
     }
 
@@ -120,8 +125,13 @@ impl Xform {
     }
 
     pub fn from_rotation_deg(pos: Vec3, deg: Vec3) -> Self {
-        let rad = |a: f32| a * std::f32::consts::PI / 180.0;
-        let rot = cf32::mat3_of(cf32::from_euler("XYZ", rad(deg.x), rad(deg.y), rad(deg.z)));
+        let (sx, cx, sy, cy, sz, cz) = cf32::sines_deg(deg);
+        let (b10, b20) = (-sx * -sy, cx * -sy);
+        let rot = cf32::mat3_of([
+            [cy * cz, cy * -sz, sy],
+            [b10 * cz + cx * sz, b10 * -sz + cx * cz, -sx * cy],
+            [b20 * cz + sx * sz, b20 * -sz + sx * cz, cx * cy],
+        ]);
         Xform { pos, rot }
     }
 
@@ -656,12 +666,14 @@ pub mod cf32 {
     }
 
     /// Attachment / Bone CFrame storage (adapted from roblox-engine-emulator).
-    pub fn stored_attachment(held: Xform, written: Xform) -> Xform {
+    /// Attachment / Bone CFrame storage returning `(result, axis_accepted, secondary_accepted)`
+    /// (adapted from roblox-engine-emulator).
+    pub fn stored_attachment_flags(held: Xform, written: Xform) -> (Xform, bool, bool) {
         const AXIS_MIN: f32 = 1e-4;
         let moved = Xform { pos: written.pos, rot: held.rot };
         let axis = written.rot.x_axis;
-        let (turned, against) = if axis.length() < AXIS_MIN || axis == moved.rot.x_axis {
-            (moved, moved.rot.x_axis)
+        let (turned, against, axis_taken) = if axis.length() < AXIS_MIN || axis == moved.rot.x_axis {
+            (moved, moved.rot.x_axis, false)
         } else {
             let x = unit_twice(axis);
             let old_y = moved.rot.y_axis;
@@ -672,13 +684,81 @@ pub mod cf32 {
                 axes_frame(x, old_y, moved.pos)
             };
             let against = (axis.as_dvec3() / axis.as_dvec3().length()).as_vec3();
-            (t, against)
+            (t, against, true)
         };
         let secondary = written.rot.y_axis;
         if against.cross(secondary).length() < AXIS_MIN || secondary == turned.rot.y_axis {
-            return turned;
+            return (turned, axis_taken, false);
         }
-        axes_frame(turned.rot.x_axis, secondary, turned.pos)
+        (axes_frame(turned.rot.x_axis, secondary, turned.pos), axis_taken, true)
+    }
+
+    /// Attachment / Bone CFrame storage (adapted from roblox-engine-emulator).
+    pub fn stored_attachment(held: Xform, written: Xform) -> Xform {
+        stored_attachment_flags(held, written).0
+    }
+
+    /// BasePart Orientation/Rotation read rounding: nearest 1/1000th of a degree,
+    /// half up (adapted from roblox-engine-emulator).
+    #[inline]
+    pub fn part_degrees(deg: Vec3) -> Vec3 {
+        let round = |angle: f32| (((angle as f64) * 1000.0 + 0.5).floor() / 1000.0) as f32;
+        Vec3::new(round(deg.x), round(deg.y), round(deg.z))
+    }
+
+    #[inline]
+    pub(crate) fn sines_deg(deg: Vec3) -> (f32, f32, f32, f32, f32, f32) {
+        let rad = |a: f32| a * std::f32::consts::PI / 180.0;
+        let (x, y, z) = (rad(deg.x), rad(deg.y), rad(deg.z));
+        (x.sin(), x.cos(), y.sin(), y.cos(), z.sin(), z.cos())
+    }
+
+    /// `parent:Inverse() * world` in Roblox f32 evaluation order (adapted from
+    /// roblox-engine-emulator).
+    pub fn object_space(parent: &Xform, world: &Xform) -> Xform {
+        let p = parent.pos;
+        let t = transpose(&rot_of(&parent.rot));
+        let inv_p = [0, 1, 2].map(|i| 0.0 - ((t[i][0] * p.x + t[i][1] * p.y) + t[i][2] * p.z));
+        let wp = world.pos;
+        let wr = rot_of(&world.rot);
+        let local_p = mat_vec(&t, [wp.x, wp.y, wp.z]);
+        let rot = mat_mul(&t, &wr);
+        Xform {
+            pos: Vec3::new(local_p[0] + inv_p[0], local_p[1] + inv_p[1], local_p[2] + inv_p[2]),
+            rot: mat3_of(rot),
+        }
+    }
+
+    /// `parent:VectorToObjectSpace(v)` in Roblox f32 evaluation order.
+    pub fn vector_to_object(parent: &Xform, v: Vec3) -> Vec3 {
+        let t = transpose(&rot_of(&parent.rot));
+        let r = mat_vec(&t, [v.x, v.y, v.z]);
+        Vec3::new(r[0], r[1], r[2])
+    }
+
+    /// Attachment `Axis` write (adapted from roblox-engine-emulator).
+    pub fn with_axis(held: Xform, axis: Vec3) -> Xform {
+        const AXIS_MIN: f32 = 1e-4;
+        if axis.length() < AXIS_MIN || axis == held.rot.x_axis {
+            return held;
+        }
+        let x = unit_twice(axis);
+        let old_y = held.rot.y_axis;
+        if x.cross(old_y).length() < AXIS_MIN {
+            let y = unit_twice(held.rot.z_axis.cross(x) + Vec3::ZERO);
+            Xform { pos: held.pos, rot: Mat3::from_cols(x, y, x.cross(y)) }
+        } else {
+            axes_frame(x, old_y, held.pos)
+        }
+    }
+
+    /// Attachment `SecondaryAxis` write (adapted from roblox-engine-emulator).
+    pub fn with_secondary_axis(held: Xform, secondary: Vec3) -> Xform {
+        const AXIS_MIN: f32 = 1e-4;
+        if held.rot.x_axis.cross(secondary).length() < AXIS_MIN || secondary == held.rot.y_axis {
+            return held;
+        }
+        axes_frame(held.rot.x_axis, secondary, held.pos)
     }
 
     pub fn to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {

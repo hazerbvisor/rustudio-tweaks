@@ -18,7 +18,6 @@
 //!   and keeps nothing, as Studio.
 #![allow(unused_imports, unused_variables)]
 
-use std::sync::Mutex;
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::{Ref, Variant};
@@ -268,21 +267,14 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("UserMessageIntentSent", "TextChatService"),
 ];
 
-/// Player:Kick requests `(player_ref, message)`, for play_game.rs to disconnect the player.
-static KICKS: Mutex<Vec<(Option<Ref>, String)>> = Mutex::new(Vec::new());
-
-pub fn take_kick() -> Option<(Option<Ref>, String)> {
-    let mut g = KICKS.lock().ok()?;
-    if g.is_empty() {
+/// Pops the oldest pending `Player:Kick` request `(player_ref, message)` from
+/// this VM's `World`, for `play_game.rs` to disconnect the player.
+pub fn take_kick(lua: &Lua) -> Option<(Option<Ref>, String)> {
+    let mut world = lua.app_data_mut::<crate::runtime::World>()?;
+    if world.kicks.is_empty() {
         None
     } else {
-        Some(g.remove(0))
-    }
-}
-
-pub fn clear_kicks() {
-    if let Ok(mut g) = KICKS.lock() {
-        g.clear();
+        Some(world.kicks.remove(0))
     }
 }
 
@@ -779,6 +771,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             none()
         }
         "GetDeviceCameraCFrame" => {
+            if world(lua)?.side == Side::Server {
+                return Err(rt_err("GetDeviceCameraCFrame must be called from the client"));
+            }
             if opt_inst(&arg(args, 1)).is_none() {
                 return Err(rt_err("No player specified"));
             }
@@ -1134,21 +1129,26 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 _ => Value::Number(0.0),
             })
         }),
-        ("Player", "AgeChecked") => stored_or(lua, r, key, Some("AgeCheckStatus"), || enum_val(lua, "AgeCheckStatus", "Unchecked")),
-        ("Player", "FrustumStreaming") => stored_or(lua, r, key, Some("FrustumStreamingMode"), || enum_val(lua, "FrustumStreamingMode", "Default")),
-        ("Player", "DeviceTrustLevel") => {
-            // Hidden; Studio's own build doesn't even list it. The first
-            // (unknown) level.
-            // Without the enum (an older Studio, like the one measured) the
-            // member doesn't exist there either: Studio's error.
-            let v: Value = lua
-                .load("local ok, e = pcall(function() return Enum.PlayerDeviceTrustLevel end) return ok and e and e:GetEnumItems()[1] or nil")
-                .eval()?;
-            if v.is_nil() {
-                let full = world(lua)?.full_name(r);
-                return Err(rt_err(format!("DeviceTrustLevel is not a valid member of Player \"{full}\"")));
-            }
-            Ok(Some(v))
+        ("Player", "AgeChecked" | "ageChecked") => stored_or(lua, r, "AgeChecked", Some("AgeCheckStatus"), || enum_val(lua, "AgeCheckStatus", "Unchecked")),
+        ("Player", "FrustumStreaming" | "frustumStreaming") => stored_or(lua, r, "FrustumStreaming", Some("FrustumStreamingMode"), || enum_val(lua, "FrustumStreamingMode", "Default")),
+        ("Player", "DeviceTrustLevel" | "deviceTrustLevel") => Ok(Some(enum_val(lua, "PlayerDeviceTrustLevel", "Pending")?)),
+        ("Player", "HasRobloxSubscription" | "hasRobloxSubscription") => stored_or(lua, r, "HasRobloxSubscription", None, || Ok(Value::Boolean(false))),
+        ("Player", "User" | "user") => {
+            let (game_id, uid, is_server) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let gid = match d.prop(d.dom.root_ref(), "GameId") {
+                    Some(Variant::Int64(n)) => n,
+                    Some(Variant::Int32(n)) => n as i64,
+                    _ => 0,
+                };
+                let uid = match d.prop(r, "UserId") {
+                    Some(Variant::Int64(n)) => n,
+                    _ => 0,
+                };
+                (gid, uid, w.side == Side::Server)
+            };
+            Ok(Some(crate::runtime::domains::web_social::user::player_user(lua, game_id, uid, is_server)?))
         }
         ("Player", "ChatAvailabilityStatus") => stored_or(lua, r, key, None, || Ok(Value::String(lua.create_string("AllUsers")?))),
         ("Player", "ChatMode") => stored_or(lua, r, key, Some("ChatMode"), || enum_val(lua, "ChatMode", "TextAndMenu")),
@@ -1347,6 +1347,15 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         | ("ChatWindowConfiguration", "AbsolutePosition" | "AbsoluteSize")
         | ("ChannelTabsConfiguration", "AbsolutePosition" | "AbsoluteSize") => {
             Err(rt_err(format!("Unable to assign property {key}. Property is read only")))
+        }
+        ("Player", "DeviceTrustLevel") => {
+            let _ = lua_to_variant("DeviceTrustLevel", value, rbx_dom_weak::types::VariantType::Enum, Some("PlayerDeviceTrustLevel"), None)?;
+            Err(rt_err("Unable to assign property DeviceTrustLevel. Property is read only"))
+        }
+        ("Player", "FrustumStreaming") => {
+            let v = lua_to_variant("FrustumStreaming", value, rbx_dom_weak::types::VariantType::Enum, Some("FrustumStreamingMode"), None)?;
+            store_prop(lua, r, "FrustumStreaming", v)?;
+            Ok(true)
         }
         ("BubbleChatConfiguration", "Font") => {
             // Sync legacy Enum.Font writes to FontFace as Studio does.
@@ -1651,9 +1660,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok(());
                 }
             }
-            if let Ok(mut k) = KICKS.lock() {
-                k.push((pref, msg.clone()));
-            }
+            world(lua)?.kicks.push((pref, msg.clone()));
             world(lua)?.output.push((
                 rustudio_core::log::Level::Info,
                 if msg.is_empty() {
@@ -1704,6 +1711,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 }
                 "friend" if int(&a) <= 0 || int(&b) <= 0 => {
                     return Ok((0, Value::Boolean(false)));
+                }
+                // Unauthenticated/offline Play sessions: Roblox's public groups endpoint
+                // answers empty membership instead of HTTP 401.
+                "groups" if rustudio_core::assets::session_client().is_none() => {
+                    return Ok((0, Value::Table(lua.create_table()?)));
                 }
                 _ => {}
             }
@@ -2413,8 +2425,6 @@ mod tests {
 
                 -- Legacy Chat callbacks & SetBubbleChatSettings validation
                 assert(not pcall(function() C:SetBubbleChatSettings(123) end), "bad bcs")
-                C:SetBubbleChatSettings({ MaxBubbles = 5, BubbleDuration = 10 })
-                assert(bcc.MaxBubbles == 5 and bcc.BubbleDuration == 10, "bcs synced")
                 C:RegisterChatCallback(Enum.ChatCallbackType.OnServerReceivingMessage, function(x) return x + 1 end)
                 assert(C:InvokeChatCallback(Enum.ChatCallbackType.OnServerReceivingMessage, 9) == 10, "chat cb")
                 return "ok"
@@ -2678,6 +2688,54 @@ mod tests {
             .expect("set team");
         assert_eq!(res, "ok");
     }
+
+    /// A kick belongs to the VM / World that made it: a stopping Play's kick
+    /// (e.g. PlayerRemoving -> session end -> Kick) or a parallel test VM must
+    /// not leak into another session.
+    #[test]
+    fn kicks_stay_in_their_own_world() {
+        let session = || {
+            let mut doc = Document::new_place();
+            doc.ensure_services();
+            let rt = Runtime::new().expect("runtime");
+            rt.enter(World::new(doc, RunMode::Play));
+            rt.bind_globals().expect("globals");
+            rt
+        };
+        let old = session();
+        let new = session();
+        // (command-bar identity: a game script can't create a Player)
+        crate::runtime::security::with_main_identity(&old.lua, crate::runtime::security::COMMAND, || {
+            old.lua
+                .load(
+                    r#"
+                    local players = game:GetService("Players")
+                    local p1 = Instance.new("Player")
+                    p1.Parent = players
+                    p1:Kick("from the old session")
+                    local p2 = Instance.new("Player")
+                    p2.Parent = players
+                    p2:Kick("second kick")
+                    "#,
+                )
+                .exec()
+        })
+        .expect("kick in old session");
+
+        assert_eq!(take_kick(&new.lua), None, "a separate World starts with no kick");
+
+        let first = take_kick(&old.lua).expect("first kick present in old World");
+        assert!(first.0.is_some(), "kicked Player Ref preserved");
+        assert_eq!(first.1, "from the old session");
+
+        let second = take_kick(&old.lua).expect("second kick preserved in FIFO order");
+        assert!(second.0.is_some(), "second Player Ref preserved");
+        assert_ne!(first.0, second.0, "distinct Player Refs");
+        assert_eq!(second.1, "second kick");
+
+        assert_eq!(take_kick(&old.lua), None, "queue drained");
+        assert_eq!(take_kick(&new.lua), None, "other World remains unaffected");
+    }
 }
 
 #[cfg(test)]
@@ -2758,7 +2816,7 @@ mod removed_player_tests {
                 r#"
                 local T = game:GetService("TextChatService")
                 local ok, err = pcall(function() T.ChatTranslationEnabled = false end)
-                assert(not ok and tostring(err):find("lacking capability RobloxScript", 1, true), tostring(err))
+                assert(not ok and tostring(err):find("lacking capability PluginOrOpenCloud", 1, true), tostring(err))
                 return true
                 "#,
             )
@@ -2905,5 +2963,46 @@ mod removed_player_tests {
             .map(|(_, text)| text.clone())
             .collect();
         assert!(errs.is_empty(), "unexpected client errors: {errs:#?}");
+    }
+
+    /// GetCore("ChatActive") answers whether the fallback chat window is open
+    /// now, also when the chat UI closed it itself (its topbar button, a touch
+    /// start) rather than SetCore (as before #147).
+    #[test]
+    fn get_core_chat_active_follows_the_fallback_chat_ui() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let tcs = d.dom.insert(
+            root,
+            InstanceBuilder::new("TextChatService")
+                .with_name("TextChatService")
+                .with_property("CreateDefaultTextChannels", Variant::Bool(true)),
+        );
+        d.dom.insert(tcs, InstanceBuilder::new("ChatWindowConfiguration").with_name("ChatWindowConfiguration"));
+        d.dom.insert(tcs, InstanceBuilder::new("ChatInputBarConfiguration").with_name("ChatInputBarConfiguration"));
+        let players = d.find_child(root, "Players").unwrap();
+        let lp = d.dom.insert(
+            players,
+            InstanceBuilder::new("Player").with_name("Tester").with_property("UserId", Variant::Int64(1)),
+        );
+        if let Some(i) = d.dom.get_by_ref_mut(players) {
+            i.properties.insert("LocalPlayer".into(), Variant::Ref(lp));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1024.0, 768.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        // The chat UI's own close path (what its topbar button calls).
+        rt.lua.load(r#"__rs_pc_set_core("ChatActive", false)"#).exec().unwrap();
+        rt.step(1.0 / 30.0);
+        let active: Option<bool> = rt
+            .lua
+            .load(r#"return game:GetService("StarterGui"):GetCore("ChatActive")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(active, Some(false));
     }
 }

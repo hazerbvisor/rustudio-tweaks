@@ -575,6 +575,18 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             return Ok(true);
         }
     }
+    if key == "Transparency" && rustudio_core::doc::is_a(class, "UIBlur") {
+        let n = match value {
+            Value::Integer(i) => Some(*i as f64),
+            Value::Number(n) => Some(*n),
+            _ => None,
+        };
+        if let Some(n) = n {
+            store_prop(lua, r, key, Variant::Float32((n as f32).clamp(0.0, 1.0)))?;
+            lua.remove_app_data::<EditStepCache>();
+            return Ok(true);
+        }
+    }
     if let Some(s) = stored(class, key) {
         let existing = world(lua)?.d().prop(r, key);
         let en = (!s.3.is_empty()).then_some(s.3);
@@ -984,7 +996,36 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "gamepads",
-        lua.create_function(|lua, ()| Ok(world(lua).map(|w| w.input.gamepads).unwrap_or(0)))?,
+        lua.create_function(|lua, ()| Ok(world(lua).map(|w| w.input.gamepad_mask()).unwrap_or(0)))?,
+    )?;
+    // The device in gamepad slot i (1–8), or nil: { keys = {name…},
+    // held = {name = true}, axes = {name = {x, y}} }.
+    g.set(
+        "gamepad",
+        lua.create_function(|lua, i: i64| {
+            let Some(pad) = world(lua)?.input.gamepads.get((i - 1) as usize).cloned().flatten() else {
+                return Ok(Value::Nil);
+            };
+            let t = lua.create_table()?;
+            t.set("keys", lua.create_sequence_from(pad.keys.iter().copied())?)?;
+            t.set("held", lua.create_table_from(pad.held.iter().map(|k| (*k, true)))?)?;
+            let axes = lua.create_table()?;
+            for (k, [x, y]) in &pad.axes {
+                axes.set(*k, lua.create_sequence_from([*x, *y])?)?;
+            }
+            t.set("axes", axes)?;
+            Ok(Value::Table(t))
+        })?,
+    )?;
+    // An input event for gamepad slot i moves that slot's device with it.
+    g.set(
+        "gamepad_event",
+        lua.create_function(|lua, (i, key, state, x, y): (i64, String, String, f32, f32)| {
+            if let Some(Some(pad)) = world(lua)?.input.gamepads.get_mut((i - 1) as usize) {
+                pad.apply(&key, &state, [x, y]);
+            }
+            Ok(())
+        })?,
     )?;
     // The simulated device (Device Simulator): portrait, the whole screen's
     // size, the safe-area insets (left, top, right, bottom), ten-foot and
@@ -1242,10 +1283,390 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "style_match_update",
         lua.create_function(
-            |lua, (state, root, rules, focused, tops): (mlua::AnyUserData, Value, Table, Vec<Value>, Value)| {
-                style_match::match_update(lua, state, root, rules, focused, tops)
+            |lua, (state, root, rules, focused, tops, queries): (mlua::AnyUserData, Value, Table, Vec<Value>, Value, Value)| {
+                style_match::match_update(lua, state, root, rules, focused, tops, queries)
             },
         )?,
+    )?;
+    g.set(
+        "style_selector_error",
+        lua.create_function(|lua, rule: Value| {
+            let Some(r) = opt_inst(&rule) else { return Ok(String::new()) };
+            let w = world(lua)?;
+            Ok(style_match::selector::rule_selector_error(w.d(), r))
+        })?,
+    )?;
+    g.set(
+        "style_selector_anchored",
+        lua.create_function(|_, s: String| Ok(style_match::is_anchored(&s)))?,
+    )?;
+    g.set(
+        "style_pseudo_target",
+        lua.create_function(|lua, (inst, active, text): (Value, bool, String)| {
+            let Some(r) = opt_inst(&inst) else {
+                return Ok((Value::Nil, Value::Nil, Value::Nil, Value::String(lua.create_string("Argument 1 missing or nil")?)));
+            };
+            let (class, capable) = {
+                let w = world(lua)?;
+                let c = w.d().class_of(r).map(|u| u.to_string()).unwrap_or_default();
+                let cap = rustudio_core::doc::is_a(&c, "GuiBase2d");
+                (c, cap)
+            };
+            match style_match::selector::pseudo_target(&class, capable, active, &text) {
+                Ok(style_match::selector::PseudoTarget::Own) => {
+                    Ok((Value::String(lua.create_string("own")?), Value::Nil, Value::Nil, Value::Nil))
+                }
+                Ok(style_match::selector::PseudoTarget::Pseudo(cls, name)) => {
+                    let nv = match name {
+                        Some(n) => Value::String(lua.create_string(n.as_str())?),
+                        None => Value::Nil,
+                    };
+                    Ok((
+                        Value::String(lua.create_string("pseudo")?),
+                        Value::String(lua.create_string(cls.as_str())?),
+                        nv,
+                        Value::Nil,
+                    ))
+                }
+                Err(msg) => Ok((Value::Nil, Value::Nil, Value::Nil, Value::String(lua.create_string(msg)?))),
+            }
+        })?,
+    )?;
+    g.set(
+        "style_member_kind",
+        lua.create_function(|_, (class, prop): (String, String)| {
+            let is_prop = rustudio_core::api::get()
+                .and_then(|a| a.lookup(&class, &prop))
+                .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
+                || rustudio_core::doc::db()
+                    .classes
+                    .get(class.as_str())
+                    .is_some_and(|c| c.properties.contains_key(prop.as_str()));
+            Ok(is_prop)
+        })?,
+    )?;
+    // Roblox's per-class styleable property table (adapted from
+    // roblox-engine-emulator data/styled-properties.txt & styles/cast.rs).
+    g.set(
+        "style_prop_target",
+        lua.create_function(|lua, (class, prop): (String, String)| {
+            if let Some(target) = style_prop_target_for(&class, &prop) {
+                Ok(Value::String(lua.create_string(target)?))
+            } else {
+                Ok(Value::Nil)
+            }
+        })?,
+    )?;
+    g.set(
+        "style_f32",
+        lua.create_function(|_, n: f64| Ok((n as f32) as f64))?,
+    )?;
+    // Casts and clamps a StyleRule property value to the target property's Roblox type
+    // (adapted from roblox-engine-emulator src/styles/cast.rs).
+    // Returns (ok, canon_or_err, val):
+    // - (true, canon_key, value) on success
+    // - (false, err_msg, nil) on cast failure (caller logs warning)
+    // - (false, nil, nil) when silently refused / not styleable
+    g.set(
+        "style_cast_prop",
+        lua.create_function(|lua, (inst_v, prop, val): (Value, String, Value)| {
+            let Some(r) = opt_inst(&inst_v) else {
+                return Ok((false, Value::Nil, Value::Nil));
+            };
+            let cls = world(lua)?.d().class_of(r).map(|c| c.to_string()).unwrap_or_default();
+            let Some(canon) = style_prop_target_for(&cls, &prop) else {
+                return Ok((false, Value::Nil, Value::Nil));
+            };
+            let from_name = style_value_type_name(&val);
+            // Legacy Font -> FontFace via font_enum::face_of_enum.
+            if prop == "Font" && canon == "FontFace" {
+                if let Some(e) = opt_ud::<LEnumItem>(&val) {
+                    if e.enum_type == "Font" {
+                        if let Some(face) = crate::font_enum::face_of_enum(e.value) {
+                            return Ok((
+                                true,
+                                Value::String(lua.create_string("FontFace")?),
+                                Value::UserData(lua.create_userdata(LFont(face))?),
+                            ));
+                        }
+                    }
+                }
+                return Ok((
+                    false,
+                    Value::String(lua.create_string("Variant cast failed")?),
+                    Value::Nil,
+                ));
+            }
+            // Legacy BackgroundColor / TextColor must receive BrickColor or Color3.
+            let is_legacy_bc = (prop == "BackgroundColor" && canon == "BackgroundColor3")
+                || (prop == "TextColor" && canon == "TextColor3");
+            if is_legacy_bc
+                && opt_ud::<LColor3>(&val).is_none()
+                && opt_ud::<LBrickColor>(&val).is_none()
+            {
+                return Ok((
+                    false,
+                    Value::String(lua.create_string(format!("Unable to cast {from_name} to BrickColor"))?),
+                    Value::Nil,
+                ));
+            }
+            let (canon_key, vt, en_owned): (&str, VariantType, Option<String>) =
+                if let Some((ck, dt, ro)) = prop_desc(&cls, canon) {
+                    if ro {
+                        return Ok((false, Value::Nil, Value::Nil));
+                    }
+                    match dt {
+                        rbx_reflection::DataType::Value(t) => (ck, t, None),
+                        rbx_reflection::DataType::Enum(e) => (ck, VariantType::Enum, Some(e.to_owned())),
+                        _ => return Ok((false, Value::Nil, Value::Nil)),
+                    }
+                } else if let Some(s) = stored(&cls, canon) {
+                    (s.1, s.2, (!s.3.is_empty()).then(|| s.3.to_string()))
+                } else if cls == "Path2D" {
+                    match canon {
+                        "Closed" | "Visible" => (canon, VariantType::Bool, None),
+                        "Color3" => (canon, VariantType::Color3, None),
+                        "Thickness" => (canon, VariantType::Float32, None),
+                        "ZIndex" => (canon, VariantType::Int32, None),
+                        _ => return Ok((false, Value::Nil, Value::Nil)),
+                    }
+                } else {
+                    return Ok((false, Value::Nil, Value::Nil));
+                };
+            let en = en_owned.as_deref();
+            match vt {
+                VariantType::Float32 | VariantType::Float64 | VariantType::Int32 | VariantType::Int64 => {
+                    let to_name = match vt {
+                        VariantType::Int32 => "int",
+                        VariantType::Int64 => "int64",
+                        VariantType::Float32 => "float",
+                        _ => "double",
+                    };
+                    let num_val = match &val {
+                        Value::Number(n) => Some(*n),
+                        Value::Integer(n) => Some(*n as f64),
+                        Value::Boolean(b) => Some(if *b { 1.0 } else { 0.0 }),
+                        Value::String(s) => s.to_str().ok().and_then(|t| style_text_number(&t)),
+                        _ => None,
+                    };
+                    let Some(n) = num_val else {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string(format!("Unable to cast {from_name} to {to_name}"))?),
+                            Value::Nil,
+                        ));
+                    };
+                    let typed = match vt {
+                        VariantType::Int32 => {
+                            let r = n.round() + 0.0;
+                            if r >= i32::MIN as f64 && r <= i32::MAX as f64 {
+                                r
+                            } else {
+                                i32::MIN as f64
+                            }
+                        }
+                        VariantType::Int64 => {
+                            let r = n.round() + 0.0;
+                            if r.is_finite() && r.abs() < 9.223372036854775808e18 {
+                                r
+                            } else {
+                                0.0
+                            }
+                        }
+                        VariantType::Float32 => (n as f32) as f64,
+                        _ => n,
+                    };
+                    let Some(clamped) = style_apply_number_limit(&cls, canon_key, typed) else {
+                        return Ok((false, Value::Nil, Value::Nil));
+                    };
+                    let out_lua = match vt {
+                        VariantType::Int32 => Value::Number(clamped),
+                        VariantType::Int64 => Value::Number(clamped),
+                        VariantType::Float32 => Value::Number((clamped as f32) as f64),
+                        _ => Value::Number(clamped),
+                    };
+                    return Ok((true, Value::String(lua.create_string(canon_key)?), out_lua));
+                }
+                VariantType::Bool => {
+                    let b = match &val {
+                        Value::Boolean(b) => Some(*b),
+                        Value::Number(n) => Some(*n != 0.0),
+                        Value::Integer(n) => Some(*n != 0),
+                        Value::String(s) => match s.to_str().ok().as_deref() {
+                            Some("true") => Some(true),
+                            Some("false") => Some(false),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let Some(b) = b else {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string(format!("Unable to cast {from_name} to bool"))?),
+                            Value::Nil,
+                        ));
+                    };
+                    return Ok((true, Value::String(lua.create_string(canon_key)?), Value::Boolean(b)));
+                }
+                VariantType::String => {
+                    let text = match &val {
+                        Value::String(s) => Some(s.to_str()?.to_string()),
+                        Value::Number(n) => Some(style_format_number_text(*n)),
+                        Value::Integer(n) => Some(n.to_string()),
+                        Value::Boolean(b) => Some(if *b { "true" } else { "false" }.to_string()),
+                        _ => {
+                            if let Some(c) = opt_ud::<LColor3>(&val) {
+                                Some(format!(
+                                    "{}, {}, {}",
+                                    style_format_g6(c.0[0] as f64),
+                                    style_format_g6(c.0[1] as f64),
+                                    style_format_g6(c.0[2] as f64),
+                                ))
+                            } else if let Some(e) = opt_ud::<LEnumItem>(&val) {
+                                Some(e.name.clone())
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    let Some(s) = text else {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string(format!("Unable to cast {from_name} to string"))?),
+                            Value::Nil,
+                        ));
+                    };
+                    return Ok((
+                        true,
+                        Value::String(lua.create_string(canon_key)?),
+                        Value::String(lua.create_string(s)?),
+                    ));
+                }
+                VariantType::Color3 => {
+                    let c3 = if let Some(c) = opt_ud::<LColor3>(&val) {
+                        Some(c.0)
+                    } else if let Some(bc) = opt_ud::<LBrickColor>(&val) {
+                        let c = bc.0.to_color3uint8();
+                        Some([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0])
+                    } else {
+                        None
+                    };
+                    let Some(rgb) = c3 else {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string(format!("Unable to cast {from_name} to Color3"))?),
+                            Value::Nil,
+                        ));
+                    };
+                    return Ok((
+                        true,
+                        Value::String(lua.create_string(canon_key)?),
+                        Value::UserData(lua.create_userdata(LColor3(rgb))?),
+                    ));
+                }
+                VariantType::Enum => {
+                    if let (Some(e), Some(expected_enum)) = (opt_ud::<LEnumItem>(&val), en) {
+                        if e.enum_type == expected_enum {
+                            return Ok((true, Value::String(lua.create_string(canon_key)?), val));
+                        }
+                    }
+                    return Ok((
+                        false,
+                        Value::String(lua.create_string("Variant cast failed")?),
+                        Value::Nil,
+                    ));
+                }
+                VariantType::Vector2 => {
+                    let Some(v) = opt_ud::<LVector2>(&val) else {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string(format!("Unable to cast {from_name} to Vector2"))?),
+                            Value::Nil,
+                        ));
+                    };
+                    let out_v = if canon_key == "AnchorPoint" && rustudio_core::doc::is_a(&cls, "GuiObject") {
+                        glam::Vec2::new(v.0.x.clamp(0.0, 1.0), v.0.y.clamp(0.0, 1.0))
+                    } else {
+                        v.0
+                    };
+                    return Ok((
+                        true,
+                        Value::String(lua.create_string(canon_key)?),
+                        Value::UserData(lua.create_userdata(LVector2(out_v))?),
+                    ));
+                }
+                VariantType::Content | VariantType::ContentId => {
+                    if let Value::String(s) = &val {
+                        let text = s.to_str()?;
+                        let c = if text.is_empty() {
+                            rbx_dom_weak::types::Content::none()
+                        } else {
+                            rbx_dom_weak::types::Content::from(text.to_string())
+                        };
+                        let out_lua = if vt == VariantType::Content {
+                            Value::UserData(lua.create_userdata(crate::runtime::editable::LContent(c))?)
+                        } else {
+                            Value::String(lua.create_string(text.as_ref())?)
+                        };
+                        return Ok((true, Value::String(lua.create_string(canon_key)?), out_lua));
+                    }
+                    let existing = world(lua)?.d().prop(r, canon_key);
+                    if let Ok(var) = lua_to_variant(canon_key, &val, vt, en, existing.as_ref()) {
+                        let out_lua = variant_to_lua(lua, &var, en)?;
+                        return Ok((true, Value::String(lua.create_string(canon_key)?), out_lua));
+                    }
+                    return Ok((
+                        false,
+                        Value::String(lua.create_string(format!("Unable to cast {from_name} to Content"))?),
+                        Value::Nil,
+                    ));
+                }
+                _ => {
+                    let existing = world(lua)?.d().prop(r, canon_key);
+                    if let Ok(var) = lua_to_variant(canon_key, &val, vt, en, existing.as_ref()) {
+                        let out_lua = variant_to_lua(lua, &var, en)?;
+                        return Ok((true, Value::String(lua.create_string(canon_key)?), out_lua));
+                    }
+                    let to_name = format!("{vt:?}");
+                    return Ok((
+                        false,
+                        Value::String(lua.create_string(format!("Unable to cast {from_name} to {to_name}"))?),
+                        Value::Nil,
+                    ));
+                }
+            }
+        })?,
+    )?;
+    g.set(
+        "style_font_to_enum",
+        lua.create_function(|lua, face_v: Value| {
+            let Some(f) = opt_ud::<LFont>(&face_v) else {
+                return Ok(Value::Nil);
+            };
+            let val = crate::font_enum::enum_of_face(&f.0);
+            variant_to_lua(lua, &Variant::Enum(rbx_dom_weak::types::Enum::from_u32(val)), Some("Font"))
+        })?,
+    )?;
+    g.set(
+        "styled_prop_signal",
+        lua.create_function(|lua, (inst_v, prop): (Value, String)| {
+            let Some(r) = opt_inst(&inst_v) else {
+                return Err(rt_err("GetStyledPropertyChangedSignal: Instance expected"));
+            };
+            let cls = world(lua)?.d().class_of(r).map(|c| c.to_string()).unwrap_or_default();
+            let is_prop = rustudio_core::api::get()
+                .and_then(|a| a.lookup(&cls, &prop))
+                .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
+                || rustudio_core::doc::db()
+                    .classes
+                    .get(cls.as_str())
+                    .is_some_and(|c| c.properties.contains_key(prop.as_str()));
+            if !is_prop {
+                return Err(rt_err(format!("{prop} is not a valid property name.")));
+            }
+            let canon = style_prop_target_for(&cls, &prop).unwrap_or(prop.as_str());
+            signal(lua, r, &format!("StyledProp:{canon}"))
+        })?,
     )?;
     // The StyleLinks that apply this restyle, as `{ link, sheet, root, covered }`:
     // a link with a StyleSheet, a Parent and in the DataModel. `covered` when
@@ -1271,7 +1692,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                             _ => return None,
                         };
                         let root = inst.parent();
-                        (root.is_some() && d.is_ancestor(dm, link)).then_some((link, sheet, root))
+                        (root.is_some() && d.is_ancestor(dm, link) && d.is_ancestor(dm, sheet))
+                            .then_some((link, sheet, root))
                     })
                     .collect();
                 let mut roots: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<Ref>> = Default::default();
@@ -1354,6 +1776,101 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // Publish StyleSheet styled-property deltas into GuiShare's isolated overlay
+    // so gui.rs / gui_walk.rs / runtime_ext::abs_now read styled values while DOM
+    // Instance.properties remains unmutated for scripts.
+    g.set(
+        "style_sync_overlay",
+        lua.create_function(
+            |lua,
+             (set_insts, set_keys, set_vals, del_insts, del_keys): (
+                Option<Table>,
+                Option<Table>,
+                Option<Table>,
+                Option<Table>,
+                Option<Table>,
+            )| {
+                let mut sets: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
+                let mut dels: Vec<(Ref, Option<rbx_dom_weak::Ustr>)> = Vec::new();
+                let mut marks: Vec<rustudio_core::doc::Mark> = Vec::new();
+                let doc_id = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    if let (Some(insts), Some(keys), Some(vals)) = (set_insts, set_keys, set_vals) {
+                        let n = insts.raw_len();
+                        sets.reserve(n);
+                        for i in 1..=n {
+                            let Ok(iv) = insts.raw_get::<Value>(i) else { continue };
+                            let Some(r) = opt_inst(&iv) else { continue };
+                            let Ok(k_str) = keys.raw_get::<String>(i) else { continue };
+                            let Ok(val) = vals.raw_get::<Value>(i) else { continue };
+                            let Some(cls) = d.class_of(r) else { continue };
+                            let Some(canon) = style_prop_target_for(cls.as_str(), &k_str) else { continue };
+                            let desc: Option<(&str, VariantType, Option<String>)> =
+                                if let Some((ck, dt, ro)) = prop_desc(cls.as_str(), canon) {
+                                    if ro {
+                                        None
+                                    } else {
+                                        match dt {
+                                            rbx_reflection::DataType::Value(t) => Some((ck, t, None)),
+                                            rbx_reflection::DataType::Enum(e) => Some((ck, VariantType::Enum, Some(e.to_owned()))),
+                                            _ => None,
+                                        }
+                                    }
+                                } else if let Some(s) = stored(cls.as_str(), canon) {
+                                    Some((s.1, s.2, (!s.3.is_empty()).then(|| s.3.to_string())))
+                                } else if cls.as_str() == "Path2D" {
+                                    match canon {
+                                        "Closed" | "Visible" => Some((canon, VariantType::Bool, None)),
+                                        "Color3" => Some((canon, VariantType::Color3, None)),
+                                        "Thickness" => Some((canon, VariantType::Float32, None)),
+                                        "ZIndex" => Some((canon, VariantType::Int32, None)),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                            let Some((ck, vt, en_owned)) = desc else { continue };
+                            let existing = d.prop(r, ck);
+                            if let Ok(var) = lua_to_variant(ck, &val, vt, en_owned.as_deref(), existing.as_ref()) {
+                                let uk = rbx_dom_weak::ustr(ck);
+                                sets.push((r, uk, var));
+                                marks.push(rustudio_core::doc::Mark::Prop(r, uk));
+                            }
+                        }
+                    }
+                    if let (Some(insts), Some(keys)) = (del_insts, del_keys) {
+                        let n = insts.raw_len();
+                        dels.reserve(n);
+                        for i in 1..=n {
+                            let Ok(iv) = insts.raw_get::<Value>(i) else { continue };
+                            let Some(r) = opt_inst(&iv) else { continue };
+                            let k_opt = match keys.raw_get::<Value>(i) {
+                                Ok(Value::String(s)) => {
+                                    let st = s.to_str()?;
+                                    if st.is_empty() { None } else { Some(rbx_dom_weak::ustr(&st)) }
+                                }
+                                _ => None,
+                            };
+                            match k_opt {
+                                Some(uk) => marks.push(rustudio_core::doc::Mark::Prop(r, uk)),
+                                None => marks.push(rustudio_core::doc::Mark::Tree(r)),
+                            }
+                            dels.push((r, k_opt));
+                        }
+                    }
+                    d.id
+                };
+                if !sets.is_empty() || !dels.is_empty() {
+                    crate::gui::update_styled_props(doc_id, &sets, &dels);
+                    if let Ok(mut w) = world(lua) {
+                        crate::runtime::ext::note_styled_marks(&mut w, &marks);
+                    }
+                }
+                Ok(())
+            },
+        )?,
+    )?;
     // Style application depends on the linked roots and their sheets, not
     // on edits elsewhere in the DataModel. Track linked UI trees separately
     // from watched StyleSheets so UI-only edits (e.g. Esc menu toggle) keep
@@ -1388,19 +1905,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_watch_changed",
         lua.create_function(move |lua, ()| {
             let _scope = rustudio_core::bench::scope("input_style_watch_changed");
-            let (any_changed, sheets_changed, dirty) = {
+            let (any_changed, sheets_changed, dirty, sel_rules_all, sel_rules_dirty) = {
                 let mut w = world(lua)?;
                 let d = w.dm();
                 let mut watch = reader.borrow_mut();
                 if watch.document != d.id {
-                    return Ok((true, true, Value::Boolean(true)));
+                    return Ok((true, true, Value::Boolean(true), true, Value::Nil));
                 }
                 let rustudio_core::doc::Marks::Some(marks) = d.take_style_marks() else {
                     rustudio_core::bench::add("input_style_journal_miss", 0.0, 1);
-                    return Ok((true, true, Value::Boolean(true)));
+                    return Ok((true, true, Value::Boolean(true), true, Value::Nil));
                 };
                 let mut any_changed = false;
                 let mut sheets_changed = false;
+                let mut sel_rules_all = false;
+                let mut sel_rules_dirty: Vec<Ref> = Vec::new();
                 let mut dirty: rustc_hash::FxHashMap<Ref, Vec<Ref>> = Default::default();
                 let mut joined: Vec<(Ref, Ref)> = Vec::new();
                 // The tree roots at or above an instance, worked out once per
@@ -1431,14 +1950,30 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 };
                 for &mark in &marks {
                     let (r, matching) = match mark {
-                        rustudio_core::doc::Mark::Tree(r) => (r, true),
+                        rustudio_core::doc::Mark::Tree(r) => {
+                            if !sel_rules_all
+                                && d.class_of(r).is_some_and(|c| {
+                                    matches!(c.as_str(), "StyleRule" | "StyleSheet" | "StyleQuery" | "StyleDerive")
+                                })
+                            {
+                                sel_rules_all = true;
+                            }
+                            (r, true)
+                        }
                         rustudio_core::doc::Mark::Prop(r, name) => {
+                            if !sel_rules_all
+                                && name.as_str() == "Selector"
+                                && d.class_of(r).as_deref() == Some("StyleRule")
+                            {
+                                sel_rules_dirty.push(r);
+                            }
                             (r, matches!(name.as_str(), "Name" | "Tags" | "Interactable"))
                         }
                     };
                     if watch.sheet_members.contains(&r) {
                         any_changed = true;
                         sheets_changed = true;
+                        sel_rules_all = true;
                         break;
                     }
                     let member = watch.tree_members.get(&r).copied();
@@ -1459,6 +1994,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         }
                         if sheets_changed {
                             any_changed = true;
+                            sel_rules_all = true;
                             break;
                         }
                     }
@@ -1508,13 +2044,32 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         stack.extend(inst.children().iter().map(|&c| (c, carry)));
                     }
                 }
-                (any_changed, sheets_changed, dirty)
+                (any_changed, sheets_changed, dirty, sel_rules_all, sel_rules_dirty)
             };
-            let t = lua.create_table_with_capacity(0, dirty.len())?;
-            for (root, tops) in dirty {
-                t.raw_set(inst_value(lua, root)?, lua.create_sequence_from(tops.into_iter().map(|r| inst_value(lua, r)).collect::<mlua::Result<Vec<_>>>()?)?)?;
-            }
-            Ok((any_changed, sheets_changed, Value::Table(t)))
+            let dirty_val = if dirty.is_empty() {
+                Value::Nil
+            } else {
+                let t = lua.create_table_with_capacity(0, dirty.len())?;
+                for (root, tops) in dirty {
+                    t.raw_set(
+                        inst_value(lua, root)?,
+                        lua.create_sequence_from(
+                            tops.into_iter().map(|r| inst_value(lua, r)).collect::<mlua::Result<Vec<_>>>()?,
+                        )?,
+                    )?;
+                }
+                Value::Table(t)
+            };
+            let sel_dirty_val = if sel_rules_all || sel_rules_dirty.is_empty() {
+                Value::Nil
+            } else {
+                let s = lua.create_table_with_capacity(sel_rules_dirty.len(), 0)?;
+                for (i, r) in sel_rules_dirty.into_iter().enumerate() {
+                    s.raw_set(i + 1, inst_value(lua, r)?)?;
+                }
+                Value::Table(s)
+            };
+            Ok((any_changed, sheets_changed, dirty_val, sel_rules_all, sel_dirty_val))
         })?,
     )?;
     g.set(
@@ -1988,6 +2543,37 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         .call(g)?;
     m.set("defaults", lua.create_table()?)?;
     lua.set_named_registry_value("rs_gui_input", m)?;
+    // Override Instance:GetStyledPropertyChangedSignal to return dedicated StyledProp signals
+    // (separate from Changed / GetPropertyChangedSignal, matching Studio).
+    let raw_styled_sig = lua.create_function(|lua, args: MultiValue| {
+        let mut it = args.into_iter();
+        let this_v = it.next().unwrap_or(Value::Nil);
+        let prop_v = it.next().unwrap_or(Value::Nil);
+        let Some(r) = opt_inst(&this_v) else {
+            return Err(rt_err("Expected ':' not '.' calling member function GetStyledPropertyChangedSignal"));
+        };
+        let prop = match prop_v {
+            Value::String(s) => s.to_str()?.to_string(),
+            _ => return Err(rt_err("Argument 1 missing or nil")),
+        };
+        let cls = world(lua)?.d().class_of(r).map(|c| c.to_string()).unwrap_or_default();
+        let is_prop = rustudio_core::api::get()
+            .and_then(|a| a.lookup(&cls, &prop))
+            .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
+            || rustudio_core::doc::db()
+                .classes
+                .get(cls.as_str())
+                .is_some_and(|c| c.properties.contains_key(prop.as_str()));
+        if !is_prop {
+            return Err(rt_err(format!("{prop} is not a valid property name.")));
+        }
+        let canon = style_prop_target_for(&cls, &prop).unwrap_or(prop.as_str());
+        signal(lua, r, &format!("StyledProp:{canon}"))
+    })?;
+    let wrapped_styled_sig = crate::cmeta::method(lua, "GetStyledPropertyChangedSignal", Some(raw_styled_sig), None, None)?;
+    if let Some(mut c) = lua.app_data_mut::<Cache>() {
+        c.overrides.insert("GetStyledPropertyChangedSignal", wrapped_styled_sig);
+    }
     Ok(())
 }
 
@@ -2194,18 +2780,32 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
 /// class defaults (a light grey flash on a dark menu). Incremental: costs
 /// next to nothing when nothing styled changed.
 pub fn restyle(lua: &Lua) {
-    if !world(lua).is_ok_and(|w| w.side == Side::Client) {
-        return;
-    }
+    restyle_dt(lua, 0.0);
+}
+
+/// Runs one client style pass (stepping running transitions by `dt`, then resolving rules).
+pub fn restyle_dt(lua: &Lua, dt: f64) {
     let Ok(m) = module(lua) else { return };
     let Ok(f) = m.get::<Function>("restyle") else { return };
-    if let Err(e) = f.call::<()>(()) {
+    if let Err(e) = f.call::<()>(dt) {
         if let Ok(mut w) = world(lua) {
             w.output.push((rustudio_core::log::Level::Error, format!("gui_input restyle: {}", error_message(&e))));
         }
     }
 }
 
+
+/// Fires StyledPropertiesChanged and StyledProp:<k> signals deferred from the
+/// client's PreRender style pass right after PreRender callbacks are queued.
+pub fn flush_style_signals(lua: &Lua) {
+    let Ok(m) = module(lua) else { return };
+    let Ok(f) = m.get::<Function>("flush_style_signals") else { return };
+    if let Err(e) = f.call::<()>(()) {
+        if let Ok(mut w) = world(lua) {
+            w.output.push((rustudio_core::log::Level::Error, format!("gui_input flush_style_signals: {}", error_message(&e))));
+        }
+    }
+}
 thread_local! {
     static DISABLE_STUDIO_PROMPT_UI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2261,6 +2861,234 @@ fn apply_prompt_ui_shims(raw: &str) -> Result<String, &'static str> {
     Ok(src)
 }
 
+/// Per-class Roblox styleable property map, adapted from
+/// roblox-engine-emulator (data/styled-properties.txt & styles/cast.rs).
+fn style_prop_target_for(class: &str, prop: &str) -> Option<&'static str> {
+    use std::sync::OnceLock;
+    const RAW: &str = "\
+AdGui AutoLocalize,SelectionGroup
+BillboardGui AutoLocalize,SelectionGroup
+CanvasGroup Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,GroupColor3,GroupTransparency,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex
+Frame Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Style,Visible,ZIndex
+GuiBase2d AutoLocalize,SelectionGroup
+GuiButton Active,AnchorPoint,AutoButtonColor,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Modal,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Style,Visible,ZIndex
+GuiLabel Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex
+GuiMain AutoLocalize,SelectionGroup
+GuiObject Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex
+ImageButton Active,AnchorPoint,AutoButtonColor,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,HoverImage,HoverImageContent,Image,ImageColor3,ImageContent,ImageRectOffset,ImageRectSize,ImageTransparency,InputSink,Interactable,LayoutOrder,Modal,Position,PressedImage,PressedImageContent,ResampleMode,Rotation,ScaleType,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,SliceCenter,SliceScale,Style,TileSize,Visible,ZIndex
+ImageLabel Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,Image,ImageColor3,ImageContent,ImageRectOffset,ImageRectSize,ImageTransparency,InputSink,Interactable,LayoutOrder,Position,ResampleMode,Rotation,ScaleType,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,SliceCenter,SliceScale,TileSize,Visible,ZIndex
+InputActionLabel Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,FontFace,ImageColor3,ImageTransparency,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,TextColor3,TextSize,TextTransparency,TextWrapped,TextXAlignment,TextYAlignment,Visible,ZIndex
+LayerCollector AutoLocalize,SelectionGroup
+Path2D Closed,Color3,Thickness,Visible,ZIndex
+ScreenGui AutoLocalize,SelectionGroup
+ScrollingFrame Active,AnchorPoint,AutoLocalize,AutomaticCanvasSize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,BottomImage,BottomImageContent,CanvasSize,ClipsDescendants,ElasticBehavior,HorizontalScrollBarInset,InputSink,Interactable,LayoutOrder,MidImage,MidImageContent,Position,Rotation,ScrollBarImageColor3,ScrollBarImageTransparency,ScrollBarThickness,ScrollingDirection,ScrollingEnabled,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,TopImage,TopImageContent,VerticalScrollBarInset,VerticalScrollBarPosition,Visible,ZIndex
+SurfaceGui AutoLocalize,SelectionGroup
+SurfaceGuiBase AutoLocalize,SelectionGroup
+TextBox Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClearTextOnFocus,ClipsDescendants,FontFace,InputSink,Interactable,LayoutOrder,LineHeight,MaxVisibleGraphemes,MultiLine,OpenTypeFeatures,PlaceholderColor3,PlaceholderText,Position,RichText,Rotation,Selectable,SelectionGroup,SelectionOrder,ShowNativeInput,Size,SizeConstraint,Text,TextColor3,TextDirection,TextEditable,TextScaled,TextSize,TextStrokeColor3,TextStrokeTransparency,TextTransparency,TextTruncate,TextWrapped,TextXAlignment,TextYAlignment,Visible,ZIndex
+TextButton Active,AnchorPoint,AutoButtonColor,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,FontFace,InputSink,Interactable,LayoutOrder,LineHeight,MaxVisibleGraphemes,Modal,OpenTypeFeatures,Position,RichText,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Style,Text,TextColor3,TextDirection,TextScaled,TextSize,TextStrokeColor3,TextStrokeTransparency,TextTransparency,TextTruncate,TextWrapped,TextXAlignment,TextYAlignment,Visible,ZIndex
+TextChannelWindow Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex
+TextLabel Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,FontFace,InputSink,Interactable,LayoutOrder,LineHeight,MaxVisibleGraphemes,OpenTypeFeatures,Position,RichText,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Text,TextColor3,TextDirection,TextScaled,TextSize,TextStrokeColor3,TextStrokeTransparency,TextTransparency,TextTruncate,TextWrapped,TextXAlignment,TextYAlignment,Visible,ZIndex
+UIAspectRatioConstraint AspectRatio,AspectType,DominantAxis
+UIBlur Color,Enabled,Strength,Transparency
+UICorner BottomLeftRadius,BottomRightRadius,CornerRadius,TopLeftRadius,TopRightRadius
+UIFlexItem FlexMode,GrowRatio,ItemLineAlignment,ShrinkRatio
+UIGradient Color,Enabled,Offset,Rotation,Scale,TileMode,Transparency,Type
+UIGridLayout CellPadding,CellSize,FillDirection,FillDirectionMaxCells,HorizontalAlignment,SortOrder,StartCorner,VerticalAlignment
+UIGridStyleLayout FillDirection,HorizontalAlignment,SortOrder,VerticalAlignment
+UIListLayout FillDirection,HorizontalAlignment,HorizontalFlex,ItemLineAlignment,Padding,SortOrder,VerticalAlignment,VerticalFlex,Wraps
+UIPadding PaddingBottom,PaddingLeft,PaddingRight,PaddingTop
+UIPageLayout Animated,Circular,EasingDirection,EasingStyle,FillDirection,GamepadInputEnabled,HorizontalAlignment,Padding,ScrollWheelInputEnabled,SortOrder,TouchInputEnabled,TweenTime,VerticalAlignment
+UIScale Scale
+UIShadow BlurRadius,Color,Enabled,Inset,Mode,Offset,ShowBehindParent,Spread,Transparency,ZIndex
+UISizeConstraint MaxSize,MinSize
+UIStroke ApplyStrokeMode,BorderOffset,BorderStrokePosition,Color,Enabled,LineJoinMode,StrokeSizingMode,Thickness,Transparency,ZIndex
+UITableLayout FillDirection,HorizontalAlignment,SortOrder,VerticalAlignment
+UITextSizeConstraint MaxTextSize,MinTextSize
+VideoDisplay Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,ResampleMode,Rotation,ScaleType,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,TileSize,VideoColor3,VideoRectOffset,VideoRectSize,VideoTransparency,Visible,ZIndex
+VideoFrame Active,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,InputSink,Interactable,LayoutOrder,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex
+ViewportFrame Active,Ambient,AnchorPoint,AutoLocalize,AutomaticSize,BackgroundColor3,BackgroundTransparency,BorderColor3,BorderMode,BorderSizePixel,ClipsDescendants,ImageColor3,ImageTransparency,InputSink,Interactable,LayoutOrder,LightColor,LightDirection,Position,Rotation,Selectable,SelectionGroup,SelectionOrder,Size,SizeConstraint,Visible,ZIndex";
+    const UNSTYLED: &[(&str, &str)] = &[
+        ("ScrollingFrame", "SelectionGroup"),
+        ("CanvasGroup", "ClipsDescendants"),
+        ("UITableLayout", "FillDirection"),
+    ];
+    const LEGACY: &[(&str, &str)] = &[
+        ("BackgroundColor", "BackgroundColor3"),
+        ("Transparency", "BackgroundTransparency"),
+        ("TextColor", "TextColor3"),
+        ("Font", "FontFace"),
+    ];
+    static TABLE: OnceLock<rustc_hash::FxHashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut m = rustc_hash::FxHashMap::default();
+        for line in RAW.lines() {
+            if let Some((cls, props)) = line.split_once(' ') {
+                let mut list: Vec<&'static str> = props
+                    .split(',')
+                    .filter(|p| !UNSTYLED.contains(&(cls, *p)))
+                    .collect();
+                list.sort_unstable();
+                m.insert(cls, list);
+            }
+        }
+        m
+    });
+    let db = rustudio_core::doc::db();
+    let mut cur = Some(class);
+    let list = loop {
+        let c = cur?;
+        if let Some(l) = table.get(c) {
+            break l;
+        }
+        cur = db.classes.get(c).and_then(|d| d.superclass.as_deref());
+    };
+    if let Ok(idx) = list.binary_search(&prop) {
+        return Some(list[idx]);
+    }
+    let &(_, canon) = LEGACY.iter().find(|&&(old, _)| old == prop)?;
+    if list.binary_search(&canon).is_ok() {
+        // Legacy alias applies when the class actually declares it.
+        let has = rustudio_core::api::get()
+            .and_then(|a| a.lookup(class, prop))
+            .is_some();
+        if has {
+            return Some(canon);
+        }
+    }
+    None
+}
+
+fn style_value_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "bool",
+        Value::Number(_) | Value::Integer(_) => "double",
+        Value::String(_) => "string",
+        _ => {
+            if opt_ud::<LEnumItem>(val).is_some() {
+                "token"
+            } else if opt_inst(val).is_some() {
+                "Object"
+            } else if opt_ud::<LUDim>(val).is_some() {
+                "UDim"
+            } else if opt_ud::<LUDim2>(val).is_some() {
+                "UDim2"
+            } else if opt_ud::<LVector2>(val).is_some() {
+                "Vector2"
+            } else if opt_ud::<LVector3>(val).is_some() {
+                "Vector3"
+            } else if opt_ud::<LColor3>(val).is_some() {
+                "Color3"
+            } else if opt_ud::<LBrickColor>(val).is_some() {
+                "BrickColor"
+            } else if opt_ud::<LRect>(val).is_some() {
+                "Rect"
+            } else if opt_ud::<LNumberRange>(val).is_some() {
+                "NumberRange"
+            } else if opt_ud::<LNumberSequence>(val).is_some() {
+                "NumberSequence"
+            } else if opt_ud::<LColorSequence>(val).is_some() {
+                "ColorSequence"
+            } else if opt_ud::<LFont>(val).is_some() {
+                "Font"
+            } else if crate::cmeta::type_name(val) == "Content" {
+                "Content"
+            } else if opt_ud::<LCFrame>(val).is_some() {
+                "CFrame"
+            } else {
+                "Variant"
+            }
+        }
+    }
+}
+
+fn style_text_number(text: &str) -> Option<f64> {
+    let text = text.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    let (neg, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let num = if let Some(hex) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()? as f64
+    } else {
+        if digits.is_empty()
+            || !digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+        {
+            return None;
+        }
+        digits.parse::<f64>().ok()?
+    };
+    Some(if neg { -num } else { num })
+}
+
+fn style_apply_number_limit(class: &str, prop: &str, n: f64) -> Option<f64> {
+    use rustudio_core::doc::is_a;
+    match prop {
+        "ImageTransparency"
+            if is_a(class, "ImageLabel")
+                || is_a(class, "ImageButton")
+                || is_a(class, "ViewportFrame") =>
+        {
+            Some(n.clamp(0.0, 1.0))
+        }
+        "ScrollBarImageTransparency" if is_a(class, "ScrollingFrame") => Some(n.clamp(0.0, 1.0)),
+        "GroupTransparency" if is_a(class, "CanvasGroup") => Some(n.clamp(0.0, 1.0)),
+        "Transparency" if is_a(class, "UIShadow") || is_a(class, "UIBlur") => Some(n.clamp(0.0, 1.0)),
+        "LineHeight"
+            if is_a(class, "TextLabel") || is_a(class, "TextButton") || is_a(class, "TextBox") =>
+        {
+            Some(n.clamp(0.0, 3.0))
+        }
+        "MaxVisibleGraphemes"
+            if is_a(class, "TextLabel") || is_a(class, "TextButton") || is_a(class, "TextBox") =>
+        {
+            Some(n.clamp(-1.0, f64::INFINITY))
+        }
+        "ScrollBarThickness" if is_a(class, "ScrollingFrame") => Some(n.clamp(0.0, f64::INFINITY)),
+        "BorderSizePixel" if is_a(class, "GuiObject") => Some(n.clamp(0.0, 100.0)),
+        "MinTextSize" | "MaxTextSize" if is_a(class, "UITextSizeConstraint") => {
+            Some(n.clamp(1.0, 100.0))
+        }
+        "Scale" if is_a(class, "UIScale") => Some(n.clamp(1e-7_f32 as f64, 1000.0)),
+        "AspectRatio" if is_a(class, "UIAspectRatioConstraint") => {
+            if n > 0.0 {
+                Some(n)
+            } else {
+                None
+            }
+        }
+        _ => Some(n),
+    }
+}
+
+fn style_format_g6(v: f64) -> String {
+    if !v.is_finite() {
+        return format!("{v}");
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let s = format!("{:.6}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn style_format_number_text(v: f64) -> String {
+    if !v.is_finite() {
+        return format!("{v}");
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    format!("{v}")
+}
+
 #[cfg(test)]
 mod prompt_ui_tests {
     use super::*;
@@ -2282,5 +3110,112 @@ mod prompt_ui_tests {
 
         let missing = apply_prompt_ui_shims("local CoreGui = game:GetService(\"CoreGui\")\n");
         assert_eq!(missing, Err("local CorePackages = game:GetService(\"CorePackages\")\n"));
+    }
+
+    #[test]
+    fn gui_gamepad_queries_follow_the_device_table() {
+        use crate::runtime::ext::GamepadDevice;
+        use crate::runtime::{RunMode, Runtime, Side, World};
+        use rustudio_core::doc::Document;
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        world(&rt.lua).unwrap().input.gamepads[0] = Some(GamepadDevice {
+            keys: vec!["ButtonA", "ButtonB", "Thumbstick1"],
+            held: vec!["ButtonA"],
+            axes: vec![("Thumbstick1", [0.5, 0.0])],
+        });
+        let run = |src: &str| rt.lua.load(src).set_name("=harness").exec().unwrap();
+        run(r#"
+            local UIS = game:GetService("UserInputService")
+            local P1, P2, K = Enum.UserInputType.Gamepad1, Enum.UserInputType.Gamepad2, Enum.KeyCode
+            assert(UIS.GamepadEnabled == true)
+            local pads = UIS:GetConnectedGamepads()
+            assert(#pads == 1 and pads[1] == P1)
+            assert(UIS:GetGamepadConnected(P1) and not UIS:GetGamepadConnected(P2))
+            -- Studio 0.750: all eight slots navigate by default, connected or not.
+            local nav = UIS:GetNavigationGamepads()
+            assert(#nav == 8 and nav[1] == P1 and nav[8] == Enum.UserInputType.Gamepad8, #nav)
+            assert(UIS:IsNavigationGamepad(P2))
+            UIS:SetNavigationGamepad(P2, false)
+            nav = UIS:GetNavigationGamepads()
+            assert(#nav == 7 and nav[1] == P1 and nav[2] == Enum.UserInputType.Gamepad3, #nav)
+            UIS:SetNavigationGamepad(P2, true)
+            assert(#UIS:GetNavigationGamepads() == 8)
+
+            assert(UIS:GamepadSupports(P1, K.ButtonA) == true)
+            assert(UIS:GamepadSupports(P1, K.Thumbstick1) == true)
+            assert(UIS:GamepadSupports(P1, K.ButtonY) == false)
+            assert(UIS:GamepadSupports(P2, K.ButtonA) == false)
+            local codes = UIS:GetSupportedGamepadKeyCodes(P1)
+            assert(#codes == 3 and codes[1] == K.ButtonA and codes[2] == K.ButtonB and codes[3] == K.Thumbstick1,
+                #codes)
+            assert(#UIS:GetSupportedGamepadKeyCodes(P2) == 0)
+
+            -- Studio 0.750: the same 24 InputObjects, in its order, for any slot.
+            local order = { "ButtonStart", "ButtonA", "ButtonSelect", "ButtonB", "ButtonX", "ButtonY", "ButtonL1",
+                "ButtonR1", "ButtonL2", "ButtonR2", "ButtonL3", "ButtonUp", "ButtonR3", "ButtonLeft", "DPadUp",
+                "DPadDown", "DPadLeft", "DPadRight", "Thumbstick1", "Thumbstick2", "ButtonCenter", "ButtonBack",
+                "ButtonDown", "ButtonRight" }
+            local state = UIS:GetGamepadState(P1)
+            assert(#state == 24, #state)
+            local by = {}
+            for i, io in state do
+                assert(typeof(io) == "Instance" and io:IsA("InputObject") and io.UserInputType == P1)
+                assert(io.KeyCode.Name == order[i], io.KeyCode.Name)
+                by[io.KeyCode] = io
+            end
+            assert(UIS:GetGamepadState(P1)[1] == state[1])
+            assert(by[K.ButtonA].UserInputState == Enum.UserInputState.Begin)
+            assert(by[K.ButtonA].Position == Vector3.zero)
+            assert(by[K.ButtonB].UserInputState == Enum.UserInputState.End)
+            assert(by[K.ButtonY].UserInputState == Enum.UserInputState.End)
+            assert(by[K.Thumbstick1].UserInputState == Enum.UserInputState.Change)
+            assert(by[K.Thumbstick1].Position == Vector3.new(0.5, 0, 0), tostring(by[K.Thumbstick1].Position))
+            local state2 = UIS:GetGamepadState(P2)
+            assert(#state2 == 24 and state2[1].UserInputType == P2 and state2[1].KeyCode == K.ButtonStart)
+            for _, io in state2 do
+                assert(io.UserInputState == Enum.UserInputState.End and io.Position == Vector3.zero)
+            end
+
+            assert(UIS:IsGamepadButtonDown(P1, K.ButtonA))
+            assert(not UIS:IsGamepadButtonDown(P1, K.ButtonB))
+            assert(not UIS:IsGamepadButtonDown(P2, K.ButtonA))
+            __rs_input_event("Begin", "Gamepad1", "ButtonB", 0, 0, 0, 0, 0, false)
+            __rs_input_event("End", "Gamepad1", "ButtonA", 0, 0, 0, 0, 0, false)
+            __rs_input_event("Begin", "Gamepad1", "ButtonY", 0, 0, 0, 0, 0, false)
+            __rs_input_event("Change", "Gamepad1", "Thumbstick1", 0, 0, 0, -0.5, 0, false)
+            assert(UIS:IsGamepadButtonDown(P1, K.ButtonB) and not UIS:IsGamepadButtonDown(P1, K.ButtonA))
+            assert(not UIS:IsGamepadButtonDown(P1, K.ButtonY))
+        "#);
+        world(&rt.lua).unwrap().input.gamepads[0] = None;
+        run(r#"
+            local UIS = game:GetService("UserInputService")
+            local P1, K = Enum.UserInputType.Gamepad1, Enum.KeyCode
+            assert(not UIS:GetGamepadConnected(P1))
+            assert(#UIS:GetConnectedGamepads() == 0)
+            assert(#UIS:GetNavigationGamepads() == 8)
+            assert(not UIS:GamepadSupports(P1, K.ButtonA))
+            assert(#UIS:GetSupportedGamepadKeyCodes(P1) == 0)
+            local state = UIS:GetGamepadState(P1)
+            assert(#state == 24)
+            for _, io in state do
+                assert(io.UserInputState == Enum.UserInputState.End and io.Position == Vector3.zero)
+            end
+            assert(not UIS:IsGamepadButtonDown(P1, K.ButtonA))
+        "#);
+        // A standard pad (the virtual controller's) lists Studio 0.750's 20.
+        world(&rt.lua).unwrap().input.gamepads[1] = Some(GamepadDevice::standard());
+        run(r#"
+            local names = {}
+            for _, k in game:GetService("UserInputService"):GetSupportedGamepadKeyCodes(Enum.UserInputType.Gamepad2) do
+                table.insert(names, k.Name)
+            end
+            local got = table.concat(names, ",")
+            assert(got == "ButtonA,ButtonB,ButtonSelect,DPadDown,DPadLeft,DPadRight,DPadUp,ButtonL1,ButtonL3,ButtonL2,"
+                .. "Thumbstick1,Thumbstick1,ButtonR1,ButtonR3,ButtonR2,Thumbstick2,Thumbstick2,ButtonStart,ButtonX,ButtonY", got)
+        "#);
     }
 }

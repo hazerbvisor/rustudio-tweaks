@@ -156,8 +156,15 @@ module.methods.TeleportToPrivateServer=function(service,id,access,players,spawn,
     legacy(service,id)
 end
 local function players_arg(players)
-    if type(players)~='table' or #players==0 then error('Invalid list of players for teleport.',0)end
-    for _,p in players do
+    if type(players)~='table' then error('Invalid list of players for teleport.',0)end
+    local max_i=0
+    for k in players do
+        if type(k)=='number' and k>=1 and k==math.floor(k) and k>max_i then max_i=k end
+    end
+    if max_i==0 then error('Invalid list of players for teleport.',0)end
+    for i=1,max_i do
+        local p=players[i]
+        if p==nil then error('TeleportPartyAsync error: A supplied instance is null.',0)end
         if typeof(p)~='Instance' or not p:IsA('Player') then
             error('Invalid player for teleport. The invalid instance name is '..(typeof(p)=='Instance' and p.Name or tostring(p))..'.',0)
         end
@@ -171,11 +178,24 @@ module.methods.TeleportPartyAsync=function(service,id,players,data,gui)
 end
 module.methods.TeleportAsync=function(service,id,players,options)
     if is_client() then error('TeleportUnknown must be called from a Server',0)end
+    if not coroutine.isyieldable() then error('thread is not yieldable',0)end
+    if options~=nil then
+        if typeof(options)~='Instance' or not options:IsA('TeleportOptions') then error('Unable to cast value to Object',0)end
+        local n=0
+        if options.ReservedServerAccessCode~='' then n+=1 end
+        if options.ShouldReserveServer then n+=1 end
+        if options.ServerInstanceId~='' then n+=1 end
+        local ok_v,vip=pcall(function()return options.VipServerId end)
+        if ok_v and vip and vip~='' then n+=1 end
+        local ok_r,rid=pcall(function()return options.ReservedServerId end)
+        if ok_r and rid and rid~='' then n+=1 end
+        if n>1 then error('Can only specify one of ReservedServerId, VipServerId, ReservedServerAccessCode, ShouldReserveServer, or ServerInstanceId.',0)end
+    end
     id=tonumber(id);if not id then error('Argument 1 missing or nil',0)end
+    if id<=0 or id~=id or id==math.huge or id==-math.huge or id>=9223372036854775808 or id<-9223372036854775808 then error('Invalid placeId.',0)end
+    id=math.floor(id+0.5)
     if id<=0 then error('Invalid placeId.',0)end
-    id=math.floor(id)
     players_arg(players)
-    if options~=nil and (typeof(options)~='Instance' or not options:IsA('TeleportOptions')) then error('Unable to cast value to Object',0)end
     if ctx.busy() then error('All players in teleport request are already in progress or throttled.',0)end
     -- (an unpublished place has no experience: every place is another one's)
     if game.GameId==0 then error('Teleports to places of other experiences are not supported during play testing.',0)end
@@ -272,6 +292,7 @@ data.x=9;assert(options.data.x==7)
         crate::play_teleport::clear_request();
         let (rt,_)=server_with_player(9)?;
         rt.lua.load(r#"
+local ok, err_msg = coroutine.resume(coroutine.create(function()
 local TS=game:GetService('TeleportService')
 local function err(f)local ok,e=pcall(f);assert(not ok);return e end
 assert(err(function()TS:TeleportAsync(0,{p})end)=='Invalid placeId.')
@@ -280,23 +301,31 @@ assert(err(function()TS:TeleportAsync(111,{workspace})end)=='Invalid player for 
 local o=Instance.new('TeleportOptions');o:SetTeleportData({from='hub',n=7})
 assert(TS:TeleportAsync(111,{p},o)==nil)
 assert(err(function()TS:TeleportAsync(111,{p})end)=='All players in teleport request are already in progress or throttled.')
+end))
+assert(ok, err_msg)
 "#).exec()?;
         let r=crate::play_teleport::take_request().expect("request");
         assert_eq!((r.place_id,r.universe_id,r.source_place_id,r.source_universe_id,r.reserved,r.user_ids.clone()),(111,9,111,9,false,vec![42]));
         let data:serde_json::Value=serde_json::from_str(r.data_json.as_deref().unwrap()).unwrap();
         assert_eq!(data,serde_json::json!({"from":"hub","n":7}));
         rt.lua.load(r#"
+local ok, err_msg = coroutine.resume(coroutine.create(function()
 local TS=game:GetService('TeleportService')
 local o=Instance.new('TeleportOptions');o.ShouldReserveServer=true
 local r=TS:TeleportAsync(111,{p},o)
 assert(r.ClassName=='TeleportAsyncResult' and r.PrivateServerId=='' and #r.ReservedServerAccessCode==36,r.ReservedServerAccessCode)
+end))
+assert(ok, err_msg)
 "#).exec()?;
         let r=crate::play_teleport::take_request().expect("reserved request");
         assert!(r.reserved && r.data_json.is_none());
         rt.lua.load(r#"
+local ok, err_msg = coroutine.resume(coroutine.create(function()
 local TS=game:GetService('TeleportService')
 local o=Instance.new('TeleportOptions');o.ReservedServerAccessCode='CODE'
 assert(TS:TeleportAsync(111,{p},o).ReservedServerAccessCode=='CODE')
+end))
+assert(ok, err_msg)
 "#).exec()?;
         assert!(crate::play_teleport::take_request().expect("access-code request").reserved);
         rt.leave();
@@ -309,12 +338,15 @@ assert(TS:TeleportAsync(111,{p},o).ReservedServerAccessCode=='CODE')
         crate::play_teleport::clear_request();
         let (rt,_)=server_with_player(0)?;
         rt.lua.load(r#"
+local ok_co, err_co = coroutine.resume(coroutine.create(function()
 local TS=game:GetService('TeleportService')
 local ok,e=pcall(function()TS:TeleportAsync(111,{p})end)
 assert(not ok and e=='Teleports to places of other experiences are not supported during play testing.',e)
 assert(select('#',TS:Teleport(111,p))==0)
 local ok,e=pcall(function()TS:TeleportPartyAsync(111,{p})end)
 assert(not ok and e=='TeleportPartyAsync error: The player[42] with wrong session.',e)
+end))
+assert(ok_co, err_co)
 "#).exec()?;
         assert!(crate::play_teleport::take_request().is_none());
         let out=world(&rt.lua)?.output.clone();

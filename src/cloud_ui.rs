@@ -392,7 +392,7 @@ pub struct CloudUi {
     pub(crate) toasts: crate::publish_toast::PublishToasts,
 }
 
-const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
+const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 5;
 /// Fallback suspend duration when the transport hasn't recorded a server RX
 /// timestamp yet (e.g. still connecting). Past ~55 s exceeds both the iOS
 /// ~25–30 s background keepalive window and the 30 s QUIC idle timeout.
@@ -432,9 +432,11 @@ pub(super) struct LiveReconnect {
 
 fn auto_reconnect_backoff(attempt: u8) -> std::time::Duration {
     let ms = match attempt {
-        0 => 1_200,
-        1 => 3_000,
-        _ => 6_000,
+        0 => 1_000,
+        1 => 2_000,
+        2 => 4_000,
+        3 => 8_000,
+        _ => 16_000,
     };
     std::time::Duration::from_millis(ms)
 }

@@ -99,6 +99,21 @@ impl VirtualPad {
         out
     }
 
+    /// The engine's device-table view of the virtual controller's current state.
+    pub fn device(&self) -> rustudio_engine::runtime::ext::GamepadDevice {
+        let mut dev = rustudio_engine::runtime::ext::GamepadDevice::standard();
+        for &(k, name) in BUTTONS.iter().chain(TRIGGERS) {
+            if self.held.contains(k) {
+                dev.held.push(name);
+            }
+        }
+        for (i, &(name, _, _, _, _)) in STICKS.iter().enumerate() {
+            let [x, y] = self.sticks[i];
+            dev.axes.push((name, [f32::from(x), f32::from(y)]));
+        }
+        dev
+    }
+
     /// The input from the held keys `now` and this frame's taps.
     fn step(&mut self, now: HashSet<String>, tapped: &[String]) -> Vec<Input> {
         let mut out = Vec::new();

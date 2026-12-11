@@ -1153,7 +1153,8 @@
     (() => {
       const STORAGE_KEY = "rsw.debug";
       const MAX_LINES = 500;
-      const MAX_REMOTE_LINES = 1500;
+      const MAX_REMOTE_LINES = 4000;
+      const MAX_NOISY_REMOTE_LINES = 600;
       const rand = Math.floor(Math.random() * 0x10000).toString(16).padStart(4, "0");
 
       const sanitizeTag = (raw) =>
@@ -1207,6 +1208,7 @@
       const ring = [];
       let pending = [];
       let totalSent = 0;
+      let noisySent = 0;
       let flushTimer = 0;
       let remoteOk = true;
       let hooksInstalled = false;
@@ -1269,6 +1271,11 @@
         ring.push(`${new Date().toISOString()} ${line}`);
         if (ring.length > MAX_LINES) ring.shift();
         if (totalSent < MAX_REMOTE_LINES && remoteOk) {
+          const isNoisy = level === "ptr" || level === "perf";
+          if (isNoisy) {
+            if (noisySent >= MAX_NOISY_REMOTE_LINES) return;
+            noisySent++;
+          }
           totalSent++;
           pending.push(line);
           if (urgent || pending.length >= 12) {
@@ -1856,6 +1863,7 @@
           if (wantEnabled) {
             if (!enabled) {
               totalSent = 0;
+              noisySent = 0;
               activateNow();
             } else {
               if (sidChanged) {

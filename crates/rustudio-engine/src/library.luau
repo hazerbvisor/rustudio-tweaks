@@ -33,7 +33,8 @@ function version() return "0.2.0 (rustudio)" end
 local rs_plugin_asset = __rs_plugin_asset
 function printidentity(prefix)
     local id = rs_identity()
-    print((prefix or "Current identity is") .. " " .. id)
+    local label = if type(prefix) == "string" or type(prefix) == "number" then tostring(prefix) else "Current identity is"
+    print(label .. " " .. id)
     if id == 5 then print("Current asset id is " .. rs_plugin_asset()) end
 end
 function LoadLibrary(name)
@@ -240,7 +241,7 @@ local function make_user_settings()
         user_settings = create("UserSettings")
         user_settings.Name = "GlobalBasicSettings"
         user_game_settings = create("UserGameSettings")
-        user_game_settings.Name = "UserGameSettings"
+        user_game_settings.Name = "GameSettings"
         user_game_settings.Parent = user_settings
     end
     return user_settings
@@ -384,7 +385,7 @@ local function gui_cast_name(v)
     elseif t == "Enum" or t == "Enums" or t == "thread" or t == "userdata" then return "null"
     else return t end
 end
-local function gui_tween(obj, goals, dir, style, t, override, cb)
+local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
     if cb ~= nil and type(cb) ~= "function" then
         local cn = gui_cast_name(cb)
         if cn ~= "null" then
@@ -401,18 +402,43 @@ local function gui_tween(obj, goals, dir, style, t, override, cb)
             error("Unable to cast " .. gui_cast_name(override) .. " to bool", 0)
         end
     end
+    local dur = 1
+    if t ~= nil then
+        if type(t) == "number" then
+            dur = t
+        else
+            error("Unable to cast " .. gui_cast_name(t) .. " to float", 0)
+        end
+    end
+    local function enum_of(e, v, default)
+        if v == nil then return default end
+        if typeof(v) == "EnumItem" then
+            if tostring(v.EnumType) ~= e then
+                error("Unable to cast " .. tostring(v.EnumType) .. " to " .. e, 0)
+            end
+            return v
+        end
+        if type(v) == "string" then
+            local ok, item = pcall(function() return Enum[e][v] end)
+            if ok and item then return item end
+            error("Unable to cast string to " .. e, 0)
+        end
+        error("Unable to cast " .. gui_cast_name(v) .. " to " .. e, 0)
+    end
+    local style_item = enum_of("EasingStyle", style, Enum.EasingStyle.Quad)
+    local dir_item = enum_of("EasingDirection", dir, Enum.EasingDirection.Out)
+    if style_item == Enum.EasingStyle.Spring or style_item == Enum.EasingStyle.Bezier then
+        error("GuiObject:" .. method_name .. " does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier", 0)
+    end
+    if not obj:IsDescendantOf(game) then
+        error("Can only tween objects in the workspace", 0)
+    end
     local running = gui_tweens[obj]
     if running and not running.done then
         if not override then return false end
         running.tween:Cancel()
     end
-    local function enum_of(e, v, default)
-        if typeof(v) == "EnumItem" then return v end
-        if type(v) == "string" then return Enum[e][v] end
-        return default
-    end
-    local info = TweenInfo.new(tonumber(t) or 1, enum_of("EasingStyle", style, Enum.EasingStyle.Quad),
-        enum_of("EasingDirection", dir, Enum.EasingDirection.Out))
+    local info = TweenInfo.new(dur, style_item, dir_item)
     local tw = game:GetService("TweenService"):Create(obj, info, goals)
     local rec = { tween = tw, done = false }
     gui_tweens[obj] = rec
@@ -426,15 +452,15 @@ local function gui_tween(obj, goals, dir, style, t, override, cb)
     return true
 end
 function M.TweenPosition(self, pos, dir, style, t, override, cb)
-    return gui_tween(self, { Position = pos }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenPosition", { Position = pos }, dir, style, t, override, cb)
 end
 M.TweenPositionInternal = M.TweenPosition
 function M.TweenSize(self, size, dir, style, t, override, cb)
-    return gui_tween(self, { Size = size }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenSize", { Size = size }, dir, style, t, override, cb)
 end
 M.TweenSizeInternal = M.TweenSize
 function M.TweenSizeAndPosition(self, size, pos, dir, style, t, override, cb)
-    return gui_tween(self, { Size = size, Position = pos }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenSizeAndPosition", { Size = size, Position = pos }, dir, style, t, override, cb)
 end
 M.TweenSizeAndPositionInternal = M.TweenSizeAndPosition
 
@@ -472,9 +498,64 @@ end
 -- runs like a serial one (task.desynchronize / synchronize are no-ops);
 -- either kind runs at the next resumption point after SendMessage.
 local actor_topics = setmetatable({}, { __mode = "k" })
+local function actor_copy(v, seen)
+    local tv = type(v)
+    if tv == "function" or tv == "thread" then return nil end
+    if tv == "userdata" then
+        local tof = typeof(v)
+        if tof == "userdata" then return nil end
+        return v
+    end
+    if tv ~= "table" then return v end
+    if seen[v] then error("tables cannot be cyclic", 0) end
+    seen[v] = true
+    local out = {}
+    local arr_n = #v
+    local has_dict = false
+    for k in v do
+        local tk = type(k)
+        if tk == "boolean" or tk == "function" or tk == "thread" then
+            error("Invalid table key type used", 0)
+        end
+        if tk ~= "number" or k < 1 or k > arr_n or k ~= math.floor(k) then
+            has_dict = true
+        end
+    end
+    if arr_n > 0 and not has_dict then
+        for i = 1, arr_n do
+            out[i] = actor_copy(v[i], seen)
+        end
+    elseif arr_n > 0 then
+        -- mixed table: Roblox SendMessage keeps array indices only
+        for i = 1, arr_n do
+            out[i] = actor_copy(v[i], seen)
+        end
+    else
+        for k, val in v do
+            local nk = k
+            if type(k) == "number" then
+                if k == math.floor(k) and k >= 1 then
+                    nk = k
+                else
+                    nk = tostring(math.floor(k))
+                end
+            elseif typeof(k) == "Instance" then
+                nk = "<Instance> (" .. tostring(k) .. ")"
+            elseif type(k) ~= "string" then
+                nk = tostring(k)
+            end
+            local cv = actor_copy(val, seen)
+            if cv ~= nil then out[nk] = cv end
+        end
+    end
+    seen[v] = nil
+    return out
+end
 local function bind_message(actor, topic, fn)
-    if type(topic) ~= "string" then error("Unable to cast value to std::string", 3) end
-    if type(fn) ~= "function" then error("Attempt to bind a non-function to message '" .. topic .. "'", 3) end
+    if fn == nil then error("Argument 2 missing or nil", 0) end
+    if type(fn) ~= "function" then error("Unable to cast " .. typeof(fn) .. " to Function", 0) end
+    if topic == nil then error("Argument 1 missing or nil", 0) end
+    topic = tostring(topic)
     local topics = actor_topics[actor]
     if not topics then topics = {}; actor_topics[actor] = topics end
     local list = topics[topic]
@@ -488,13 +569,29 @@ end
 function M.BindToMessage(self, topic, fn) return bind_message(self, topic, fn) end
 function M.BindToMessageParallel(self, topic, fn) return bind_message(self, topic, fn) end
 function M.SendMessage(self, topic, ...)
-    if type(topic) ~= "string" then error("Unable to cast value to std::string", 2) end
-    local actor, args = self, table.pack(...)
+    if topic == nil then error("Argument 1 missing or nil", 0) end
+    if not self:IsDescendantOf(game) then
+        error("Actor:SendMessage may only be called on Actors attached to the DataModel.", 0)
+    end
+    topic = tostring(topic)
+    local raw = table.pack(...)
+    -- Validate all arguments upfront (e.g. cyclic tables, invalid key types)
+    local validated = table.create(raw.n)
+    for i = 1, raw.n do
+        validated[i] = actor_copy(raw[i], {})
+    end
+    local actor = self
     task.defer(function()
         local list = actor_topics[actor] and actor_topics[actor][topic]
         if not list then return end
         for _, c in table.clone(list) do
-            if c.Connected then task.spawn(c.fn, table.unpack(args, 1, args.n)) end
+            if c.Connected then
+                local delivery = table.create(raw.n)
+                for i = 1, raw.n do
+                    delivery[i] = actor_copy(validated[i], {})
+                end
+                task.spawn(c.fn, table.unpack(delivery, 1, raw.n))
+            end
         end
     end)
 end
@@ -516,6 +613,9 @@ local registered, reg_seq = {}, 0 -- "rbxtemp://kfs/n" → KeyframeSequence
 local sequences = {} -- AnimationId → parsed sequence, or false
 
 function M.RegisterKeyframeSequence(self, kfs)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterKeyframeSequence can only be called in Studio.", 2)
+    end
     if typeof(kfs) ~= "Instance" or not kfs:IsA("KeyframeSequence") then
         error("RegisterKeyframeSequence: KeyframeSequence expected", 2)
     end
@@ -525,6 +625,9 @@ function M.RegisterKeyframeSequence(self, kfs)
     return id
 end
 function M.RegisterAnimationClip(self, clip)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterAnimationClip can only be called in Studio.", 2)
+    end
     if typeof(clip) ~= "Instance" or not clip:IsA("AnimationClip") then
         error("RegisterAnimationClip: AnimationClip expected", 2)
     end
@@ -533,7 +636,12 @@ function M.RegisterAnimationClip(self, clip)
     registered[id] = clip
     return id
 end
-M.RegisterActiveKeyframeSequence = M.RegisterKeyframeSequence
+function M.RegisterActiveKeyframeSequence(self, kfs)
+    if not game:GetService("RunService"):IsStudio() then
+        error("Usage error: RegisterActiveKeyframeSequence can only be used in Solo mode.", 2)
+    end
+    return M.RegisterKeyframeSequence(self, kfs)
+end
 -- The anim domain (src/domains/anim_lib.luau) registers and looks up ids too.
 function __rs_anim_register(id, clip) registered[id] = clip; sequences[id] = nil; __rs_anim_forget(id) end
 function __rs_anim_registered(id) return registered[id] end
@@ -675,7 +783,36 @@ local function parse_sequence(kfs)
         for _, list in children do table.sort(list, function(x, y) return x.t < y.t end) end
     end
     table.sort(frames, function(x, y) return x.t < y.t end)
-    return { joints = joints, frames = frames, length = length, loop = kfs.Loop, priority = kfs.Priority }
+    -- Also extract NumberPose FACS channels under Keyframes (matching Studio).
+    local facs = {}
+    local numbers_linear = true
+    local function walk_number_poses(parent, t)
+        for _, child in parent:GetChildren() do
+            if child:IsA("NumberPose") then
+                local style = child.EasingStyle
+                if style ~= Enum.PoseEasingStyle.Linear then
+                    numbers_linear = false
+                end
+                if child.Weight > 0 then
+                    local mode = if style == Enum.PoseEasingStyle.Constant then 0 elseif style == Enum.PoseEasingStyle.Cubic or style == Enum.PoseEasingStyle.CubicV2 then 2 else 1
+                    local list = facs[child.Name]
+                    if not list then list = {}; facs[child.Name] = list end
+                    table.insert(list, { t = t, mode = mode, v = child.Value, left = 0, right = 0, style = style.Name, dir = child.EasingDirection.Name })
+                end
+            elseif child:IsA("PoseBase") or child:IsA("Folder") then
+                walk_number_poses(child, t)
+            end
+        end
+    end
+    for _, kf in kfs:GetChildren() do
+        if kf:IsA("Keyframe") then
+            walk_number_poses(kf, kf.Time)
+        end
+    end
+    for _, list in facs do
+        table.sort(list, function(a, b) return a.t < b.t end)
+    end
+    return { joints = joints, frames = frames, facs = facs, length = length, loop = kfs.Loop, priority = kfs.Priority, numbers_linear = numbers_linear }
 end
 
 -- The sequence for an AnimationId: parsed, nil + true while its asset is
@@ -793,16 +930,75 @@ local function animator_of(owner)
     return a
 end
 
+-- Adapted from `roblox-engine-emulator` (`src/content_id.rs`): validate an animation ContentId.
+local function validate_anim_id(uri, for_load)
+    if uri == "" then
+        if for_load then
+            error("LoadAnimation requires the asset id to not be empty", 0)
+        end
+        error("Invalid animation id '<error: null id>': ", 0)
+    end
+    if string.sub(uri, 1, 13) == "rbxassetid://" then
+        local rest = string.sub(uri, 14)
+        if rest == "" then return nil end
+        local digits = string.match(rest, "^(%d+)")
+        if not digits then
+            error("Invalid animation id '<error:  assetid does not start with a number>': ", 0)
+        end
+        return tonumber(string.sub(digits, 1, 19))
+    end
+    local low = string.lower(uri)
+    if string.sub(low, 1, 7) == "http://" or string.sub(low, 1, 8) == "https://" or string.sub(uri, 1, 10) == "rbxhttp://" then
+        local at = string.find(low, "id=", 1, true)
+        if not at then
+            error("Invalid animation id '<error: id not found in first 128 char for http AssetId>': ", 0)
+        end
+        local named = string.match(string.sub(uri, at + 3), "^(%d+)")
+        if not named then
+            error("Invalid animation id '<error:  assetid does not start with a number>': ", 0)
+        end
+        local last_eq = string.match(uri, ".*()=")
+        local final_d = last_eq and string.match(string.sub(uri, last_eq + 1), "^(%d+)")
+        if not final_d then
+            error("Invalid animation id 'rbxassetid://" .. string.sub(named, 1, 19) .. "': ", 0)
+        end
+        return tonumber(string.sub(final_d, 1, 19))
+    end
+    if string.sub(uri, 1, 11) == "rbxasset://" then
+        error("Invalid animation id '<error: rbxasset:// file not found>': ", 0)
+    elseif string.sub(uri, 1, 10) == "rbxtemp://" then
+        if (__rs_anim_registered and __rs_anim_registered(uri))
+            or string.sub(uri, 1, 14) == "rbxtemp://kfs/"
+            or string.sub(uri, 1, 15) == "rbxtemp://clip/"
+        then
+            return nil
+        end
+        error("Invalid animation id '<error: rbxtemp:// not allowed>': ", 0)
+    elseif string.sub(uri, 1, 7) == "file://" then
+        error("Invalid animation id '<error: file:// not allowed>': ", 0)
+    end
+    error("Invalid animation id '<error: unknown AssetId protocol>': ", 0)
+end
+__rs_validate_anim_id = validate_anim_id
+
 function M.LoadAnimation(self, anim)
     if typeof(anim) ~= "Instance" or not anim:IsA("Animation") then
         error("LoadAnimation requires an Animation object", 2)
+    end
+    local aid = anim.AnimationId
+    if type(aid) ~= "string" then aid = tostring(aid or "") end
+    if aid == "" then
+        error("LoadAnimation requires the asset id to not be empty", 0)
+    end
+    if game:GetService("RunService"):IsClient() then
+        validate_anim_id(aid, true)
     end
     local animator = animator_of(self)
     -- Frame events (and with them the Animator step) go to RunService.
     game:GetService("RunService")
     local track = create("AnimationTrack")
     track.Name = anim.Name
-    __rs_track_new(track, anim, animator, rig_of(animator), anim.AnimationId)
+    __rs_track_new(track, anim, animator, rig_of(animator), aid)
     return track
 end
 
@@ -1317,6 +1513,17 @@ local function cas_bind(self, at_priority, name_arg, fn_arg, touch_arg, ...)
         table.insert(inputs, hk)
     end
     cas_unbind(self, name)
+    -- A Cancel callback that bound this name again: this bind replaces
+    -- that entry too (one action per name), so none is left behind.
+    local rebound = actions[name]
+    if rebound then
+        for i = 1, #action_list do
+            if action_list[i] == rebound then
+                table.remove(action_list, i)
+                break
+            end
+        end
+    end
     action_seq += 1
     local owner = if rs_get_script_owner and type(fn) == "function" then rs_get_script_owner(fn) else 0
     local entry = {
@@ -1714,15 +1921,40 @@ local KEYPAD_STRINGS = {
     [261] = "5", [262] = "6", [263] = "7", [264] = "8", [265] = "9",
     [266] = ".", [267] = "/", [268] = "*", [269] = "-", [270] = "+", [272] = "=",
 }
-function M.GetStringForKeyCode(self, k)
+local KEY_ABBREV = {
+    Backspace = "Bksp", Tab = "Tab", Return = "Enter", Pause = "Pause",
+    Escape = "Esc", Space = "Space", Delete = "Del", Insert = "Ins",
+    Home = "Home", End = "End", PageUp = "PgUp", PageDown = "PgDn",
+    Up = "Up", Down = "Down", Left = "Left", Right = "Right",
+    CapsLock = "Caps", NumLock = "NumLock", ScrollLock = "ScrLk",
+    LeftShift = "LShift", RightShift = "RShift",
+    LeftControl = "LCtrl", RightControl = "RCtrl",
+    LeftAlt = "LAlt", RightAlt = "RAlt",
+    LeftMeta = "LMeta", RightMeta = "RMeta",
+    LeftSuper = "LSuper", RightSuper = "RSuper",
+    Print = "PrtSc",
+    F1 = "F1", F2 = "F2", F3 = "F3", F4 = "F4", F5 = "F5", F6 = "F6",
+    F7 = "F7", F8 = "F8", F9 = "F9", F10 = "F10", F11 = "F11", F12 = "F12",
+    F13 = "F13", F14 = "F14", F15 = "F15",
+    KeypadEnter = "NumEnter",
+}
+function M.GetStringForKeyCode(self, k, fmt)
     if typeof(k) ~= "EnumItem" or k.EnumType ~= Enum.KeyCode then return "" end
+    local abbrev = fmt ~= nil and typeof(fmt) == "EnumItem"
+        and fmt.EnumType == Enum.KeyCodeStringFormat
+        and fmt == Enum.KeyCodeStringFormat.Abbreviated
+    local name = k.Name
+    if abbrev and KEY_ABBREV[name] then
+        return KEY_ABBREV[name]
+    end
     local v = k.Value
     if v >= 32 and v <= 126 then
         local ch = string.char(v)
         if v >= 97 and v <= 122 then return string.upper(ch) end
         return ch
     end
-    return KEYPAD_STRINGS[v] or ""
+    if KEYPAD_STRINGS[v] then return KEYPAD_STRINGS[v] end
+    return ""
 end
 function M.GetImageForKeyCode() return "" end
 function M.GetDeviceRotation() return Vector3.zero, CFrame.new() end
@@ -2030,7 +2262,9 @@ function M.Move(self, dir_arg, rel_arg)
                 else
                     local inv = 1 / math.sqrt(sq)
                     local fx, fz = look.X * inv, look.Z * inv
-                    dir = Vector3.new(-fz * dir.X + fx * -dir.Z, 0, fx * dir.X + fz * -dir.Z)
+                    local rx = -fz * dir.X + fx * -dir.Z
+                    local rz = fx * dir.X + fz * -dir.Z
+                    dir = Vector3.new(if rx == 0 then 0 else rx, 0, if rz == 0 then 0 else rz)
                 end
             end
         end
@@ -2046,27 +2280,100 @@ function M.Move(self, dir_arg, rel_arg)
         if sq <= 1e-5 then
             dir = Vector3.zero
         else
-            local inv = 1 / math.sqrt(sq)
-            dir = Vector3.new(dx * inv, dy * inv, dz * inv)
+            local v = Vector3.new(dx, dy, dz).Unit
+            dir = Vector3.new(if v.X == 0 then 0 else v.X, if v.Y == 0 then 0 else v.Y, if v.Z == 0 then 0 else v.Z)
         end
     end
     local old = h.MoveDirection
     if old ~= dir then
         __rs_set_raw(h, "MoveDirection", dir)
-        fire(h, "Changed", "MoveDirection")
-        fire(h, "Changed:MoveDirection")
     end
 end
 
 -- WorldRoot:BulkMoveTo: each part to its CFrame (the mode only changes which
 -- events Roblox fires; Changed fires here either way).
-function M.BulkMoveTo(self, parts, cframes, _mode)
-    if type(parts) ~= "table" or type(cframes) ~= "table" then
-        error("BulkMoveTo: tables of parts and CFrames expected", 2)
+local function bulk_cast_name(v)
+    local t = typeof(v)
+    if t == "number" then return "double"
+    elseif t == "boolean" then return "bool"
+    elseif t == "function" then return "Function"
+    elseif t == "EnumItem" then return tostring(v.EnumType)
+    elseif t == "table" then
+        local n = #v
+        local count = 0
+        for _ in pairs(v) do count += 1 end
+        if count > n then return "Dictionary" end
+        return "Array"
     end
-    for i, p in parts do
+    return t
+end
+
+local function is_dict_table(t)
+    local n = #t
+    local count = 0
+    for k in pairs(t) do
+        count += 1
+        if type(k) ~= "number" or k < 1 or k > n or k ~= math.floor(k) then
+            return true
+        end
+    end
+    return count > n
+end
+
+function M.BulkMoveTo(self, parts, cframes, mode)
+    if mode ~= nil then
+        local mt = typeof(mode)
+        if mt == "EnumItem" then
+            if mode.EnumType ~= Enum.BulkMoveMode then
+                error("Unable to cast " .. tostring(mode.EnumType) .. " to BulkMoveMode", 0)
+            end
+        elseif mt == "string" then
+            if mode ~= "FireAllEvents" and mode ~= "FireCFrameChanged" then
+                error("Unable to cast string to BulkMoveMode", 0)
+            end
+        elseif mt == "number" then
+            local iv = math.floor(mode)
+            if iv ~= 0 and iv ~= 1 then
+                error("Unable to cast double to BulkMoveMode", 0)
+            end
+        else
+            error("Unable to cast " .. bulk_cast_name(mode) .. " to BulkMoveMode", 0)
+        end
+    end
+    if cframes == nil then
+        error("Argument 2 missing or nil", 0)
+    end
+    if type(cframes) ~= "table" then
+        error("Unable to cast " .. bulk_cast_name(cframes) .. " to Array", 0)
+    end
+    if is_dict_table(cframes) then
+        error("Unable to cast Dictionary to Array", 0)
+    end
+    if type(parts) ~= "table" then
+        error("Expected table argument, got " .. type(parts), 0)
+    end
+    local np = #parts
+    local nc = #cframes
+    for i = 1, np do
+        local p = parts[i]
+        if p ~= nil and typeof(p) ~= "Instance" then
+            error("Unable to cast value to Object", 0)
+        end
+    end
+    if np ~= nc then
+        error(string.format("Length of part list (%d) and length of CFrame list (%d) do not match.", np, nc), 0)
+    end
+    for i = 1, nc do
         local cf = cframes[i]
-        if cf ~= nil then p.CFrame = cf end
+        if typeof(cf) ~= "CFrame" then
+            error(string.format("CFrame list must only contain CFrames, cframeList[%d] is a %s.", i, bulk_cast_name(cf)), 0)
+        end
+    end
+    for i = 1, np do
+        local p = parts[i]
+        if p ~= nil and p:IsA("BasePart") then
+            p.CFrame = cframes[i]
+        end
     end
 end
 
@@ -2199,8 +2506,8 @@ function __rs_seat(humanoid, seat, root)
     w.Part1 = root
     w.C0 = c0
     w.C1 = c1
-    w.Parent = seat
     __rs_seated(humanoid, seat)
+    w.Parent = seat
 end
 -- A SeatWeld already under the seat holds the humanoid (one a script or
 -- the server made): what a Seat does for any Weld named SeatWeld

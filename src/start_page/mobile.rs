@@ -1542,7 +1542,7 @@ impl Editor {
         let (cols, cs) = mobile_grid_metrics(ui.available_width(), compact);
         let tpl_key = format!("templates:{effective_tab:?}:{mine}");
         let shown = self.mobile_lazy_count(&tpl_key, cols, list.len());
-        let add = effective_tab.is_none() && shown >= list.len();
+        let add = !cfg!(target_arch = "wasm32") && effective_tab.is_none() && shown >= list.len();
         if list.is_empty() && effective_tab.is_some() {
             empty_state_card(
                 ui,

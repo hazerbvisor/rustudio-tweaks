@@ -646,7 +646,7 @@ pub fn world_gui_mips_budget() -> usize {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         let b = gui_vram_budget();
-        if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
+        if b == usize::MAX { usize::MAX } else { (b / 4).clamp(64 * 1024 * 1024, 256 * 1024 * 1024) }
     }
 }
 

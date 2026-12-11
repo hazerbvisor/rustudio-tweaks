@@ -63,6 +63,10 @@ pub struct ClientSim {
     /// Replicated parts whose Client `Anchored` was edited to `false` while
     /// Server `Anchored` is `true`: simulated locally as dynamic bodies.
     local_unanchored: HashSet<Ref>,
+    /// Client-only parts currently welded into a humanoid body in `server.hums.of_part`
+    /// (e.g. a custom gravity sphere collider): skipped in `ClientSim` so they are
+    /// not also simulated as loose dynamic bodies or mirrored back as proxies.
+    hum_owned: HashSet<Ref>,
 }
 
 /// Read in place (a missing Anchored is the class default, false): the
@@ -235,6 +239,11 @@ impl ClientSim {
                         }
                     }
                 }
+            for &r in server.hums.of_part.keys() {
+                if !c2s.contains_key(&r) {
+                    skip.insert(r);
+                }
+            }
             }
             let mut p = Physics::new_skipping(cd, skip);
             p.groups = server.groups.clone();
@@ -251,6 +260,27 @@ impl ClientSim {
                 p.skip.remove(&r);
             }
             p.queued.insert(r);
+        }
+        // Keep `p.skip` in step with client-only parts owned by a humanoid body.
+        let mut now_hum: HashSet<Ref> = HashSet::default();
+        for &r in server.hums.of_part.keys() {
+            if !c2s.contains_key(&r) {
+                now_hum.insert(r);
+                if self.hum_owned.insert(r) {
+                    p.skip.insert(r);
+                    p.queued.insert(r);
+                }
+            }
+        }
+        if self.hum_owned.len() != now_hum.len() {
+            let released: Vec<Ref> = self.hum_owned.iter().copied().filter(|r| !now_hum.contains(r)).collect();
+            for r in released {
+                self.hum_owned.remove(&r);
+                if !self.held.contains(&r) {
+                    p.skip.remove(&r);
+                }
+                p.queued.insert(r);
+            }
         }
         let sc = rustudio_core::bench::scope("pc_sync");
         p.sync(cd);

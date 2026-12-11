@@ -283,6 +283,8 @@ pub struct Editor {
     /// selections turn to the nearest axis alignment of the target surface.
     pub align_dragged: bool,
     pub show_grid: bool,
+    /// View > Show Wireframe Rendering: renders parts and terrain as wireframes.
+    pub show_wireframe: bool,
     /// View > Show Welds (`Alt+W`): draws weld links between rigidly joined parts.
     pub show_welds: bool,
     /// View > Show Constraint Details (`Alt+D`): draws all constraints, limits,
@@ -835,6 +837,7 @@ impl RustudioApp {
             use_bounding_boxes: mech::USE_BOUNDING_BOXES_BY_DEFAULT,
             align_dragged: mech::ALIGN_DRAGGED_BY_DEFAULT,
             show_grid: false,
+            show_wireframe: false,
             show_welds: false,
             show_constraint_details: false,
             draw_constraints_on_top: true,
@@ -3256,7 +3259,10 @@ impl Editor {
     pub fn focus_selection(&mut self) {
         self.game.scene.sync(&mut self.game.doc);
         match self.selection_bounds() {
-            Some((mn, mx)) => self.game.cam.frame((mn + mx) * 0.5, (mx - mn).length() * 0.5),
+            Some((mn, mx)) => {
+                self.game.cam.frame((mn + mx) * 0.5, (mx - mn).length() * 0.5);
+                self.game.cam.mode = rustudio_render::camera::CameraMode::Orbit;
+            }
             None => self.warn("Select a part to focus on"),
         }
     }
@@ -5872,7 +5878,14 @@ impl RustudioApp {
         }
         self.watchdog.stage("Play tick", "plugins");
         if ctx.input(|i| i.viewport().visible() != Some(false)) {
-            if !std::mem::take(&mut self.plugins_ticked_between_frames) {
+            // While interactive Play runs, Edit-mode plugins operate on the
+            // hidden edit DataModel without RenderStepped; throttle them to
+            // PLUGIN_IDLE_INTERVAL so they do not stall every Play frame.
+            let play_throttled = ed.game.play.is_some()
+                && ed.game.fixed_dt.is_none()
+                && ed.harness.plugins_started
+                && now < self.last_plugin_tick + PLUGIN_IDLE_INTERVAL;
+            if !std::mem::take(&mut self.plugins_ticked_between_frames) && !play_throttled {
                 Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                 ed.edit_audio_tick();
             }

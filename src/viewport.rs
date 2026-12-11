@@ -2453,7 +2453,12 @@ impl Editor {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
-                self.game.cam.zoom_toward(ray.dir, notches, shift, &crate::studio_settings::camera_prefs());
+                let prefs = crate::studio_settings::camera_prefs();
+                if self.game.cam.mode == rustudio_render::camera::CameraMode::Orbit {
+                    self.game.cam.orbit_wheel(notches, shift, &prefs);
+                } else {
+                    self.game.cam.zoom_toward(ray.dir, notches, shift, &prefs);
+                }
                 self.last_zoom = Some((ray.dir, hit));
             }
         }
@@ -2464,6 +2469,9 @@ impl Editor {
                 self.game.cam.rotate(d.x, d.y, &prefs);
             }
             if resp.dragged_by(PointerButton::Middle) {
+                if delta != egui::Vec2::ZERO {
+                    self.game.cam.mode = rustudio_render::camera::CameraMode::Fly;
+                }
                 self.game.cam.pan(delta.x, delta.y, &prefs);
             }
             if alt
@@ -2726,6 +2734,7 @@ impl Editor {
             }
         }
         let painter = ui.painter_at(rect);
+        self.game.show_wireframe = self.show_wireframe && !self.clean_view;
         if immersive {
             // Render at the real viewport's physical size (respecting user
             // Performance resolution, bypassing any device/test size override).
@@ -3950,7 +3959,11 @@ impl Editor {
                     None
                 };
                 let hit = gui_hit.or_else(|| self.pick(rect, p, alt));
-                let add_mode = ctrl || shift || (touch_look_mode && self.mobile_ui.multi_select_add);
+                let add_mode = ctrl
+                    || shift
+                    || (touch_look_mode
+                        && (self.mobile_ui.multi_select_add
+                            || (!mobile_on && self.explorer.multi_select)));
                 let is_double_tap = touch_look_mode
                     && self.mobile_ui.layout.double_tap_focus
                     && hit.is_some()

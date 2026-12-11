@@ -310,6 +310,43 @@ pub fn parse(text: &str) -> Option<Api> {
             }
         }
     }
+    // Studio 0.747 enum additions absent from older bundled dumps.
+    api.enums.entry("PlayerDeviceTrustLevel".to_string()).or_insert_with(|| {
+        vec![
+            ("Pending".to_string(), 0),
+            ("Low".to_string(), 1),
+            ("Medium".to_string(), 2),
+            ("High".to_string(), 3),
+            ("Full".to_string(), 4),
+        ]
+    });
+    if let Some(player) = api.classes.get_mut("Player") {
+        let add_prop = |members: &mut HashMap<String, Member>, name: &str, vcat: &str, vname: &str, ro: bool| {
+            members.entry(name.to_string()).or_insert_with(|| Member {
+                kind: Kind::Property,
+                security: "None".to_string(),
+                can_load: true,
+                can_save: true,
+                read_only: ro,
+                not_replicated: false,
+                deprecated: false,
+                category: String::new(),
+                hidden: false,
+                value_class: None,
+                value_type: Some((vcat.to_string(), vname.to_string())),
+                parameters: Vec::new(),
+                return_type: None,
+                simulation_access: false,
+                thread_safety: ThreadSafety::Unsafe,
+                params: Vec::new(),
+            });
+        };
+        add_prop(&mut player.members, "AgeChecked", "Enum", "AgeCheckStatus", false);
+        add_prop(&mut player.members, "DeviceTrustLevel", "Enum", "PlayerDeviceTrustLevel", true);
+        add_prop(&mut player.members, "FrustumStreaming", "Enum", "FrustumStreamingMode", false);
+        add_prop(&mut player.members, "HasRobloxSubscription", "Primitive", "bool", false);
+        add_prop(&mut player.members, "User", "DataType", "User", false);
+    }
     Some(api)
 }
 
@@ -404,18 +441,20 @@ mod tests {
         use super::Kind::*;
         // Studio 0.744.0.7441077's own `-API` dump, plus Studio 0.750.0.7502041
         // spawn effects (+1 class AvatarEffectDescription, +3 properties, +2 functions,
-        // +1 enum AvatarEffectType, +SpawnEffect on AssetType/AvatarAssetType).
-        assert_eq!(api.classes.len(), 943);
-        // (+1: DataModel.ServerRegion; +3: AvatarEffectDescription.{AssetId,EffectType}, AvatarAccessoryRules.EnableSpawnEffects.)
-        assert_eq!(api.count(Property, false), 3800);
-        // (+2: Humanoid.PlayAvatarEffectAsync, Player.HasSpawnEffectPlayed.)
-        assert_eq!(api.count(Function, false), 3376);
-        assert_eq!(api.count(Event, false), 849);
+        // +1 enum AvatarEffectType, +SpawnEffect on AssetType/AvatarAssetType),
+        // plus Studio 0.748+ AudioStreamReader/AudioStreamWriter (+2 classes,
+        // +8 properties, +10 functions, +2 events).
+        assert_eq!(api.classes.len(), 945);
+        // (+1: DataModel.ServerRegion; +3: AvatarEffectDescription.{AssetId,EffectType}, AvatarAccessoryRules.EnableSpawnEffects; +1: Player.User; +8: AudioStreamReader/Writer.)
+        assert_eq!(api.count(Property, false), 3809);
+        // (+2: Humanoid.PlayAvatarEffectAsync, Player.HasSpawnEffectPlayed; +10: AudioStreamReader/Writer.)
+        assert_eq!(api.count(Function, false), 3386);
+        assert_eq!(api.count(Event, false), 851);
         let (decl, m) = api.lookup("Part", "Anchored").unwrap();
         assert_eq!(decl, "BasePart");
         assert_eq!(m.kind, Property);
         assert!(api.lookup("Part", "Destroy").is_some());
-        assert_eq!(api.enums.len(), 653);
+        assert_eq!(api.enums.len(), 654);
         assert!(api.lookup("UserInputService", "IsWindowFocused").is_none());
     }
 

@@ -376,6 +376,25 @@ impl Camera {
         self.set_focus_d(self.focus_d + delta);
     }
 
+    /// Wheel zoom while in Orbit mode: adjusts distance to `self.focus`
+    /// without moving `self.focus` off the framed target.
+    pub fn orbit_wheel(&mut self, notches: f32, shift: bool, prefs: &CameraPrefs) {
+        if !notches.is_finite() || notches == 0.0 {
+            return;
+        }
+        self.sync_d();
+        let speed = if shift { prefs.shift_speed } else { prefs.scroll_speed } as f64;
+        let dist = (self.focus_d - self.pos_d).length().max(0.5);
+        let next = if notches > 0.0 {
+            let step = (speed * notches as f64).min(dist * 0.5);
+            (dist - step).max(0.5)
+        } else {
+            let step = (speed * (-notches) as f64).min(dist * 0.75 + 2.0);
+            (dist + step).min(100_000.0)
+        };
+        self.set_pos_d(self.focus_d - self.forward().as_dvec3() * next);
+    }
+
     /// Wheel zoom, Studio's rule:
     /// each notch moves the camera and its focus point together by
     /// "Camera Mouse Wheel Speed" (15) studs, or "Camera Shift Speed" (0.2)
@@ -597,5 +616,27 @@ mod view_selector_tests {
                 "Shift-fly stalled at {dist} studs: moved {actual_travel}, want {expected_travel}"
             );
         }
+    }
+
+    #[test]
+    fn orbit_wheel_preserves_focus_and_clamps_distance() {
+        let prefs = CameraPrefs::default();
+        let mut cam = Camera::default();
+        let center = Vec3::new(10.0, 4.0, -6.0);
+        cam.frame(center, 2.0);
+        cam.mode = CameraMode::Orbit;
+        let initial_dist = cam.focus_distance();
+        cam.orbit_wheel(1.0, false, &prefs);
+        assert!((cam.focus - center).length() < 1e-4);
+        assert!(cam.focus_distance() < initial_dist && cam.focus_distance() >= 0.5);
+        for _ in 0..20 {
+            cam.orbit_wheel(2.0, false, &prefs);
+        }
+        assert!((cam.focus - center).length() < 1e-4);
+        assert!(cam.focus_distance() >= 0.5 - 1e-4);
+        let near = cam.focus_distance();
+        cam.orbit_wheel(-1.0, false, &prefs);
+        assert!((cam.focus - center).length() < 1e-4);
+        assert!(cam.focus_distance() > near);
     }
 }

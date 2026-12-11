@@ -33,14 +33,12 @@ pub const NEVER_REPLICATED: &[&str] = &["Camera"];
 
 /// Containers directly under a `Player` that replicate ONLY to that owning
 /// player, never to other clients (Roblox replication model: each client sees
-/// other `Player` objects and their `leaderstats`/public children, plus their
-/// `Character` in `Workspace`, but never another player's `PlayerGui`,
-/// `PlayerScripts`, `StarterGear`, or `Backpack`).
+/// other `Player` objects, their `leaderstats`, `Backpack`, `StarterGear`, and
+/// `Character` in `Workspace`, but never another player's `PlayerGui` or
+/// `PlayerScripts`).
 pub const PLAYER_PRIVATE_CONTAINERS: &[&str] = &[
     "PlayerGui",
     "PlayerScripts",
-    "StarterGear",
-    "Backpack",
 ];
 
 /// Properties that never replicate: the client keeps its own value (a
@@ -79,6 +77,9 @@ const REPLICATED_SERVICES: &[&str] = &[
     "ProximityPromptService",
     "PolicyService",
     "RobloxReplicatedStorage",
+    // (legacy unions' `CSGK…` meshes) [verified: Studio 0.750, a Folder put
+    // in the server's CSGDictionaryService reached the client's]
+    "CSGDictionaryService",
 ];
 
 fn is_not_replicated_prop(class: &str, prop: &str) -> bool {
@@ -228,12 +229,38 @@ fn wire_prop_variant(_class: &str, _prop: &str, v: Variant) -> Variant {
     }
 }
 
-/// Applies Roblox wire encoding to `Xfer` remote arguments in place (CFrames
-/// inside top-level arguments and nested tables).
+/// Flushes IEEE-754 subnormal floats to signed zero (matching Roblox wire encoding).
+#[inline]
+fn flush_sub_f64(x: f64) -> f64 {
+    if x != 0.0 && x.abs() < f64::MIN_POSITIVE { 0.0_f64.copysign(x) } else { x }
+}
+
+#[inline]
+fn flush_sub_f32(x: f32) -> f32 {
+    if x != 0.0 && x.abs() < f32::MIN_POSITIVE { 0.0_f32.copysign(x) } else { x }
+}
+
+/// Applies Roblox wire encoding to `Xfer` remote arguments in place (CFrames,
+/// subnormal floats, nested tables).
 pub fn wire_xfer(args: &mut [crate::runtime::Xfer]) {
     for a in args.iter_mut() {
         match a {
+            crate::runtime::Xfer::Num(n) => {
+                *n = flush_sub_f64(*n);
+            }
+            crate::runtime::Xfer::V3(v) => {
+                v.x = flush_sub_f32(v.x);
+                v.y = flush_sub_f32(v.y);
+                v.z = flush_sub_f32(v.z);
+            }
+            crate::runtime::Xfer::V2(v) => {
+                v.x = flush_sub_f32(v.x);
+                v.y = flush_sub_f32(v.y);
+            }
             crate::runtime::Xfer::CF(xf) => {
+                xf.pos.x = flush_sub_f32(xf.pos.x);
+                xf.pos.y = flush_sub_f32(xf.pos.y);
+                xf.pos.z = flush_sub_f32(xf.pos.z);
                 let x = xf.rot.x_axis;
                 let y = xf.rot.y_axis;
                 let z = xf.rot.z_axis;
@@ -1446,6 +1473,43 @@ fn arrive(
         map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
         return true;
     }
+    // Reconcile a replicated RightGrip Weld with any unmapped local RightGrip
+    // the client's tool_grip already created for the same handle, preventing
+    // duplicate welds on equipped tools.
+    let own_grip = server
+        .dom
+        .get_by_ref(r)
+        .filter(|i| i.name == "RightGrip" && rustudio_core::doc::is_a(&i.class, "Weld"))
+        .and_then(|si| {
+            let sp1 = match si.properties.get(&ustr("Part1")) {
+                Some(Variant::Ref(p1)) => map.s2c.get(p1).copied(),
+                _ => None,
+            };
+            let w = client.world_mut()?;
+            let d = w.d();
+            d.dom.get_by_ref(cp)?.children().iter().copied().find(|k| {
+                !map.c2s.contains_key(k)
+                    && d.dom.get_by_ref(*k).is_some_and(|ci| {
+                        ci.name == "RightGrip"
+                            && rustudio_core::doc::is_a(&ci.class, "Weld")
+                            && sp1.is_none_or(|cp1| {
+                                matches!(ci.properties.get(&ustr("Part1")), Some(Variant::Ref(p)) if *p == cp1)
+                            })
+                    })
+            })
+        });
+    if let Some(c) = own_grip {
+        map.link(r, c);
+        if let Some(si) = server.dom.get_by_ref(r) {
+            for k in ["C0", "C1", "Part0", "Part1"] {
+                if let Some(v) = si.properties.get(&ustr(k)) {
+                    let mapped = remap_value(server, c, k, v.clone(), map);
+                    client.apply_prop(c, k, mapped);
+                }
+            }
+        }
+        return true;
+    }
     let atomic = map.streaming.as_ref().is_some_and(|state| state.atomic(r));
     let parked = map.streaming.as_ref().is_some_and(|state| state.parked.contains_key(&r));
     let big = !whole && !atomic && !parked && server.dom.descendants_of(r).nth(PIECE).is_some();
@@ -1758,6 +1822,7 @@ fn apply_op(
                 return;
             };
             let v = wire_prop_variant(&class_str, &name, v);
+            crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));
             // An Animator's track slot: stored without Changed (hidden,
             // NotScriptable), then the client's own tracks follow it.
             if crate::anim_replicate::is_slot_origin_prop(&name).is_some()
@@ -3250,14 +3315,14 @@ mod tests {
             "#).eval().unwrap()
         };
 
-        // Client 1 sees its own PlayerGui/Backpack/StarterGear, both Players, Player1's leaderstats,
-        // NOT Player2's PlayerGui/Backpack, and Sword is still in Backpack (not in Workspace.Player1).
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|false");
-        // Client 2 sees its own PlayerGui/Backpack, both Players, Player1's leaderstats,
-        // NOT Player1's PlayerGui/Backpack/StarterGear!
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|false");
+        // Client 1 sees its own PlayerGui, both Players and their Backpack/StarterGear/leaderstats,
+        // NOT Player2's PlayerGui, and Sword is still in Backpack (not in Workspace.Player1).
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|false");
+        // Client 2 sees its own PlayerGui, both Players and their Backpack/StarterGear/leaderstats,
+        // NOT Player1's PlayerGui!
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|false");
 
-        // Equip Sword (move from Player1.Backpack -> Workspace.Player1): now BOTH clients see it!
+        // Equip Sword (move from Player1.Backpack -> Workspace.Player1): now BOTH clients see it in Workspace.Player1!
         {
             let mut sw = s.world_mut().unwrap();
             sw.dm().dom.transfer_within(tool, char1);
@@ -3269,10 +3334,10 @@ mod tests {
             apply(sw.d(), &c1, &mut map1, ops.clone());
             apply(sw.d(), &c2, &mut map2, ops);
         }
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|true");
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|true");
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|true");
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|true");
 
-        // Unequip Sword (move back to Player1.Backpack): Client 2 loses it, Client 1 keeps it in Backpack!
+        // Unequip Sword (move back to Player1.Backpack): leaves Workspace.Player1 on both clients.
         {
             let mut sw = s.world_mut().unwrap();
             sw.dm().dom.transfer_within(tool, p1_bp);
@@ -3284,9 +3349,9 @@ mod tests {
             apply(sw.d(), &c1, &mut map1, ops.clone());
             apply(sw.d(), &c2, &mut map2, ops);
         }
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|false");
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|false");
-        assert!(!map2.s2c.contains_key(&tool));
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|false");
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|false");
+        assert!(map2.s2c.contains_key(&tool));
         assert!(map1.s2c.contains_key(&tool));
     }
 
@@ -3387,5 +3452,71 @@ mod tests {
         map.begin_frame(1.0 / 60.0);
         map.begin_frame(1.0 / 60.0);
         assert_eq!(map.gate_client_remotes(vec![]).len(), 1);
+    }
+
+    /// A legacy union whose MeshData is a `CSGK…` key finds its mesh on the
+    /// client: CSGDictionaryService's entries replicate [verified: Studio
+    /// 0.750, a Folder put in the server's CSGDictionaryService reached the
+    /// client's].
+    #[test]
+    fn a_legacy_union_resolves_its_csg_dictionary_mesh_on_the_client() {
+        const KEY: &str = "CSGK62b5db54ca4f52fce1ca958f91edfb5c";
+        // A 1-triangle SolidMesh (version 0), as in rustudio-core's
+        // union_mesh_ignores_orphan_csgk_key_and_resolves_csg_dictionary.
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"SolidMesh");
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&3u64.to_le_bytes());
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for x in p {
+                blob.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for n in [0u64, 0, 0, 3] {
+            blob.extend_from_slice(&n.to_le_bytes());
+        }
+        blob.extend_from_slice(&[0u8, 1, 1]);
+        for _ in 0..3 {
+            blob.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let mut sd = Document::new_place();
+        let root = sd.dom.root_ref();
+        let dict = sd
+            .find_child(root, "CSGDictionaryService")
+            .unwrap_or_else(|| sd.dom.insert(root, InstanceBuilder::new("CSGDictionaryService").with_name("CSGDictionaryService")));
+        sd.dom.insert(
+            dict,
+            InstanceBuilder::new("BinaryStringValue")
+                .with_name(KEY)
+                .with_property("Value", rbx_dom_weak::types::BinaryString::from(blob)),
+        );
+        let ws = sd.workspace().unwrap();
+        let u = sd.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("LegacyUnion")
+                .with_property("MeshData", rbx_dom_weak::types::BinaryString::from(KEY.as_bytes().to_vec())),
+        );
+        sd.mark_tree(dict);
+        sd.mark_tree(u);
+        assert!(rustudio_core::mesh::union_mesh(&sd, u).is_some(), "server");
+        let (cd, map) = initial_client(&sd, "c".into());
+        assert!(rustudio_core::mesh::union_mesh(&cd, map.s2c[&u]).is_some(), "client");
+    }
+
+    /// A replicated property change counts toward Stats.DataSendKbps (as
+    /// before #147): a 1 MB string sends its instance and property ids (6
+    /// bytes) and the string (1 000 000 + 2).
+    #[test]
+    fn a_replicated_property_change_counts_toward_data_send_kbps() {
+        use crate::runtime::domains::services::perf;
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"local v = Instance.new("StringValue") v.Name = "Big" v.Parent = workspace"#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        s.lua.load("workspace.Big.Value = string.rep('x', 1000000)").exec().unwrap();
+        let before = perf::thread_bytes(true, false);
+        sync(&s, &c, &mut map, false);
+        assert_eq!(c.lua.load("return #workspace.Big.Value").eval::<i64>().unwrap(), 1_000_000);
+        assert_eq!(perf::thread_bytes(true, false) - before, 1_000_008);
     }
 }
