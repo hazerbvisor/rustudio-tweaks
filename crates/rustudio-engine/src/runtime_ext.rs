@@ -90,27 +90,33 @@ impl DeviceInput {
     }
 }
 
-/// The standard generic gamepad KeyCodes (16 buttons + 2 thumbsticks), used
-/// for the Device Simulator / virtual controller slot.
+/// A standard gamepad's inputs as Studio 0.750's GetSupportedGamepadKeyCodes
+/// lists them (used for the Device Simulator / virtual controller slot): its
+/// mapping's elements by SDL name (a, b, back, dpdown, dpleft, dpright, dpup,
+/// leftshoulder, leftstick, lefttrigger, leftx, lefty, rightshoulder,
+/// rightstick, righttrigger, rightx, righty, start, x, y), so each
+/// thumbstick comes once per axis.
 pub const STANDARD_GAMEPAD_KEYS: &[&str] = &[
     "ButtonA",
     "ButtonB",
-    "ButtonX",
-    "ButtonY",
-    "ButtonL1",
-    "ButtonL2",
-    "ButtonR1",
-    "ButtonR2",
-    "ButtonL3",
-    "ButtonR3",
-    "ButtonStart",
     "ButtonSelect",
-    "DPadUp",
     "DPadDown",
     "DPadLeft",
     "DPadRight",
+    "DPadUp",
+    "ButtonL1",
+    "ButtonL3",
+    "ButtonL2",
     "Thumbstick1",
+    "Thumbstick1",
+    "ButtonR1",
+    "ButtonR3",
+    "ButtonR2",
     "Thumbstick2",
+    "Thumbstick2",
+    "ButtonStart",
+    "ButtonX",
+    "ButtonY",
 ];
 
 /// One connected controller as the Play session reads it (rustudio-player
@@ -118,7 +124,8 @@ pub const STANDARD_GAMEPAD_KEYS: &[&str] = &[
 /// `Inputs::gamepads`. Inputs are named by their `Enum.KeyCode` item name.
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct GamepadDevice {
-    /// The inputs the controller has (`GetSupportedGamepadKeyCodes`, `GamepadSupports`).
+    /// The inputs the controller has, in Studio's order (a thumbstick once
+    /// per mapped axis: `GetSupportedGamepadKeyCodes`, `GamepadSupports`).
     pub keys: Vec<&'static str>,
     /// The buttons held now (`IsGamepadButtonDown`).
     pub held: Vec<&'static str>,

@@ -3135,11 +3135,15 @@ mod prompt_ui_tests {
             local pads = UIS:GetConnectedGamepads()
             assert(#pads == 1 and pads[1] == P1)
             assert(UIS:GetGamepadConnected(P1) and not UIS:GetGamepadConnected(P2))
-            assert(#UIS:GetNavigationGamepads() == 0)
-            UIS:SetNavigationGamepad(P1, true)
-            assert(UIS:IsNavigationGamepad(P1))
+            -- Studio 0.750: all eight slots navigate by default, connected or not.
             local nav = UIS:GetNavigationGamepads()
-            assert(#nav == 1 and nav[1] == P1)
+            assert(#nav == 8 and nav[1] == P1 and nav[8] == Enum.UserInputType.Gamepad8, #nav)
+            assert(UIS:IsNavigationGamepad(P2))
+            UIS:SetNavigationGamepad(P2, false)
+            nav = UIS:GetNavigationGamepads()
+            assert(#nav == 7 and nav[1] == P1 and nav[2] == Enum.UserInputType.Gamepad3, #nav)
+            UIS:SetNavigationGamepad(P2, true)
+            assert(#UIS:GetNavigationGamepads() == 8)
 
             assert(UIS:GamepadSupports(P1, K.ButtonA) == true)
             assert(UIS:GamepadSupports(P1, K.Thumbstick1) == true)
@@ -3150,19 +3154,31 @@ mod prompt_ui_tests {
                 #codes)
             assert(#UIS:GetSupportedGamepadKeyCodes(P2) == 0)
 
+            -- Studio 0.750: the same 24 InputObjects, in its order, for any slot.
+            local order = { "ButtonStart", "ButtonA", "ButtonSelect", "ButtonB", "ButtonX", "ButtonY", "ButtonL1",
+                "ButtonR1", "ButtonL2", "ButtonR2", "ButtonL3", "ButtonUp", "ButtonR3", "ButtonLeft", "DPadUp",
+                "DPadDown", "DPadLeft", "DPadRight", "Thumbstick1", "Thumbstick2", "ButtonCenter", "ButtonBack",
+                "ButtonDown", "ButtonRight" }
             local state = UIS:GetGamepadState(P1)
-            assert(#state == 3, #state)
+            assert(#state == 24, #state)
             local by = {}
-            for _, io in state do
+            for i, io in state do
                 assert(typeof(io) == "Instance" and io:IsA("InputObject") and io.UserInputType == P1)
+                assert(io.KeyCode.Name == order[i], io.KeyCode.Name)
                 by[io.KeyCode] = io
             end
+            assert(UIS:GetGamepadState(P1)[1] == state[1])
             assert(by[K.ButtonA].UserInputState == Enum.UserInputState.Begin)
             assert(by[K.ButtonA].Position == Vector3.zero)
             assert(by[K.ButtonB].UserInputState == Enum.UserInputState.End)
+            assert(by[K.ButtonY].UserInputState == Enum.UserInputState.End)
             assert(by[K.Thumbstick1].UserInputState == Enum.UserInputState.Change)
             assert(by[K.Thumbstick1].Position == Vector3.new(0.5, 0, 0), tostring(by[K.Thumbstick1].Position))
-            assert(#UIS:GetGamepadState(P2) == 0)
+            local state2 = UIS:GetGamepadState(P2)
+            assert(#state2 == 24 and state2[1].UserInputType == P2 and state2[1].KeyCode == K.ButtonStart)
+            for _, io in state2 do
+                assert(io.UserInputState == Enum.UserInputState.End and io.Position == Vector3.zero)
+            end
 
             assert(UIS:IsGamepadButtonDown(P1, K.ButtonA))
             assert(not UIS:IsGamepadButtonDown(P1, K.ButtonB))
@@ -3180,11 +3196,26 @@ mod prompt_ui_tests {
             local P1, K = Enum.UserInputType.Gamepad1, Enum.KeyCode
             assert(not UIS:GetGamepadConnected(P1))
             assert(#UIS:GetConnectedGamepads() == 0)
-            assert(#UIS:GetNavigationGamepads() == 0)
+            assert(#UIS:GetNavigationGamepads() == 8)
             assert(not UIS:GamepadSupports(P1, K.ButtonA))
             assert(#UIS:GetSupportedGamepadKeyCodes(P1) == 0)
-            assert(#UIS:GetGamepadState(P1) == 0)
+            local state = UIS:GetGamepadState(P1)
+            assert(#state == 24)
+            for _, io in state do
+                assert(io.UserInputState == Enum.UserInputState.End and io.Position == Vector3.zero)
+            end
             assert(not UIS:IsGamepadButtonDown(P1, K.ButtonA))
+        "#);
+        // A standard pad (the virtual controller's) lists Studio 0.750's 20.
+        world(&rt.lua).unwrap().input.gamepads[1] = Some(GamepadDevice::standard());
+        run(r#"
+            local names = {}
+            for _, k in game:GetService("UserInputService"):GetSupportedGamepadKeyCodes(Enum.UserInputType.Gamepad2) do
+                table.insert(names, k.Name)
+            end
+            local got = table.concat(names, ",")
+            assert(got == "ButtonA,ButtonB,ButtonSelect,DPadDown,DPadLeft,DPadRight,DPadUp,ButtonL1,ButtonL3,ButtonL2,"
+                .. "Thumbstick1,Thumbstick1,ButtonR1,ButtonR3,ButtonR2,Thumbstick2,Thumbstick2,ButtonStart,ButtonX,ButtonY", got)
         "#);
     }
 }

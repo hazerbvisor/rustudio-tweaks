@@ -207,33 +207,37 @@ impl Gamepads {
     }
 }
 
-/// The KeyCodes a controller has, from gilrs's mapping for it: a button is
-/// there when gilrs maps some element of the device to it (`button_code`),
-/// a stick when both its axes are mapped. A d-pad reported as a hat (two
-/// axes) is there too, since gilrs's default filters turn the hat into the
-/// four DPad buttons.
+/// The KeyCodes a controller has, from gilrs's mapping for it, in Studio's
+/// order (`STANDARD_GAMEPAD_KEYS`): a button is there when gilrs maps some
+/// element of the device to it (`button_code`), a thumbstick once for each
+/// of its mapped axes (X, then Y). A d-pad reported as a hat (two axes) is
+/// there too, since gilrs's default filters turn the hat into the four
+/// DPad buttons.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn supported_keys(pad: Gamepad<'_>) -> Vec<&'static str> {
     let hat = |axis| pad.axis_code(axis).is_some();
-    let mut keys: Vec<&'static str> = BUTTONS
-        .into_iter()
-        .filter(|(button, _)| {
-            pad.button_code(*button).is_some()
-                || match button {
-                    Button::DPadUp | Button::DPadDown => hat(Axis::DPadY),
-                    Button::DPadLeft | Button::DPadRight => hat(Axis::DPadX),
-                    _ => false,
-                }
+    let mut stick_axes = [0usize; 2];
+    rustudio_engine::runtime::ext::STANDARD_GAMEPAD_KEYS
+        .iter()
+        .copied()
+        .filter(|key| {
+            if let Some(i) = STICKS.iter().position(|(k, _, _)| k == key) {
+                let (_, x, y) = STICKS[i];
+                let axis = if stick_axes[i] == 0 { x } else { y };
+                stick_axes[i] += 1;
+                return pad.axis_code(axis).is_some();
+            }
+            BUTTONS.iter().any(|(button, k)| {
+                k == key
+                    && (pad.button_code(*button).is_some()
+                        || match button {
+                            Button::DPadUp | Button::DPadDown => hat(Axis::DPadY),
+                            Button::DPadLeft | Button::DPadRight => hat(Axis::DPadX),
+                            _ => false,
+                        })
+            })
         })
-        .map(|(_, key)| key)
-        .collect();
-    keys.extend(
-        STICKS
-            .into_iter()
-            .filter(|(_, x, y)| pad.axis_code(*x).is_some() && pad.axis_code(*y).is_some())
-            .map(|(key, _, _)| key),
-    );
-    keys
+        .collect()
 }
 
 /// Moves whatever holds Gamepad1 to the first free slot; returns where it
