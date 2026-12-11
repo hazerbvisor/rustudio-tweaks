@@ -1455,15 +1455,12 @@ local function cas_cancel(a)
     io.Delta = Vector3.zero
     cas_run_callback(a, a.name, Enum.UserInputState.Cancel, io)
 end
--- `skip`: the action of the name being bound again, which cas_unbind
--- cancels once (Studio 0.750: exactly one Cancel to the old callback).
--- The top action on the input is the covered one, even when it is `skip`.
-local function cas_cover(input, skip)
+local function cas_cover(input)
     for i = #action_list, 1, -1 do
         local b = action_list[i]
         for j = 1, #b.inputs do
             if cas_covers(input, b.inputs[j]) then
-                if b ~= skip then cas_cancel(b) end
+                cas_cancel(b)
                 return
             end
         end
@@ -1512,7 +1509,7 @@ local function cas_bind(self, at_priority, name_arg, fn_arg, touch_arg, ...)
         if hk == nil then
             error(CAS_INVALID_HOTKEY, 0)
         end
-        cas_cover(hk, actions[name])
+        cas_cover(hk)
         table.insert(inputs, hk)
     end
     cas_unbind(self, name)
