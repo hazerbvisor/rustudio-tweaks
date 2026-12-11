@@ -227,7 +227,10 @@ end)
             ),
         );
         let rt = Runtime::new().unwrap();
-        rt.enter(World::new(d, RunMode::Run));
+        // (A capture is the client's: the server refuses it.)
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
         rt.bind_globals().unwrap();
         rt.run_script(script);
         rt.step(1. / 60.);

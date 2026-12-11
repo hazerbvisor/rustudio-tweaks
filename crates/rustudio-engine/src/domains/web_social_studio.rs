@@ -2,7 +2,7 @@
 //! services do not make live writes in Studio.
 use super::*;
 #[derive(Clone)]
-struct AdReward(i64);
+pub(crate) struct AdReward(i64);
 impl mlua::UserData for AdReward {
     fn add_fields<F: mlua::UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "AdReward");

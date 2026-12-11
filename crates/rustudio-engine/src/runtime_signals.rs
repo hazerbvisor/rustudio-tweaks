@@ -302,13 +302,13 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     let key = (r, rbx_dom_weak::ustr(name));
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
-        let funcs: Vec<(Function, u8, Option<Ref>, Option<Table>)> = s
+        let funcs: Vec<(Function, u8, Option<Ref>, Option<Table>, bool)> = s
             .conns
             .get(&key)
             .map(|v| {
                 v.iter()
                     .filter(|c| c.id <= seq && ((c.ident >= super::security::CORE) == core_only))
-                    .map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone()))
+                    .map(|c| (c.func.clone(), c.ident, c.owner, c.env.clone(), c.parallel))
                     .collect()
             })
             .unwrap_or_default();
@@ -331,10 +331,11 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
         (funcs, waiters, removed)
     };
     if removed {
+        actor_scheduler::forget(lua, &key);
         super::prune_listener(lua, key.0);
     }
-    for (f, ident, owner, env) in funcs {
-        let th = domains::assets_cloud::scene::create_thread(lua, f.clone()).inspect(|th| {
+    for (f, ident, owner, env, parallel) in funcs {
+        let th = actor_vm::signal_thread(lua, &f, parallel).inspect(|th| {
             super::security::set(th, ident);
             super::security::set_script(lua, th, owner);
             crate::globals_parity::set_thread_env(lua, th, env.as_ref());
@@ -512,8 +513,12 @@ fn invoke_handler(
     owner: Option<Ref>,
     env: Option<Table>,
     call_args: Vec<Value>,
+    parallel: bool,
 ) {
+    // (An Actor's VM routes each resumption by phase: actor_vm::route.)
     let can_pool = env.is_none()
+        && !parallel
+        && !super::in_actor_vm(lua)
         && !rustudio_core::bench::lua_prof_on()
         && !crate::script_profiler::on()
         && !rustudio_core::bench::hitch_on()
@@ -552,9 +557,11 @@ fn invoke_handler(
         }
         return;
     }
-    let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).inspect(|(th, _)| {
-        super::security::set_script(lua, th, owner);
-        crate::globals_parity::set_thread_env(lua, th, env.as_ref());
+    let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).and_then(|(th, reusable)| {
+        actor_vm::set_parallel(lua, &th, parallel)?;
+        super::security::set_script(lua, &th, owner);
+        crate::globals_parity::set_thread_env(lua, &th, env.as_ref());
+        Ok((th, reusable))
     });
     match th {
         Ok((th, reusable)) => {
@@ -603,7 +610,7 @@ pub(crate) unsafe fn fire_bindable_direct(
             }
         }
         let Some((immediate, seq)) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
-            (w.signal_mode != SignalMode::Deferred && w.now.is_empty(), w.conn_seq)
+            (w.signal_mode != SignalMode::Deferred && w.now.is_empty() && w.actor_owner.is_none() && !w.has_actors, w.conn_seq)
         }) else {
             return false;
         };
@@ -808,6 +815,9 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
     }
     let ancestry = rustudio_core::ukey!("AncestryChanged");
     let has_sent = args.iter().any(super::table_copy::is_sent_arg);
+    // An Actor's VM takes the general path: each handler thread carries its
+    // phase (ConnectParallel) and resumes through actor_vm::route.
+    let in_actor = super::in_actor_vm(lua);
     let plan = match unsafe {
         lua.with_fast_slot_mut::<SLOT_SIGNALS, Signals, _>(|s| {
             let has_waiters = !s.waiters.is_empty() && s.waiters.get(key).is_some_and(|w| !w.is_empty());
@@ -816,7 +826,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 && s.destroyed_ancestry
                     .get(&key.0)
                     .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty());
-            if has_sent || has_waiters || has_retired {
+            if has_sent || has_waiters || has_retired || in_actor {
                 FastPlan::Fallback
             } else {
                 let Some(v) = s.conns.get(key) else {
@@ -858,8 +868,9 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
         FastPlan::One { func, f_script, ident, owner, env, removed } => {
             rustudio_core::bench::add("dis_resumes", 0.0, 1);
             let call_args = super::table_copy::materialize_args_owned(lua, args);
-            invoke_handler(lua, &key.1, func, f_script, ident, owner, env, call_args);
+            invoke_handler(lua, &key.1, func, f_script, ident, owner, env, call_args, false);
             if removed {
+                actor_scheduler::forget(lua, key);
                 super::prune_listener(lua, key.0);
             }
             return;
@@ -1053,6 +1064,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                     c.owner,
                     c.env.clone(),
                     call_args,
+                    false,
                 );
             }
             if let Some((hk, th)) = held {
@@ -1062,6 +1074,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 super::end_budget(lua);
             }
             if removed {
+                actor_scheduler::forget(lua, key);
                 super::prune_listener(lua, key.0);
             }
             return;
@@ -1081,6 +1094,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
             env: Option<Table>,
             once: bool,
             retired: bool,
+            parallel: bool,
         },
         Waiter {
             id: u64,
@@ -1101,6 +1115,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                     env: c.env.clone(),
                     once: c.once,
                     retired: false,
+                    parallel: c.parallel,
                 });
             }
         }
@@ -1117,6 +1132,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                             env: c.env.clone(),
                             once: c.once,
                             retired: true,
+                            parallel: c.parallel,
                         });
                     }
                 }
@@ -1150,7 +1166,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
     let mut args_opt = Some(args);
     for (idx, target) in targets.into_iter().enumerate() {
         match target {
-            Target::Handler { id, func: f, f_script, ident, owner, env, once, retired } => {
+            Target::Handler { id, func: f, f_script, ident, owner, env, once, retired, parallel } => {
                 // Verify connection was not disconnected by an earlier handler in this fire,
                 // and consume `Once` connections atomically before invoking them.
                 let still_live = {
@@ -1174,7 +1190,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 } else {
                     super::table_copy::materialize_args(lua, args_opt.as_deref().unwrap())
                 };
-                invoke_handler(lua, &key.1, f, f_script, ident, owner, env, call_args);
+                invoke_handler(lua, &key.1, f, f_script, ident, owner, env, call_args, parallel);
             }
             Target::Waiter { th, .. } => {
                 let call_args = if idx + 1 == len {
@@ -1199,6 +1215,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
         }
     }
     if removed {
+        actor_scheduler::forget(lua, key);
         super::prune_listener(lua, key.0);
     }
 }

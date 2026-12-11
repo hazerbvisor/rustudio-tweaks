@@ -1,6 +1,6 @@
 -- rustudio engine library: services and members written in Luau, following
 -- the public Roblox docs. Loaded once per runtime after the prelude.
-local create, fire, rs_params_object = ...
+local create, fire, rs_params_object, connect = ...
 local M = __rs_lua_methods
 -- The running thread's identity (src/security.rs; the globals go after load).
 local rs_identity = __rs_identity
@@ -494,10 +494,21 @@ function M.GetActor(self)
     return nil
 end
 
--- Actor messaging. One Luau state per side here, so a parallel handler
--- runs like a serial one (task.desynchronize / synchronize are no-ops);
--- either kind runs at the next resumption point after SendMessage.
-local actor_topics = setmetatable({}, { __mode = "k" })
+-- Actor messaging. Each Actor runs its scripts in its own Luau VM
+-- (runtime/actor_vm.rs): SendMessage copies the arguments as Studio does,
+-- then hands them to the engine, which delivers them to the bound
+-- callbacks of the owning VM at its next resumption point, in parallel for
+-- BindToMessageParallel.
+do
+local switch, send = __rs_actor_phase, __rs_actor_send
+local owns = __rs_actor_owns
+-- (Named: Studio's read "synchronize"/"desynchronize" in debug.info.)
+function task.synchronize()
+    if switch(coroutine.running(), false) then coroutine.yield() end
+end
+function task.desynchronize()
+    if switch(coroutine.running(), true) then coroutine.yield() end
+end
 local function actor_copy(v, seen)
     local tv = type(v)
     if tv == "function" or tv == "thread" then return nil end
@@ -551,23 +562,16 @@ local function actor_copy(v, seen)
     seen[v] = nil
     return out
 end
-local function bind_message(actor, topic, fn)
+local function bind_message(actor, topic, fn, parallel)
     if fn == nil then error("Argument 2 missing or nil", 0) end
     if type(fn) ~= "function" then error("Unable to cast " .. typeof(fn) .. " to Function", 0) end
     if topic == nil then error("Argument 1 missing or nil", 0) end
     topic = tostring(topic)
-    local topics = actor_topics[actor]
-    if not topics then topics = {}; actor_topics[actor] = topics end
-    local list = topics[topic]
-    if not list then list = {}; topics[topic] = list end
-    local c = { Connected = true, fn = fn }
-    function c.Disconnect() c.Connected = false; local i = table.find(list, c); if i then table.remove(list, i) end end
-    c.disconnect = c.Disconnect
-    table.insert(list, c)
-    return c
+    if not owns(actor) then error("rustudio: bind messages from the owning Actor", 0) end
+    return connect(actor, "ActorMessage:" .. topic, fn, false, false, parallel)
 end
 function M.BindToMessage(self, topic, fn) return bind_message(self, topic, fn) end
-function M.BindToMessageParallel(self, topic, fn) return bind_message(self, topic, fn) end
+function M.BindToMessageParallel(self, topic, fn) return bind_message(self, topic, fn, true) end
 function M.SendMessage(self, topic, ...)
     if topic == nil then error("Argument 1 missing or nil", 0) end
     if not self:IsDescendantOf(game) then
@@ -580,24 +584,9 @@ function M.SendMessage(self, topic, ...)
     for i = 1, raw.n do
         validated[i] = actor_copy(raw[i], {})
     end
-    local actor = self
-    task.defer(function()
-        local list = actor_topics[actor] and actor_topics[actor][topic]
-        if not list then return end
-        for _, c in table.clone(list) do
-            if c.Connected then
-                local delivery = table.create(raw.n)
-                for i = 1, raw.n do
-                    delivery[i] = actor_copy(validated[i], {})
-                end
-                task.spawn(c.fn, table.unpack(delivery, 1, raw.n))
-            end
-        end
-    end)
+    send(self, topic, table.unpack(validated, 1, raw.n))
 end
--- (Named: Studio's read "synchronize"/"desynchronize" in debug.info.)
-if not task.synchronize then function task.synchronize() end end
-if not task.desynchronize then function task.desynchronize() end end
+end
 
 ------------------------------------------------------------ AnimationTrack
 -- Tracks play KeyframeSequences (registered with KeyframeSequenceProvider,
@@ -2386,16 +2375,14 @@ Content = {
 }
 
 ------------------------------------------------- SharedTableRegistry
--- SharedTable itself is src/sharedtable.rs. One Luau state per side here,
--- so a SharedTable is shared by reference across every script and Actor of
--- that side; the registry hands out the same object by name.
-local shared_tables = {}
-function M.GetSharedTable(self, name)
-    local t = shared_tables[name]
-    if not t then t = SharedTable.new(); shared_tables[name] = t end
-    return t
+-- SharedTable itself is src/sharedtable.rs. The registry is one per side,
+-- shared by the side's Luau VM and every Actor's: it hands out the same
+-- table by name in each of them.
+do
+local get, set = __rs_get_shared, __rs_set_shared
+function M.GetSharedTable(self, name) return get(name) end
+function M.SetSharedTable(self, name, t) set(name, t) end
 end
-function M.SetSharedTable(self, name, t) shared_tables[name] = t end
 
 ---------------------------------------------------------------- RunService
 -- Bound functions run every frame in priority order (lowest first), before
