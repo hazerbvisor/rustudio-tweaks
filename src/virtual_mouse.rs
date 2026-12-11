@@ -432,12 +432,44 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
         }
     }
 
+    let ops = {
+        let Ok(mut q) = QUEUE.lock() else {
+            return;
+        };
+        std::mem::take(&mut *q)
+    };
+
+    // Determine whether Android hardware pointer capture is already active or
+    // becoming active on this frame. While captured (or transitioning into
+    // capture), drop any stale uncaptured winit pointer events (`PointerMoved`,
+    // `PointerButton`, `PointerGone` — including `ACTION_CANCEL` button-ups
+    // emitted by Android when `requestPointerCapture()` steals the stream) so
+    // they cannot abort an in-progress RMB camera drag or jump the cursor.
+    let mut in_or_entering_capture = VIRTUAL_MOUSE
+        .lock()
+        .map(|vm| vm.is_captured)
+        .unwrap_or(false);
+    for op in &ops {
+        match op {
+            VirtualMouseOp::PointerCaptureChanged(cap) => in_or_entering_capture = *cap,
+            VirtualMouseOp::HardwareMouseDetected(false) => in_or_entering_capture = false,
+            _ => {}
+        }
+    }
+
     // Keep uncaptured OS/winit mouse position and button state mirrored into
     // `VIRTUAL_MOUSE` so engaging Android pointer capture mid-RMB-drag never
     // teleports the cursor to a stale position (e.g. pre-rotation center /
     // bottom-left) or injects duplicate button presses (#156).
     let has_touch = raw.events.iter().any(|e| matches!(e, Event::Touch { .. }));
-    if !has_touch {
+    if !has_touch && in_or_entering_capture {
+        raw.events.retain(|e| {
+            !matches!(
+                e,
+                Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone
+            )
+        });
+    } else if !has_touch {
         if let Ok(mut vm) = VIRTUAL_MOUSE.lock() {
             if !vm.is_captured && (!vm.soft_active || vm.active) {
                 for ev in &raw.events {
@@ -504,37 +536,41 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
         }
     }
 
-    let ops = {
-        let Ok(mut q) = QUEUE.lock() else {
-            return;
-        };
-        if q.is_empty() {
-            sync_mouse_lock_active();
-            return;
-        }
-        std::mem::take(&mut *q)
-    };
+    if ops.is_empty() {
+        sync_mouse_lock_active();
+        return;
+    }
 
     let current_modifiers = ctx.input(|i| i.modifiers);
     for op in ops {
         match op {
             VirtualMouseOp::HardwareMouseDetected(active) => {
                 let mut vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+                let was_active = vm.active;
                 vm.active = active;
                 if !active {
-                    let prev_buttons = vm.buttons;
-                    let release_pos = vm.drag_pos;
                     vm.is_captured = false;
-                    vm.buttons = 0;
-                    vm.locked_look = false;
-                    vm.right_press_pos = None;
-                    release_held_buttons(raw, prev_buttons, release_pos, current_modifiers);
+                    #[cfg(target_os = "android")]
+                    winit::platform::android::set_pointer_capture_active(false);
+                    if was_active && !vm.soft_active {
+                        let prev_buttons = vm.buttons;
+                        let release_pos = vm.drag_pos;
+                        vm.buttons = 0;
+                        vm.locked_look = false;
+                        vm.right_press_pos = None;
+                        release_held_buttons(raw, prev_buttons, release_pos, current_modifiers);
+                    }
                 }
             }
             VirtualMouseOp::PointerCaptureChanged(has_capture) => {
                 let mut vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+                let was_captured = vm.is_captured;
                 vm.is_captured = has_capture;
+                #[cfg(target_os = "android")]
                 if !has_capture {
+                    winit::platform::android::set_pointer_capture_active(false);
+                }
+                if !has_capture && was_captured {
                     let prev_buttons = vm.buttons;
                     let release_pos = vm.drag_pos;
                     vm.buttons = 0;
@@ -1748,9 +1784,7 @@ impl VirtualMousePad {
 
         // Inset inside display cutouts / notches so neither the pad nor the
         // edge-docked restore pill sits inside a cutout or back-swipe edge.
-        let zoom = ctx.zoom_factor().max(0.5);
-        let [raw_l, raw_t, raw_r, raw_b] =
-            android_bridge::safe_insets_dp(ctx.pixels_per_point()).map(|v| v / zoom);
+        let [raw_l, raw_t, raw_r, raw_b] = android_bridge::safe_insets_for(ctx);
         let win = ctx.viewport_rect();
         let inset_l = (win.min.x + raw_l - safe_rect.min.x).max(0.0);
         let inset_t = (win.min.y + raw_t - safe_rect.min.y).max(0.0);
@@ -3124,6 +3158,116 @@ mod tests {
         assert!(
             btns_up.iter().any(|&(_, b, pressed)| b == 1 && !pressed),
             "expected recorded primary release, got {btns_up:?}"
+        );
+    }
+
+    #[test]
+    fn entering_pointer_capture_strips_stale_winit_cancel_release_and_preserves_rmb_look() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 400.0));
+        let mut vm = VirtualMousePad::new();
+        on_hardware_mouse_detected(true);
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![]);
+
+        let rmb_pos = Pos2::new(420.0, 180.0);
+        let _ = pump_frame(
+            &ctx,
+            &mut vm,
+            screen,
+            vec![
+                Event::PointerMoved(rmb_pos),
+                Event::PointerButton {
+                    pos: rmb_pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(is_locked_look());
+
+        // Simulate Android cancelling the uncaptured stream on the exact frame
+        // pointer capture activates while captured relative deltas arrive.
+        on_pointer_capture_changed(true);
+        on_mouse_capture(ACTION_MOVE, 18.0, -9.0, BUTTON_SECONDARY, 0, 0.0, 0.0, -1.0, -1.0, true);
+        let raw_mid = pump_frame(
+            &ctx,
+            &mut vm,
+            screen,
+            vec![
+                Event::PointerMoved(Pos2::ZERO),
+                Event::PointerButton {
+                    pos: Pos2::ZERO,
+                    button: PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(is_locked_look(), "stale uncaptured cancel must not drop locked_look");
+        assert!(
+            !raw_mid.events.iter().any(|e| matches!(
+                e,
+                Event::PointerButton { button: PointerButton::Secondary, pressed: false, .. }
+            )),
+            "stale uncaptured cancel must not leak RMB release into egui: {:?}",
+            raw_mid.events
+        );
+        assert!(
+            raw_mid.events.iter().any(|e| matches!(e, Event::MouseMoved(d) if (d.x - 18.0).abs() < 1e-3 && (d.y + 9.0).abs() < 1e-3)),
+            "captured relative deltas must still stream: {:?}",
+            raw_mid.events
+        );
+        assert_eq!(cursor_pos(), Some(rmb_pos));
+    }
+
+    #[test]
+    fn soft_virtual_mouse_rmb_look_survives_stray_hardware_mouse_and_capture_false_events() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 400.0));
+        let mut vm = VirtualMousePad::new();
+        run_show(&ctx, &mut vm, screen);
+        let pad_rect = vm.pad_rect().unwrap();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new(VM_VIEWPORT_ZONES_KEY), (screen, vec![pad_rect]));
+        });
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![]);
+
+        let rmb = vm.rmb_rect.center();
+        let tp = vm.trackpad_rect.center();
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![touch_ev(100, TouchPhase::Start, rmb)]);
+        assert!(is_locked_look());
+
+        // Stray hardware-mouse-off / capture-off callbacks while only soft virtual
+        // mouse is active must not cancel RMB look or release held soft buttons.
+        on_hardware_mouse_detected(false);
+        on_pointer_capture_changed(false);
+        let raw_drag = pump_frame(
+            &ctx,
+            &mut vm,
+            screen,
+            vec![
+                touch_ev(101, TouchPhase::Start, tp),
+                touch_ev(101, TouchPhase::Move, tp + Vec2::new(20.0, -10.0)),
+            ],
+        );
+        assert!(is_locked_look(), "soft virtual mouse RMB look must stay active");
+        assert!(
+            !raw_drag.events.iter().any(|e| matches!(
+                e,
+                Event::PointerButton { button: PointerButton::Secondary, pressed: false, .. }
+            )),
+            "stray callbacks must not release soft RMB: {:?}",
+            raw_drag.events
+        );
+        assert!(
+            raw_drag.events.iter().any(|e| matches!(e, Event::MouseMoved(d) if d.x > 0.0 && d.y < 0.0)),
+            "soft trackpad deltas must still stream: {:?}",
+            raw_drag.events
         );
     }
 }

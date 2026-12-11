@@ -36,6 +36,11 @@ pub(crate) use crate::cursor::{
 pub(crate) use crate::icon::NoIcon as PlatformIcon;
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
+static POINTER_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_pointer_capture_active(active: bool) {
+    POINTER_CAPTURE_ACTIVE.store(active, Ordering::Relaxed);
+}
 
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
 /// equates to an infinite timeout, not a zero timeout (so can't just use
@@ -329,107 +334,126 @@ impl<T: 'static> EventLoop<T> {
         callback(event::Event::NewEvents(cause), self.window_target());
 
         if let Some(event) = main_event {
-            trace!("Handling main event {:?}", event);
-
-            match event {
-                MainEvent::InitWindow { .. } => {
-                    callback(event::Event::Resumed, self.window_target());
-                },
-                MainEvent::TerminateWindow { .. } => {
-                    self.sync_modifiers(ModifiersState::empty(), callback);
-                    self.mouse_synthetic_primary = false;
-                    self.sync_mouse_buttons(event::DeviceId(DeviceId(0)), 0, callback);
-                    callback(event::Event::Suspended, self.window_target());
-                },
-                MainEvent::WindowResized { .. } => resized = true,
-                MainEvent::RedrawNeeded { .. } => pending_redraw = true,
-                MainEvent::ContentRectChanged { .. } => {
-                    warn!("TODO: find a way to notify application of content rect change");
-                },
-                MainEvent::GainedFocus => {
-                    HAS_FOCUS.store(true, Ordering::Relaxed);
-                    callback(
-                        event::Event::WindowEvent {
-                            window_id: window::WindowId(WindowId),
-                            event: event::WindowEvent::Focused(true),
-                        },
-                        self.window_target(),
-                    );
-                },
-                MainEvent::LostFocus => {
-                    HAS_FOCUS.store(false, Ordering::Relaxed);
-                    self.sync_modifiers(ModifiersState::empty(), callback);
-                    self.mouse_synthetic_primary = false;
-                    self.sync_mouse_buttons(event::DeviceId(DeviceId(0)), 0, callback);
-                    callback(
-                        event::Event::WindowEvent {
-                            window_id: window::WindowId(WindowId),
-                            event: event::WindowEvent::Focused(false),
-                        },
-                        self.window_target(),
-                    );
-                },
-                MainEvent::ConfigChanged { .. } => {
-                    let monitor = MonitorHandle::new(self.android_app.clone());
-                    let old_scale_factor = monitor.scale_factor();
-                    let scale_factor = monitor.scale_factor();
-                    if (scale_factor - old_scale_factor).abs() < f64::EPSILON {
-                        let new_inner_size = Arc::new(Mutex::new(
-                            MonitorHandle::new(self.android_app.clone()).size(),
-                        ));
-                        let event = event::Event::WindowEvent {
-                            window_id: window::WindowId(WindowId),
-                            event: event::WindowEvent::ScaleFactorChanged {
-                                inner_size_writer: InnerSizeWriter::new(Arc::downgrade(
-                                    &new_inner_size,
-                                )),
-                                scale_factor,
-                            },
-                        };
-                        callback(event, self.window_target());
-                    }
-                },
-                MainEvent::LowMemory => {
-                    callback(event::Event::MemoryWarning, self.window_target());
-                },
-                MainEvent::Start => {
-                    // XXX: how to forward this state to applications?
-                    warn!("TODO: forward onStart notification to application");
-                },
-                MainEvent::Resume { .. } => {
-                    debug!("App Resumed - is running");
-                    self.running = true;
-                },
-                MainEvent::SaveState { .. } => {
-                    // XXX: how to forward this state to applications?
-                    // XXX: also how do we expose state restoration to apps?
-                    warn!("TODO: forward saveState notification to application");
-                },
-                MainEvent::Pause => {
-                    debug!("App Paused - stopped running");
-                    self.running = false;
-                },
-                MainEvent::Stop => {
-                    // XXX: how to forward this state to applications?
-                    warn!("TODO: forward onStop notification to application");
-                },
-                MainEvent::Destroy => {
-                    // XXX: maybe exit mainloop to drop things before being
-                    // killed by the OS?
-                    warn!("TODO: forward onDestroy notification to application");
-                },
-                MainEvent::InsetsChanged { .. } => {
-                    // XXX: how to forward this state to applications?
-                    warn!("TODO: handle Android InsetsChanged notification");
-                },
-                unknown => {
-                    trace!("Unknown MainEvent {unknown:?} (ignored)");
-                },
-            }
+            self.handle_main_event(event, &mut pending_redraw, &mut resized, callback);
         } else {
             trace!("No main event to handle");
         }
 
+        self.finish_iteration(pending_redraw, resized, callback);
+    }
+
+    fn handle_main_event<F>(
+        &mut self,
+        event: MainEvent<'_>,
+        pending_redraw: &mut bool,
+        resized: &mut bool,
+        callback: &mut F,
+    ) where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        trace!("Handling main event {:?}", event);
+
+        match event {
+            MainEvent::InitWindow { .. } => {
+                callback(event::Event::Resumed, self.window_target());
+            },
+            MainEvent::TerminateWindow { .. } => {
+                self.sync_modifiers(ModifiersState::empty(), callback);
+                self.mouse_synthetic_primary = false;
+                self.sync_mouse_buttons(event::DeviceId(DeviceId(0)), 0, callback);
+                callback(event::Event::Suspended, self.window_target());
+            },
+            MainEvent::WindowResized { .. } => *resized = true,
+            MainEvent::RedrawNeeded { .. } => *pending_redraw = true,
+            MainEvent::ContentRectChanged { .. } => {
+                warn!("TODO: find a way to notify application of content rect change");
+            },
+            MainEvent::GainedFocus => {
+                HAS_FOCUS.store(true, Ordering::Relaxed);
+                callback(
+                    event::Event::WindowEvent {
+                        window_id: window::WindowId(WindowId),
+                        event: event::WindowEvent::Focused(true),
+                    },
+                    self.window_target(),
+                );
+            },
+            MainEvent::LostFocus => {
+                HAS_FOCUS.store(false, Ordering::Relaxed);
+                self.sync_modifiers(ModifiersState::empty(), callback);
+                self.mouse_synthetic_primary = false;
+                self.sync_mouse_buttons(event::DeviceId(DeviceId(0)), 0, callback);
+                callback(
+                    event::Event::WindowEvent {
+                        window_id: window::WindowId(WindowId),
+                        event: event::WindowEvent::Focused(false),
+                    },
+                    self.window_target(),
+                );
+            },
+            MainEvent::ConfigChanged { .. } => {
+                let monitor = MonitorHandle::new(self.android_app.clone());
+                let old_scale_factor = monitor.scale_factor();
+                let scale_factor = monitor.scale_factor();
+                if (scale_factor - old_scale_factor).abs() < f64::EPSILON {
+                    let new_inner_size = Arc::new(Mutex::new(
+                        MonitorHandle::new(self.android_app.clone()).size(),
+                    ));
+                    let event = event::Event::WindowEvent {
+                        window_id: window::WindowId(WindowId),
+                        event: event::WindowEvent::ScaleFactorChanged {
+                            inner_size_writer: InnerSizeWriter::new(Arc::downgrade(
+                                &new_inner_size,
+                            )),
+                            scale_factor,
+                        },
+                    };
+                    callback(event, self.window_target());
+                }
+            },
+            MainEvent::LowMemory => {
+                callback(event::Event::MemoryWarning, self.window_target());
+            },
+            MainEvent::Start => {
+                // XXX: how to forward this state to applications?
+                warn!("TODO: forward onStart notification to application");
+            },
+            MainEvent::Resume { .. } => {
+                debug!("App Resumed - is running");
+                self.running = true;
+            },
+            MainEvent::SaveState { .. } => {
+                // XXX: how to forward this state to applications?
+                // XXX: also how do we expose state restoration to apps?
+                warn!("TODO: forward saveState notification to application");
+            },
+            MainEvent::Pause => {
+                debug!("App Paused - stopped running");
+                self.running = false;
+            },
+            MainEvent::Stop => {
+                // XXX: how to forward this state to applications?
+                warn!("TODO: forward onStop notification to application");
+            },
+            MainEvent::Destroy => {
+                // XXX: maybe exit mainloop to drop things before being
+                // killed by the OS?
+                warn!("TODO: forward onDestroy notification to application");
+            },
+            MainEvent::InsetsChanged { .. } => {
+                // XXX: how to forward this state to applications?
+                warn!("TODO: handle Android InsetsChanged notification");
+            },
+            unknown => {
+                trace!("Unknown MainEvent {unknown:?} (ignored)");
+            },
+        }
+    }
+
+    fn finish_iteration<F>(&mut self, mut pending_redraw: bool, resized: bool, callback: &mut F)
+    where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
         // temporarily decouple `android_app` from `self` so we aren't holding
         // a borrow of `self` while iterating
         let android_app = self.android_app.clone();
@@ -456,7 +480,7 @@ impl<T: 'static> EventLoop<T> {
             }
         }
 
-        if self.running {
+        if self.running && !self.exiting() {
             if resized {
                 let size = if let Some(native_window) = self.android_app.native_window().as_ref() {
                     let width = native_window.width() as _;
@@ -600,48 +624,60 @@ impl<T: 'static> EventLoop<T> {
                         self.sync_mouse_buttons(device_id, mask, callback);
                     },
                     _ if is_mouse_device => {
-                        if motion_event.pointer_count() > 0 {
-                            let pointer = motion_event.pointer_at_index(0);
-                            let position =
-                                PhysicalPosition { x: pointer.x() as f64, y: pointer.y() as f64 };
-                            callback(
-                                event::Event::WindowEvent {
-                                    window_id,
-                                    event: event::WindowEvent::CursorMoved { device_id, position },
+                        if matches!(action, MotionAction::Cancel)
+                            && POINTER_CAPTURE_ACTIVE.load(Ordering::Relaxed)
+                        {
+                            // rustudio: Android cancels the active uncaptured mouse stream
+                            // when `View.requestPointerCapture()` hands the pointer off to
+                            // `OnCapturedPointerListener`. Reset winit's local button state
+                            // silently so we don't synthesize a fake button-up or cursor
+                            // jump that aborts an in-progress RMB camera drag.
+                            self.mouse_synthetic_primary = false;
+                            self.mouse_buttons = 0;
+                        } else {
+                            if motion_event.pointer_count() > 0 {
+                                let pointer = motion_event.pointer_at_index(0);
+                                let position =
+                                    PhysicalPosition { x: pointer.x() as f64, y: pointer.y() as f64 };
+                                callback(
+                                    event::Event::WindowEvent {
+                                        window_id,
+                                        event: event::WindowEvent::CursorMoved { device_id, position },
+                                    },
+                                    self.window_target(),
+                                );
+                            }
+                            let raw_mask = mouse_button_mask(motion_event.button_state());
+                            let next_mask = match action {
+                                MotionAction::Cancel => {
+                                    self.mouse_synthetic_primary = false;
+                                    0
                                 },
-                                self.window_target(),
-                            );
+                                MotionAction::Up => {
+                                    self.mouse_synthetic_primary = false;
+                                    raw_mask
+                                },
+                                MotionAction::Down => {
+                                    if raw_mask == 0 && self.mouse_buttons == 0 {
+                                        self.mouse_synthetic_primary = true;
+                                        BTN_LEFT
+                                    } else {
+                                        self.mouse_synthetic_primary = false;
+                                        raw_mask
+                                    }
+                                },
+                                MotionAction::Move => {
+                                    if self.mouse_synthetic_primary && raw_mask == 0 {
+                                        BTN_LEFT
+                                    } else {
+                                        self.mouse_synthetic_primary = false;
+                                        raw_mask
+                                    }
+                                },
+                                _ => raw_mask,
+                            };
+                            self.sync_mouse_buttons(device_id, next_mask, callback);
                         }
-                        let raw_mask = mouse_button_mask(motion_event.button_state());
-                        let next_mask = match action {
-                            MotionAction::Cancel => {
-                                self.mouse_synthetic_primary = false;
-                                0
-                            },
-                            MotionAction::Up => {
-                                self.mouse_synthetic_primary = false;
-                                raw_mask
-                            },
-                            MotionAction::Down => {
-                                if raw_mask == 0 && self.mouse_buttons == 0 {
-                                    self.mouse_synthetic_primary = true;
-                                    BTN_LEFT
-                                } else {
-                                    self.mouse_synthetic_primary = false;
-                                    raw_mask
-                                }
-                            },
-                            MotionAction::Move => {
-                                if self.mouse_synthetic_primary && raw_mask == 0 {
-                                    BTN_LEFT
-                                } else {
-                                    self.mouse_synthetic_primary = false;
-                                    raw_mask
-                                }
-                            },
-                            _ => raw_mask,
-                        };
-                        self.sync_mouse_buttons(device_id, next_mask, callback);
                     },
                     _ => {
                         let phase = match action {
@@ -823,6 +859,20 @@ impl<T: 'static> EventLoop<T> {
         }
     }
 
+    fn update_cause(&mut self, start: Instant) {
+        self.cause = match self.control_flow() {
+            ControlFlow::Poll => StartCause::Poll,
+            ControlFlow::Wait => StartCause::WaitCancelled { start, requested_resume: None },
+            ControlFlow::WaitUntil(deadline) => {
+                if Instant::now() < deadline {
+                    StartCause::WaitCancelled { start, requested_resume: Some(deadline) }
+                } else {
+                    StartCause::ResumeTimeReached { start, requested_resume: deadline }
+                }
+            },
+        };
+    }
+
     fn poll_events_with_timeout<F>(&mut self, mut timeout: Option<Duration>, mut callback: F)
     where
         F: FnMut(event::Event<T>, &RootAEL),
@@ -847,85 +897,125 @@ impl<T: 'static> EventLoop<T> {
                 min_timeout(control_flow_timeout, timeout)
             };
 
+        // rustudio: `ALooper_pollOnce` prioritizes `mWakeEventFd`, and continuous
+        // 50+ FPS redraws or touch input (`LOOPER_ID_INPUT`) can starve
+        // `LOOPER_ID_MAIN` (the `NativeActivity` command pipe), leaving Android's
+        // Java UI thread blocked in `cond.wait()` until ANR triggers.
+        //
+        // Fix:
+        // 1. Always drain queued `LOOPER_ID_MAIN` events after any non-timeout poll
+        //    (including `Wake` while `!self.running`, `InputAvailable`, and
+        //    `AppCmd::InputQueueChanged` which does not invoke the closure).
+        // 2. Dispatch all drained `MainEvent`s in a single `NewEvents`..`AboutToWait`
+        //    batch, deferring `input_events_iter()`, `RedrawRequested`, and
+        //    `AboutToWait` until after the drain loop so `LOOPER_ID_INPUT` stays
+        //    detached, `AboutToWait` cannot re-arm `ALooper_wake()` mid-drain, and
+        //    at most one frame renders per poll cycle (no double-rendering).
         let app = self.android_app.clone(); // Don't borrow self as part of poll expression
-        let mut saw_wake = false;
-        let mut handled_main = false;
-        let mut run_iter = false;
+        let mut started = false;
+        let mut pending_redraw = self.pending_redraw;
+        let mut resized = false;
+        let mut drain_pending = false;
+        let mut need_iter = false;
+        let mut saw_callback = false;
         app.poll_events(timeout, |poll_event| {
-            let mut main_event = None;
-
+            saw_callback = true;
             match poll_event {
                 android_activity::PollEvent::Wake => {
-                    // In the X11 backend it's noted that too many false-positive wake ups
-                    // would cause the event loop to run continuously. They handle this by
-                    // re-checking for pending events (assuming they cover all
-                    // valid reasons for a wake up).
-                    //
-                    // For now, user_events and redraw_requests are the only reasons to expect
-                    // a wake up here so we can ignore the wake up if there are no events/requests.
-                    // We also ignore wake ups while suspended.
-                    self.pending_redraw |= self.redraw_flag.get_and_reset();
-                    if !self.running
-                        || (!self.pending_redraw && !self.user_events_receiver.has_incoming())
+                    drain_pending = true;
+                    pending_redraw |= self.redraw_flag.get_and_reset();
+                    if self.running
+                        && (pending_redraw || self.user_events_receiver.has_incoming())
                     {
-                        return;
+                        need_iter = true;
                     }
-                    saw_wake = true;
                 },
-                android_activity::PollEvent::Timeout => {},
+                android_activity::PollEvent::Timeout => {
+                    need_iter = true;
+                },
+                android_activity::PollEvent::Main(MainEvent::InputAvailable) => {
+                    drain_pending = true;
+                    need_iter = true;
+                },
                 android_activity::PollEvent::Main(event) => {
-                    main_event = Some(event);
-                    handled_main = true;
+                    drain_pending = true;
+                    if !started {
+                        self.update_cause(start);
+                        callback(event::Event::NewEvents(self.cause), self.window_target());
+                        started = true;
+                    }
+                    self.handle_main_event(event, &mut pending_redraw, &mut resized, &mut callback);
                 },
                 unknown_event => {
+                    drain_pending = true;
                     warn!("Unknown poll event {unknown_event:?} (ignored)");
                 },
             }
-
-            self.cause = match self.control_flow() {
-                ControlFlow::Poll => StartCause::Poll,
-                ControlFlow::Wait => StartCause::WaitCancelled { start, requested_resume: None },
-                ControlFlow::WaitUntil(deadline) => {
-                    if Instant::now() < deadline {
-                        StartCause::WaitCancelled { start, requested_resume: Some(deadline) }
-                    } else {
-                        StartCause::ResumeTimeReached { start, requested_resume: deadline }
-                    }
-                },
-            };
-
-            if main_event.is_some() {
-                self.single_iteration(main_event, &mut callback);
-            } else {
-                run_iter = true;
-            }
         });
+        if !saw_callback {
+            // `android-activity` swallows `AppCmd::InputQueueChanged` without
+            // invoking the callback; keep draining any subsequent pipe commands.
+            drain_pending = true;
+        }
 
-        // rustudio: `ALooper_pollOnce` checks `mWakeEventFd` before `LOOPER_ID_MAIN`.
-        // During continuous Play redraws every frame re-arms `ALooper_wake()`, so a
-        // single `poll_events` call keeps returning `PollEvent::Wake` and never
-        // drains `NativeActivity`'s command pipe, blocking Android's Java main
-        // thread in `pthread_cond_wait` until ANR triggers. After `Wake` clears
-        // `mWakeEventFd`, drain any pending `LOOPER_ID_MAIN` events first.
-        if saw_wake && !handled_main {
-            let saved_redraw = std::mem::take(&mut self.pending_redraw);
-            for _ in 0..8 {
-                let mut got_main = false;
-                app.poll_events(Some(Duration::ZERO), |ev| {
-                    if let android_activity::PollEvent::Main(event) = ev {
-                        got_main = true;
-                        handled_main = true;
-                        self.single_iteration(Some(event), &mut callback);
-                    }
+        if drain_pending && !self.exiting() {
+            for _ in 0..16 {
+                if self.exiting() {
+                    break;
+                }
+                let mut timed_out = false;
+                app.poll_events(Some(Duration::ZERO), |ev| match ev {
+                    android_activity::PollEvent::Timeout => {
+                        timed_out = true;
+                    },
+                    android_activity::PollEvent::Wake => {
+                        pending_redraw |= self.redraw_flag.get_and_reset();
+                        if self.running
+                            && (pending_redraw || self.user_events_receiver.has_incoming())
+                        {
+                            need_iter = true;
+                        }
+                    },
+                    android_activity::PollEvent::Main(MainEvent::InputAvailable) => {
+                        need_iter = true;
+                    },
+                    android_activity::PollEvent::Main(event) => {
+                        if !started {
+                            self.update_cause(start);
+                            callback(event::Event::NewEvents(self.cause), self.window_target());
+                            started = true;
+                        }
+                        self.handle_main_event(
+                            event,
+                            &mut pending_redraw,
+                            &mut resized,
+                            &mut callback,
+                        );
+                    },
+                    unknown_event => {
+                        warn!("Unknown poll event {unknown_event:?} (ignored)");
+                    },
                 });
-                if !got_main || self.exiting() {
+                if timed_out {
                     break;
                 }
             }
-            self.pending_redraw |= saved_redraw;
         }
-        if run_iter && !self.exiting() {
-            self.single_iteration(None, &mut callback);
+
+        pending_redraw |= self.redraw_flag.get_and_reset();
+        let should_finish = started
+            || (!self.exiting()
+                && (need_iter
+                    || (self.running
+                        && (pending_redraw || self.user_events_receiver.has_incoming()))));
+        if should_finish {
+            if !started {
+                self.update_cause(start);
+                callback(event::Event::NewEvents(self.cause), self.window_target());
+            }
+            self.finish_iteration(pending_redraw, resized, &mut callback);
+        } else {
+            self.pending_redraw = pending_redraw;
         }
     }
 

@@ -243,7 +243,7 @@ impl PublishToasts {
         let screen = ctx.content_rect();
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
         let bottom_offset = if mobile {
-            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let insets = crate::android_bridge::safe_insets_for(ctx);
             (insets[3].max(12.0) + 84.0).min((screen.height() * 0.35).max(32.0))
         } else {
             BOTTOM_OFFSET.min((screen.height() * 0.28).max(28.0))

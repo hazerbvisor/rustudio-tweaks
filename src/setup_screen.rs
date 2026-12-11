@@ -174,7 +174,7 @@ impl Editor {
         let touch = rustudio_core::rustudio_settings::touch_device()
             || cfg!(any(target_os = "android", target_os = "ios"));
         let insets = if touch {
-            android_bridge::safe_insets_dp(ctx.pixels_per_point())
+            android_bridge::safe_insets_for(&ctx)
         } else {
             [0.0; 4]
         };

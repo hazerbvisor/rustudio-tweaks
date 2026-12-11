@@ -185,3 +185,12 @@ pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeLowMemo
 ) {
     rustudio_core::android_ffi::set_low_memory(true);
 }
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeHasClipboardText(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    has_text: u8,
+) {
+    rustudio_core::android_ffi::on_has_clipboard_text(has_text != 0);
+}

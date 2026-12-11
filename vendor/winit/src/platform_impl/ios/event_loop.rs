@@ -12,8 +12,9 @@ use core_foundation::runloop::{
     CFRunLoopSourceInvalidate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopWakeUp,
 };
 use objc2::rc::Retained;
+use objc2::runtime::AnyClass;
 use objc2::{msg_send_id, ClassType};
-use objc2_foundation::{MainThreadMarker, NSNotificationCenter, NSObject};
+use objc2_foundation::{MainThreadMarker, NSNotificationCenter, NSObject, NSString};
 use objc2_ui_kit::{
     UIApplication, UIApplicationDidBecomeActiveNotification,
     UIApplicationDidEnterBackgroundNotification, UIApplicationDidFinishLaunchingNotification,
@@ -302,14 +303,18 @@ impl<T: 'static> EventLoop<T> {
             fn _NSGetArgv() -> *mut *mut *mut c_char;
         }
 
+        // If the host iOS app defines `RustudioAppDelegate` (for `application(_:open:options:)`
+        // and cold-launch document URLs), pass it to `UIApplicationMain` so UIKit installs the
+        // delegate before `didFinishLaunchingWithOptions` and `openURL` fire.
+        let delegate_class =
+            AnyClass::get("RustudioAppDelegate").map(|_| NSString::from_str("RustudioAppDelegate"));
+
         unsafe {
             UIApplicationMain(
                 *_NSGetArgc(),
                 NonNull::new(*_NSGetArgv()).unwrap(),
-                // We intentionally override neither the application nor the delegate, to allow the
-                // user to do so themselves!
                 None,
-                None,
+                delegate_class.as_deref(),
             )
         };
         unreachable!()

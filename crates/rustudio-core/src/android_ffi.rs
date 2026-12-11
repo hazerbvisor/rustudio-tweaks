@@ -65,6 +65,7 @@ static HAS_IME_EVENTS: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_OPEN: AtomicBool = AtomicBool::new(true);
 static HAS_HARDWARE_KEYBOARD: AtomicBool = AtomicBool::new(false);
 static HARDWARE_KEYBOARD_CHECKED: AtomicBool = AtomicBool::new(false);
+static HAS_CLIPBOARD_TEXT: AtomicBool = AtomicBool::new(false);
 
 /// Initializes (or re-initializes on Activity recreation) the Android runtime
 /// bridge from `android_main`.
@@ -378,6 +379,20 @@ pub fn on_hardware_keyboard_changed(active: bool) {
     HARDWARE_KEYBOARD_CHECKED.store(true, Ordering::Release);
 }
 
+/// Called from `RustudioActivity` via JNI when primary clipboard availability
+/// changes (from `OnPrimaryClipChangedListener`, `onWindowFocusChanged(true)`,
+/// or `clipboardSet`). Avoids blocking `android_main` or triggering Android 12+
+/// clipboard-read toast notifications just to check whether Paste is enabled.
+pub fn on_has_clipboard_text(has_text: bool) {
+    HAS_CLIPBOARD_TEXT.store(has_text, Ordering::Relaxed);
+}
+
+/// Non-blocking cached check for whether the Android system clipboard currently
+/// advertises text content.
+pub fn has_clipboard_text() -> bool {
+    HAS_CLIPBOARD_TEXT.load(Ordering::Relaxed)
+}
+
 /// Pulls safe insets and IME height from Java once (called on init/resume).
 pub fn refresh_window_metrics() {
     let insets = poll_safe_insets_dp_jni();
@@ -486,11 +501,14 @@ pub fn haptic(kind: u8) {
 }
 
 pub fn clipboard_set(text: &str) {
+    HAS_CLIPBOARD_TEXT.store(!text.is_empty(), Ordering::Relaxed);
     call_void_str("clipboardSet", text);
 }
 
 pub fn clipboard_get() -> Option<String> {
-    call_string("clipboardGet")
+    let out = call_string("clipboardGet");
+    HAS_CLIPBOARD_TEXT.store(out.is_some(), Ordering::Relaxed);
+    out
 }
 
 pub fn share_text(title: &str, text: &str) -> bool {

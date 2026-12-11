@@ -666,6 +666,15 @@ impl NativePlugin for CommandBarPlugin {
         let mut bookmark_anchor: Option<Rect> = None;
         let input_id = egui::Id::new("rustudio_command_bar_input");
 
+        let (side_l, side_r) = if rustudio_core::rustudio_settings::touch_device() {
+            let insets = crate::android_bridge::safe_insets_for(&ctx);
+            (
+                insets[0].round().clamp(0.0, 120.0) as i8,
+                insets[2].round().clamp(0.0, 120.0) as i8,
+            )
+        } else {
+            (0, 0)
+        };
         let panel_resp = egui::Panel::bottom("command_bar_strip")
             .exact_size(height)
             .resizable(false)
@@ -673,8 +682,8 @@ impl NativePlugin for CommandBarPlugin {
                 egui::Frame::new()
                     .fill(bar_bg())
                     .inner_margin(Margin {
-                        left: 0,
-                        right: 4,
+                        left: side_l,
+                        right: (4i16 + side_r as i16).min(120) as i8,
                         top: 1,
                         bottom: 0,
                     }),

@@ -1383,7 +1383,7 @@ impl Editor {
         let mut save_dev_product: Option<DevProductDraft> = None;
 
         let screen = ctx.content_rect();
-        let [ins_l, ins_t, ins_r, ins_b] = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+        let [ins_l, ins_t, ins_r, ins_b] = crate::android_bridge::safe_insets_for(ctx);
         let safe = Rect::from_min_max(
             Pos2::new(screen.min.x + ins_l, screen.min.y + ins_t),
             Pos2::new(

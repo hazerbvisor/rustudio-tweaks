@@ -151,8 +151,12 @@ impl Updater {
         } else {
             320.0
         };
+        let insets = if touch {
+            crate::android_bridge::safe_insets_for(ctx)
+        } else {
+            [0.0; 4]
+        };
         let top_y = if touch {
-            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
             insets[1] + 54.0
         } else {
             66.0
@@ -160,7 +164,7 @@ impl Updater {
         let (anchor, offset) = if touch && portrait {
             (Align2::CENTER_TOP, [0.0, top_y])
         } else {
-            (Align2::RIGHT_TOP, [-12.0, top_y])
+            (Align2::RIGHT_TOP, [-(12.0 + insets[2]), top_y])
         };
         egui::Area::new(egui::Id::new("update notice"))
             .anchor(anchor, offset)

@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn rustudio_ios_take_input_blurred() -> bool;
     fn rustudio_ios_show_keyboard();
     fn rustudio_ios_hide_keyboard();
+    fn rustudio_ios_set_keyboard_accessory_hidden(hidden: bool);
     fn rustudio_ios_set_orientation(mode: u8);
     fn rustudio_ios_haptic(kind: u8);
 
@@ -53,6 +54,9 @@ unsafe extern "C" {
     fn rustudio_ios_modifier_flags() -> u32;
     fn rustudio_ios_pop_input_event() -> *mut c_char;
     fn rustudio_ios_set_input_wake_cb(cb: Option<extern "C" fn()>);
+    fn rustudio_ios_set_objc_exception_cb(
+        cb: Option<extern "C" fn(*const c_char, *const c_char, *const c_char)>,
+    );
 }
 
 fn take_owned_string(ptr: *mut c_char) -> Option<String> {
@@ -89,6 +93,10 @@ pub fn show_keyboard() {
 
 pub fn hide_keyboard() {
     unsafe { rustudio_ios_hide_keyboard() };
+}
+
+pub fn set_keyboard_accessory_hidden(hidden: bool) {
+    unsafe { rustudio_ios_set_keyboard_accessory_hidden(hidden) };
 }
 
 pub fn set_orientation(mode: u8) {
@@ -228,4 +236,12 @@ pub fn set_input_wake_callback(cb: impl Fn() + Send + Sync + 'static) {
         *guard = Some(Box::new(cb));
     }
     unsafe { rustudio_ios_set_input_wake_cb(Some(ios_input_wake_trampoline)) };
+}
+
+/// Registers a callback invoked by `IosBridge.swift`'s `NSSetUncaughtExceptionHandler`
+/// before Objective-C aborts the process.
+pub fn set_objc_exception_callback(
+    cb: extern "C" fn(*const c_char, *const c_char, *const c_char),
+) {
+    unsafe { rustudio_ios_set_objc_exception_cb(Some(cb)) };
 }

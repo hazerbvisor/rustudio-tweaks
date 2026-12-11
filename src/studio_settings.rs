@@ -792,11 +792,12 @@ impl Dialog {
         if !self.open {
             return;
         }
-        let screen = ctx.content_rect();
+        let screen = crate::android_bridge::safe_rect_for(ctx);
         let mut open = true;
         let mut win = egui::Window::new("Studio Settings")
             .id(egui::Id::new("studio_settings_dialog"))
             .collapsible(false)
+            .constrain_to(screen)
             .frame(egui::Frame::window(&ctx.global_style()).fill(c::bg()).inner_margin(egui::Margin::same(0)).corner_radius(0));
         if self.fill {
             win = win.title_bar(false).fixed_rect(screen);

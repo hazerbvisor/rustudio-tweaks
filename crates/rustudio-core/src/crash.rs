@@ -118,6 +118,9 @@ pub fn install() {
     }));
 
     let _ = std::fs::create_dir_all(dir());
+
+    #[cfg(target_os = "ios")]
+    crate::ios_ffi::set_objc_exception_callback(on_ios_objc_exception);
     // SAFETY: plain sigaction setup; the handler below only uses
     // async-signal-safe calls until it has written the basic note.
     #[cfg(unix)]
@@ -285,6 +288,48 @@ extern "C" fn on_signal(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut 
         }
         // Returning re-runs the faulting instruction under the default action.
     }
+}
+
+/// Record an unhandled platform exception (for example an iOS Objective-C
+/// `NSException`) before the runtime aborts. Sets `WRITTEN` so the subsequent
+/// `SIGABRT` signal handler does not overwrite the structured exception report.
+pub fn record_platform_exception(kind: &str, summary: &str, details: &str) {
+    if !WRITTEN.swap(true, Ordering::SeqCst) {
+        crate::diagnostics::fatal_note(&format!("{kind}: {summary}"));
+        let body = format!(
+            "rustudio crashed: fatal {kind}: {summary}\n\n{}{details}\n",
+            header(kind)
+        );
+        if let Some(p) = write_report(&body) {
+            eprintln!("rustudio: crash report written to {}", p.display());
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+extern "C" fn on_ios_objc_exception(
+    name: *const std::os::raw::c_char,
+    reason: *const std::os::raw::c_char,
+    stack: *const std::os::raw::c_char,
+) {
+    let to_str = |p: *const std::os::raw::c_char| -> String {
+        if p.is_null() {
+            String::new()
+        } else {
+            // SAFETY: `IosBridge.swift` passes NUL-terminated UTF-8 strings alive for this call.
+            unsafe { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
+        }
+    };
+    let name = to_str(name);
+    let reason = to_str(reason);
+    let stack = to_str(stack);
+    let summary = if reason.is_empty() {
+        name.clone()
+    } else {
+        format!("{name}: {reason}")
+    };
+    let details = format!("NSException: {name}\nreason: {reason}\n\ncallStackSymbols:\n{stack}");
+    record_platform_exception("objc exception", &summary, &details);
 }
 
 /// Reports from earlier runs not yet shown, oldest first, as Output lines.

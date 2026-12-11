@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.app.PendingIntent;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -95,6 +96,7 @@ public class RustudioActivity extends NativeActivity {
         }
     };
     private boolean windowMetricsObserverInstalled = false;
+    private ClipboardManager.OnPrimaryClipChangedListener clipboardListener = null;
     private final Runnable imeDropRecheckRunnable = () -> pushWindowMetricsToNative();
 
     private ImeBridgeView imeView = null;
@@ -154,6 +156,7 @@ public class RustudioActivity extends NativeActivity {
     static native void nativePendingOpenDirty();
     static native void nativeHardwareKeyboardChanged(boolean active);
     static native void nativeLowMemory();
+    static native void nativeHasClipboardText(boolean hasText);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -322,9 +325,45 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
-    private void pushWindowMetricsToNative() {
+    private void safeNativeHasClipboardText(boolean hasText) {
+        if (!nativeLibLoaded) {
+            return;
+        }
         try {
-            float[] insets = getSafeInsetsDp();
+            nativeHasClipboardText(hasText);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private boolean hasClipboardTextOnUiThread() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) {
+                return false;
+            }
+            ClipDescription desc = cm.getPrimaryClipDescription();
+            if (desc == null) {
+                return true;
+            }
+            return desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)
+                || desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+                || desc.hasMimeType("text/*");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void pushClipboardHasTextToNative() {
+        safeNativeHasClipboardText(hasClipboardTextOnUiThread());
+    }
+
+    private void pushWindowMetricsToNative() {
+        pushWindowMetricsToNative(null);
+    }
+
+    private void pushWindowMetricsToNative(WindowInsets providedInsets) {
+        try {
+            float[] insets = extractSafeInsetsDp(providedInsets);
             float imeH = getImeHeightDp();
             safeNativeWindowMetrics(insets[0], insets[1], insets[2], insets[3], imeH);
         } catch (Throwable ignored) {
@@ -346,12 +385,24 @@ public class RustudioActivity extends NativeActivity {
             windowMetricsObserverInstalled = true;
             d.setOnApplyWindowInsetsListener((v, insets) -> {
                 WindowInsets applied = v.onApplyWindowInsets(insets);
-                pushWindowMetricsToNative();
+                pushWindowMetricsToNative(applied != null ? applied : insets);
                 return applied;
             });
             d.getViewTreeObserver().addOnGlobalLayoutListener(this::pushWindowMetricsToNative);
+            d.requestApplyInsets();
             pushWindowMetricsToNative();
             safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
+            if (clipboardListener == null) {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        clipboardListener = this::pushClipboardHasTextToNative;
+                        cm.addPrimaryClipChangedListener(clipboardListener);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            pushClipboardHasTextToNative();
         };
         if (decor != null) {
             decor.post(install);
@@ -528,7 +579,10 @@ public class RustudioActivity extends NativeActivity {
     }
 
     private void activateHardwareMouseCapture() {
-        noteHardwareMouseActive();
+        if (!hardwareMouseActive) {
+            pointerCaptureDesired = false;
+            return;
+        }
         if (Build.VERSION.SDK_INT < 26 || captureView == null || imeDesired) {
             return;
         }
@@ -569,11 +623,16 @@ public class RustudioActivity extends NativeActivity {
         if (Build.VERSION.SDK_INT < 26) {
             return;
         }
-        pointerCaptureDesired = capture;
         runOnUiThread(() -> {
             if (capture) {
+                if (!hardwareMouseActive) {
+                    pointerCaptureDesired = false;
+                    return;
+                }
+                pointerCaptureDesired = true;
                 activateHardwareMouseCapture();
             } else {
+                pointerCaptureDesired = false;
                 releaseHardwareMouseCapture(false);
             }
         });
@@ -713,6 +772,12 @@ public class RustudioActivity extends NativeActivity {
         super.onConfigurationChanged(newConfig);
         safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
         pushWindowMetricsToNative();
+        Window w = getWindow();
+        View d = w != null ? w.getDecorView() : null;
+        if (d != null) {
+            d.requestApplyInsets();
+            d.post(this::pushWindowMetricsToNative);
+        }
     }
 
     @Override
@@ -728,6 +793,7 @@ public class RustudioActivity extends NativeActivity {
             }
             pushWindowMetricsToNative();
             safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
+            pushClipboardHasTextToNative();
         } else {
             releaseHardwareMouseCapture(false);
         }
@@ -976,14 +1042,40 @@ public class RustudioActivity extends NativeActivity {
     // -------------------------------------------------------------------------
 
     public float[] getSafeInsetsDp() {
+        return extractSafeInsetsDp(null);
+    }
+
+    @SuppressWarnings("deprecation")
+    private float[] extractSafeInsetsDp(WindowInsets providedInsets) {
         float density = getResources().getDisplayMetrics().density;
         if (density <= 0.0f) {
             density = 1.0f;
         }
         float l = 0f, t = 0f, r = 0f, b = 0f;
-        View decor = getWindow() != null ? getWindow().getDecorView() : null;
-        WindowInsets insets = decor != null ? decor.getRootWindowInsets() : null;
+        WindowInsets insets = providedInsets;
+        if (insets == null) {
+            View decor = getWindow() != null ? getWindow().getDecorView() : null;
+            if (decor != null) {
+                insets = decor.getRootWindowInsets();
+            }
+        }
+        if (insets == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                WindowManager wm = getWindowManager();
+                if (wm != null) {
+                    insets = wm.getCurrentWindowMetrics().getWindowInsets();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         if (insets != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
+                l = Math.max(l, cut.left);
+                t = Math.max(t, cut.top);
+                r = Math.max(r, cut.right);
+                b = Math.max(b, cut.bottom);
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 DisplayCutout cutout = insets.getDisplayCutout();
                 if (cutout != null) {
@@ -992,6 +1084,20 @@ public class RustudioActivity extends NativeActivity {
                     r = Math.max(r, cutout.getSafeInsetRight());
                     b = Math.max(b, cutout.getSafeInsetBottom());
                 }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !isInMultiWindowMode()) {
+            try {
+                Display display = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                    ? getDisplay()
+                    : (getWindowManager() != null ? getWindowManager().getDefaultDisplay() : null);
+                DisplayCutout cutout = display != null ? display.getCutout() : null;
+                if (cutout != null) {
+                    l = Math.max(l, cutout.getSafeInsetLeft());
+                    t = Math.max(t, cutout.getSafeInsetTop());
+                    r = Math.max(r, cutout.getSafeInsetRight());
+                    b = Math.max(b, cutout.getSafeInsetBottom());
+                }
+            } catch (Throwable ignored) {
             }
         }
         return new float[] { l / density, t / density, r / density, b / density };
@@ -1665,6 +1771,7 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public void clipboardSet(String text) {
+        safeNativeHasClipboardText(text != null && !text.isEmpty());
         runOnUiThread(() -> {
             try {
                 ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -1922,8 +2029,14 @@ public class RustudioActivity extends NativeActivity {
             }
             final Uri treeUri = data.getData();
             new Thread(() -> {
-                String copied = copyTreeUriToImports(treeUri);
-                finishFileDialog(copied);
+                String copied = null;
+                try {
+                    copied = copyTreeUriToImports(treeUri);
+                } catch (Throwable t) {
+                    Log.w(TAG, "saf-folder-copy failed", t);
+                } finally {
+                    finishFileDialog(copied);
+                }
             }, "saf-folder-copy").start();
             return;
         }
@@ -1932,32 +2045,46 @@ public class RustudioActivity extends NativeActivity {
                 finishFileDialog(null);
                 return;
             }
-            List<String> paths = new ArrayList<>();
+            final List<Uri> uris = new ArrayList<>();
             ClipData clip = data.getClipData();
             if (clip != null) {
                 for (int i = 0; i < clip.getItemCount(); i++) {
                     Uri u = clip.getItemAt(i).getUri();
-                    String p = copyUriToImports(u);
-                    if (p != null) {
-                        paths.add(p);
+                    if (u != null) {
+                        uris.add(u);
                     }
                 }
             } else if (data.getData() != null) {
-                String p = copyUriToImports(data.getData());
-                if (p != null) {
-                    paths.add(p);
-                }
+                uris.add(data.getData());
             }
-            if (paths.isEmpty()) {
+            if (uris.isEmpty()) {
                 finishFileDialog(null);
-            } else {
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < paths.size(); i++) {
-                    if (i > 0) sb.append('\n');
-                    sb.append(paths.get(i));
-                }
-                finishFileDialog(sb.toString());
+                return;
             }
+            new Thread(() -> {
+                String result = null;
+                try {
+                    List<String> paths = new ArrayList<>();
+                    for (Uri u : uris) {
+                        String p = copyUriToImports(u);
+                        if (p != null) {
+                            paths.add(p);
+                        }
+                    }
+                    if (!paths.isEmpty()) {
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < paths.size(); i++) {
+                            if (i > 0) sb.append('\n');
+                            sb.append(paths.get(i));
+                        }
+                        result = sb.toString();
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "saf-file-copy failed", t);
+                } finally {
+                    finishFileDialog(result);
+                }
+            }, "saf-file-copy").start();
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);

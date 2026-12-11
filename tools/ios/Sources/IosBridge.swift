@@ -43,6 +43,52 @@ private typealias OrigOpenUrlImp = @convention(c) (
     UnsafeMutableRawPointer
 ) -> Bool
 
+private typealias ObjcExceptionCallback = @convention(c) (
+    UnsafePointer<CChar>,
+    UnsafePointer<CChar>,
+    UnsafePointer<CChar>
+) -> Void
+
+private var gPreviousObjCExceptionHandler: (@convention(c) (NSException) -> Void)?
+private var gObjcExceptionCb: ObjcExceptionCallback?
+
+private let rustudioUncaughtObjCExceptionHandler: @convention(c) (NSException) -> Void = { exception in
+    let name = exception.name.rawValue
+    let reason = exception.reason ?? ""
+    let stack = exception.callStackSymbols.joined(separator: "\n")
+    RustudioIosBridge.shared.recordUncaughtException(name: name, reason: reason, stack: stack)
+    gPreviousObjCExceptionHandler?(exception)
+}
+
+/// Real `UIApplicationDelegate` instantiated by `UIApplicationMain` (wired via
+/// vendored `winit`). Handles cold- and warm-launch document opens from the iOS
+/// Files app, AirDrop, Discord, and the Share Sheet.
+@objc(RustudioAppDelegate)
+public final class RustudioAppDelegate: NSObject, UIApplicationDelegate {
+    public override init() {
+        super.init()
+    }
+
+    public func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        if let url = launchOptions?[.url] as? URL {
+            RustudioIosBridge.shared.noteLaunchURL(url)
+        }
+        return true
+    }
+
+    public func application(
+        _ app: UIApplication,
+        open url: URL,
+        options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+    ) -> Bool {
+        RustudioIosBridge.shared.clearLaunchURL()
+        return RustudioIosBridge.shared.handleIncomingOpenURL(url)
+    }
+}
+
 private final class RustudioIosTextPosition: UITextPosition {
     let offset: Int
 
@@ -86,6 +132,9 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     private var floatingAccumY: CGFloat = 0
     private let floatingHaptic = UISelectionFeedbackGenerator()
     private var accessoryToolbar: UIToolbar?
+    private var ipadLeadingGroups: [UIBarButtonItemGroup] = []
+    private var ipadTrailingGroups: [UIBarButtonItemGroup] = []
+    private var hideNativeAccessory: Bool = false
     private var inputTokenizerStorage: UITextInputStringTokenizer!
 
     // UITextInputTraits — keep code/identifiers untouched by OS autocorrect.
@@ -118,10 +167,25 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     override var canBecomeFirstResponder: Bool { true }
 
     override var inputAccessoryView: UIView? {
-        if UIDevice.current.userInterfaceIdiom == .pad {
+        if UIDevice.current.userInterfaceIdiom == .pad || hideNativeAccessory {
             return nil
         }
         return accessoryToolbar
+    }
+
+    func setNativeAccessoryHidden(_ hidden: Bool) {
+        guard hideNativeAccessory != hidden else { return }
+        hideNativeAccessory = hidden
+        if hidden {
+            inputAssistantItem.leadingBarButtonGroups = []
+            inputAssistantItem.trailingBarButtonGroups = []
+        } else if UIDevice.current.userInterfaceIdiom == .pad {
+            inputAssistantItem.leadingBarButtonGroups = ipadLeadingGroups
+            inputAssistantItem.trailingBarButtonGroups = ipadTrailingGroups
+        }
+        if isFirstResponder {
+            reloadInputViews()
+        }
     }
 
     override func resignFirstResponder() -> Bool {
@@ -155,15 +219,17 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
         let dismissItem = makeBarItem(title: "Hide Keyboard", systemImage: "keyboard.chevron.compact.down", action: #selector(handleDismissKeyboardAction))
 
         if UIDevice.current.userInterfaceIdiom == .pad {
-            inputAssistantItem.leadingBarButtonGroups = [
+            ipadLeadingGroups = [
                 UIBarButtonItemGroup(barButtonItems: [undo, redo], representativeItem: nil),
             ]
-            inputAssistantItem.trailingBarButtonGroups = [
+            ipadTrailingGroups = [
                 UIBarButtonItemGroup(
                     barButtonItems: [selectAllItem, cutItem, copyItem, pasteItem, dismissItem],
                     representativeItem: nil
                 ),
             ]
+            inputAssistantItem.leadingBarButtonGroups = hideNativeAccessory ? [] : ipadLeadingGroups
+            inputAssistantItem.trailingBarButtonGroups = hideNativeAccessory ? [] : ipadTrailingGroups
             accessoryToolbar = nil
         } else {
             let toolbar = UIToolbar(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 44))
@@ -535,7 +601,9 @@ private final class RustudioIosBridge: NSObject {
     private var editActionHooksInstalled = false
     private var responderHooksInstalled = false
     private var openUrlHookInstalled = false
+    private var exceptionHandlerInstalled = false
     private var isRedirectingFirstResponder = false
+    private var nativeAccessoryHidden = false
     private var textInputView: RustudioIosTextInputView?
     private var hardwareKeyboardConnected = false
     private var sawHardwareKey = false
@@ -546,6 +614,9 @@ private final class RustudioIosBridge: NSObject {
     private var inputWakeCb: (@convention(c) () -> Void)?
     private var lastMemoryWarning: Date?
     private var pendingOpenPaths: [String] = []
+    private var pendingLaunchURL: URL?
+    private var lastHandledOpenURLPath: String?
+    private var lastHandledOpenURLAt: Date?
     private var activeScopedURLs: [URL] = []
     private var activePickerDelegate: DocumentPickerCoordinator?
     private var activeExportPickerDelegate: DocumentPickerCoordinator?
@@ -553,6 +624,10 @@ private final class RustudioIosBridge: NSObject {
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     func install() {
+        // Keep `RustudioAppDelegate` linked and registered with the ObjC runtime
+        // before `winit` calls `UIApplicationMain`.
+        _ = RustudioAppDelegate.self
+        installUncaughtExceptionHandlerIfNeeded()
         if Thread.isMainThread {
             let pad = UIDevice.current.userInterfaceIdiom == .pad
             lock.lock()
@@ -572,6 +647,68 @@ private final class RustudioIosBridge: NSObject {
         installObservers()
         ensureDocumentsDir()
         scanInbox()
+    }
+
+    private func installUncaughtExceptionHandlerIfNeeded() {
+        lock.lock()
+        guard !exceptionHandlerInstalled else {
+            lock.unlock()
+            return
+        }
+        exceptionHandlerInstalled = true
+        lock.unlock()
+        gPreviousObjCExceptionHandler = NSGetUncaughtExceptionHandler()
+        NSSetUncaughtExceptionHandler(rustudioUncaughtObjCExceptionHandler)
+    }
+
+    func setObjcExceptionCallback(_ cb: ObjcExceptionCallback?) {
+        gObjcExceptionCb = cb
+    }
+
+    func recordUncaughtException(name: String, reason: String, stack: String) {
+        NSLog("[RustudioIosBridge] Uncaught NSException %@: %@\n%@", name, reason, stack)
+        if let cb = gObjcExceptionCb {
+            name.withCString { namePtr in
+                reason.withCString { reasonPtr in
+                    stack.withCString { stackPtr in
+                        cb(namePtr, reasonPtr, stackPtr)
+                    }
+                }
+            }
+            return
+        }
+        writeFallbackExceptionCrashReport(name: name, reason: reason, stack: stack)
+    }
+
+    private func writeFallbackExceptionCrashReport(name: String, reason: String, stack: String) {
+        let fm = FileManager.default
+        guard let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let crashDir = caches
+            .appendingPathComponent("rustudio", isDirectory: true)
+            .appendingPathComponent("crash", isDirectory: true)
+        try? fm.createDirectory(at: crashDir, withIntermediateDirectories: true)
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = df.string(from: Date())
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let path = crashDir.appendingPathComponent("\(stamp)-\(pid).txt")
+        let summary = reason.isEmpty ? name : "\(name): \(reason)"
+        let body = """
+        rustudio crashed: fatal objc exception: \(summary)
+
+        rustudio (ios pre-init) crashed: objc exception
+        pid \(pid)
+
+        NSException: \(name)
+        reason: \(reason)
+
+        callStackSymbols:
+        \(stack)
+        """
+        try? body.write(to: path, atomically: true, encoding: .utf8)
     }
 
     func isIpad() -> Bool {
@@ -718,6 +855,7 @@ private final class RustudioIosBridge: NSObject {
         ) { [weak self] _ in
             self?.configureTextInputTraitsIfNeeded()
             self?.installInputHooksIfNeeded()
+            self?.flushPendingLaunchURLIfNeeded()
             self?.scanInbox()
         }
 
@@ -950,7 +1088,11 @@ private final class RustudioIosBridge: NSObject {
     }
 
     fileprivate func ensureTextInputView(in root: UIView) -> RustudioIosTextInputView {
+        lock.lock()
+        let hidden = nativeAccessoryHidden
+        lock.unlock()
         if let existing = textInputView {
+            existing.setNativeAccessoryHidden(hidden)
             if existing.superview !== root {
                 existing.removeFromSuperview()
                 existing.frame = root.bounds
@@ -961,6 +1103,7 @@ private final class RustudioIosBridge: NSObject {
             return existing
         }
         let view = RustudioIosTextInputView(bridge: self)
+        view.setNativeAccessoryHidden(hidden)
         view.frame = root.bounds
         root.addSubview(view)
         textInputView = view
@@ -1021,6 +1164,10 @@ private final class RustudioIosBridge: NSObject {
         guard Thread.isMainThread else { return }
         guard !openUrlHookInstalled else { return }
         guard let delegate = UIApplication.shared.delegate else { return }
+        if delegate is RustudioAppDelegate {
+            openUrlHookInstalled = true
+            return
+        }
         guard let delegateCls: AnyClass = object_getClass(delegate) else { return }
         openUrlHookInstalled = true
 
@@ -1053,6 +1200,37 @@ private final class RustudioIosBridge: NSObject {
         }
     }
 
+    func noteLaunchURL(_ url: URL) {
+        lock.lock()
+        pendingLaunchURL = url
+        lock.unlock()
+    }
+
+    func clearLaunchURL() {
+        lock.lock()
+        pendingLaunchURL = nil
+        lock.unlock()
+    }
+
+    private func flushPendingLaunchURLIfNeeded() {
+        lock.lock()
+        let url = pendingLaunchURL
+        pendingLaunchURL = nil
+        lock.unlock()
+        if let url {
+            _ = handleIncomingOpenURL(url)
+        }
+    }
+
+    private func enqueuePendingOpenPath(_ path: String) {
+        lock.lock()
+        if !pendingOpenPaths.contains(path) {
+            pendingOpenPaths.append(path)
+        }
+        lock.unlock()
+        notifyInputWake()
+    }
+
     func handleIncomingOpenURL(_ url: URL) -> Bool {
         guard url.isFileURL else { return false }
         let ext = url.pathExtension.lowercased()
@@ -1061,24 +1239,54 @@ private final class RustudioIosBridge: NSObject {
             NSLog("[RustudioIosBridge] handleIncomingOpenURL: ignoring unsupported file %@", url.path)
             return false
         }
-        let importedPath = retainScopedURL(url)
-        let resolvedIn = url.resolvingSymlinksInPath().standardizedFileURL
+
+        let sourceKey = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let now = Date()
+        lock.lock()
+        if lastHandledOpenURLPath == sourceKey,
+           let lastAt = lastHandledOpenURLAt,
+           now.timeIntervalSince(lastAt) < 2.0
+        {
+            lock.unlock()
+            return true
+        }
+        lastHandledOpenURLPath = sourceKey
+        lastHandledOpenURLAt = now
+        lock.unlock()
+
+        // Local Inbox files are already inside our container; import synchronously
+        // so `scanInbox()` on `didBecomeActive` cannot race with us.
         if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             let inboxPrefix = docs
                 .appendingPathComponent("Inbox", isDirectory: true)
                 .resolvingSymlinksInPath()
                 .standardizedFileURL
                 .path + "/"
-            if resolvedIn.path.hasPrefix(inboxPrefix) && resolvedIn.path != importedPath {
-                try? FileManager.default.removeItem(at: resolvedIn)
+            if sourceKey.hasPrefix(inboxPrefix) {
+                let importedPath = retainScopedURL(url)
+                if sourceKey != importedPath {
+                    try? FileManager.default.removeItem(atPath: sourceKey)
+                }
+                enqueuePendingOpenPath(importedPath)
+                return true
             }
         }
-        lock.lock()
-        if !pendingOpenPaths.contains(importedPath) {
-            pendingOpenPaths.append(importedPath)
+
+        // In-place URLs from Files / iCloud / FileProvider may need to materialize
+        // from iCloud or copy a large .rbxl. Start security-scoped access before
+        // returning from `application(_:open:options:)`, then run the coordinated
+        // copy off the main thread so UIKit launch/resume is never blocked.
+        let accessed = url.startAccessingSecurityScopedResource()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else {
+                if accessed {
+                    url.stopAccessingSecurityScopedResource()
+                }
+                return
+            }
+            let importedPath = self.importScopedFile(url, accessed: accessed)
+            self.enqueuePendingOpenPath(importedPath)
         }
-        lock.unlock()
-        notifyInputWake()
         return true
     }
 
@@ -1484,9 +1692,27 @@ private final class RustudioIosBridge: NSObject {
 
     func retainScopedURL(_ url: URL) -> String {
         let accessed = url.startAccessingSecurityScopedResource()
+        return importScopedFile(url, accessed: accessed)
+    }
+
+    private func importScopedFile(_ url: URL, accessed: Bool) -> String {
         let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
         let resolvedPath = resolvedURL.path
         let fm = FileManager.default
+
+        let retainAndReturnOriginal: () -> String = {
+            if accessed {
+                self.lock.lock()
+                self.activeScopedURLs.append(url)
+                self.lock.unlock()
+            }
+            return resolvedPath
+        }
+        let releaseAccess: () -> Void = {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
 
         // Directories (folder picker / Save-to-Folder) stay live via security-scoped URL.
         var isDir: ObjCBool = false
@@ -1495,16 +1721,7 @@ private final class RustudioIosBridge: NSObject {
             ?? (try? resolvedURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory)
             ?? false
         if (exists && isDir.boolValue) || resourceIsDir || resolvedURL.hasDirectoryPath {
-            lock.lock()
-            activeScopedURLs.append(url)
-            lock.unlock()
-            return resolvedPath
-        }
-
-        defer {
-            if accessed {
-                url.stopAccessingSecurityScopedResource()
-            }
+            return retainAndReturnOriginal()
         }
 
         // Unconditionally copy every picked/opened non-directory file into
@@ -1512,8 +1729,8 @@ private final class RustudioIosBridge: NSObject {
         // iCloud/FileProvider downloads complete and UIKit sandbox/tmp purges
         // never invalidate the path before Rust opens it asynchronously.
         guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
-            NSLog("[RustudioIosBridge] retainScopedURL: missing Documents directory for %@", resolvedPath)
-            return resolvedPath
+            NSLog("[RustudioIosBridge] importScopedFile: missing Documents directory for %@", resolvedPath)
+            return retainAndReturnOriginal()
         }
         let imported = docs.appendingPathComponent("Imported", isDirectory: true)
         let stamp = Int64(Date().timeIntervalSince1970 * 1000.0)
@@ -1530,8 +1747,8 @@ private final class RustudioIosBridge: NSObject {
         do {
             try fm.createDirectory(at: slotDir, withIntermediateDirectories: true)
         } catch {
-            NSLog("[RustudioIosBridge] retainScopedURL: createDirectory failed for %@: %@", slotDir.path, error.localizedDescription)
-            return resolvedPath
+            NSLog("[RustudioIosBridge] importScopedFile: createDirectory failed for %@: %@", slotDir.path, error.localizedDescription)
+            return retainAndReturnOriginal()
         }
 
         let dest = slotDir.appendingPathComponent(fileName)
@@ -1556,7 +1773,7 @@ private final class RustudioIosBridge: NSObject {
                 } catch let secondErr {
                     copyError = secondErr
                     NSLog(
-                        "[RustudioIosBridge] retainScopedURL: coordinated copy failed for %@ (copyItem: %@, Data: %@)",
+                        "[RustudioIosBridge] importScopedFile: coordinated copy failed for %@ (copyItem: %@, Data: %@)",
                         srcURL.path,
                         firstErr.localizedDescription,
                         secondErr.localizedDescription
@@ -1567,12 +1784,13 @@ private final class RustudioIosBridge: NSObject {
 
         if let coordinatorError {
             NSLog(
-                "[RustudioIosBridge] retainScopedURL: NSFileCoordinator error for %@: %@",
+                "[RustudioIosBridge] importScopedFile: NSFileCoordinator error for %@: %@",
                 url.path,
                 coordinatorError.localizedDescription
             )
         }
         if let copiedPath {
+            releaseAccess()
             return copiedPath
         }
 
@@ -1582,15 +1800,17 @@ private final class RustudioIosBridge: NSObject {
                     try fm.removeItem(at: dest)
                 }
                 try fm.copyItem(at: resolvedURL, to: dest)
+                releaseAccess()
                 return dest.path
             } catch let directCopyErr {
                 do {
                     let data = try Data(contentsOf: resolvedURL)
                     try data.write(to: dest, options: .atomic)
+                    releaseAccess()
                     return dest.path
                 } catch let directDataErr {
                     NSLog(
-                        "[RustudioIosBridge] retainScopedURL: direct fallback copy failed for %@ (copyItem: %@, Data: %@)",
+                        "[RustudioIosBridge] importScopedFile: direct fallback copy failed for %@ (copyItem: %@, Data: %@)",
                         resolvedPath,
                         directCopyErr.localizedDescription,
                         directDataErr.localizedDescription
@@ -1598,7 +1818,7 @@ private final class RustudioIosBridge: NSObject {
                 }
             }
         }
-        return resolvedPath
+        return retainAndReturnOriginal()
     }
 
     func showKeyboard() {
@@ -1622,6 +1842,21 @@ private final class RustudioIosBridge: NSObject {
                 from: nil,
                 for: nil
             )
+        }
+    }
+
+    func setKeyboardAccessoryHidden(_ hidden: Bool) {
+        lock.lock()
+        let changed = nativeAccessoryHidden != hidden
+        nativeAccessoryHidden = hidden
+        lock.unlock()
+        guard changed else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let current = self.nativeAccessoryHidden
+            self.lock.unlock()
+            self.textInputView?.setNativeAccessoryHidden(current)
         }
     }
 
@@ -2043,6 +2278,11 @@ public func rustudio_ios_hide_keyboard() {
     RustudioIosBridge.shared.hideKeyboard()
 }
 
+@_cdecl("rustudio_ios_set_keyboard_accessory_hidden")
+public func rustudio_ios_set_keyboard_accessory_hidden(_ hidden: Bool) {
+    RustudioIosBridge.shared.setKeyboardAccessoryHidden(hidden)
+}
+
 @_cdecl("rustudio_ios_set_orientation")
 public func rustudio_ios_set_orientation(_ mode: UInt8) {
     RustudioIosBridge.shared.setOrientation(mode: mode)
@@ -2233,4 +2473,11 @@ public func rustudio_ios_pop_input_event() -> UnsafeMutablePointer<CChar>? {
 @_cdecl("rustudio_ios_set_input_wake_cb")
 public func rustudio_ios_set_input_wake_cb(_ cb: (@convention(c) () -> Void)?) {
     RustudioIosBridge.shared.setInputWakeCallback(cb)
+}
+
+@_cdecl("rustudio_ios_set_objc_exception_cb")
+public func rustudio_ios_set_objc_exception_cb(
+    _ cb: (@convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Void)?
+) {
+    RustudioIosBridge.shared.setObjcExceptionCallback(cb)
 }
