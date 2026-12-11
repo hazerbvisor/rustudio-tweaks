@@ -224,7 +224,7 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Valu
         let msg = format!(
             "Maximum event re-entrancy depth exceeded for {}.{} when calling {} on line {} in {}",
             class_of(lua, r),
-            event_name(key.1.as_str()),
+            event_name(&super::sig_text(lua, key.1.as_str())),
             func,
             line,
             src
@@ -252,7 +252,7 @@ pub fn deliver_deferred(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<V
         let msg = format!(
             "Maximum event re-entrancy depth ({MAX_REENTRANCY}) exceeded for {}.{}",
             class_of(lua, r),
-            event_name(key.1.as_str())
+            event_name(&super::sig_text(lua, key.1.as_str()))
         );
         if let Ok(mut w) = world(lua) {
             w.output.push((Level::Error, msg));
@@ -561,13 +561,13 @@ fn invoke_handler(
             if rustudio_core::bench::lua_prof_on() {
                 rustudio_core::bench::lua_timed(
                     f.to_pointer() as usize ^ name_key(event),
-                    || format!("{} {}", function_label(&f), event),
+                    || format!("{} {}", function_label(&f), super::sig_text(lua, event)),
                     || resume(lua, &th, call_args),
                 )
             } else {
                 crate::script_profiler::with_entry(
                     crate::script_profiler::EntryKind::Event,
-                    || (Some(function_label(&f)), Some(event.to_string())),
+                    || (Some(function_label(&f)), Some(super::sig_text(lua, event))),
                     || resume(lua, &th, call_args),
                 )
             }
