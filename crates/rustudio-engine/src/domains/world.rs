@@ -297,6 +297,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Drops what this domain keeps per instance for instances
+/// `Runtime::collect` freed.
+pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
+    camera::forget_collected(lua, freed);
+}
+
 pub fn on_enter(lua: &Lua) {
     groups::on_enter(lua);
 }
