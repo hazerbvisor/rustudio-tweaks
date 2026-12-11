@@ -1272,11 +1272,12 @@ fn local_light(l: Light, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         if (kind > 1.5 && l.dir.w >= 0.9999) {
             cone = smoothstep(0.998, 0.9999, c);
         } else {
-            cone = clamp((c - l.dir.w) / max(1.0 - l.dir.w, 1e-6), 0.0, 1.0);
+            cone = clamp((c - l.dir.w) / max(1.0 - l.dir.w, 1e-3), 0.0, 1.0);
         }
-        k *= select(cone * cone, 1.0, l.dir.w == 0.0);
+        k *= cone * cone;
         if (kind > 1.5) {
             // Surface lights shine from the whole face: wrapped by its size.
+            k *= step(0.0, c);
             ndl = clamp(dot(n, dir) + sqrt(l.extra.x * l.extra.y) / max(d, 1e-3), 0.0, 1.0);
         }
     }
@@ -2426,9 +2427,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let nv = max(dot(n, v), 1e-4);
         let fade = clamp(1.0 - length(g.cam_pos.xyz - in_world) * ENV_SPEC_FADE, 0.0, 1.0);
         let sS = select(0.0, g.sky_grad[1].w * fade, spec_pred(32u, g.env_spec.z > 0.5));
-        // SmoothPlastic perceptual roughness from its material table gloss byte
-        // (0.089 + 0.911 * 61 / 256, injected from matpack in render.rs).
-        let smooth_plastic_rough = SMOOTH_PLASTIC_ROUGHNESS;
+        // DefaultUnifiedFlatOpaqueVS decodes the flat material's gloss
+        // byte to perceptual roughness. SmoothPlastic's highlight matches
+        // byte 36 in the controlled panel captures.
+        let smooth_plastic_rough = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * inverseSqrt(36.0 * 0.17453);
         let flat_rough = select(g.env_spec.y, smooth_plastic_rough, kind == 2.0);
         let rough = select(flat_rough, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * mat_rough, mat_rough >= 0.0);
         // Reflectance: Studio draws such parts with PlasticReflectionFS: the

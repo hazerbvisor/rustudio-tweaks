@@ -183,11 +183,7 @@ impl LightShadows {
     fn surface_face(light: &LightRaw, pos: Vec3, range: f32) -> Option<(Mat4, Vec3, Vec3, f32)> {
         let cos_half = light.dir[3];
         let half_extent = light.surface_u[3].max(light.surface_v[3]);
-        // Angle 180° packs to LIGHT_CONE_COS_MIN (a half-space, kept on cube faces).
-        if light.color[3] < 1.5
-            || !(rustudio_core::mech::LIGHT_CONE_COS_MIN < cos_half && cos_half < 1.0)
-            || half_extent <= 0.0
-        {
+        if light.color[3] < 1.5 || !(0.0 < cos_half && cos_half < 1.0) || half_extent <= 0.0 {
             return None;
         }
         let half_angle = cos_half.acos();
@@ -1733,19 +1729,6 @@ mod caster_tests {
         assert!(src.contains("const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252;"));
         assert!(src.contains("v.color.a < SHADOW_CASTER_MIN_ALPHA"));
         assert!(src.contains("* i.alpha < SHADOW_CASTER_MIN_ALPHA"));
-    }
-
-    #[test]
-    fn smooth_plastic_roughness_comes_from_its_material_word() {
-        let e = crate::matpack::entry(272, true).expect("SmoothPlastic in matpack");
-        let r = crate::matpack::flat_roughness(e);
-        assert!((r - 0.306).abs() < 1e-3, "got {r}");
-        assert_eq!(
-            crate::matpack::entry(272, false).map(crate::matpack::flat_roughness),
-            Some(r)
-        );
-        let src = shader_source_all();
-        assert!(src.contains(&format!("const SMOOTH_PLASTIC_ROUGHNESS: f32 = {r:?};")));
     }
 }
 
@@ -11878,17 +11861,9 @@ fn shader_source_all() -> String {
     )
 }
 
-/// Sun-shadow caster and flat-roughness constants injected into `shader.wgsl`.
+/// Sun-shadow caster constants injected into `shader.wgsl`.
 fn shadow_consts() -> String {
-    use rustudio_core::mech as m;
-    let smooth = crate::matpack::entry(272, true)
-        .map(crate::matpack::flat_roughness)
-        .unwrap_or(m::ENV_SPEC_ROUGHNESS);
-    format!(
-        "const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\nconst SMOOTH_PLASTIC_ROUGHNESS: f32 = {:?};\n",
-        m::SHADOW_CASTER_MIN_ALPHA,
-        smooth,
-    )
+    format!("const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\n", rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA)
 }
 
 fn mip_levels(w: u32, h: u32) -> u32 {

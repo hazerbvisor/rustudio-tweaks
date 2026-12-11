@@ -221,14 +221,6 @@ pub fn entry(material: u32, use2022: bool) -> Option<&'static Entry> {
     table(use2022).iter().find(|e| e.material == material)
 }
 
-/// Flat (untextured) part roughness from a material table word's high gloss byte:
-/// `ENV_ROUGH_BASE + ENV_ROUGH_SCALE * (gloss + 1) / MATERIAL_GLOSS_STEPS`.
-pub fn flat_roughness(e: &Entry) -> f32 {
-    let gloss = (e.word >> 8) as f32;
-    rustudio_core::mech::ENV_ROUGH_BASE
-        + rustudio_core::mech::ENV_ROUGH_SCALE * (gloss + 1.0) / rustudio_core::mech::MATERIAL_GLOSS_STEPS
-}
-
 /// Studio's per-material shader constants for a part (mech.rs
 /// PART_MATERIAL_*): textureTiling, normalDetailTiling, normalDetailScale,
 /// noiseScale, detiled (1/0), studs per tile. Unknown materials: plain

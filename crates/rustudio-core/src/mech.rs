@@ -154,12 +154,8 @@ pub const TONE_CURVE: [f32; 5] = [6.0402, 0.0064675, 2.41386, 0.656391, 1.157207
 pub const LIGHT_INTENSITY: f32 = 1.06; // local light = Color² × Brightness × 1.06 × falloff × N·L (fit over 5 configurations)
 pub const LIGHT_MAX_RANGE: f32 = 120.0; // Range setters clamp to [0, 120]: SpotLight, PointLight/SurfaceLight
 pub const LIGHT_MAX_ANGLE: f32 = 180.0; // SpotLight.Angle and SurfaceLight.Angle clamp to [0, 180]
-pub const LIGHT_CONE_COS_MIN: f32 = 1e-4; // SpotLight/SurfaceLight cone cosine cos(Angle/2) clamped to [this, LIGHT_CONE_COS_MAX], so Angle 180 lights the front half (0 is reserved for omnidirectional point lights)
-pub const LIGHT_CONE_COS_MAX: f32 = 0.9999; // Upper clamp for SpotLight/SurfaceLight cone cosine (Angle 0 keeps a narrow cone)
 pub const TONE_CURVE_DEFAULT: [f32; 5] = [0.3, 0.4, 0.38, 0.12, 1.0]; // Studio Default tone curve a..e, display-referred (no sqrt after); shared by postfx.wgsl apply_tonemap and world_gui
-pub const LIGHT_MAX_BRIGHTNESS: f32 = 10000.0; // PointLight/SpotLight/SurfaceLight Brightness clamped to [0, 10000]
 pub const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252; // Sun shadow casters discard where texture alpha × part alpha < this (Transparency up to 0.748 casts)
-pub const MATERIAL_GLOSS_STEPS: f32 = 256.0; // Flat part roughness = ENV_ROUGH_BASE + ENV_ROUGH_SCALE × (gloss + 1) / this (gloss = high byte of material table word)
 pub const CLOCK_TIME_MAX: f32 = 24.0; // ClockTime: clamp to [0, 24], × 3600, truncated to whole seconds, stored as µs (× 1 000 000)
 pub const SECONDS_PER_HOUR: f32 = 3600.0;
 pub const ENV_SCALE_MAX: f32 = 1.0; // EnvironmentDiffuseScale clamps to [0, 1]
