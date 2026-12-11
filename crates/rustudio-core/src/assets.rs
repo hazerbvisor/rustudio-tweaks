@@ -732,13 +732,24 @@ fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
         rbx_xml::from_reader_default(std::io::Cursor::new(texture_xml_head(bytes)))
             .map_err(|e| TextureResolveError::InvalidWrapper(e.to_string()))?
     };
-    let mut decals = dom.descendants().filter(|i| matches!(i.class.as_str(), "Decal" | "Texture"));
-    let decal = decals.next().ok_or_else(|| invalid("no Decal instance"))?;
-    if decals.next().is_some() { return Err(invalid("ambiguous Decal instances")); }
+    let mut targets = dom.descendants().filter(|i| {
+        matches!(
+            i.class.as_str(),
+            "Decal" | "Texture" | "Shirt" | "Pants" | "ShirtGraphic"
+        )
+    });
+    let inst = targets.next().ok_or_else(|| invalid("no Decal instance"))?;
+    if targets.next().is_some() { return Err(invalid("ambiguous Decal instances")); }
     // Reflection migrations may expose the legacy property or its Content twin.
+    let prop_names: &[&str] = match inst.class.as_str() {
+        "Shirt" => &["ShirtTemplate", "ShirtTemplateContent"],
+        "Pants" => &["PantsTemplate", "PantsTemplateContent"],
+        "ShirtGraphic" => &["Graphic", "TextureContent"],
+        _ => &["Texture", "TextureContent", "ColorMap", "ColorMapContent"],
+    };
     let mut target = None;
-    for name in ["Texture", "TextureContent", "ColorMap", "ColorMapContent"] {
-        let Some(value) = decal.properties.get(&name.into()) else { continue; };
+    for &name in prop_names {
+        let Some(value) = inst.properties.get(&name.into()) else { continue; };
         let uri = match value {
             Variant::Content(c) => c.as_uri(),
             Variant::ContentId(c) => Some(c.as_str()),
@@ -5669,22 +5680,44 @@ struct CompositMeshes {
 }
 
 fn composit_meshes() -> Option<&'static CompositMeshes> {
+    use std::sync::atomic::{AtomicU8, Ordering};
     static M: std::sync::OnceLock<CompositMeshes> = std::sync::OnceLock::new();
-    if let Some(m) = M.get() {
-        return Some(m);
+    // 0 = unchecked, 1 = missing (vfs not loaded), 2 = missing (vfs loaded), 3 = ready
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let state = STATE.load(Ordering::Acquire);
+    if state == 3 {
+        return M.get();
+    }
+    let vfs_loaded = crate::studio_vfs::is_loaded();
+    if (state == 1 && !vfs_loaded) || state == 2 {
+        return None;
     }
     let load = |n: &str| {
         let bytes = read_studio_file(&format!("content/avatar/compositing/{n}"))?;
         let m = crate::mesh::parse(&bytes).ok()?;
         Some((m.positions, m.uvs))
     };
-    let built = CompositMeshes {
-        torso: load("R15CompositTorsoBase.mesh")?,
-        left: load("R15CompositLeftArmBase.mesh")?,
-        right: load("R15CompositRightArmBase.mesh")?,
+    let Some(torso) = load("R15CompositTorsoBase.mesh") else {
+        STATE.store(if vfs_loaded { 2 } else { 1 }, Ordering::Release);
+        return None;
     };
-    let _ = M.set(built);
+    let Some(left) = load("R15CompositLeftArmBase.mesh") else {
+        STATE.store(if vfs_loaded { 2 } else { 1 }, Ordering::Release);
+        return None;
+    };
+    let Some(right) = load("R15CompositRightArmBase.mesh") else {
+        STATE.store(if vfs_loaded { 2 } else { 1 }, Ordering::Release);
+        return None;
+    };
+    let _ = M.set(CompositMeshes { torso, left, right });
+    STATE.store(3, Ordering::Release);
     M.get()
+}
+
+/// Whether Studio's R15 compositing meshes are installed and readable.
+/// When false, R15 classic clothing falls back to direct template UV projection.
+pub fn has_r15_composit_meshes() -> bool {
+    composit_meshes().is_some()
 }
 
 /// The 916 × 568 atlas being composited: RGBA8 rows from the top, as the
@@ -6102,6 +6135,55 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&got, &png));
+    }
+
+    #[test]
+    fn texture_resolver_handles_classic_clothing_wrappers() {
+        let cases = [
+            (
+                "Shirt",
+                "ShirtTemplate",
+                90000001201u64,
+                90000001202u64,
+            ),
+            (
+                "Pants",
+                "PantsTemplate",
+                90000001203u64,
+                90000001204u64,
+            ),
+            (
+                "ShirtGraphic",
+                "Graphic",
+                90000001205u64,
+                90000001206u64,
+            ),
+        ];
+        let png = texture_test_png();
+        for (class, prop, catalog_id, image_id) in cases {
+            let xml = format!(
+                r#"<roblox version="4"><Item class="{class}"><Properties><Content name="{prop}"><url>http://www.roblox.com/asset/?id={image_id}</url></Content></Properties></Item></roblox>"#
+            )
+            .into_bytes();
+            assert_eq!(
+                decal_xml_image(&xml).unwrap(),
+                AssetRef { id: image_id, version: None },
+                "failed for {class}.{prop}"
+            );
+            let mut resolver = TextureResolver::default();
+            let got = resolver
+                .resolve(&format!("rbxassetid://{catalog_id}"), |id| {
+                    if id == format!("rbxassetid://{catalog_id}") {
+                        Fetch::Ready(Arc::new(xml.clone()))
+                    } else {
+                        assert_eq!(id, format!("rbxassetid://{image_id}"));
+                        Fetch::Ready(png.clone())
+                    }
+                })
+                .unwrap()
+                .unwrap();
+            assert!(Arc::ptr_eq(&got, &png), "wrong image bytes for {class}.{prop}");
+        }
     }
 
     #[test]

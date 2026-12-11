@@ -76,9 +76,9 @@ M.IsPostProcessReady=function() return false end
 M.GetSchema=disabled('FeatureMatchingTable:GetSchema is not yet enabled',false)
 M.SegmentMeshAsync=disabled('SegmentMeshAsync can only be called from Roblox Studio, not from a running experience.',true)
 M.LoadGeneratedMeshAsync=function(self,id)
+    if __ac_is_server() then error('loadGeneratedMeshAsync can currently only be called from the client',0) end
     if id==nil then error('Argument 1 missing or nil',2) end
     task.wait()
-    if __ac_is_server() then error('loadGeneratedMeshAsync can currently only be called from the client',0) end
     error('Unable to replicate mesh',0)
 end
 for _,name in {'GetVideoGenSessionAsync','GetVideoGenTriggersAsync','StartVideoGenSessionAsync','UpdateVideoGenSessionPromptAsync','UpdateVideoGenSessionTriggersAsync'} do

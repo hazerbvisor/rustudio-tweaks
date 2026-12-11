@@ -289,7 +289,7 @@ pub mod cloud_ui {
         pub last_terrain_flush: Option<Instant>,
     }
 
-    pub(crate) const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
+    pub(crate) const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 5;
 
     pub(crate) struct LiveReconnect {
         pub universe: u64,
@@ -676,9 +676,11 @@ fn page_is_hidden_web() -> bool {
 
 fn auto_reconnect_backoff(attempt: u8) -> rustudio_core::time::Duration {
     let ms = match attempt {
-        0 => 1500,
-        1 => 4000,
-        _ => 8000,
+        0 => 1_000,
+        1 => 2_000,
+        2 => 4_000,
+        3 => 8_000,
+        _ => 16_000,
     };
     rustudio_core::time::Duration::from_millis(ms)
 }

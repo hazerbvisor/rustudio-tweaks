@@ -37,6 +37,15 @@ mod http;
 pub(crate) mod reflect;
 #[path = "services_stream.rs"]
 pub mod stream;
+#[path = "services_settings.rs"]
+pub(crate) mod settings;
+#[path = "services_utf8.rs"]
+pub(crate) mod utf8_norm;
+#[path = "services_starting.rs"]
+mod starting;
+#[path = "services_query.rs"]
+mod query;
+pub use starting::populate_starting_tree;
 
 /// The web answer Roblox's CoreScripts wait on first as they start (the
 /// GUAC app policy), fetched on a thread of its own so a client about to
@@ -582,6 +591,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetOnboardingCompleted", "UserGameSettings"),
     ("GetFFlag", "GlobalSettings"),
     ("GetFVariable", "GlobalSettings"),
+    ("GetService", "GlobalSettings"),
+    ("FindService", "GlobalSettings"),
+    ("GetService", "UserSettings"),
+    ("FindService", "UserSettings"),
     ("ResolveModulePath", "ScriptService"),
     ("GetOrCreateUniqueIdRemoteCommand", "UniqueIdLookupService"),
     ("GetDataInRange", "MicroProfilerService"),
@@ -598,6 +611,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetDocumentationUrl", "HttpRbxApiService"),
     ("Send", "WebStreamClient"),
     ("Close", "WebStreamClient"),
+    ("GetEditorSource", "ScriptEditorService"),
+    ("UpdateSourceAsync", "ScriptEditorService"),
+    ("GetDescendants", "Instance"),
+    ("FindFirstChild", "DataModel"),
 ];
 
 /// Written in Luau (services.luau) because they yield or throw a table.
@@ -836,6 +853,10 @@ struct State {
     /// True when started via `Game::start_play` (`wrap_post_bind`), enabling
     /// full Roblox Play-session server service visibility rules.
     play_session: bool,
+    /// True once CollectionService:CreateCollection has created a CollectionHandle.
+    has_collections: bool,
+    /// Optional LogService context tables keyed by `World.output` line index.
+    pending_log_ctx: HashMap<usize, mlua::RegistryKey>,
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -922,12 +943,20 @@ fn enum_arg(args: &MultiValue, i: usize, enum_name: &str) -> mlua::Result<u32> {
         if e.enum_type == enum_name {
             return Ok(e.value);
         }
-        return Err(rt_err(format!("Unable to cast EnumItem to {enum_name}")));
+        return Err(rt_err(format!("Unable to cast {} to {enum_name}", e.enum_type)));
     }
     let valid = |n: u32| LEnumItem::from_value(enum_name, n).is_some();
-    match v {
-        Value::Integer(n) if n >= 0 && valid(n as u32) => Ok(n as u32),
-        Value::Number(n) if n >= 0.0 && n.fract() == 0.0 && valid(n as u32) => Ok(n as u32),
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
+        Value::Integer(n) if *n >= 0 && valid(*n as u32) => Ok(*n as u32),
+        Value::Number(n) if n.is_finite() => {
+            let t = n.trunc();
+            if t >= 0.0 && t <= u32::MAX as f64 && valid(t as u32) {
+                Ok(t as u32)
+            } else {
+                Err(rt_err(format!("Unable to cast double to {enum_name}")))
+            }
+        }
         Value::Integer(_) | Value::Number(_) => Err(rt_err(format!("Unable to cast double to {enum_name}"))),
         Value::String(st) => {
             let name = st.to_str()?.to_string();
@@ -935,9 +964,18 @@ fn enum_arg(args: &MultiValue, i: usize, enum_name: &str) -> mlua::Result<u32> {
                 .enums
                 .get(enum_name)
                 .and_then(|e| e.items.get(name.as_str()).copied())
-                .ok_or_else(|| rt_err(format!("Unable to cast string \"{name}\" to {enum_name}")))
+                .ok_or_else(|| rt_err(format!("Unable to cast string to {enum_name}")))
         }
-        _ => Err(rt_err(format!("Argument {i} missing or nil"))),
+        other => {
+            let ty = if opt_ud::<crate::ltypes::LEnum>(other).is_some()
+                || opt_ud::<crate::ltypes::LEnums>(other).is_some()
+            {
+                "null".to_string()
+            } else {
+                crate::runtime::ext::cast_type_name(other)
+            };
+            Err(rt_err(format!("Unable to cast {ty} to {enum_name}")))
+        }
     }
 }
 
@@ -962,10 +1000,15 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         .iter()
         .find(|(m, b)| *m == name && rustudio_core::doc::is_a(&class, b))
         .map(|(_, b)| *b)?;
+    if owner == "DataModel" && matches!(name, "GetService" | "FindService") {
+        if let Some(res) = settings::data_model_service_intercept(lua, name, this, args) {
+            return Some(res);
+        }
+    }
     if owner == "DataModel" && matches!(name, "GetService" | "FindService" | "FindFirstChildOfClass") {
         let play_srv = lua.app_data_ref::<State>().is_some_and(|st| st.play_session);
         let game_play = world(lua).is_ok_and(|w| w.mode != RunMode::Edit && (w.side == Side::Client || play_srv))
-            && crate::runtime::security::current(lua) == crate::runtime::security::GAME;
+            && crate::runtime::security::hides_core_services(lua);
         if !game_play {
             return None;
         }
@@ -977,7 +1020,39 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
     let me = arg(args, 0);
     match (owner, name) {
         // ---------------------------------------------------- Instance
-        ("Instance", "QueryDescendants") => lcall(lua, name, args.clone()),
+        ("Instance", "GetDescendants") => {
+            let refs: Vec<Ref> = {
+                let w = world(lua)?;
+                let d = w.d();
+                let skip_hidden = d.dom.root_ref() == this
+                    && crate::runtime::security::hides_core_services(lua);
+                let mut out = Vec::new();
+                let mut stack: Vec<Ref> = Vec::new();
+                if let Some(i) = d.dom.get_by_ref(this) {
+                    for &c in i.children().iter().rev() {
+                        if skip_hidden
+                            && d.dom.get_by_ref(c).is_some_and(|ci| {
+                                crate::runtime::security::is_hidden_service_class(&ci.class)
+                            })
+                        {
+                            continue;
+                        }
+                        stack.push(c);
+                    }
+                }
+                while let Some(r) = stack.pop() {
+                    out.push(r);
+                    if let Some(i) = d.dom.get_by_ref(r) {
+                        for &c in i.children().iter().rev() {
+                            stack.push(c);
+                        }
+                    }
+                }
+                out
+            };
+            ok(Value::Table(list(lua, refs)?))
+        }
+        ("Instance", "QueryDescendants") => ok(Value::Table(query::query_descendants(lua, this, args)?)),
         ("Instance", _) => lcall(lua, name, args.clone()),
         ("IntConstrainedValue" | "DoubleConstrainedValue", "GetPropertyChangedSignal") => {
             let p = arg_str(args, 1, "string")?;
@@ -1037,6 +1112,62 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("DataModel", "GetMessage") => ok(s(lua, "")?),
         ("DataModel", "GetService" | "FindService" | "FindFirstChildOfClass") => {
             data_model_service_call(lua, name, this, args)
+        }
+        ("DataModel", "FindFirstChild") => {
+            let raw = crate::runtime::ext::cast_string_param(lua, &arg(args, 1), 1, true)?;
+            let target = raw.split('\0').next().unwrap_or(&raw);
+            let rec = matches!(arg(args, 2), Value::Boolean(true));
+            let found: Option<Ref> = {
+                let w = world(lua)?;
+                let d = w.d();
+                let hide_core = crate::runtime::security::hides_core_services(lua);
+                if rec {
+                    let mut stack: Vec<Ref> = d
+                        .dom
+                        .get_by_ref(this)
+                        .map(|i| {
+                            i.children()
+                                .iter()
+                                .rev()
+                                .copied()
+                                .filter(|&c| {
+                                    !(hide_core
+                                        && d.dom.get_by_ref(c).is_some_and(|ci| {
+                                            crate::runtime::security::is_hidden_service_class(&ci.class)
+                                        }))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut hit = None;
+                    while let Some(r) = stack.pop() {
+                        if let Some(i) = d.dom.get_by_ref(r) {
+                            if i.name == target {
+                                hit = Some(r);
+                                break;
+                            }
+                            for &c in i.children().iter().rev() {
+                                stack.push(c);
+                            }
+                        }
+                    }
+                    hit
+                } else {
+                    d.dom.get_by_ref(this).and_then(|i| {
+                        i.children().iter().copied().find(|&c| {
+                            d.dom.get_by_ref(c).is_some_and(|ci| {
+                                ci.name == target
+                                    && !(hide_core
+                                        && crate::runtime::security::is_hidden_service_class(&ci.class))
+                            })
+                        })
+                    })
+                }
+            };
+            ok(match found {
+                Some(r) => inst_value(lua, r)?,
+                None => Value::Nil,
+            })
         }
         ("DataModel", "GetRemoteBuildMode") => ok(Value::Boolean(false)),
         ("DataModel", "IsGearTypeAllowed") => {
@@ -1181,17 +1312,12 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
 
         // ---------------------------------------------------- CollectionService
-        ("CollectionService", "CreateCollection") => Err(rt_err("Collections are not enabled")),
+        ("CollectionService", "CreateCollection") => lcall(lua, "CreateCollection", args.clone()),
         ("CollectionService", "GetCollection") => {
             arg_str(args, 1, "string")?;
             ok(Value::Table(lua.create_table()?))
         }
-        ("CollectionService", "GetCollections") => {
-            if opt_inst(&arg(args, 1)).is_none() {
-                return Err(rt_err("Argument 1 missing or nil"));
-            }
-            ok(Value::Table(lua.create_table()?))
-        }
+        ("CollectionService", "GetCollections") => lcall(lua, "GetCollections", args.clone()),
 
         // ---------------------------------------------------- TweenService
         ("TweenService", "SmoothDamp") => lcall(lua, "SmoothDamp", args.clone()),
@@ -1257,7 +1383,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("EncodingService", _) => encoding_call(lua, name, args),
 
         // ---------------------------------------------------- ReflectionService
-        ("ReflectionService", "GetClass") => ok(reflect::get_class(lua, &arg_str(args, 1, "string")?, &arg(args, 2))?),
+        ("ReflectionService", "GetClass") => ok(reflect::get_class_val(lua, &arg(args, 1), &arg(args, 2))?),
         ("ReflectionService", "GetClasses") => ok(reflect::get_classes(lua, &arg(args, 1))?),
         ("ReflectionService", _) => {
             let kind = match name {
@@ -1265,7 +1391,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
                 "GetMethodsOfClass" => "Function",
                 _ => "Event",
             };
-            ok(reflect::members_of(lua, &arg_str(args, 1, "string")?, kind, &arg(args, 2))?)
+            ok(reflect::members_of_val(lua, &arg(args, 1), kind, &arg(args, 2))?)
         }
 
         // ---------------------------------------------------- AnalyticsService
@@ -1274,9 +1400,155 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             arg_str(args, 1, "string")?;
             nothing()
         }
+        ("AnalyticsService", "LogCustomEvent" | "LogEconomyEvent" | "LogProgressionEvent" | "LogFunnelStepEvent" | "LogOnboardingFunnelStepEvent") => {
+            let type_label = |v: &Value| -> String {
+                if let Value::UserData(u) = v {
+                    if let Ok(e) = u.borrow::<crate::ltypes::LEnumItem>() {
+                        return e.enum_type.clone();
+                    }
+                    if opt_inst(v).is_some() {
+                        return "Instance".to_string();
+                    }
+                }
+                match v {
+                    Value::Nil => "nil",
+                    Value::Boolean(_) => "bool",
+                    Value::Integer(_) | Value::Number(_) => "double",
+                    Value::String(_) => "string",
+                    Value::Table(t) => if t.raw_len() > 0 { "Array" } else { "Dictionary" },
+                    Value::Function(_) => "function",
+                    Value::Thread(_) => "thread",
+                    _ => "userdata",
+                }
+                .to_string()
+            };
+            let check_str = |idx: usize, req: bool| -> mlua::Result<()> {
+                match args.get(idx) {
+                    None | Some(Value::Nil) => {
+                        if req { Err(rt_err(format!("Argument {idx} missing or nil"))) } else { Ok(()) }
+                    }
+                    Some(Value::String(_) | Value::Number(_) | Value::Integer(_)) => Ok(()),
+                    Some(v) => Err(rt_err(format!("Unable to cast {} to string", type_label(v)))),
+                }
+            };
+            let check_num = |idx: usize, req: bool, target: &str| -> mlua::Result<()> {
+                match args.get(idx) {
+                    None | Some(Value::Nil) => {
+                        if req { Err(rt_err(format!("Argument {idx} missing or nil"))) } else { Ok(()) }
+                    }
+                    Some(Value::Number(_) | Value::Integer(_)) => Ok(()),
+                    Some(Value::String(s)) if s.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()).is_some() => Ok(()),
+                    Some(v) => Err(rt_err(format!("Unable to cast {} to {target}", type_label(v)))),
+                }
+            };
+            let check_dict = |idx: usize| -> mlua::Result<()> {
+                match args.get(idx) {
+                    None | Some(Value::Nil) => Ok(()),
+                    Some(Value::Table(t)) => {
+                        if t.raw_len() > 0 {
+                            Err(rt_err("Unable to cast Array to Dictionary"))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Some(v) => Err(rt_err(format!("Unable to cast {} to Dictionary", type_label(v)))),
+                }
+            };
+            let check_enum = |idx: usize, enum_name: &str| -> mlua::Result<()> {
+                match args.get(idx) {
+                    None | Some(Value::Nil) => Err(rt_err(format!("Argument {idx} missing or nil"))),
+                    Some(Value::UserData(u)) => {
+                        if let Ok(e) = u.borrow::<crate::ltypes::LEnumItem>() {
+                            if e.enum_type == enum_name {
+                                return Ok(());
+                            }
+                            return Err(rt_err(format!("Unable to cast {} to {enum_name}", e.enum_type)));
+                        }
+                        Err(rt_err(format!("Unable to cast {} to {enum_name}", type_label(&Value::UserData(u.clone())))))
+                    }
+                    Some(Value::String(s)) => {
+                        let text = s.to_str().ok();
+                        if text.as_deref().is_some_and(|t| crate::ltypes::LEnumItem::from_name(enum_name, t).is_some()) {
+                            Ok(())
+                        } else {
+                            Err(rt_err(format!("Unable to cast string to {enum_name}")))
+                        }
+                    }
+                    Some(Value::Integer(n)) => {
+                        if crate::ltypes::LEnumItem::from_value(enum_name, *n as u32).is_some() {
+                            Ok(())
+                        } else {
+                            Err(rt_err(format!("Unable to cast double to {enum_name}")))
+                        }
+                    }
+                    Some(Value::Number(f)) => {
+                        if *f >= 0.0 && f.fract() == 0.0 && crate::ltypes::LEnumItem::from_value(enum_name, *f as u32).is_some() {
+                            Ok(())
+                        } else {
+                            Err(rt_err(format!("Unable to cast double to {enum_name}")))
+                        }
+                    }
+                    Some(v) => Err(rt_err(format!("Unable to cast {} to {enum_name}", type_label(v)))),
+                }
+            };
+            let check_obj = |idx: usize| -> mlua::Result<()> {
+                match args.get(idx) {
+                    None | Some(Value::Nil) => Ok(()),
+                    Some(v) if opt_inst(v).is_some() => Ok(()),
+                    Some(_) => Err(rt_err("Unable to cast value to Object")),
+                }
+            };
+            match name {
+                "LogCustomEvent" => {
+                    check_dict(4)?;
+                    check_num(3, false, "double")?;
+                    check_str(2, true)?;
+                    check_obj(1)?;
+                }
+                "LogEconomyEvent" => {
+                    check_dict(8)?;
+                    check_str(7, false)?;
+                    check_str(6, true)?;
+                    check_num(5, true, "float")?;
+                    check_num(4, true, "float")?;
+                    check_str(3, true)?;
+                    check_enum(2, "AnalyticsEconomyFlowType")?;
+                    check_obj(1)?;
+                }
+                "LogProgressionEvent" => {
+                    check_dict(6)?;
+                    check_str(5, false)?;
+                    check_num(4, true, "int")?;
+                    check_enum(3, "AnalyticsProgressionType")?;
+                    check_str(2, true)?;
+                    check_obj(1)?;
+                }
+                "LogFunnelStepEvent" => {
+                    check_dict(6)?;
+                    check_str(5, false)?;
+                    check_num(4, false, "int")?;
+                    check_str(3, false)?;
+                    check_str(2, true)?;
+                    check_obj(1)?;
+                }
+                "LogOnboardingFunnelStepEvent" => {
+                    check_dict(4)?;
+                    check_str(3, false)?;
+                    check_num(2, true, "int")?;
+                    check_obj(1)?;
+                }
+                _ => {}
+            }
+            let is_server = world(lua)?.side == Side::Server;
+            let msg = if is_server {
+                "AnalyticsService: Invalid status."
+            } else {
+                "AnalyticsService can only be executed on the game server."
+            };
+            emit(lua, rustudio_core::log::Level::Warn, msg.into())?;
+            nothing()
+        }
         ("AnalyticsService", _) => {
-            // Every other call takes the player first: Studio logs (doesn't
-            // throw) when it isn't one, and sends nothing in a Play test.
             impl_fn(lua, "analytics_player")?.call::<bool>(arg(args, 1))?;
             nothing()
         }
@@ -1338,12 +1610,15 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         ("UserGameSettings", "InStudioMode") => ok(Value::Boolean(true)),
         ("UserGameSettings", _) => nothing(),
+        ("GlobalSettings" | "UserSettings", "GetService" | "FindService") => {
+            settings::root_service_call(lua, name, this, class, args)
+        }
         ("GlobalSettings", _) => {
             let f = arg_str(args, 1, "string")?;
-            if crate::runtime::security::current(lua) >= crate::runtime::security::CORE {
+            if matches!(crate::runtime::security::current(lua), crate::runtime::security::CORE | crate::runtime::security::BUILTIN_PLUGIN) {
                 return core_members::get_global_flag(lua, name, &f);
             }
-            Err(rt_err(format!("Flag {f} does not exist")))
+            Err(rt_err(format!("Flag {f} referenced from Lua isn't defined in C++ code")))
         }
 
         ("Object", "IsA") => {
@@ -1374,7 +1649,127 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             let r = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             ok(Value::Boolean(true))
         }
-        ("NetworkReplicator", "GetPlayer") => ok(Value::Nil),
+        ("NetworkReplicator", "GetPlayer") => {
+            let player = {
+                let w = world(lua)?;
+                let d = w.d();
+                if class == "ClientReplicator" {
+                    let root = d.dom.root_ref();
+                    d.find_child(root, "Players")
+                        .and_then(|ps| match d.prop(ps, "LocalPlayer") {
+                            Some(Variant::Ref(p)) if p.is_some() => Some(p),
+                            _ => None,
+                        })
+                } else {
+                    None
+                }
+            };
+            match player {
+                Some(p) => ok(inst_value(lua, p)?),
+                None => ok(Value::Nil),
+            }
+        }
+        ("ScriptEditorService", "GetEditorSource") => {
+            if args.len() < 2 {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let script = match opt_inst(&arg(args, 1)) {
+                Some(r) if rustudio_core::doc::is_a(&class_of(lua, r)?, "LuaSourceContainer") => r,
+                _ => return Err(rt_err("Attempt to get editor source of nil script")),
+            };
+            let src = match world(lua)?.d().prop(script, "Source") {
+                Some(Variant::String(st)) => st,
+                _ => String::new(),
+            };
+            ok(s(lua, src)?)
+        }
+        ("ScriptEditorService", "UpdateSourceAsync") => {
+            if args.len() < 2 || matches!(arg(args, 1), Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let script = match opt_inst(&arg(args, 1)) {
+                Some(r) => {
+                    if !rustudio_core::doc::is_a(&class_of(lua, r)?, "LuaSourceContainer") {
+                        return Err(rt_err("Argument 1 is invalid: expected 'LuaSourceContainer' instance type"));
+                    }
+                    r
+                }
+                None => return Err(rt_err("Unable to cast value to Object")),
+            };
+            let cb = match arg(args, 2) {
+                Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
+                Value::Function(f) => f,
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to Function",
+                        crate::runtime::ext::cast_type_name(&other)
+                    )));
+                }
+            };
+            let cur = match world(lua)?.d().prop(script, "Source") {
+                Some(Variant::String(st)) => st,
+                _ => String::new(),
+            };
+            // Run callback in a fresh non-yieldable thread so yielding raises
+            // "Incorrect number of return values." as Roblox Studio does.
+            let th = lua.create_thread(cb)?;
+            let res = th.resume::<MultiValue>(cur);
+            let vals = match res {
+                Ok(_) if th.status() == mlua::thread::ThreadStatus::Resumable => {
+                    return Err(rt_err("ScriptEditorService: Unexpected error (Incorrect number of return values.) while invoking UpdateSourceAsync"));
+                }
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = match &e {
+                        mlua::Error::RuntimeError(s) => s.clone(),
+                        mlua::Error::CallbackError { cause, .. } => match cause.as_ref() {
+                            mlua::Error::RuntimeError(s) => s.clone(),
+                            _ => String::new(),
+                        },
+                        _ => String::new(),
+                    };
+                    return Err(rt_err(format!(
+                        "ScriptEditorService: Unexpected error (Unexpected error ({msg}) while invoking callback) while invoking UpdateSourceAsync"
+                    )));
+                }
+            };
+            if vals.len() != 1 {
+                return Err(rt_err("ScriptEditorService: Unexpected error (Incorrect number of return values.) while invoking UpdateSourceAsync"));
+            }
+            let ret = vals.into_iter().next().unwrap_or(Value::Nil);
+            if !matches!(ret, Value::Nil) {
+                let new_src = match &ret {
+                    Value::String(st) => st.to_str()?.to_string(),
+                    Value::Integer(n) => n.to_string(),
+                    Value::Number(n) => crate::runtime::ext::cast_number_text(*n),
+                    Value::Boolean(b) => if *b { "true".into() } else { "false".into() },
+                    Value::Table(_) => "{}".into(),
+                    Value::Function(_) => "function".into(),
+                    Value::Vector(v) => format!("{}, {}, {}", v.x(), v.y(), v.z()),
+                    Value::UserData(_) if opt_inst(&ret).is_some() => "Instance".into(),
+                    other => crate::runtime::ext::cast_string_param(lua, other, 1, false)
+                        .unwrap_or_else(|_| other.type_name().to_string()),
+                };
+                let old_src = match world(lua)?.d().prop(script, "Source") {
+                    Some(Variant::String(st)) => st,
+                    _ => String::new(),
+                };
+                if new_src != old_src {
+                    {
+                        let mut w = world(lua)?;
+                        if let Some(i) = w.dm().dom.get_by_ref_mut(script) {
+                            i.properties.insert(rbx_dom_weak::ustr("Source"), Variant::String(new_src));
+                        }
+                        w.dm().mark_prop(script, rbx_dom_weak::ustr("Source"));
+                        w.record(RepOp::Prop(script, "Source".into()));
+                    }
+                    let mut w = world(lua)?;
+                    w.fire(script, "Changed", vec![Value::String(lua.create_string("Source")?)]);
+                    w.fire(script, "Changed:Source", vec![]);
+                }
+            }
+            nothing()
+        }
         ("NetworkServer", _) => Err(capability("call", name, "RobloxScript")),
         _ => Err(rt_err(format!("{name} is not a valid member of {class}"))),
     }
@@ -1389,18 +1784,24 @@ fn encoding_call(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<Multi
             buf(encoding::base64_decode(&b).ok_or_else(|| rt_err("Base64Decode: input is not a base64 string"))?)
         }
         "ComputeStringHash" => {
+            let alg = enum_arg(args, 2, "HashAlgorithm")?;
             let data = match arg(args, 1) {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
                 Value::String(st) => st.as_bytes().to_vec(),
                 Value::Integer(n) => n.to_string().into_bytes(),
-                Value::Number(n) => lua.create_string(n.to_string())?.as_bytes().to_vec(),
-                _ => return Err(rt_err("Argument 1 missing or nil")),
+                Value::Number(n) => crate::runtime::ext::cast_number_text(n).into_bytes(),
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to string",
+                        crate::runtime::ext::cast_type_name(&other)
+                    )));
+                }
             };
-            let alg = enum_arg(args, 2, "HashAlgorithm")?;
             ok(s(lua, encoding::hash(alg, &data).unwrap_or_default())?)
         }
         "ComputeBufferHash" => {
-            let data = buffer_arg(args, 1)?;
             let alg = enum_arg(args, 2, "HashAlgorithm")?;
+            let data = buffer_arg(args, 1)?;
             buf(encoding::hash(alg, &data).unwrap_or_default())
         }
         "CompressBuffer" => {
@@ -1507,13 +1908,32 @@ fn capture_output(lua: &Lua) -> mlua::Result<()> {
         }
     }
     if let Some(ls) = log_service {
-        for (msg, ty, _) in lines {
+        for (idx, (msg, ty, _)) in lines.into_iter().enumerate() {
+            let out_idx = seen + idx;
+            let ctx_val = state(lua)
+                .ok()
+                .and_then(|mut st| st.pending_log_ctx.remove(&out_idx))
+                .and_then(|k| {
+                    let v = lua.registry_value::<Value>(&k).ok();
+                    let _ = lua.remove_registry_value(k);
+                    v
+                });
+            let ctx_tbl = match ctx_val {
+                Some(Value::Table(t)) => t,
+                _ => lua.create_table()?,
+            };
             let args = vec![
                 Value::String(lua.create_string(&msg)?),
                 enum_val(lua, "MessageType", ty)?,
-                Value::Table(lua.create_table()?),
+                Value::Table(ctx_tbl),
             ];
             world(lua)?.fire(ls, "MessageOut", args);
+        }
+    } else if let Ok(mut st) = state(lua) {
+        for idx in 0..fresh.len() {
+            if let Some(k) = st.pending_log_ctx.remove(&(seen + idx)) {
+                let _ = lua.remove_registry_value(k);
+            }
         }
     }
     Ok(())
@@ -1531,6 +1951,8 @@ pub fn on_enter(lua: &Lua) {
     if let Some(mut st) = lua.app_data_mut::<State>() {
         st.seen = len;
     }
+    super::world::on_enter(lua);
+    utf8_norm::ensure_installed(lua);
 }
 
 /// The runtime is about to hand its World back (and its output drained).
@@ -1541,6 +1963,11 @@ pub fn on_leave(lua: &Lua) {
             st.heartbeat_time = t.elapsed().as_secs_f64();
         }
     }
+}
+
+/// Flushes pending session output lines into LogService history and `MessageOut`.
+pub fn flush_output(lua: &Lua) {
+    let _ = capture_output(lua);
 }
 
 // ------------------------------------------------------------------ HTTP
@@ -2035,7 +2462,9 @@ local function rbx_api_url(path)
 	if type(path) ~= "string" then fail("Invalid URL") end
 	if path:sub(1, 7) == "http://" or path:sub(1, 8) == "https://" then return path end
 	if path:sub(1, 1) == "/" then path = path:sub(2) end
-	return "https://api.roblox.com/" .. path
+	-- The client's base URL (Roblox retired api.roblox.com: its name no
+	-- longer resolves, and Studio has no reference to it).
+	return "https://www.roblox.com/" .. path
 end
 local function rbx_api_req(method, url, body, ct, headers)
 	local h = {}
@@ -2265,7 +2694,24 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
         return ok(Value::Nil);
     }
     if c == "AuroraScript" {
+        if method == "FindService" {
+            return ok(Value::Nil);
+        }
         return Err(rt_err("This type can not be instantiated"));
+    }
+    // Reflection names removed by Studio 0.748 that older rbx_reflection_database snapshots still carry.
+    const REMOVED_REFLECTION_NAMES: &[&str] = &[
+        "BulkImportService", "ChatbotUIService", "ConversationalAIAcceptanceService",
+        "DataModelPatchService", "EmotesPages", "HandRigDescription", "LSPFileSyncService",
+        "PlayerDataRecord", "PlayerDataRecordConfig", "SnippetService", "StreamingService",
+        "GameSettingsAssetIDFace", "Pelvis", "LeftToesSize", "shap", "siz",
+        "Readable", "Writable", "PrimalPhysicsSolver", "LoadFailureBehavior", "Waveform",
+        "Language", "CatalogTimedOptionFilter", "PlayerDataErrorState", "HandRigDescriptionSide",
+        "MoverConstraintRootBehaviorMode", "PlayerDataLoadFailureBehavior",
+        "BlendNode", "FallbackToDefault", "FlushFailed", "TimedOptionOnly",
+    ];
+    if REMOVED_REFLECTION_NAMES.contains(&c) {
+        return Err(rt_err(format!("'{c}' is not a valid Service name")));
     }
     if is_hidden_service(side, c) {
         return ok(Value::Nil);
@@ -2299,7 +2745,15 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
                 return ok(inst_value(lua, r)?);
             }
         }
+        const EXTRA_KNOWN_REFLECTION_NAMES: &[&str] = &[
+            "number", "null", "table", "thread", "Map", "SharedString", "Ray", "Region3",
+            "NumberSequence", "ColorSequence", "PhysicalProperties", "DateTime", "RaycastParams",
+            "OverlapParams", "Path2DControlPoint", "SecurityCapabilities", "Signal", "Connection",
+            "token", "Rect2D", "InstanceRef", "script", "settings", "stats", "time", "type", "x",
+            "part", "folder", "roblox", "Vector3", "CFrame", "Color3", "UDim2", "BrickColor", "Object",
+        ];
         let known = matches!(c, "IntegrityService")
+            || EXTRA_KNOWN_REFLECTION_NAMES.contains(&c)
             || rustudio_core::doc::db().classes.contains_key(c)
             || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(c))
             || crate::runtime::is_known_reflection_name(c);
@@ -2320,12 +2774,19 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
         let r = ensure_dm_service(lua, dm, c)?;
         return ok(inst_value(lua, r)?);
     }
+    const EXTRA_KNOWN_REFLECTION_NAMES: &[&str] = &[
+        "number", "null", "table", "thread", "Map", "SharedString", "Ray", "Region3",
+        "NumberSequence", "ColorSequence", "PhysicalProperties", "DateTime", "RaycastParams",
+        "OverlapParams", "Path2DControlPoint", "SecurityCapabilities", "Signal", "Connection",
+        "token", "Rect2D", "InstanceRef", "script", "settings", "stats", "time", "type", "x",
+        "part", "folder", "roblox", "Vector3", "CFrame", "Color3", "UDim2", "BrickColor", "Object",
+    ];
     let api_class = rustudio_core::api::get().and_then(|a| a.classes.get(c));
     let extra_service = matches!(c, "IntegrityService");
     if !extra_service && !rustudio_core::doc::is_service(c) {
         let is_class = rustudio_core::doc::db().classes.contains_key(c) || api_class.is_some();
         if !is_class {
-            if crate::runtime::is_known_reflection_name(c) {
+            if EXTRA_KNOWN_REFLECTION_NAMES.contains(&c) || crate::runtime::is_known_reflection_name(c) {
                 return ok(Value::Nil);
             }
             return Err(rt_err(format!("'{c}' is not a valid Service name")));
@@ -2351,7 +2812,7 @@ fn data_model_service_prop(lua: &Lua, dm: Ref, key: &str) -> mlua::Result<Option
         (w.mode != RunMode::Edit, w.side)
     };
     let play_srv = lua.app_data_ref::<State>().is_some_and(|st| st.play_session);
-    if !play || (side != Side::Client && !play_srv) || crate::runtime::security::current(lua) != crate::runtime::security::GAME {
+    if !play || (side != Side::Client && !play_srv) || !crate::runtime::security::hides_core_services(lua) {
         return Ok(None);
     }
     if HIDDEN_CHILDREN.binary_search(&key).is_ok() || (side == Side::Server && key == "InternalMessagingService") {
@@ -2693,6 +3154,29 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }
     }
     let is = |b: &str| rustudio_core::doc::is_a(class, b);
+    if class == "GetTextBoundsParams" {
+        match key {
+            "Size" => {
+                let v = match world(lua)?.d().prop(r, "Size") {
+                    Some(Variant::Int32(n)) => n as f64,
+                    Some(Variant::Float32(n)) => n as f64,
+                    Some(Variant::Float64(n)) => n,
+                    _ => 20.0,
+                };
+                return Ok(Some(Value::Number(v)));
+            }
+            "Width" => {
+                let v = match world(lua)?.d().prop(r, "Width") {
+                    Some(Variant::Float32(n)) => n as f64,
+                    Some(Variant::Float64(n)) => n,
+                    Some(Variant::Int32(n)) => n as f64,
+                    _ => 0.0,
+                };
+                return Ok(Some(Value::Number(v)));
+            }
+            _ => {}
+        }
+    }
     if matches!(class, "IntConstrainedValue" | "DoubleConstrainedValue") {
         let is_int = class == "IntConstrainedValue";
         match key {
@@ -2802,7 +3286,24 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         // chosen theme (src/plugin_host/api_theme.rs).
         "Theme" if class == "Studio" => super::theme_get(lua)?,
         _ if crate::runtime::domains::settings_host::is_item_class(class) => {
+            if let Some(v) = settings::prop_get(lua, r, class, key)? {
+                if !matches!(
+                    (class, key),
+                    ("Studio", _)
+                ) {
+                    match crate::runtime::domains::settings_host::lua_get(lua, class, key)? {
+                        Some(hv) => return Ok(Some(hv)),
+                        None => return Ok(Some(v)),
+                    }
+                }
+            }
             match crate::runtime::domains::settings_host::lua_get(lua, class, key)? {
+                Some(v) => v,
+                None => return Ok(None),
+            }
+        }
+        _ if settings::is_settings_service_class(class) && class != "UserGameSettings" => {
+            match settings::prop_get(lua, r, class, key)? {
                 Some(v) => v,
                 None => return Ok(None),
             }
@@ -3231,6 +3732,114 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             _ => {}
         }
     }
+    if class == "GetTextBoundsParams" && key == "Size" {
+        let raw = match value {
+            Value::Integer(n) => *n as f64,
+            Value::Number(n) => *n,
+            Value::String(st) => st.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0),
+            _ => return Err(rt_err(format!("Unable to assign property Size. number expected, got {}", value.type_name()))),
+        };
+        let stored = if raw.is_nan() {
+            i32::MIN
+        } else if raw >= 100.0 {
+            100
+        } else if raw <= 1.0 {
+            1
+        } else {
+            (raw as i32).clamp(1, 100)
+        };
+        let changed = world(lua)?.d().prop(r, "Size") != Some(Variant::Int32(stored));
+        if changed {
+            {
+                let mut w = world(lua)?;
+                if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                    inst.properties.insert(rbx_dom_weak::ustr("Size"), Variant::Int32(stored));
+                }
+                w.dm().mark_prop(r, rbx_dom_weak::ustr("Size"));
+            }
+            let mut w = world(lua)?;
+            w.fire(r, "Changed", vec![Value::String(lua.create_string("Size")?)]);
+            w.fire(r, "Changed:Size", vec![]);
+        }
+        return Ok(true);
+    }
+    if class == "Terrain" {
+        // Studio validates property types on Terrain, then keeps Terrain's fixed values
+        // without firing Changed (except Color, and BrickColor resetting a non-default Color).
+        let cast_err = |expected: &str| {
+            rt_err(format!(
+                "Unable to assign property {key}. {expected} expected, got {}",
+                crate::cmeta::type_name(value)
+            ))
+        };
+        match key {
+            "Name" => {
+                if !matches!(value, Value::String(_) | Value::Number(_) | Value::Integer(_)) {
+                    return Err(cast_err("string"));
+                }
+                return Ok(true);
+            }
+            "Size" | "Position" | "Orientation" | "Rotation" | "Velocity" | "RotVelocity" => {
+                if crate::ltypes::v3_opt(value).is_none() {
+                    return Err(cast_err("Vector3"));
+                }
+                return Ok(true);
+            }
+            "CFrame" => {
+                if crate::ltypes::cframe_value(value).is_none() {
+                    return Err(cast_err("CoordinateFrame"));
+                }
+                return Ok(true);
+            }
+            "Material" => {
+                let _ = lua_to_variant("Material", value, rbx_dom_weak::types::VariantType::Enum, Some("Material"), None)?;
+                return Ok(true);
+            }
+            "BrickColor" | "brickColor" => {
+                if opt_ud::<crate::ltypes::LBrickColor>(value).is_none() {
+                    return Err(cast_err("BrickColor"));
+                }
+                if key == "BrickColor" {
+                    let def_c = rbx_dom_weak::types::Color3::new(163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0);
+                    let reset = {
+                        let mut w = world(lua)?;
+                        let cur = w.d().prop(r, "Color");
+                        let non_def = match cur {
+                            Some(Variant::Color3(c)) => (c.r - def_c.r).abs() > 1e-4 || (c.g - def_c.g).abs() > 1e-4 || (c.b - def_c.b).abs() > 1e-4,
+                            Some(Variant::Color3uint8(c)) => c.r != 163 || c.g != 162 || c.b != 165,
+                            _ => false,
+                        };
+                        if non_def {
+                            if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+                                i.properties.insert(rbx_dom_weak::ustr("Color"), Variant::Color3(def_c));
+                            }
+                            w.dm().mark_prop(r, rbx_dom_weak::ustr("Color"));
+                        }
+                        non_def
+                    };
+                    if reset {
+                        let mut w = world(lua)?;
+                        w.fire(r, "Changed", vec![Value::String(lua.create_string("BrickColor")?)]);
+                        w.fire(r, "Changed:BrickColor", vec![]);
+                        w.fire(r, "Changed", vec![Value::String(lua.create_string("Color")?)]);
+                        w.fire(r, "Changed:Color", vec![]);
+                    }
+                }
+                return Ok(true);
+            }
+            "Anchored"
+            | "Archivable"
+            | "CanCollide"
+            | "Elasticity"
+            | "Friction"
+            | "Locked"
+            | "Reflectance"
+            | "Transparency" => {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
     if class == "TextFilterResult" && key == "Parent" {
         return Err(rt_err("Cannot change Parent of type TextFilterResult"));
     }
@@ -3273,6 +3882,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         // The Studio Settings store (see prop_get): Changed fires as for any
         // property; the identity check already ran.
         _ if crate::runtime::domains::settings_host::is_item_class(class) => {
+            if settings::prop_set(lua, r, class, key, value)? {
+                return Ok(true);
+            }
             match crate::runtime::domains::settings_host::lua_set(class, key, value)? {
                 Some(changed) => {
                     if changed {
@@ -3289,6 +3901,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 }
                 None => Ok(false),
             }
+        }
+        _ if settings::is_settings_service_class(class) && class != "UserGameSettings" => {
+            settings::prop_set(lua, r, class, key, value)
         }
         // Kept in library.luau's table (see prop_get); the normal write
         // follows (type check, Changed).
@@ -3399,6 +4014,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     matches!((class, key), ("CustomEventReceiver", "Source")) || class == "UserGameSettings"
         || crate::runtime::domains::settings_host::is_item_class(class)
+        || settings::is_settings_service_class(class)
         || key == "Sandboxed"
 }
 
@@ -3447,7 +4063,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     rs.set(
         "output",
-        lua.create_function(|lua, (level, text): (String, String)| {
+        lua.create_function(|lua, (level, text, ctx): (String, String, Option<Table>)| {
             use rustudio_core::log::Level;
             let mark = STACK_MARK;
             let (lv, t) = match level.as_str() {
@@ -3456,6 +4072,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 "info" => (Level::Info, format!("{mark}{text}")),
                 _ => (Level::Info, format!("{text}  —  ")),
             };
+            let idx = world(lua)?.output.len();
+            if let Some(tbl) = ctx {
+                if let Ok(key) = lua.create_registry_value(Value::Table(tbl)) {
+                    if let Ok(mut st) = state(lua) {
+                        st.pending_log_ctx.insert(idx, key);
+                    }
+                }
+            }
             emit(lua, lv, t)
         })?,
     )?;
@@ -3483,6 +4107,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "member",
         lua.create_function(|_, (class, name): (String, String)| {
             let Some(api) = rustudio_core::api::get() else { return Ok((None, false)) };
+            if crate::runtime::security::rule(&class, &name).is_some_and(|r| r.not_scriptable) {
+                return Ok((None, false));
+            }
             Ok(match api.lookup(&class, &name) {
                 Some((_, m)) => (Some(match m.kind {
                     rustudio_core::api::Kind::Property => "Property",
@@ -3495,10 +4122,31 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     rs.set(
+        "prop_cap",
+        lua.create_function(|lua, (class, name, write): (String, String, bool)| {
+            Ok(crate::runtime::security::missing_prop_cap(lua, &class, &name, write))
+        })?,
+    )?;
+    rs.set(
         "hook_sim",
         lua.create_function(|lua, ()| {
             state(lua)?.sim_hooked = true;
             Ok(())
+        })?,
+    )?;
+    rs.set(
+        "mark_collections",
+        lua.create_function(|lua, on: bool| {
+            state(lua)?.has_collections = on;
+            Ok(())
+        })?,
+    )?;
+    rs.set(
+        "is_destroyed",
+        lua.create_function(|lua, v: Value| {
+            let Some(r) = opt_inst(&v) else { return Ok(true) };
+            let w = world(lua)?;
+            Ok(w.destroyed.contains(&r) || w.d().dom.get_by_ref(r).is_none())
         })?,
     )?;
     // Enum.StepFrequency value → simulation frames between calls
@@ -4006,8 +4654,13 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     tag_and_service_events(lua)?;
+    capture_output(lua)?;
     flush_item_changed(lua)?;
     pump_streams(lua)?;
+    if state(lua).is_ok_and(|st| st.has_collections) {
+        let f = impl_fn(lua, "collections_step")?;
+        let _ = f.call::<()>(());
+    }
     Ok(())
 }
 
@@ -4388,6 +5041,50 @@ mod offline_data_model_tests {
             return r.ClassName .. "|" .. r.SourceText.ClassName .. "|" .. r.SourceText:GetNonChatStringForBroadcastAsync()
         "#).eval().unwrap();
         assert_eq!(got, "TextFilterTranslatedResult|TextFilterResult|hi");
+        runtime.leave();
+    }
+
+    /// Studio 0.750 (measured in Play): a game Script or LocalScript gets nil
+    /// from GetService / FindService("CoreGui") and game.CoreGui, while the
+    /// command bar gets CoreGui. rustudio's own Luau (`=rustudio.*`) is
+    /// privileged the same way, so on a playing client it still reaches CoreGui.
+    #[test]
+    fn core_gui_is_hidden_from_game_scripts_but_not_from_internal_luau() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        if d.find_child(root, "CoreGui").is_none() {
+            d.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        }
+        let runtime = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        runtime.enter(w);
+        runtime.bind_globals().unwrap();
+        let finds = |chunk: &str, code: &str| {
+            // (an error, e.g. "not a valid member", counts as not found)
+            let v = runtime.lua.load(code).set_name(chunk).eval::<mlua::Value>();
+            matches!(v, Ok(mlua::Value::UserData(_)))
+        };
+        for code in [
+            "return game:GetService('CoreGui')",
+            "return game:FindService('CoreGui')",
+            "return game:FindFirstChildOfClass('CoreGui')",
+            "return game.CoreGui",
+        ] {
+            assert!(finds("=rustudio.test", code), "internal Luau got nil from `{code}`");
+            assert!(!finds("=Workspace.Script", code), "a game script got CoreGui from `{code}`");
+        }
+        // With enough root children `game.X` goes through the shared child
+        // index: a game script's lookup must not evict CoreGui for later
+        // internal reads.
+        runtime
+            .lua
+            .load("for i = 1, 128 do local f = Instance.new('Folder') f.Name = 'F'..i f.Parent = game end")
+            .set_name("=rustudio.test")
+            .exec()
+            .unwrap();
+        assert!(!finds("=Workspace.Script", "return game:FindFirstChild('CoreGui')"));
+        assert!(finds("=rustudio.test", "return game.CoreGui"), "the game lookup evicted CoreGui from the index");
         runtime.leave();
     }
 }

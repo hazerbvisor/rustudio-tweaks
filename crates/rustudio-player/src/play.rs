@@ -444,37 +444,49 @@ pub(crate) struct ServerPhase {
 }
 
 impl ServerPhase {
-    fn fire_npcs(&self, rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
+    fn fire_npc_list(events: &[npc::NpcEvent], rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
         let m = |r: Ref| match map {
             Some(m) => m.get(&r).copied(),
             None => Some(r),
         };
-        for e in &self.npc_events {
+        let fire_state_ev = |h: Ref, s: State, enter: bool| {
+            match s {
+                State::Running => rt.fire(h, "Running", vec![Value::Number(0.0)]),
+                State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(enter)]),
+                State::Freefall => rt.fire(h, "FreeFalling", vec![Value::Boolean(enter)]),
+                State::FallingDown => rt.fire(h, "FallingDown", vec![Value::Boolean(enter)]),
+                State::GettingUp => rt.fire(h, "GettingUp", vec![Value::Boolean(enter)]),
+                State::Ragdoll | State::Physics => rt.fire(h, "Ragdoll", vec![Value::Boolean(enter)]),
+                State::Seated => rt.fire(h, "Seated", vec![Value::Boolean(enter), Value::Nil]),
+                State::PlatformStanding => rt.fire(h, "PlatformStanding", vec![Value::Boolean(enter)]),
+                State::Swimming => rt.fire(h, "Swimming", vec![Value::Number(0.0)]),
+                State::Climbing => rt.fire(h, "Climbing", vec![Value::Number(0.0)]),
+                State::Dead if enter && map.is_none() => rt.fire(h, "Died", vec![]),
+                _ => {}
+            }
+        };
+        for e in events {
             match e {
+                npc::NpcEvent::Prop(h, prop) => {
+                    if let Some(h) = m(*h) {
+                        if let Ok(s) = rt.lua.create_string(*prop) {
+                            rt.fire(h, "Changed", vec![Value::String(s)]);
+                        }
+                    }
+                }
                 npc::NpcEvent::State(h, old, new) => {
                     let Some(h) = m(*h) else { continue };
+                    if let Some(mut w) = rt.world_mut() {
+                        w.humanoid_states.insert(h, new.enum_name());
+                    }
                     let item = |s: State| {
                         LEnumItem::from_name("HumanoidStateType", s.enum_name())
                             .and_then(|e| rustudio_engine::ltypes::enum_value(&rt.lua, e).ok())
                             .unwrap_or(Value::Nil)
                     };
+                    fire_state_ev(h, *old, false);
+                    fire_state_ev(h, *new, true);
                     rt.fire(h, "StateChanged", vec![item(*old), item(*new)]);
-                    if map.is_none() && *new == State::Dead && *old != State::Dead {
-                        rt.fire(h, "Died", vec![]);
-                    }
-                    match new {
-                        State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(true)]),
-                        State::Freefall => rt.fire(h, "FreeFalling", vec![Value::Boolean(true)]),
-                        _ => {}
-                    }
-                    if *old == State::Freefall {
-                        rt.fire(h, "FreeFalling", vec![Value::Boolean(false)]);
-                    }
-                    for (s, on) in [(*old, false), (*new, true)] {
-                        if matches!(s, State::FallingDown | State::GettingUp | State::Ragdoll) {
-                            rt.fire(h, s.enum_name(), vec![Value::Boolean(on)]);
-                        }
-                    }
                 }
                 npc::NpcEvent::Running(h, sp) => {
                     if let Some(h) = m(*h) {
@@ -488,6 +500,10 @@ impl ServerPhase {
                 }
             }
         }
+    }
+
+    fn fire_npcs(&self, rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
+        Self::fire_npc_list(&self.npc_events, rt, map);
     }
 
     fn fire_touches(&self, rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
@@ -2246,7 +2262,11 @@ impl Game {
             Vec::new()
         };
         let client_names: Vec<String> = if multi_client {
-            (0..client_count).map(|i| format!("Player{}", i + 1)).collect()
+            if client_count == 1 && custom_user_ids.is_some() {
+                vec!["Player".to_string()]
+            } else {
+                (0..client_count).map(|i| format!("Player{}", i + 1)).collect()
+            }
         } else {
             Vec::new()
         };
@@ -2273,9 +2293,11 @@ impl Game {
             if s2c_lag > 0.0 || c2s_lag > 0.0 {
                 map.set_network_lag(s2c_lag, c2s_lag);
             }
+            rustudio_engine::runtime::domains::services::populate_starting_tree(&mut cdoc, Side::Client);
             let cs = init_client_core_scripts(&mut cdoc);
             client_docs.push((cdoc, map, cs));
         }
+        rustudio_engine::runtime::domains::services::populate_starting_tree(&mut server_doc, Side::Server);
         rustudio_core::load_trace::mark("play: client DataModel replicated");
         #[cfg(any(target_os = "ios", target_os = "android"))]
         rustudio_core::heap::trim();
@@ -3629,6 +3651,11 @@ impl Game {
                 }
             }
         }
+        let gui = self.doc.dom.insert(
+            player,
+            InstanceBuilder::new("PlayerGui").with_name("PlayerGui"),
+        );
+        self.doc.dom.insert(player, InstanceBuilder::new("StarterGear"));
         let backpack = self.doc.dom.insert(
             player,
             InstanceBuilder::new("Backpack").with_name("Backpack"),
@@ -3642,11 +3669,6 @@ impl Game {
                 inst.properties.insert(ustr("GameplayPaused"), Variant::Bool(true));
             }
         }
-        let gui = self.doc.dom.insert(
-            player,
-            InstanceBuilder::new("PlayerGui").with_name("PlayerGui"),
-        );
-        self.doc.dom.insert(player, InstanceBuilder::new("StarterGear"));
         // PlayerGui starts empty: StarterGui is copied in when a character
         // spawns (reset_player_gui), as on Roblox.
         let _ = gui;
@@ -3770,6 +3792,25 @@ impl Game {
                 }
             }
             cdoc.mark_tree(scripts);
+            // Reorder client Player children to match Roblox:
+            // PlayerScripts, PlayerGui, StarterGear, Backpack, then anything else.
+            let wanted = ["PlayerScripts", "PlayerGui", "StarterGear", "Backpack"];
+            let mut ordered = Vec::new();
+            for cls in wanted {
+                if let Some(ch) = cdoc.dom.get_by_ref(cplayer).and_then(|p| {
+                    p.children().iter().copied().find(|&c| {
+                        cdoc.dom.get_by_ref(c).is_some_and(|i| i.class == cls)
+                    })
+                }) {
+                    ordered.push(ch);
+                }
+            }
+            let rest: Vec<Ref> = cdoc.dom.get_by_ref(cplayer).map(|p| {
+                p.children().iter().copied().filter(|c| !ordered.contains(c)).collect()
+            }).unwrap_or_default();
+            for r in ordered.into_iter().chain(rest) {
+                cdoc.dom.transfer_within(r, cplayer);
+            }
             // ReplicatedFirst's LocalScripts run before anything else on the
             // client (Roblox docs, ReplicatedFirst; Studio Play agrees), so a
             // loading cover they parent is already there when the
@@ -4351,7 +4392,20 @@ impl Game {
                                 RemoteKind::Invoke(id) => {
                                     rt.serve_invoke(remote, player, id, &msg.args, &c2s)
                                 }
-                                RemoteKind::ToolEvent(ev) => rt.fire(remote, ev, vec![]),
+                                RemoteKind::ToolEvent(ev) => {
+                                    // Only fire server Activated/Deactivated when the server actually has the tool in this player's character.
+                                    let in_char = rt.world_mut().is_some_and(|w| {
+                                        let d = w.d();
+                                        let ch = match d.prop(player, "Character") {
+                                            Some(Variant::Ref(c)) if c.is_some() => Some(c),
+                                            _ => None,
+                                        };
+                                        ch.is_some() && d.dom.get_by_ref(remote).map(|i| i.parent()) == ch
+                                    });
+                                    if in_char {
+                                        rt.fire(remote, ev, vec![]);
+                                    }
+                                }
                                 RemoteKind::Reply(..) => {}
                             }
                         }
@@ -4549,8 +4603,10 @@ impl Game {
                 "MaxSlopeAngle",
                 f("CharacterMaxSlopeAngle", mech::MAX_SLOPE_DEG),
             )
-            // Spawned characters carry an Animator (Animate finds it with
-            // FindFirstChildOfClass).
+            // Spawned characters carry Status and Animator (Animate finds it
+            // with FindFirstChildOfClass).
+            .with_property("DisplayName", Variant::String(self.player_display_name()))
+            .with_child(InstanceBuilder::new("Status").with_name("Status"))
             .with_child(InstanceBuilder::new("Animator").with_name("Animator"))
     }
 
@@ -4753,6 +4809,12 @@ impl Game {
         for (c, on) in body {
             if let Some(i) = self.doc.dom.get_by_ref_mut(c) {
                 i.properties.insert(ustr("CanCollide"), Variant::Bool(on));
+                if i.class == "MeshPart" {
+                    i.properties.insert(
+                        ustr("CollisionFidelity"),
+                        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)),
+                    );
+                }
             }
         }
         let rig = Rig::read(&self.doc, m);
@@ -4851,6 +4913,21 @@ impl Game {
                 s.spawn_forcefields.push((ff, s.time + spawn_ff_duration as f64));
             }
         }
+        // Roblox creates `SpawnerService` (Archivable = false, locked Parent) under
+        // DataModel on the server's first LoadCharacter().
+        let root = self.doc.dom.root_ref();
+        let new_spawner = if self.doc.find_child(root, "SpawnerService").is_none() {
+            let sp = self.doc.dom.insert(
+                root,
+                InstanceBuilder::new("SpawnerService")
+                    .with_name("SpawnerService")
+                    .with_property("Archivable", Variant::Bool(false)),
+            );
+            self.record(RepOp::Parent(sp));
+            Some(sp)
+        } else {
+            None
+        };
 
         // Player::finishCharacterLoading:
         // Play attached RBX_spawnEffect emitters on non-StarterCharacter spawns when
@@ -4902,6 +4979,9 @@ impl Game {
             rt.fire(player, "CharacterAdded", vec![rt.inst(m)]);
             rt.notify_prop(player, "Character");
             rt.notify_parent(m, Ref::none(), ws, spawned);
+            if let Some(sp) = new_spawner {
+                rt.notify_parent(sp, Ref::none(), root, vec![sp]);
+            }
             rt.spawn_global("__rs_character_appearance_loaded", vec![rt.inst(player), rt.inst(m)]);
             rt.dispatch();
         });
@@ -5201,7 +5281,33 @@ impl Game {
                     rig::Scales::default()
                 },
             ),
-            None => (rig, rig::BodyColors::default(), rig::Scales::default()),
+            None => (
+                rig,
+                if rig == RigType::R15 {
+                    rig::BodyColors {
+                        head: [163, 162, 165],
+                        torso: [163, 162, 165],
+                        left_arm: [163, 162, 165],
+                        right_arm: [163, 162, 165],
+                        left_leg: [163, 162, 165],
+                        right_leg: [163, 162, 165],
+                    }
+                } else {
+                    rig::BodyColors::default()
+                },
+                if rig == RigType::R15 {
+                    rig::Scales {
+                        height: 1.0,
+                        width: 1.0,
+                        depth: 1.0,
+                        head: 1.0,
+                        body_type: 0.0,
+                        proportion: 0.0,
+                    }
+                } else {
+                    rig::Scales::default()
+                },
+            ),
         }
     }
 
@@ -5371,11 +5477,53 @@ impl Game {
         if already_dead {
             return;
         }
-        let break_joints = !matches!(
-            self.doc.prop(humanoid, "BreakJointsOnDeath"),
+        let eval_on = !matches!(
+            self.doc.prop(humanoid, "EvaluateStateMachine"),
             Some(Variant::Bool(false))
         );
+        let break_joints = eval_on
+            && !matches!(
+                self.doc.prop(humanoid, "BreakJointsOnDeath"),
+                Some(Variant::Bool(false))
+            );
+        let sit_was = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)));
+        let ps_was = matches!(self.doc.prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)));
+        let health = match self.doc.prop(humanoid, "Health") {
+            Some(Variant::Float32(v)) => v,
+            Some(Variant::Float64(v)) => v as f32,
+            _ => 0.0,
+        };
+        // Update Dead state in server runtime before any HealthChanged fires so
+        // `Humanoid:GetState()` already reads `Dead` inside HealthChanged handlers.
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Some(mut w) = rt.world_mut() {
+                w.humanoid_states.insert(humanoid, "Dead");
+            }
+            if sit_was {
+                rt.apply_prop(humanoid, "Sit", Variant::Bool(false));
+            }
+            if ps_was {
+                rt.apply_prop(humanoid, "PlatformStand", Variant::Bool(false));
+            }
+        });
+        if sit_was {
+            self.record(RepOp::Prop(humanoid, "Sit".into()));
+        }
+        if ps_was {
+            self.record(RepOp::Prop(humanoid, "PlatformStand".into()));
+        }
         if !break_joints {
+            if health != 0.0 {
+                self.with_side(Side::Server, |rt, _, _| {
+                    rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
+                    rt.dispatch();
+                });
+                self.record(RepOp::Prop(humanoid, "Health".into()));
+            } else if sit_was || ps_was {
+                self.with_side(Side::Server, |rt, _, _| {
+                    rt.dispatch();
+                });
+            }
             self.npc_remove(model);
             return;
         }
@@ -5390,12 +5538,23 @@ impl Game {
             .doc
             .dom
             .descendants_of(model)
-            .filter(|i| rustudio_engine::rig::is_animated_joint(&i.class))
+            .filter(|i| rustudio_core::doc::is_a(&i.class, "JointInstance") || rustudio_engine::rig::is_animated_joint(&i.class))
             .map(|i| i.referent())
             .collect();
-        for m in &motors {
-            self.doc.dom.transfer_within(*m, Ref::none());
-            self.doc.mark_tree(*m);
+        if !motors.is_empty() || health != 0.0 {
+            let detach_list = motors.clone();
+            self.with_side(Side::Server, |rt, _, _| {
+                for m in detach_list {
+                    let _ = rustudio_engine::runtime::set_parent(&rt.lua, m, Ref::none());
+                }
+                if health != 0.0 {
+                    rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
+                }
+                rt.dispatch();
+            });
+            if health != 0.0 {
+                self.record(RepOp::Prop(humanoid, "Health".into()));
+            }
         }
         for b in rustudio_engine::rig::ball_sockets(&self.doc, model) {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(b) {
@@ -6319,8 +6478,10 @@ impl Game {
                         &cam,
                         Some((server_doc_id, &lookup as &dyn Fn(Ref) -> Option<Ref>)),
                     );
+                    let src_doc_id = snap.source_document_id();
                     let _ = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam);
                     let _ = win.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
+                    rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
                     win.mouse_behavior = mb;
                     win.mouse_icon = mi;
                     win.cursor_image = ci;
@@ -6714,6 +6875,36 @@ impl Game {
         {
             let _s = rustudio_core::bench::scope("p2_npc_pre");
             self.npc_pre(dt);
+            // Flush NPC state/jump events on the server in the PreAnimation
+            // window (before Stepped / PreSimulation) so server Humanoids match
+            // Roblox's frame phase.
+            let (pre_events, npc_states) = match self.play.as_mut() {
+                Some(s) => {
+                    let evs = std::mem::take(&mut s.npcs.events);
+                    let st: Vec<(Ref, &'static str)> = s.npcs.states().collect();
+                    s.npcs.client_events.extend(evs.iter().filter_map(|e| match e {
+                        npc::NpcEvent::Prop(..) => None,
+                        npc::NpcEvent::State(h, o, n) => Some(npc::NpcEvent::State(*h, *o, *n)),
+                        npc::NpcEvent::Running(h, sp) => Some(npc::NpcEvent::Running(*h, *sp)),
+                        npc::NpcEvent::Move(h, ev, sp) => Some(npc::NpcEvent::Move(*h, *ev, *sp)),
+                    }));
+                    (evs, st)
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            if !pre_events.is_empty() || !npc_states.is_empty() {
+                self.with_side(Side::Server, |rt, _, _| {
+                    if let Some(mut w) = rt.world_mut() {
+                        for (h, st) in &npc_states {
+                            w.humanoid_states.insert(*h, *st);
+                        }
+                    }
+                    if !pre_events.is_empty() {
+                        ServerPhase::fire_npc_list(&pre_events, rt, None);
+                        rt.dispatch();
+                    }
+                });
+            }
         }
         {
             let _s = rustudio_core::bench::scope("p2b_lua_pre");
@@ -6985,7 +7176,7 @@ impl Game {
                         part_touches.extend([(a, b, true), (a, b, false)]);
                     }
                 }
-                client_only.extend(part_touches[start_idx..].iter().map(|&(_, b, _)| b)
+                client_only.extend(part_touches[start_idx..].iter().flat_map(|&(a, b, _)| [a, b])
                     .filter(|&r| self.doc.dom.get_by_ref(r).is_none()));
                 ch.touching = now.iter().map(|&(_, b)| b).collect();
                 ch.touching.extend(ch.dynamic.floor_part.filter(|r| {
@@ -7015,7 +7206,9 @@ impl Game {
         let npc_events: Vec<npc::NpcEvent> = match self.play.as_mut() {
             Some(s) => {
                 state_names.extend(s.npcs.states());
-                std::mem::take(&mut s.npcs.events)
+                let mut evs = std::mem::take(&mut s.npcs.client_events);
+                evs.extend(std::mem::take(&mut s.npcs.events));
+                evs
             }
             None => Vec::new(),
         };
@@ -7041,7 +7234,7 @@ impl Game {
                 );
                 phase.fire_touches(rt, None);
                 phase.fire_humanoid_all(rt, None, false);
-                phase.fire_npcs(rt, None);
+                // Server NPC events already fired in PreAnimation right after npc_pre.
                 if let Some(rs) = run_service {
                     if let Some(sim_dt) = post_simulation_dt(sim_frames, dt) {
                         rt.fire(rs, "PostSimulation", vec![Value::Number(sim_dt)]);
@@ -7448,6 +7641,7 @@ impl Game {
         }
         // StyleSheets once more after every script of this frame ran
         // (RenderStepped's last), before it is drawn: gui_input::restyle.
+        self.with_side(Side::Server, |rt, _, _| rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua));
         for idx in 0..client_count {
             self.swap_client(idx);
             self.with_side(Side::Client, |rt, _, _| rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua));
@@ -8054,8 +8248,11 @@ impl Game {
                     if let Ok(run_bound) = rt.lua.globals().get::<mlua::Function>("__rs_run_render_steps") {
                         let _ = run_bound.call::<()>(d());
                     }
+                    rustudio_engine::runtime::domains::gui_input::restyle_dt(&rt.lua, dt as f64);
+                    rt.dispatch();
                     rt.fire(rs, "RenderStepped", vec![d()]);
                     rt.fire(rs, "PreRender", vec![d()]);
+                    rustudio_engine::runtime::domains::gui_input::flush_style_signals(&rt.lua);
                     rt.dispatch();
                     if let (Some(t), Some(mut w)) = (saved_time, rt.world_mut()) {
                         w.time = t;
@@ -8076,6 +8273,9 @@ impl Game {
         }
         self.replicate_owner_props();
         self.fire_server_gui_buttons(server_buttons);
+        // Deliver client -> server remotes before draining client equip/tool requests so
+        // RemoteEvent:FireServer sent prior to Humanoid:EquipTool arrives on the server first.
+        self.deliver_remotes();
         let req = rustudio_core::bench::scope("p6c_requests");
         self.game_requests(Side::Client);
         self.read_client_input_state();
@@ -8277,6 +8477,7 @@ impl Game {
         self.server_front();
         let r = self.with_side(side, |rt, _, _| {
             // The given identity, for this chunk and what it spawns.
+            let _flush = rustudio_engine::runtime::FloatFlushGuard::enter();
             let out = rustudio_engine::runtime::security::with_main_identity(&rt.lua, id, || {
                 // Scripts' _G and shared, with every host global.
                 let env = rustudio_engine::globals_parity::harness_env(&rt.lua)?;
@@ -9079,7 +9280,7 @@ mod client_start_order_tests {
             _G.st = { a = a, b = b, fa = fa, fb = fb }
         "##);
         tick(&mut game, 3);
-        client(&mut game, "local s = _G.st assert(s.fa.BackgroundTransparency == 0.5 and s.fb.BackgroundTransparency == 0.5)");
+        client(&mut game, "local s = _G.st assert(s.fa:GetStyled('BackgroundTransparency') == 0.5 and s.fb:GetStyled('BackgroundTransparency') == 0.5)");
         client(&mut game, r#"
             local s = _G.st
             s.new = Instance.new("Frame") s.new:AddTag("big") s.new.Parent = s.a
@@ -9088,22 +9289,22 @@ mod client_start_order_tests {
         tick(&mut game, 3);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.new.BackgroundTransparency == 0.5, "new tagged frame: " .. s.new.BackgroundTransparency)
-            assert(s.plain.BackgroundTransparency == 0, "plain frame: " .. s.plain.BackgroundTransparency)
+            assert(s.new:GetStyled("BackgroundTransparency") == 0.5, "new tagged frame: " .. s.new:GetStyled("BackgroundTransparency"))
+            assert(s.plain:GetStyled("BackgroundTransparency") == 0, "plain frame: " .. s.plain:GetStyled("BackgroundTransparency"))
             s.plain.Name = "Named"
             s.fa:RemoveTag("big")
         "#);
         tick(&mut game, 3);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.plain.BackgroundTransparency == 0.25, "renamed frame: " .. s.plain.BackgroundTransparency)
-            assert(s.fa.BackgroundTransparency == 0, "untagged frame: " .. s.fa.BackgroundTransparency)
-            assert(s.fb.BackgroundTransparency == 0.5 and s.new.BackgroundTransparency == 0.5)
+            assert(s.plain:GetStyled("BackgroundTransparency") == 0.25, "renamed frame: " .. s.plain:GetStyled("BackgroundTransparency"))
+            assert(s.fa:GetStyled("BackgroundTransparency") == 0, "untagged frame: " .. s.fa:GetStyled("BackgroundTransparency"))
+            assert(s.fb:GetStyled("BackgroundTransparency") == 0.5 and s.new:GetStyled("BackgroundTransparency") == 0.5)
             s.new:Destroy()
             s.fa:AddTag("big")
         "#);
         tick(&mut game, 3);
-        client(&mut game, "local s = _G.st assert(s.fa.BackgroundTransparency == 0.5 and s.fb.BackgroundTransparency == 0.5)");
+        client(&mut game, "local s = _G.st assert(s.fa:GetStyled('BackgroundTransparency') == 0.5 and s.fb:GetStyled('BackgroundTransparency') == 0.5)");
     }
 
     /// What a script builds during a frame (React mounts rows from the
@@ -9137,7 +9338,7 @@ mod client_start_order_tests {
             _G.seen = {}
             local function row(key)
                 local f = Instance.new("Frame") f:AddTag("big") f.Parent = _G.st.g
-                rs.PreAnimation:Once(function() _G.seen[key] = f.BackgroundTransparency end)
+                rs.PreAnimation:Once(function() _G.seen[key] = f:GetStyled("BackgroundTransparency") end)
             end
             task.delay(0, function() row("timer") end)
             rs.RenderStepped:Once(function() row("render") end)
@@ -9178,7 +9379,7 @@ mod client_start_order_tests {
             local card = rule(".card", 0, sheet, { BackgroundTransparency = 0.5 })
             local card2 = rule(".card", 1, sheet, { BackgroundTransparency = 0.25 })
             rule("> TextLabel", 0, card, { TextTransparency = 0.5 })
-            rule(".dark TextLabel", 2, sheet, { TextTransparency = 0.75 })
+            rule(".dark >> TextLabel", 2, sheet, { TextTransparency = 0.75 })
             rule(".round::UICorner", 0, sheet, { CornerRadius = UDim.new(0, 8) })
             local g = Instance.new("ScreenGui") g.Parent = pg
             local link = Instance.new("StyleLink") link.StyleSheet = sheet link.Parent = g
@@ -9191,9 +9392,9 @@ mod client_start_order_tests {
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0.25, "priority: " .. s.c.BackgroundTransparency)
-            assert(s.lab.TextTransparency == 0.5, "nested: " .. s.lab.TextTransparency)
-            assert(s.lab2.TextTransparency == 0 and s.plain.BackgroundTransparency == 0)
+            assert(s.c:GetStyled("BackgroundTransparency") == 0.25, "priority: " .. s.c:GetStyled("BackgroundTransparency"))
+            assert(s.lab:GetStyled("TextTransparency") == 0.5, "nested: " .. s.lab:GetStyled("TextTransparency"))
+            assert(s.lab2:GetStyled("TextTransparency") == 0 and s.plain:GetStyled("BackgroundTransparency") == 0)
             s.plain:AddTag("dark")
             s.c:AddTag("dark")
             s.c:AddTag("round")
@@ -9201,8 +9402,8 @@ mod client_start_order_tests {
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.lab2.TextTransparency == 0.75, "descendant of a retagged frame: " .. s.lab2.TextTransparency)
-            assert(s.lab.TextTransparency == 0.75, "priority over nested: " .. s.lab.TextTransparency)
+            assert(s.lab2:GetStyled("TextTransparency") == 0.75, "descendant of a retagged frame: " .. s.lab2:GetStyled("TextTransparency"))
+            assert(s.lab:GetStyled("TextTransparency") == 0.75, "priority over nested: " .. s.lab:GetStyled("TextTransparency"))
             local corner = s.c:FindFirstChildOfClass("UICorner")
             assert(corner and corner.CornerRadius == UDim.new(0, 8), "pseudo child")
             s.c:RemoveTag("round")
@@ -9212,47 +9413,47 @@ mod client_start_order_tests {
         client(&mut game, r#"
             local s = _G.st
             local corner = s.c:FindFirstChildOfClass("UICorner")
-            local state = "UICorner=" .. tostring(corner and corner.Name) .. " BackgroundTransparency=" .. s.c.BackgroundTransparency
+            local state = "UICorner=" .. tostring(corner and corner.Name) .. " BackgroundTransparency=" .. s.c:GetStyled("BackgroundTransparency")
             assert(corner == nil, "pseudo child removed: " .. state)
-            assert(s.c.BackgroundTransparency == 0.875, "script override: " .. state)
+            assert(s.c:GetStyled("BackgroundTransparency") == 0.875, "script override: " .. state)
             s.plain:AddTag("card")
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0.875, "override kept: " .. s.c.BackgroundTransparency)
-            assert(s.plain.BackgroundTransparency == 0.25, "newly matched: " .. s.plain.BackgroundTransparency)
+            assert(s.c:GetStyled("BackgroundTransparency") == 0.875, "override kept: " .. s.c:GetStyled("BackgroundTransparency"))
+            assert(s.plain:GetStyled("BackgroundTransparency") == 0.25, "newly matched: " .. s.plain:GetStyled("BackgroundTransparency"))
             s.c.BackgroundTransparency = 0
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0.25, "default hands back: " .. s.c.BackgroundTransparency)
+            assert(s.c:GetStyled("BackgroundTransparency") == 0.25, "default hands back: " .. s.c:GetStyled("BackgroundTransparency"))
             s.card2:SetProperty("BackgroundTransparency", 0.125)
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0.125 and s.plain.BackgroundTransparency == 0.125, "rule property changed")
+            assert(s.c:GetStyled("BackgroundTransparency") == 0.125 and s.plain:GetStyled("BackgroundTransparency") == 0.125, "rule property changed")
             s.lab2.Parent = s.c
             s.c:RemoveTag("dark")
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.lab2.TextTransparency == 0.5, "moved under a card: " .. s.lab2.TextTransparency)
-            assert(s.lab.TextTransparency == 0.5, "ancestor untagged: " .. s.lab.TextTransparency)
+            assert(s.lab2:GetStyled("TextTransparency") == 0.5, "moved under a card: " .. s.lab2:GetStyled("TextTransparency"))
+            assert(s.lab:GetStyled("TextTransparency") == 0.5, "ancestor untagged: " .. s.lab:GetStyled("TextTransparency"))
             s.c:RemoveTag("card")
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            assert(s.c.BackgroundTransparency == 0, "unmatched restores: " .. s.c.BackgroundTransparency)
-            assert(s.lab.TextTransparency == 0 and s.lab2.TextTransparency == 0, "nested unmatched")
+            assert(s.c:GetStyled("BackgroundTransparency") == 0, "unmatched restores: " .. s.c:GetStyled("BackgroundTransparency"))
+            assert(s.lab:GetStyled("TextTransparency") == 0 and s.lab2:GetStyled("TextTransparency") == 0, "nested unmatched")
             s.c:Destroy()
         "#);
         tick(&mut game, 2);
-        client(&mut game, "local s = _G.st assert(s.plain.BackgroundTransparency == 0.125)");
+        client(&mut game, "local s = _G.st assert(s.plain:GetStyled('BackgroundTransparency') == 0.125)");
     }
 
     /// A Play on a phone (or Current device) with a client logger of

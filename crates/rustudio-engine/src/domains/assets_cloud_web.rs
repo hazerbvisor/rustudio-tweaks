@@ -238,9 +238,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok((true,inst_value(lua,r)?,None));
                 }
                 let mut tmp=rustudio_core::doc::Document::decode(load::model_bytes(&bytes)).map_err(|e|rt_err(format!("Asset {id} could not be decoded: {e}")))?;
+                let roots = rustudio_core::doc::prune_model_dom(&mut tmp, false);
                 let r=crate::runtime::ext::create_any(lua,"Model")?;
                 let mut w=world(lua)?;
-                for child in tmp.root().children().to_vec(){tmp.transfer(child,&mut w.dm().dom,r);}
+                for child in roots{tmp.transfer(child,&mut w.dm().dom,r);}
                 drop(w);
                 super::scene::scan_access(lua,r)?;
                 (true,inst_value(lua,r)?,None)

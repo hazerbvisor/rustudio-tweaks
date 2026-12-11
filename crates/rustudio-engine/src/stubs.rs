@@ -54,6 +54,13 @@ static EXTRA_STUBS: &[Stub] = &[
         read_only: false,
     },
     Stub {
+        class: "Folder",
+        member: "ExplorerIconContent",
+        kind: Kind::Property,
+        default: "Content.none",
+        read_only: false,
+    },
+    Stub {
         class: "FeatureMatchingService",
         member: "CreateTable",
         kind: Kind::Function,
@@ -88,10 +95,91 @@ static EXTRA_STUBS: &[Stub] = &[
         default: "nil",
         read_only: false,
     },
+    Stub {
+        class: "AudioStreamReader",
+        member: "GetConnectedWires",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamReader",
+        member: "GetInputPins",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamReader",
+        member: "GetOutputPins",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamWriter",
+        member: "GetConnectedWires",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamWriter",
+        member: "GetInputPins",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub {
+        class: "AudioStreamWriter",
+        member: "GetOutputPins",
+        kind: Kind::Function,
+        default: "{}",
+        read_only: false,
+    },
+    Stub { class: "AudioStreamReader", member: "Peek", kind: Kind::Function, default: "nil", read_only: false },
+    Stub { class: "AudioStreamReader", member: "Read", kind: Kind::Function, default: "nil", read_only: false },
+    Stub { class: "AudioStreamWriter", member: "Space", kind: Kind::Function, default: "0", read_only: false },
+    Stub { class: "AudioStreamWriter", member: "Write", kind: Kind::Function, default: "nil", read_only: false },
+    Stub { class: "HapticEffect", member: "GetWaveformKeys", kind: Kind::Function, default: "{}", read_only: false },
+    Stub { class: "SocialService", member: "PromptRateExperienceAsync", kind: Kind::Function, default: "nil", read_only: false },
+    Stub { class: "Terrain", member: "Decoration", kind: Kind::Property, default: "false", read_only: false },
+    Stub { class: "Terrain", member: "GrassLength", kind: Kind::Property, default: "0.7", read_only: false },
+    Stub { class: "GeometryService", member: "NegateAsync", kind: Kind::Function, default: "{}", read_only: false },
+    Stub { class: "GeometryService", member: "SeparateAsync", kind: Kind::Function, default: "{}", read_only: false },
+    Stub { class: "TextDocument", member: "ReadAsync", kind: Kind::Function, default: "\"\"", read_only: false },
+    Stub { class: "Workspace", member: "ApplyRecommendedStreamingSettings", kind: Kind::Function, default: "", read_only: false },
+    Stub { class: "Workspace", member: "ZoomToExtents", kind: Kind::Function, default: "", read_only: false },
+    Stub { class: "WorldRoot", member: "IKMoveTo", kind: Kind::Function, default: "", read_only: false },
+    Stub { class: "SoundService", member: "OpenAttenuationCurveEditor", kind: Kind::Function, default: "", read_only: false },
+    Stub { class: "SoundService", member: "OpenDirectionalCurveEditor", kind: Kind::Function, default: "", read_only: false },
+    Stub { class: "StudioTestService", member: "ExecuteMultiplayerTestAsync", kind: Kind::Function, default: "nil", read_only: false },
+    Stub { class: "StudioTestService", member: "ExecutePlayModeAsync", kind: Kind::Function, default: "nil", read_only: false },
+    Stub { class: "StudioTestService", member: "ExecuteRunModeAsync", kind: Kind::Function, default: "nil", read_only: false },
+    Stub { class: "TestService", member: "Run", kind: Kind::Function, default: "", read_only: false },
+    Stub { class: "TestService", member: "RunAsync", kind: Kind::Function, default: "", read_only: false },
+    Stub { class: "AudioStreamReader", member: "SampleFormat", kind: Kind::Property, default: "Enum.AudioSampleFormat.Float32", read_only: true },
+    Stub { class: "AudioStreamReader", member: "SampleRate", kind: Kind::Property, default: "48000", read_only: true },
+    Stub { class: "AudioStreamWriter", member: "SampleFormat", kind: Kind::Property, default: "Enum.AudioSampleFormat.Float32", read_only: true },
+    Stub { class: "AudioStreamWriter", member: "SampleRate", kind: Kind::Property, default: "48000", read_only: true },
+    Stub { class: "FluidForceSensor", member: "BuoyancyForce", kind: Kind::Property, default: "Vector3.zero", read_only: true },
+    Stub { class: "FluidForceSensor", member: "BuoyancyTorque", kind: Kind::Property, default: "Vector3.zero", read_only: true },
+    Stub { class: "PhysicsActivitySensor", member: "Active", kind: Kind::Property, default: "true", read_only: true },
+    Stub { class: "TerrainRegion", member: "SizeInCells", kind: Kind::Property, default: "Vector3.new(1, 1, 1)", read_only: true },
+    Stub { class: "Players", member: "PreferredPlayers", kind: Kind::Property, default: "1", read_only: false },
+    Stub { class: "Lighting", member: "LightingStyle", kind: Kind::Property, default: "Enum.LightingStyle.Realistic", read_only: false },
+    Stub { class: "Lighting", member: "PrioritizeLightingQuality", kind: Kind::Property, default: "true", read_only: false },
+    Stub { class: "VRService", member: "ThirdPersonFollowCamEnabled", kind: Kind::Property, default: "true", read_only: false },
+    Stub { class: "TestService", member: "Enabled", kind: Kind::Property, default: "true", read_only: false },
+    Stub { class: "Terrain", member: "ResizeableFaces", kind: Kind::Property, default: "Faces.new()", read_only: true },
+    Stub { class: "TriangleMeshPart", member: "CollisionFidelity", kind: Kind::Property, default: "Enum.CollisionFidelity.Box", read_only: false },
 ];
 
 pub fn lookup(class: &str, member: &str) -> Option<&'static Stub> {
-    if let Some(s) = EXTRA_STUBS.iter().find(|s| s.class == class && s.member == member) {
+    if let Some(s) = EXTRA_STUBS
+        .iter()
+        .find(|s| s.member == member && (s.class == class || doc::is_a(class, s.class)))
+    {
         return Some(s);
     }
     let class = match (class, member) {
@@ -207,7 +295,15 @@ fn function(lua: &Lua, s: &'static Stub) -> mlua::Result<Value> {
         return Ok(Value::Function(f));
     }
     let raw = lua.create_function(move |lua, args: MultiValue| {
-        let this = opt_inst(&arg(&args, 0)).unwrap_or_else(Ref::none);
+        let Some(this) = args.front().and_then(opt_inst) else {
+            return checked(
+                lua,
+                Err(rt_err(format!(
+                    "Expected ':' not '.' calling member function {}",
+                    s.member
+                ))),
+            );
+        };
         let r = validate_method_args(lua, s.class, s.member, &args).and_then(|_| {
             crate::lua_bridge::gap(lua, "stub-call", s.class, s.member);
             warn_stub_once(lua, s);
@@ -229,10 +325,54 @@ fn function(lua: &Lua, s: &'static Stub) -> mlua::Result<Value> {
 /// Indexing a member the runtime doesn't know: the stub's value, or None.
 pub fn index(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     let Some(s) = lookup(class, key) else {
+        // Privileged API-dump methods (Plugin / RobloxScript / LocalUser) are not in
+        // STUBS (which only includes Security=None), so when security::index_hook has
+        // already permitted the caller's identity, expose a self-checking stub method.
+        if let Some((owner, m)) = rustudio_core::api::get().and_then(|a| a.lookup(class, key)) {
+            if m.kind == Kind::Function {
+                let fkey = format!("{owner}.{key}");
+                let fns: Table = match lua.named_registry_value::<Table>("rs_stub_fns") {
+                    Ok(t) => t,
+                    Err(_) => {
+                        let t = lua.create_table()?;
+                        lua.set_named_registry_value("rs_stub_fns", t.clone())?;
+                        t
+                    }
+                };
+                if let Ok(f) = fns.get::<Function>(fkey.as_str()) {
+                    return Ok(Some(Value::Function(f)));
+                }
+                let owner_s = owner.to_string();
+                let member_s = key.to_string();
+                let raw = lua.create_function(move |lua, args: MultiValue| {
+                    let Some(this) = args.front().and_then(opt_inst) else {
+                        return checked(
+                            lua,
+                            Err(rt_err(format!(
+                                "Expected ':' not '.' calling member function {member_s}"
+                            ))),
+                        );
+                    };
+                    let r = validate_method_args(lua, &owner_s, &member_s, &args).and_then(|_| {
+                        match member_s.as_str() {
+                            "GetDebugId" => Ok(MultiValue::from_iter([Value::String(
+                                lua.create_string(format!("{this:?}"))?,
+                            )])),
+                            "GetJobsInfo" => Ok(MultiValue::from_iter([Value::Table(
+                                lua.create_table()?,
+                            )])),
+                            _ => Ok(MultiValue::new()),
+                        }
+                    });
+                    checked(lua, r)
+                })?;
+                let f = crate::cmeta::method(lua, key, Some(raw), None, None)?;
+                fns.set(fkey.as_str(), f.clone())?;
+                return Ok(Some(Value::Function(f)));
+            }
+        }
         return Ok(None);
     };
-    // Callbacks the runtime does call (runtime.rs set_callback and the
-    // invoke paths): unset, they read nil, which is no stub.
     if s.kind == Kind::Callback && REAL_CALLBACKS.contains(&s.member) {
         return Ok(Some(Value::Nil));
     }
@@ -505,6 +645,7 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
     matches!(
         (class, member),
         ("AdGui", "GetGuiObjectsAtPosition")
+            | ("Actor", "BindToMessage" | "BindToMessageParallel" | "SendMessage")
             | ("AdService", "CreateAdRewardFromDevProductId" | "GetAdAvailabilityNowAsync" | "GetCampaignEligibilityAsync" | "RegisterAdOpportunityAsync" | "RegisterDisclosureButton" | "RegisterImpressionSource" | "ShowRewardedVideoAdAsync" | "UnregisterAdOpportunity")
             | ("AlignOrientation", "GetDebugAppliedForce" | "GetDebugAppliedTorque")
             | ("AnalyticsService", "FireCustomEvent" | "FireEvent" | "FireInGameEconomyEvent" | "FireLogEvent" | "FirePlayerProgressionEvent" | "GetPlayerSegmentsAsync")
@@ -575,7 +716,7 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
             | ("StyleQuery", "SetConditions")
             | ("StyleRule", "InsertStyleRule" | "SetProperties" | "SetPropertyTransitions" | "SetStyleRules")
             | ("StyleSheet", "SetDerives")
-            | ("TeleportService", "GetPlayerPlaceInstanceAsync" | "PromptExperienceDetailsAsync" | "SetTeleportGui" | "Teleport" | "TeleportPartyAsync" | "TeleportToPlaceInstance" | "TeleportToPrivateServer" | "TeleportToSpawnByName")
+            | ("TeleportService", "GetPlayerPlaceInstanceAsync" | "PromptExperienceDetailsAsync" | "ReserveServer" | "ReserveServerAsync" | "SetTeleportGui" | "Teleport" | "TeleportAsync" | "TeleportPartyAsync" | "TeleportToPlaceInstance" | "TeleportToPrivateServer" | "TeleportToSpawnByName")
             | ("Terrain", "AutowedgeCell" | "AutowedgeCells" | "CellCenterToWorld" | "CellCornerToWorld" | "CopyRegion" | "FillBall" | "FillBlock" | "FillCylinder" | "FillRegion" | "FillWedge" | "GetCell" | "GetMaterialColor" | "GetMaterialSlot" | "GetWaterCell" | "PasteRegion" | "ReplaceMaterial" | "ResetMaterialSlot" | "SetCell" | "SetCells" | "SetMaterialColor" | "SetMaterialSlot" | "SetWaterCell" | "WorldToCell" | "WorldToCellPreferEmpty" | "WorldToCellPreferSolid")
             | ("TestService", "Check" | "Checkpoint" | "Error" | "Fail" | "Message" | "RegisterSuite" | "RegisterTest" | "Require" | "Warn")
             | ("TextChannel", "AddUserAsync" | "SetDirectChatRequester")
@@ -685,8 +826,18 @@ pub fn prevalidate_method_args(
     }
     // ContextActionService and CollectionService perform their own exact
     // Roblox argument validation and warnings in their domain handlers.
-    if matches!(owner_class, "ContextActionService" | "CollectionService")
-        || matches!(class, "ContextActionService" | "CollectionService")
+    if matches!(owner_class, "ContextActionService" | "CollectionService" | "PhysicsService")
+        || matches!(class, "ContextActionService" | "CollectionService" | "PhysicsService")
+        || (matches!(owner_class, "WorldRoot" | "Workspace" | "WorldModel")
+            && matches!(
+                member,
+                "CollisionGroupSetCollidable"
+                    | "RegisterCollisionGroup"
+                    | "UnregisterCollisionGroup"
+                    | "RenameCollisionGroup"
+                    | "CollisionGroupsAreCollidable"
+                    | "IsCollisionGroupRegistered"
+            ))
     {
         return Ok(None);
     }
@@ -840,7 +991,7 @@ pub fn validate_method_args(
         return Ok(None);
     };
     let lookup_class = match (class, member) {
-        ("AudioStreamReader" | "AudioStreamWriter", "GetConnectedWires") => "AudioAnalyzer",
+        ("AudioStreamReader" | "AudioStreamWriter", "GetConnectedWires" | "GetInputPins" | "GetOutputPins") => "AudioAnalyzer",
         _ => class,
     };
     let Some((owner_class, m)) = api.lookup(lookup_class, member) else {

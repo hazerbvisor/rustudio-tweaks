@@ -32,7 +32,7 @@ use {
 /// It implements [`FromLua`] and can be used to receive a typed userdata from Lua.
 pub struct UserDataRef<T: 'static> {
     // It's important to drop the guard first, as it refers to the `inner` data.
-    _guard: LockGuard<'static, RawLock>,
+    _guard: Option<LockGuard<'static, RawLock>>,
     inner: UserDataRefInner<T>,
 }
 
@@ -69,7 +69,7 @@ impl<T> TryFrom<UserDataVariant<T>> for UserDataRef<T> {
         let guard = variant.raw_lock().try_lock_shared_guarded();
         let guard = guard.map_err(|_| Error::UserDataBorrowError)?;
         let guard = unsafe { mem::transmute::<LockGuard<_>, LockGuard<'static, _>>(guard) };
-        Ok(UserDataRef::from_parts(UserDataRefInner::Default(variant), guard))
+        Ok(UserDataRef::from_parts(UserDataRefInner::Default(variant), Some(guard)))
     }
 }
 
@@ -86,7 +86,7 @@ impl<T: 'static> FromLua for UserDataRef<T> {
 
 impl<T: 'static> UserDataRef<T> {
     #[inline(always)]
-    fn from_parts(inner: UserDataRefInner<T>, guard: LockGuard<'static, RawLock>) -> Self {
+    fn from_parts(inner: UserDataRefInner<T>, guard: Option<LockGuard<'static, RawLock>>) -> Self {
         Self { _guard: guard, inner }
     }
 
@@ -109,6 +109,22 @@ impl<T: 'static> UserDataRef<T> {
         state: *mut ffi::lua_State,
         idx: c_int,
     ) -> Result<Self> {
+        #[cfg(feature = "luau")]
+        if ffi::lua_type(state, idx) == ffi::LUA_TUSERDATA {
+            let tag = ffi::lua_userdatatag(state, idx);
+            if (64..128).contains(&tag) {
+                if (*lua.extra.get()).inline_tag_types[tag as usize] == Some(TypeId::of::<T>()) {
+                    let p = ffi::lua_touserdatatagged(state, idx, tag) as *const T;
+                    if !p.is_null() {
+                        return Ok(UserDataRef::from_parts(
+                            UserDataRefInner::Inline(std::ptr::read_unaligned(p)),
+                            None,
+                        ));
+                    }
+                }
+                return Err(Error::UserDataTypeMismatch);
+            }
+        }
         let type_id = lua.get_userdata_type_id::<T>(state, idx)?;
         match type_id {
             Some(type_id) if type_id == TypeId::of::<T>() => {
@@ -200,7 +216,8 @@ impl<T> UserDataRef<Arc<RwLockPL<T>>> {
 #[allow(unused)]
 enum UserDataRefInner<T: 'static> {
     Default(UserDataVariant<T>),
-
+    #[cfg(feature = "luau")]
+    Inline(T),
     #[cfg(all(feature = "userdata-wrappers", not(feature = "send")))]
     Rc(UserDataVariant<Rc<T>>),
     #[cfg(all(feature = "userdata-wrappers", not(feature = "send")))]
@@ -221,7 +238,8 @@ impl<T> Deref for UserDataRefInner<T> {
     fn deref(&self) -> &T {
         match self {
             Self::Default(inner) => unsafe { &*inner.as_ptr() },
-
+            #[cfg(feature = "luau")]
+            Self::Inline(v) => v,
             #[cfg(all(feature = "userdata-wrappers", not(feature = "send")))]
             Self::Rc(inner) => unsafe { &*Rc::as_ptr(&*inner.as_ptr()) },
             #[cfg(all(feature = "userdata-wrappers", not(feature = "send")))]
@@ -324,6 +342,13 @@ impl<T: 'static> UserDataRefMut<T> {
         state: *mut ffi::lua_State,
         idx: c_int,
     ) -> Result<Self> {
+        #[cfg(feature = "luau")]
+        if ffi::lua_type(state, idx) == ffi::LUA_TUSERDATA {
+            let tag = ffi::lua_userdatatag(state, idx);
+            if (64..128).contains(&tag) && (*lua.extra.get()).inline_tag_types[tag as usize].is_some() {
+                return Err(Error::UserDataBorrowMutError);
+            }
+        }
         let type_id = lua.get_userdata_type_id::<T>(state, idx)?;
         match type_id {
             Some(type_id) if type_id == TypeId::of::<T>() => {

@@ -314,8 +314,8 @@ fn multi_client_player_gui_and_backpack_isolation() {
         }, "|")
     end)()"#;
 
-    assert_eq!(eval_client(&mut game, 0, probe), "true|true|true|false|false");
-    assert_eq!(eval_client(&mut game, 1, probe), "false|false|true|true|true");
+    assert_eq!(eval_client(&mut game, 0, probe), "true|true|true|false|true");
+    assert_eq!(eval_client(&mut game, 1, probe), "false|true|true|true|true");
 
     // Equip Player1's Sword on the server: now BOTH clients see Sword in Player1's Character!
     assert_eq!(

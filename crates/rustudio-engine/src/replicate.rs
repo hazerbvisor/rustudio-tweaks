@@ -33,14 +33,12 @@ pub const NEVER_REPLICATED: &[&str] = &["Camera"];
 
 /// Containers directly under a `Player` that replicate ONLY to that owning
 /// player, never to other clients (Roblox replication model: each client sees
-/// other `Player` objects and their `leaderstats`/public children, plus their
-/// `Character` in `Workspace`, but never another player's `PlayerGui`,
-/// `PlayerScripts`, `StarterGear`, or `Backpack`).
+/// other `Player` objects, their `leaderstats`, `Backpack`, `StarterGear`, and
+/// `Character` in `Workspace`, but never another player's `PlayerGui` or
+/// `PlayerScripts`).
 pub const PLAYER_PRIVATE_CONTAINERS: &[&str] = &[
     "PlayerGui",
     "PlayerScripts",
-    "StarterGear",
-    "Backpack",
 ];
 
 /// Properties that never replicate: the client keeps its own value (a
@@ -231,12 +229,38 @@ fn wire_prop_variant(_class: &str, _prop: &str, v: Variant) -> Variant {
     }
 }
 
-/// Applies Roblox wire encoding to `Xfer` remote arguments in place (CFrames
-/// inside top-level arguments and nested tables).
+/// Flushes IEEE-754 subnormal floats to signed zero (matching Roblox wire encoding).
+#[inline]
+fn flush_sub_f64(x: f64) -> f64 {
+    if x != 0.0 && x.abs() < f64::MIN_POSITIVE { 0.0_f64.copysign(x) } else { x }
+}
+
+#[inline]
+fn flush_sub_f32(x: f32) -> f32 {
+    if x != 0.0 && x.abs() < f32::MIN_POSITIVE { 0.0_f32.copysign(x) } else { x }
+}
+
+/// Applies Roblox wire encoding to `Xfer` remote arguments in place (CFrames,
+/// subnormal floats, nested tables).
 pub fn wire_xfer(args: &mut [crate::runtime::Xfer]) {
     for a in args.iter_mut() {
         match a {
+            crate::runtime::Xfer::Num(n) => {
+                *n = flush_sub_f64(*n);
+            }
+            crate::runtime::Xfer::V3(v) => {
+                v.x = flush_sub_f32(v.x);
+                v.y = flush_sub_f32(v.y);
+                v.z = flush_sub_f32(v.z);
+            }
+            crate::runtime::Xfer::V2(v) => {
+                v.x = flush_sub_f32(v.x);
+                v.y = flush_sub_f32(v.y);
+            }
             crate::runtime::Xfer::CF(xf) => {
+                xf.pos.x = flush_sub_f32(xf.pos.x);
+                xf.pos.y = flush_sub_f32(xf.pos.y);
+                xf.pos.z = flush_sub_f32(xf.pos.z);
                 let x = xf.rot.x_axis;
                 let y = xf.rot.y_axis;
                 let z = xf.rot.z_axis;
@@ -1447,6 +1471,43 @@ fn arrive(
     if let Some(c) = own {
         map.link(r, c);
         map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        return true;
+    }
+    // Reconcile a replicated RightGrip Weld with any unmapped local RightGrip
+    // the client's tool_grip already created for the same handle, preventing
+    // duplicate welds on equipped tools.
+    let own_grip = server
+        .dom
+        .get_by_ref(r)
+        .filter(|i| i.name == "RightGrip" && rustudio_core::doc::is_a(&i.class, "Weld"))
+        .and_then(|si| {
+            let sp1 = match si.properties.get(&ustr("Part1")) {
+                Some(Variant::Ref(p1)) => map.s2c.get(p1).copied(),
+                _ => None,
+            };
+            let w = client.world_mut()?;
+            let d = w.d();
+            d.dom.get_by_ref(cp)?.children().iter().copied().find(|k| {
+                !map.c2s.contains_key(k)
+                    && d.dom.get_by_ref(*k).is_some_and(|ci| {
+                        ci.name == "RightGrip"
+                            && rustudio_core::doc::is_a(&ci.class, "Weld")
+                            && sp1.is_none_or(|cp1| {
+                                matches!(ci.properties.get(&ustr("Part1")), Some(Variant::Ref(p)) if *p == cp1)
+                            })
+                    })
+            })
+        });
+    if let Some(c) = own_grip {
+        map.link(r, c);
+        if let Some(si) = server.dom.get_by_ref(r) {
+            for k in ["C0", "C1", "Part0", "Part1"] {
+                if let Some(v) = si.properties.get(&ustr(k)) {
+                    let mapped = remap_value(server, c, k, v.clone(), map);
+                    client.apply_prop(c, k, mapped);
+                }
+            }
+        }
         return true;
     }
     let atomic = map.streaming.as_ref().is_some_and(|state| state.atomic(r));
@@ -3254,14 +3315,14 @@ mod tests {
             "#).eval().unwrap()
         };
 
-        // Client 1 sees its own PlayerGui/Backpack/StarterGear, both Players, Player1's leaderstats,
-        // NOT Player2's PlayerGui/Backpack, and Sword is still in Backpack (not in Workspace.Player1).
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|false");
-        // Client 2 sees its own PlayerGui/Backpack, both Players, Player1's leaderstats,
-        // NOT Player1's PlayerGui/Backpack/StarterGear!
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|false");
+        // Client 1 sees its own PlayerGui, both Players and their Backpack/StarterGear/leaderstats,
+        // NOT Player2's PlayerGui, and Sword is still in Backpack (not in Workspace.Player1).
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|false");
+        // Client 2 sees its own PlayerGui, both Players and their Backpack/StarterGear/leaderstats,
+        // NOT Player1's PlayerGui!
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|false");
 
-        // Equip Sword (move from Player1.Backpack -> Workspace.Player1): now BOTH clients see it!
+        // Equip Sword (move from Player1.Backpack -> Workspace.Player1): now BOTH clients see it in Workspace.Player1!
         {
             let mut sw = s.world_mut().unwrap();
             sw.dm().dom.transfer_within(tool, char1);
@@ -3273,10 +3334,10 @@ mod tests {
             apply(sw.d(), &c1, &mut map1, ops.clone());
             apply(sw.d(), &c2, &mut map2, ops);
         }
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|true");
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|true");
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|true");
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|true");
 
-        // Unequip Sword (move back to Player1.Backpack): Client 2 loses it, Client 1 keeps it in Backpack!
+        // Unequip Sword (move back to Player1.Backpack): leaves Workspace.Player1 on both clients.
         {
             let mut sw = s.world_mut().unwrap();
             sw.dm().dom.transfer_within(tool, p1_bp);
@@ -3288,9 +3349,9 @@ mod tests {
             apply(sw.d(), &c1, &mut map1, ops.clone());
             apply(sw.d(), &c2, &mut map2, ops);
         }
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|false");
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|false");
-        assert!(!map2.s2c.contains_key(&tool));
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|false");
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|false");
+        assert!(map2.s2c.contains_key(&tool));
         assert!(map1.s2c.contains_key(&tool));
     }
 
