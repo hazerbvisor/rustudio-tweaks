@@ -2507,7 +2507,10 @@ fn dump_prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'
     if member.kind != rustudio_core::api::Kind::Property {
         return None;
     }
-    let read_only = member.read_only || member.security != "None";
+    // Only the dump's ReadOnly tag: a security-gated property stays
+    // writable here, so its capability check (security.rs) answers first
+    // with Studio's error, not a read-only one.
+    let read_only = member.read_only;
     let (cat, ty_name) = member.value_type.as_ref()?;
     match cat.as_str() {
         "Enum" => Some((name, DataType::Enum(ty_name.as_str()), read_only)),
