@@ -98,9 +98,10 @@ pub mod gamepad {
         pub delta: Vec2,
     }
 
-    #[derive(Default, Debug, PartialEq)]
+    #[derive(Default)]
     pub struct Frame {
         pub connected: u8,
+        pub devices: [Option<rustudio_engine::runtime::ext::GamepadDevice>; 8],
         pub added: u8,
         pub removed: u8,
         /// A host pad left this slot for the simulated pad: its
@@ -236,6 +237,11 @@ pub mod gamepad {
             }
 
             frame.connected = self.connected();
+            for slot in 0..8 {
+                if self.slots[slot].is_some() || self.reserved == Some(slot) {
+                    frame.devices[slot] = Some(rustudio_engine::runtime::ext::GamepadDevice::standard());
+                }
+            }
             frame
         }
 
