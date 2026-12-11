@@ -14,13 +14,25 @@ pub fn property(
     property_with(schema, id, class, name, value, &mut SharedSent::default())
 }
 
-/// Shared-string hashes whose contents this connection already sent. The
-/// contents go on the wire only the first time a hash is written; later
-/// items carry the bare hash, as the server's own stream does
-/// (`Decoder::inline_shared`). Sending them again reset the session (0x104):
-/// a second pasted rig whose Animate / Respawn Source matched the first's
-/// (a test place, 2026-11-21).
-pub type SharedSent = std::collections::HashSet<[u8; 16]>;
+/// Shared-string hashes (and their bytes) whose contents this connection has
+/// already sent to the server (client → server direction only).
+///
+/// Studio's `Replicator` keeps separate `sent` and `received` shared-string
+/// dictionaries per connection. A hash the server sent to us lives in the
+/// server's `sent` table, not its `received` table: on the first client →
+/// server send of that hash, the server still expects an inline entry (`<hash> 0x00 <varstr>` or `<hash>
+/// 0x01` echo), and omitting it resets the session (0x104, e.g. pasting a
+/// playtest character whose `Health` / `Animate` `Source` matched a script
+/// already in the place). On every subsequent client → server send of the same
+/// hash, the server already holds it in `received` and expects the bare hash
+/// only (sending the inline entry again also resets the session with 0x104: a
+/// second pasted rig whose Animate / Respawn Source matched the first's,
+/// 2026-11-21).
+///
+/// Bytes are kept alongside each hash so `Decoder` can resolve a server
+/// `<hash> 0x01` echo marker if the server later references a shared string
+/// that only this client had sent.
+pub type SharedSent = std::collections::HashMap<[u8; 16], Vec<u8>>;
 
 /// [`property`], with this connection's [`SharedSent`].
 pub fn property_with(
@@ -196,9 +208,12 @@ fn prepare_value(ty: u8, value: &PropValue) -> Result<PropValue, String> {
 }
 
 fn append_shared(out: &mut Vec<u8>, value: &PropValue, sent: &mut SharedSent) {
-    if let PropValue::CachedSharedString {hash,bytes}=value {
-        if sent.insert(*hash) {
-            out.extend_from_slice(hash);out.push(0);put_varstr(out,bytes);
+    if let PropValue::CachedSharedString { hash, bytes } = value {
+        if !sent.contains_key(hash) {
+            sent.insert(*hash, bytes.clone());
+            out.extend_from_slice(hash);
+            out.push(0);
+            put_varstr(out, bytes);
         }
     }
 }

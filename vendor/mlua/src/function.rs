@@ -101,6 +101,16 @@ use {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function(pub(crate) ValueRef);
 
+impl Function {
+    /// rustudio: auxiliary ref-thread stack index of this function, for zero-lock
+    /// `lua_xpush(ref_thread, co, idx)` inside VM-thread signal dispatch loops.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn rs_ref_index(&self) -> c_int {
+        self.0.index
+    }
+}
+
 /// Contains information about a function.
 ///
 /// Please refer to the [`Lua Debug Interface`] for more information.

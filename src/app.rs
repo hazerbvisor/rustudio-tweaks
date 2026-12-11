@@ -261,6 +261,10 @@ pub struct Editor {
     pub(crate) lock_return_tool: Option<Tool>,
     /// Roblox dragger stem active before entering `Tool::Lock`, restored on exit.
     pub(crate) lock_return_dragger: Option<&'static str>,
+    /// Native interactive Weld placement mode (matching Roblox Studio's
+    /// `ConstraintTool.rbxm`): `None` = inactive, `Some(None)` = waiting for
+    /// `Part0`, `Some(Some(part0))` = waiting for `Part1`.
+    pub weld_place: Option<Option<Ref>>,
     /// Model tab Collisions: handle moves / scales stop where parts would
     /// overlap (TransformHandlesImplementation._safelyTransformParts).
     pub collisions: bool,
@@ -279,6 +283,8 @@ pub struct Editor {
     /// selections turn to the nearest axis alignment of the target surface.
     pub align_dragged: bool,
     pub show_grid: bool,
+    /// View > Show Wireframe Rendering: renders parts and terrain as wireframes.
+    pub show_wireframe: bool,
     /// View > Show Welds (`Alt+W`): draws weld links between rigidly joined parts.
     pub show_welds: bool,
     /// View > Show Constraint Details (`Alt+D`): draws all constraints, limits,
@@ -823,6 +829,7 @@ impl RustudioApp {
             tool: initial_tool,
             lock_return_tool: None,
             lock_return_dragger: None,
+            weld_place: None,
             collisions: mech::COLLISIONS_ON_BY_DEFAULT,
             join_surfaces: mech::JOIN_SURFACES_ON_BY_DEFAULT,
             physical_drag: mech::PHYSICAL_DRAG_BY_DEFAULT,
@@ -830,6 +837,7 @@ impl RustudioApp {
             use_bounding_boxes: mech::USE_BOUNDING_BOXES_BY_DEFAULT,
             align_dragged: mech::ALIGN_DRAGGED_BY_DEFAULT,
             show_grid: false,
+            show_wireframe: false,
             show_welds: false,
             show_constraint_details: false,
             draw_constraints_on_top: true,
@@ -1483,12 +1491,15 @@ impl Editor {
         self.props.number_seq_editor = None;
         self.props.color_seq_editor = None;
         self.props.ref_pick = None;
+        self.weld_place = None;
         self.part_comments.reset_for_document();
         self.last_selection.clear();
         self.marquee_base.clear();
         self.ui.dock_moves.clear();
         self.ui.panel_requests.retain(|(tab, _)| !matches!(tab, Tab::Script(_)));
+        self.game.cancel_play_start();
         self.game.doc = doc;
+        rustudio_engine::bytecode_cache::prewarm_doc(&self.game.doc);
         // Keep Roblox-Place-Id in sync with the active document so opening a
         // template or new place does not retain a stale cloud place ID.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1727,6 +1738,9 @@ impl Editor {
     /// paths changed (so an untouched project saves nothing).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_project(&mut self) {
+        if self.refuse_during_play("save") {
+            return;
+        }
         let Some(mut st) = self.project.take() else { return };
         if self.game.play.is_none() {
             st.write_back(&mut self.game.doc);
@@ -2013,18 +2027,40 @@ impl Editor {
     /// File > New / Ctrl+N: Studio's Baseplate template as Studio opens it
     /// (start_page/templates.rs), its editor camera at the template's saved
     /// Camera.
+    /// While Play or Run is going the shown document is the running game's
+    /// copy, not the place: saving would write the game's state (anything a
+    /// script made) over the place file, and New / Open would replace it.
+    /// Studio disables these during a playtest; refuse them here so every
+    /// route (menus, shortcuts, MCP, plugins) is covered.
+    pub(crate) fn refuse_during_play(&mut self, what: &str) -> bool {
+        if self.game.is_playing() {
+            self.warn(format!("Stop the playtest before you {what}."));
+            return true;
+        }
+        false
+    }
+
     pub fn new_place(&mut self) {
+        if self.refuse_during_play("create a new place") {
+            return;
+        }
         self.set_document(crate::start_page::templates::baseplate());
         self.info("New place created");
     }
 
     pub fn open_dialog(&mut self) {
+        if self.refuse_during_play("open a place") {
+            return;
+        }
         use crate::file_dialog::{Kind, Purpose};
         let d = rfd::AsyncFileDialog::new().add_filter("Roblox place or model", &["rbxl", "rbxlx", "rbxm", "rbxmx"]);
         self.dialogs.start(Purpose::OpenPlace, d, Kind::PickFile);
     }
 
     pub fn save(&mut self) {
+        if self.refuse_during_play("save") {
+            return;
+        }
         if self.project.is_some() {
             return self.save_project();
         }
@@ -2078,6 +2114,9 @@ impl Editor {
             self.select(refs);
             return;
         }
+        if self.refuse_during_play("open a place") {
+            return;
+        }
         match Document::from_place_bytes(bytes, name.to_string()) {
             Ok(d) => {
                 let n = d.dom.descendants().count();
@@ -2089,6 +2128,9 @@ impl Editor {
     }
 
     pub fn save_as(&mut self) {
+        if self.refuse_during_play("save") {
+            return;
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let filename = match self.game.doc.kind {
@@ -2149,6 +2191,9 @@ impl Editor {
     }
 
     pub fn save_to(&mut self, p: PathBuf) {
+        if self.refuse_during_play("save") {
+            return;
+        }
         self.game.sync_camera_to_doc();
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let prev_path = self.game.doc.path.clone();
@@ -3214,7 +3259,10 @@ impl Editor {
     pub fn focus_selection(&mut self) {
         self.game.scene.sync(&mut self.game.doc);
         match self.selection_bounds() {
-            Some((mn, mx)) => self.game.cam.frame((mn + mx) * 0.5, (mx - mn).length() * 0.5),
+            Some((mn, mx)) => {
+                self.game.cam.frame((mn + mx) * 0.5, (mx - mn).length() * 0.5);
+                self.game.cam.mode = rustudio_render::camera::CameraMode::Orbit;
+            }
             None => self.warn("Select a part to focus on"),
         }
     }
@@ -3270,7 +3318,7 @@ impl Editor {
             }
         });
         match fired_global {
-            Some("stop") => self.stop_play(),
+            Some("stop") => self.request_stop(),
             Some("test") => self.start_run(crate::studio_ui::RunType::Test),
             Some("server_clients") => self.start_run(crate::studio_ui::RunType::ServerClients),
             Some("run") => self.start_run(crate::studio_ui::RunType::Run),
@@ -3562,6 +3610,7 @@ impl Editor {
         if self.tool == Tool::Lock {
             self.exit_lock_tool();
         } else {
+            self.weld_place = None;
             self.drag = None;
         self.pinch_scale = None;
             self.part_drag = None;
@@ -3625,6 +3674,16 @@ impl Editor {
     }
 
     fn perform(&mut self, action: PendingAction) {
+        if matches!(
+            action,
+            PendingAction::New
+                | PendingAction::Open(_)
+                | PendingAction::OpenFolder
+                | PendingAction::OpenCloud(_, _, _)
+        ) && self.refuse_during_play("open or create another place")
+        {
+            return;
+        }
         match action {
             PendingAction::New => self.new_place(),
             PendingAction::Open(None) => self.open_dialog(),
@@ -5205,6 +5264,8 @@ impl eframe::App for RustudioApp {
                     l.id == egui::Id::new("color_dialog")
                         || l.id == egui::Id::new("color_dialog_modern")
                         || l.id == egui::Id::new("brickcolor_popup")
+                        || l.id == egui::Id::new("number_sequence_editor")
+                        || l.id == egui::Id::new("color_sequence_editor")
                 });
                 if on_color_picker {
                     return false;
@@ -5803,6 +5864,10 @@ impl RustudioApp {
         ed.game.poll_assets();
         ed.flush_output_changes();
         self.watchdog.stage("asset polling", "Play tick: scripts/physics");
+        let play_starting = ed.poll_play_start();
+        if play_starting {
+            ctx.request_repaint();
+        }
         if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
@@ -5813,7 +5878,14 @@ impl RustudioApp {
         }
         self.watchdog.stage("Play tick", "plugins");
         if ctx.input(|i| i.viewport().visible() != Some(false)) {
-            if !std::mem::take(&mut self.plugins_ticked_between_frames) {
+            // While interactive Play runs, Edit-mode plugins operate on the
+            // hidden edit DataModel without RenderStepped; throttle them to
+            // PLUGIN_IDLE_INTERVAL so they do not stall every Play frame.
+            let play_throttled = ed.game.play.is_some()
+                && ed.game.fixed_dt.is_none()
+                && ed.harness.plugins_started
+                && now < self.last_plugin_tick + PLUGIN_IDLE_INTERVAL;
+            if !std::mem::take(&mut self.plugins_ticked_between_frames) && !play_throttled {
                 Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                 ed.edit_audio_tick();
             }
@@ -6004,6 +6076,8 @@ impl RustudioApp {
             if ed.game.doc.revision != doc_rev_before {
                 ctx.request_repaint();
             }
+            ed.number_sequence_editor_ui(&ctx);
+            ed.color_sequence_editor_ui(&ctx);
             ed.insert_popup_ui(&ctx);
             ed.about_ui(&ctx);
             ed.avatar_settings_window(&ctx);
@@ -6702,6 +6776,29 @@ impl RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
         finish_mobile_ime_and_clipboard(&ctx);
+        if ed.game.is_play_starting() {
+            let screen = ctx.content_rect();
+            let top = screen.top() + if rustudio_core::rustudio_settings::mobile_ui() { 54.0 } else { 44.0 };
+            egui::Area::new(egui::Id::new("play_starting_pill"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top))
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::panel_dark().gamma_multiply(0.94))
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .corner_radius(egui::CornerRadius::same(16))
+                        .inner_margin(egui::Margin::symmetric(14, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(egui::RichText::new("Starting Play…").strong());
+                                if ui.small_button("Cancel").clicked() {
+                                    ed.game.cancel_play_start();
+                                }
+                            });
+                        });
+                });
+        }
         crate::christmas::paint_overlay(&ctx);
         ed.harness_tick(&ctx);
         #[cfg(unix)]
@@ -6772,6 +6869,7 @@ impl RustudioApp {
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / rustudio_core::mech::APP_THROTTLE_FPS));
         } else if ed.drag.is_some()
             || ed.game.play.is_some()
+            || ed.game.is_play_starting()
             || (ed.game.play.is_none() && ed.game.edit_audio.has_active())
             || ed.game.assets.busy()
             || ed.game.textures.decoding()
@@ -7316,6 +7414,71 @@ mod insert_gui_tests {
         ed.confirm_ui(&ctx);
         assert!(ed.confirm_saving.is_none());
         assert_ne!(ed.game.doc.id, orig_doc_id, "successful save should proceed with pending action");
+    }
+
+    #[test]
+    fn save_refused_during_playtest_preserves_original_file_and_server_scripts() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            super::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let root = ed.game.doc.dom.root_ref();
+        let sss = ed
+            .game
+            .doc
+            .find_child(root, "ServerScriptService")
+            .expect("ServerScriptService");
+        ed.game.doc.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("KeepMeServerScript")
+                .with_property("Source", "print('keep me')".to_string()),
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "rustudio-play-save-guard-{}.rbxl",
+            std::process::id()
+        ));
+        ed.save_to(tmp.clone());
+        let original_bytes = std::fs::read(&tmp).expect("initial place saved");
+
+        ed.start_play(rustudio_engine::runtime::RunMode::Play);
+        assert!(ed.game.is_playing(), "playtest should be running");
+
+        ed.run_action("save");
+        ed.run_action("save_as");
+        ed.save_to(tmp.clone());
+        ed.save_cloud(rustudio_account::VersionType::Saved, false);
+
+        assert!(
+            !ed.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs),
+            "Save As dialog must not open while playing"
+        );
+        assert!(
+            !ed.cloud_upload_pending(),
+            "cloud save must not start while playing"
+        );
+        let after_bytes = std::fs::read(&tmp).expect("place file still present");
+        assert_eq!(
+            after_bytes, original_bytes,
+            "saving mid-playtest must never overwrite the original place file"
+        );
+
+        ed.stop_play();
+        let reloaded = Document::open(&tmp).expect("reopen saved place");
+        let reloaded_sss = reloaded
+            .find_child(reloaded.dom.root_ref(), "ServerScriptService")
+            .expect("ServerScriptService");
+        assert!(
+            reloaded.find_named(reloaded_sss, "KeepMeServerScript").is_some(),
+            "server script must still exist in the saved place file"
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

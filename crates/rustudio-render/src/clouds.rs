@@ -403,7 +403,11 @@ impl CloudsGpu {
                 module: &module,
                 entry_point: Some("fs_clouds_sky"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: hdr, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
             }),
             multiview_mask: None,
             cache: None,

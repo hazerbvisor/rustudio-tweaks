@@ -307,13 +307,13 @@ fn fs_clouds_up(in: ClOut) -> @location(0) vec4<f32> {
     return c;
 }
 
-/// CloudsCompFS over the sky inside the main scene pass (before opaque,
-/// terrain, water, glass and transparent parts): alpha w², blended over the
-/// sky in Studio's stored form sqrt(c × Exposure), skipped below w 0.12.
+/// CloudsCompFS over the sky inside the main scene pass (after fs_sky, before
+/// opaque, terrain, water, glass and transparent parts): alpha w², hardware
+/// alpha-blended in Studio's stored form sqrt(c × Exposure) over the already-drawn
+/// sky + stars + sun + moon, skipped below w 0.12.
 @fragment
 fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
     let dir = cl_ray(in.pos.xy, cu.full.xy);
-    let px_ang = max(length(dpdx(dir)), length(dpdy(dir)));
     if (under_water()) {
         discard;
     }
@@ -325,12 +325,8 @@ fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
     if (!(c.w > 0.12)) {
         discard;
     }
-    var dst = sky_color_lod_k(dir, 0.0, sky_level(dir));
-    dst += night_stars(dir, px_ang);
     let e = g.params.y * 0.25;
     let ec = sqrt(clamp(c.rgb * e, vec3<f32>(0.0), vec3<f32>(1.0)));
     let a = c.w * c.w;
-    let ed = sqrt(clamp(dst * e, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let o = ec * a + ed * (1.0 - a);
-    return vec4<f32>(o, 1.0);
+    return vec4<f32>(ec, a);
 }

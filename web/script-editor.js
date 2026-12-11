@@ -1064,6 +1064,118 @@
       root.addEventListener(evName, stopBubble);
     }
 
+    // If a pointer drag starts inside the DOM Script Editor (e.g. drag-selecting
+    // a line of code) and finishes slightly outside the overlay over the eframe
+    // canvas, `pointerup` would otherwise bubble to `document`, where eframe's
+    // `install_pointerup` calls `canvas.focus()` and steals keyboard focus from
+    // `<textarea>` (causing the subsequent Ctrl+C to copy the selected 3D object
+    // as "rustudio: N object(s) copied" instead of the highlighted script line).
+    const activeDomPointers = new Set();
+    let domMouseDrag = false;
+    let dragGuardsAttached = false;
+    const targetInsideRoot = (t) => t instanceof Node && root.contains(t);
+    const guardOpts = { capture: true, passive: true };
+    const onOutsidePointerMove = (e) => {
+      if (activeDomPointers.has(e.pointerId) && !targetInsideRoot(e.target)) {
+        e.stopImmediatePropagation();
+      }
+    };
+    const onOutsideMouseMove = (e) => {
+      if ((domMouseDrag || activeDomPointers.size > 0) && !targetInsideRoot(e.target)) {
+        e.stopImmediatePropagation();
+      }
+    };
+    const detachDragGuards = () => {
+      if (!dragGuardsAttached) return;
+      dragGuardsAttached = false;
+      window.removeEventListener("pointermove", onOutsidePointerMove, guardOpts);
+      window.removeEventListener("mousemove", onOutsideMouseMove, guardOpts);
+      window.removeEventListener("pointerup", onOutsidePointerEnd, guardOpts);
+      window.removeEventListener("pointercancel", onOutsidePointerEnd, guardOpts);
+      window.removeEventListener("mouseup", onOutsideMouseUp, guardOpts);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+    const attachDragGuards = () => {
+      if (dragGuardsAttached) return;
+      dragGuardsAttached = true;
+      window.addEventListener("pointermove", onOutsidePointerMove, guardOpts);
+      window.addEventListener("mousemove", onOutsideMouseMove, guardOpts);
+      window.addEventListener("pointerup", onOutsidePointerEnd, guardOpts);
+      window.addEventListener("pointercancel", onOutsidePointerEnd, guardOpts);
+      window.addEventListener("mouseup", onOutsideMouseUp, guardOpts);
+      window.addEventListener("blur", onWindowBlur);
+    };
+    const onOutsidePointerEnd = (e) => {
+      if (!activeDomPointers.has(e.pointerId)) return;
+      activeDomPointers.delete(e.pointerId);
+      if (activeDomPointers.size === 0) {
+        domMouseDrag = false;
+        detachDragGuards();
+      }
+      if (!targetInsideRoot(e.target)) {
+        // Stop propagation to eframe's document `pointerup` without calling
+        // `preventDefault()`, so the browser finishes native textarea drag
+        // selection while keeping focus on `<textarea>`.
+        e.stopImmediatePropagation();
+        if (document.activeElement === ta) {
+          updateActiveLine();
+          emitCursor();
+        }
+      }
+    };
+    const onOutsideMouseUp = (e) => {
+      if (!domMouseDrag) return;
+      domMouseDrag = false;
+      if (activeDomPointers.size === 0) detachDragGuards();
+      if (!targetInsideRoot(e.target)) {
+        e.stopImmediatePropagation();
+      }
+    };
+    const onWindowBlur = () => {
+      activeDomPointers.clear();
+      domMouseDrag = false;
+      detachDragGuards();
+    };
+    root.addEventListener("pointerdown", (e) => {
+      activeDomPointers.add(e.pointerId);
+      attachDragGuards();
+    }, guardOpts);
+    root.addEventListener("mousedown", () => {
+      domMouseDrag = true;
+      attachDragGuards();
+    }, guardOpts);
+
+    // Studio / VS Code parity: Ctrl+C / Ctrl+X with an empty selection copies or
+    // cuts the current line instead of being a no-op that leaves stale clipboard
+    // contents (such as an earlier 3D object copy) untouched.
+    const currentLineRange = () => {
+      const val = ta.value;
+      const pos = ta.selectionStart || 0;
+      const lineStart = pos === 0 ? 0 : val.lastIndexOf("\n", pos - 1) + 1;
+      const nl = val.indexOf("\n", pos);
+      const hasTrailingNl = nl !== -1;
+      const lineEnd = hasTrailingNl ? nl + 1 : val.length;
+      return { val, lineStart, lineEnd, hasTrailingNl };
+    };
+    ta.addEventListener("copy", (e) => {
+      if (ta.selectionStart !== ta.selectionEnd || !e.clipboardData) return;
+      const { val, lineStart, lineEnd, hasTrailingNl } = currentLineRange();
+      const raw = val.slice(lineStart, lineEnd);
+      const text = hasTrailingNl ? raw : raw + "\n";
+      e.clipboardData.setData("text/plain", text);
+      e.preventDefault();
+    });
+    ta.addEventListener("cut", (e) => {
+      if (ta.selectionStart !== ta.selectionEnd || ta.readOnly || !e.clipboardData) return;
+      const { val, lineStart, lineEnd, hasTrailingNl } = currentLineRange();
+      const raw = val.slice(lineStart, lineEnd);
+      const text = hasTrailingNl ? raw : raw + "\n";
+      e.clipboardData.setData("text/plain", text);
+      e.preventDefault();
+      const cutStart = (!hasTrailingNl && lineStart > 0) ? lineStart - 1 : lineStart;
+      insertTextPreservingUndo("", cutStart, lineEnd);
+    });
+
     root.addEventListener("wheel", (e) => {
       e.stopPropagation();
       if (e.ctrlKey || e.metaKey) {

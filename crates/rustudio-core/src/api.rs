@@ -36,9 +36,16 @@ pub enum ThreadSafety {
 }
 
 #[derive(Clone, Debug)]
+pub struct Param {
+    pub name: String,
+    pub category: String,
+    pub type_name: String,
+    pub optional: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct Member {
     pub kind: Kind,
-    /// Security for reading / calling ("None" = any game script).
     pub security: String,
     /// Saved in place files (Serialization.CanLoad): the value a script reads
     /// is the stored one. Not saved = the engine works it out at run time.
@@ -65,6 +72,7 @@ pub struct Member {
     /// BindToAnimation callbacks under Server Authority.
     pub simulation_access: bool,
     pub thread_safety: ThreadSafety,
+    pub params: Vec<Param>,
 }
 
 #[derive(Debug, Default)]
@@ -259,6 +267,22 @@ pub fn parse(text: &str) -> Option<Api> {
                         Some("ReadSafe") => ThreadSafety::ReadSafe,
                         _ => ThreadSafety::Unsafe,
                     },
+                    params: m
+                        .get("Parameters")
+                        .and_then(|p| p.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|p| {
+                                    let name = p.get("Name")?.as_str()?.to_string();
+                                    let vt = p.get("Type")?;
+                                    let category = vt.get("Category")?.as_str()?.to_string();
+                                    let type_name = vt.get("Name")?.as_str()?.to_string();
+                                    let optional = p.get("Default").is_some();
+                                    Some(Param { name, category, type_name, optional })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 },
             );
         }
@@ -285,6 +309,43 @@ pub fn parse(text: &str) -> Option<Api> {
                 }
             }
         }
+    }
+    // Studio 0.747 enum additions absent from older bundled dumps.
+    api.enums.entry("PlayerDeviceTrustLevel".to_string()).or_insert_with(|| {
+        vec![
+            ("Pending".to_string(), 0),
+            ("Low".to_string(), 1),
+            ("Medium".to_string(), 2),
+            ("High".to_string(), 3),
+            ("Full".to_string(), 4),
+        ]
+    });
+    if let Some(player) = api.classes.get_mut("Player") {
+        let add_prop = |members: &mut HashMap<String, Member>, name: &str, vcat: &str, vname: &str, ro: bool| {
+            members.entry(name.to_string()).or_insert_with(|| Member {
+                kind: Kind::Property,
+                security: "None".to_string(),
+                can_load: true,
+                can_save: true,
+                read_only: ro,
+                not_replicated: false,
+                deprecated: false,
+                category: String::new(),
+                hidden: false,
+                value_class: None,
+                value_type: Some((vcat.to_string(), vname.to_string())),
+                parameters: Vec::new(),
+                return_type: None,
+                simulation_access: false,
+                thread_safety: ThreadSafety::Unsafe,
+                params: Vec::new(),
+            });
+        };
+        add_prop(&mut player.members, "AgeChecked", "Enum", "AgeCheckStatus", false);
+        add_prop(&mut player.members, "DeviceTrustLevel", "Enum", "PlayerDeviceTrustLevel", true);
+        add_prop(&mut player.members, "FrustumStreaming", "Enum", "FrustumStreamingMode", false);
+        add_prop(&mut player.members, "HasRobloxSubscription", "Primitive", "bool", false);
+        add_prop(&mut player.members, "User", "DataType", "User", false);
     }
     Some(api)
 }
@@ -382,8 +443,8 @@ mod tests {
         // spawn effects (+1 class AvatarEffectDescription, +3 properties, +2 functions,
         // +1 enum AvatarEffectType, +SpawnEffect on AssetType/AvatarAssetType).
         assert_eq!(api.classes.len(), 943);
-        // (+1: DataModel.ServerRegion; +3: AvatarEffectDescription.{AssetId,EffectType}, AvatarAccessoryRules.EnableSpawnEffects.)
-        assert_eq!(api.count(Property, false), 3800);
+        // (+1: DataModel.ServerRegion; +3: AvatarEffectDescription.{AssetId,EffectType}, AvatarAccessoryRules.EnableSpawnEffects; +1: Player.User.)
+        assert_eq!(api.count(Property, false), 3801);
         // (+2: Humanoid.PlayAvatarEffectAsync, Player.HasSpawnEffectPlayed.)
         assert_eq!(api.count(Function, false), 3376);
         assert_eq!(api.count(Event, false), 849);
@@ -391,7 +452,7 @@ mod tests {
         assert_eq!(decl, "BasePart");
         assert_eq!(m.kind, Property);
         assert!(api.lookup("Part", "Destroy").is_some());
-        assert_eq!(api.enums.len(), 653);
+        assert_eq!(api.enums.len(), 654);
         assert!(api.lookup("UserInputService", "IsWindowFocused").is_none());
     }
 

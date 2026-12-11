@@ -702,6 +702,13 @@ pub trait UserData: Sized {
         Self::add_fields(registry);
         Self::add_methods(registry);
     }
+
+    /// rustudio: optional Luau userdata tag (64..128) for inline Copy storage
+    /// (no heap cell, no destructor, metatable attached by tag).
+    #[cfg(feature = "luau")]
+    fn inline_tag() -> Option<std::os::raw::c_int> {
+        None
+    }
 }
 
 /// Handle to an internal Lua userdata for any type that implements [`UserData`].
@@ -723,9 +730,24 @@ impl AnyUserData {
     /// Checks whether the type of this userdata is `T`.
     #[inline]
     pub fn is<T: 'static>(&self) -> bool {
-        let type_id = self.type_id();
-        // We do not use wrapped types here, rather prefer to check the "real" type of the userdata
-        matches!(type_id, Some(type_id) if type_id == TypeId::of::<T>())
+        let target = TypeId::of::<T>();
+        let lua = self.0.lua.lock();
+        if matches!(lua.get_userdata_ref_type_id(&self.0).ok().flatten(), Some(tid) if tid == target) {
+            return true;
+        }
+        #[cfg(feature = "luau")]
+        unsafe {
+            let ref_thread = lua.ref_thread();
+            if ffi::lua_type(ref_thread, self.0.index) == ffi::LUA_TUSERDATA {
+                let tag = ffi::lua_userdatatag(ref_thread, self.0.index);
+                if (64..128).contains(&tag)
+                    && (*lua.extra.get()).inline_tag_aliases[tag as usize] == Some(target)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Checks whether the type of this userdata is a [proxy object] for `T`.
@@ -758,6 +780,21 @@ impl AnyUserData {
     /// This method is the only way to borrow scoped userdata (created inside [`Lua::scope`]).
     pub fn borrow_scoped<T: 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Result<R> {
         let lua = self.0.lua.lock();
+        #[cfg(feature = "luau")]
+        unsafe {
+            let ref_thread = lua.ref_thread();
+            let tag = ffi::lua_userdatatag(ref_thread, self.0.index);
+            if (64..128).contains(&tag) {
+                if (*lua.extra.get()).inline_tag_types[tag as usize] == Some(TypeId::of::<T>()) {
+                    let p = ffi::lua_touserdatatagged(ref_thread, self.0.index, tag) as *const T;
+                    if !p.is_null() {
+                        let val = std::ptr::read_unaligned(p);
+                        return Ok(f(&val));
+                    }
+                }
+                return Err(Error::UserDataTypeMismatch);
+            }
+        }
         let type_id = lua.get_userdata_ref_type_id(&self.0)?;
         let type_hints = TypeIdHints::new::<T>();
         unsafe { borrow_userdata_scoped(lua.ref_thread(), self.0.index, type_id, type_hints, f) }

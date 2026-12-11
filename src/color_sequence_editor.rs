@@ -480,14 +480,33 @@ impl ColorSequenceEditor {
         let mut action = EditorAction::None;
         let had_edit_field = self.edit_field.is_some();
 
-        egui::Window::new(&self.title)
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let screen = ctx.content_rect();
+        let avail = (screen.size() - Vec2::new(16.0, 24.0)).max(Vec2::new(260.0, 240.0));
+        let default_sz = if mobile {
+            Vec2::new(470.0, 355.0).min(avail)
+        } else {
+            Vec2::new(470.0, 355.0)
+        };
+        let min_sz = if mobile {
+            Vec2::new(280.0, 240.0).min(avail)
+        } else {
+            Vec2::new(430.0, 330.0)
+        };
+        let mut win = egui::Window::new(&self.title)
             .id(egui::Id::new("color_sequence_editor"))
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(470.0, 355.0))
-            .min_size(Vec2::new(430.0, 330.0))
-            .open(&mut open)
-            .show(ctx, |ui| {
+            .default_size(default_sz)
+            .min_size(min_sz)
+            .open(&mut open);
+        if mobile {
+            win = win
+                .order(egui::Order::Foreground)
+                .max_size(avail)
+                .default_pos(screen.center() - default_sz * 0.5);
+        }
+        win.show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
                 // Top: gradient preview bar + pin handles underneath.
@@ -527,7 +546,13 @@ impl ColorSequenceEditor {
                 ui.separator();
 
                 // Middle: embedded 16x16 bilinear SV square + 6-segment Hue bar + RGB/Hex/Time controls.
-                let picker_h = 168.0;
+                let narrow = ui.available_width() < 400.0;
+                let picker_h = if narrow {
+                    (ui.available_width() * 0.36).clamp(112.0, 152.0)
+                } else {
+                    168.0
+                };
+                let ch_w = if narrow { 30.0 } else { 40.0 };
                 ui.horizontal(|ui| {
                     // 16x16 bilinear SV square.
                     let (sv_rect, sv_resp) =
@@ -549,7 +574,7 @@ impl ColorSequenceEditor {
                         let rgb = color3_to_u8(sel_kp.color);
 
                         // Selected stop swatch.
-                        let sw_w = ui.available_width().max(120.0);
+                        let sw_w = ui.available_width().max(if narrow { 96.0 } else { 120.0 });
                         let (sw_rect, _) = ui.allocate_exact_size(Vec2::new(sw_w, 28.0), Sense::hover());
                         let sp = ui.painter();
                         sp.rect_filled(sw_rect, CornerRadius::same(2), color3_to_c32(sel_kp.color));
@@ -557,7 +582,7 @@ impl ColorSequenceEditor {
 
                         // R / G / B row.
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = if narrow { 2.0 } else { 4.0 };
                             let channels = [
                                 ("R", FieldId::R, 0usize, rgb[0]),
                                 ("G", FieldId::G, 1usize, rgb[1]),
@@ -565,7 +590,7 @@ impl ColorSequenceEditor {
                             ];
                             for (label, fid, ch, val) in channels {
                                 ui.label(egui::RichText::new(label).size(UI_FONT).color(prop_text()));
-                                if let Some(v) = self.u8_field(ui, fid, val, 40.0) {
+                                if let Some(v) = self.u8_field(ui, fid, val, ch_w) {
                                     let mut next = rgb;
                                     next[ch] = v;
                                     if self.set_selected_rgb(next) {
@@ -687,13 +712,18 @@ impl ColorSequenceEditor {
     }
 
     fn hit_test_pin(&self, bar: Rect, pos: Pos2) -> Option<usize> {
+        let (hit_x, hit_y) = if rustudio_core::rustudio_settings::mobile_ui() {
+            (18.0, 18.0)
+        } else {
+            (PIN_HIT_RADIUS, 12.0)
+        };
         let sel = self.selected.min(self.keypoints.len().saturating_sub(1));
         let mut best: Option<(usize, f32)> = None;
         for i in 0..self.keypoints.len() {
             let c = self.pin_center(bar, i);
             let dx = (pos.x - c.x).abs();
             let dy = (pos.y - c.y).abs();
-            if dx <= PIN_HIT_RADIUS && dy <= 12.0 {
+            if dx <= hit_x && dy <= hit_y {
                 let d = (pos - c).length();
                 let replace = match best {
                     None => true,

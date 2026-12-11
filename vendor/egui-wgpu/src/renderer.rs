@@ -880,16 +880,15 @@ impl Renderer {
 
         let (texture, origin, bind_group) = if let Some(pos) = image_delta.pos {
             // update the existing texture
-            let Texture {
-                texture,
+            let Some(Texture {
+                texture: Some(texture),
                 bind_group,
-                options,
-            } = self
-                .textures
-                .remove(&id)
-                .expect("Tried to update a texture that has not been allocated yet.");
-            let texture = texture.expect("Tried to update user texture.");
-            let options = options.expect("Tried to update user texture.");
+                options: Some(options),
+            }) = self.textures.remove(&id)
+            else {
+                log::warn!("egui-wgpu: skipping partial update for unallocated texture {id:?}");
+                return;
+            };
             let origin = wgpu::Origin3d {
                 x: pos[0] as u32,
                 y: pos[1] as u32,

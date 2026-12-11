@@ -42,6 +42,8 @@ fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSe
                         // The Output stack marker and zero-width space are stripped before display.
                             | ("runtime.rs" | "ui_shots.rs", '\u{2063}')
                             | ("script_editor.rs", '\u{200b}')
+                        // DateTime ja-jp locale data (runtime script output, not editor UI text).
+                            | ("ltypes.rs", '\u{4E00}'..='\u{9FFF}')
                     ) || (path.ends_with(Path::new("mcp").join("mod.rs"))
                         && matches!(ch, '\u{0E00}'..='\u{0E7F}'))
                     {

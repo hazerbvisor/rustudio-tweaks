@@ -106,8 +106,10 @@ fn decoder(bytes: &Arc<Vec<u8>>) -> Result<Dec, String> {
 /// Length from the container headers, or by decoding and counting frames when the headers
 /// don't say (e.g. MP3 without a Xing/Info frame).
 fn length_of(dec: Dec) -> Option<f64> {
+    let rate = dec.sample_rate().get().max(1) as f64;
     if let Some(d) = dec.total_duration() {
-        return Some(d.as_secs_f64());
+        let secs = d.as_secs_f64();
+        return Some((secs * rate).round() / rate);
     }
     let ch = dec.channels().get() as f64;
     let rate = dec.sample_rate().get() as f64;

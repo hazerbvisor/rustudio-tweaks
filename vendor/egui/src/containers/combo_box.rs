@@ -392,13 +392,19 @@ fn combo_box_dyn<'c, R>(
 
     let height = height.unwrap_or_else(|| ui.spacing().combo_height);
 
+    let button_width = button_response.rect.width();
     let inner = Popup::menu(&button_response)
         .id(popup_id)
-        .width(button_response.rect.width())
+        .width(button_width)
         .close_behavior(close_behavior)
         .style(popup_style)
         .show(|ui| {
-            ui.set_min_width(ui.available_width());
+            // Keep the popup at least as wide as its trigger button without feeding
+            // back the previous frame's Area width into `min_width`, which otherwise
+            // ratchets +1 physical pixel per frame at fractional DPI (e.g. 2.625 on
+            // Android, 1.333 on desktop) when a solid scrollbar is visible.
+            let frame_pad = crate::Frame::popup(ui.style()).total_margin().sum().x;
+            ui.set_min_width((button_width - frame_pad).max(0.0));
 
             ScrollArea::vertical()
                 .max_height(height)
@@ -484,4 +490,81 @@ fn paint_default_icon(painter: &Painter, rect: Rect, visuals: &WidgetVisuals) {
         visuals.fg_stroke.color,
         Stroke::NONE,
     ));
+}
+
+#[cfg(test)]
+mod combo_box_width_tests {
+    use super::*;
+    use crate::Pos2;
+
+    #[test]
+    fn solid_scrollbar_combobox_popup_does_not_grow_horizontally() {
+        for ppp in [1.0_f32, 1.25, 1.333, 1.5, 1.75, 2.0, 2.625, 2.75, 3.0] {
+            for btn_w in [80.0_f32, 120.0, 180.0] {
+                let ctx = Context::default();
+                ctx.set_pixels_per_point(ppp);
+                let mut style = (*ctx.global_style()).clone();
+                style.animation_time = 0.0;
+                style.spacing.scroll = crate::style::ScrollStyle::solid();
+                style.spacing.button_padding = vec2(8.0, 4.0);
+                style.spacing.item_spacing = vec2(6.0, 4.0);
+                style.visuals.window_stroke = Stroke::new(1.0, crate::Color32::GRAY);
+                ctx.set_global_style(style);
+
+                let items = [
+                    "My Models", "My Decals", "My Meshes", "My Audio", "My Plugins",
+                    "My Videos", "My Packages", "Group Models", "Group Decals",
+                    "Group Meshes", "Group Audio", "Group Plugins", "Group Packages",
+                ];
+                let mut cur = 0usize;
+                let combo_id = Id::new("tblistcat");
+                let mut widths = Vec::new();
+                let mut opened = false;
+
+                for frame in 0..30 {
+                    let input = crate::RawInput {
+                        time: Some(frame as f64 * 0.016),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        crate::Window::new("Toolbox")
+                            .id(Id::new("combo_test_window"))
+                            .fixed_pos(Pos2::new(560.0, 40.0))
+                            .fixed_size(vec2(230.0, 400.0))
+                            .show(ui.ctx(), |ui| {
+                                let resp = ComboBox::from_id_salt(combo_id)
+                                    .width(btn_w)
+                                    .selected_text(items[cur])
+                                    .show_ui(ui, |ui| {
+                                        for (i, label) in items.iter().enumerate() {
+                                            ui.selectable_value(&mut cur, i, *label);
+                                        }
+                                    });
+                                if !opened {
+                                    Popup::open_id(ui.ctx(), Popup::default_response_id(&resp.response));
+                                    opened = true;
+                                }
+                                let pid = Popup::default_response_id(&resp.response);
+                                if let Some(sz) = crate::AreaState::load(ui.ctx(), pid).and_then(|s| s.size) {
+                                    widths.push((frame, sz.x, sz.y));
+                                }
+                            });
+                    });
+                    out.textures_delta.clear();
+                }
+                assert!(widths.len() >= 10, "ppp={ppp} btn_w={btn_w}: {widths:?}");
+                let w3 = widths[3].1;
+                let w_last = widths.last().unwrap().1;
+                assert!(
+                    (w_last - w3).abs() < 1.0,
+                    "ppp={ppp} btn_w={btn_w}: ComboBox popup width drifted across frames: {widths:?}"
+                );
+                assert!(
+                    w_last >= btn_w - 1.0,
+                    "ppp={ppp} btn_w={btn_w}: ComboBox popup shrank below button width: {widths:?}"
+                );
+            }
+        }
+    }
 }
