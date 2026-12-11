@@ -6245,7 +6245,7 @@ impl UserData for LInstSignal {
                         return crate::runtime::inst_value(lua, sig.inst);
                     }
                     if key == "__name" {
-                        return Ok(Value::String(lua.create_string(sig.name.as_str())?));
+                        return Ok(Value::String(lua.create_string(crate::runtime::sig_text(lua, sig.name.as_str()))?));
                     }
                     if let Ok(methods) = lua.named_registry_value::<Table>("rs_sig_methods") {
                         if let Value::Function(f) = methods.raw_get::<Value>(key)? {
@@ -6377,11 +6377,15 @@ impl UserData for LInstSignal {
                 use mlua::ffi;
                 unsafe {
                     let p = ffi::lua_touserdatatagged(l, 1, SIGNAL_TAG) as *const LInstSignal;
-                    let raw = if !p.is_null() {
-                        let s = p.read_unaligned().name.as_str();
-                        if s.is_empty() { "Event" } else { s }
-                    } else {
-                        "Event"
+                    let name = if !p.is_null() { Some(p.read_unaligned().name) } else { None };
+                    // (a script-named signal's key is a slot: its name)
+                    let full = name
+                        .filter(|n| n.as_str().starts_with('\u{1}'))
+                        .map(|n| crate::runtime::sig_text(Lua::get_or_init_from_ptr(l), n.as_str()));
+                    let raw = match (&full, name) {
+                        (Some(t), _) => t.as_str(),
+                        (None, Some(n)) if !n.as_str().is_empty() => n.as_str(),
+                        _ => "Event",
                     };
                     let text = if let Some(prop) = raw.strip_prefix("Changed:") {
                         format!("Signal {prop}Changed")
@@ -6412,14 +6416,10 @@ pub fn install_font(lua: &Lua, g: &Table) -> LResult<()> {
     )?;
     g.set(
         "__rs_make_inst_signal",
-        lua.create_function(|_, (inst, name): (Value, mlua::LuaString)| {
+        lua.create_function(|lua, (inst, name): (Value, mlua::LuaString)| {
             let r = crate::runtime::opt_inst(&inst).unwrap_or_else(rbx_dom_weak::types::Ref::none);
-            let uname = name
-                .to_str()
-                .ok()
-                .map(|t| rbx_dom_weak::ustr(&t))
-                .unwrap_or_default();
-            Ok(LInstSignal { inst: r, name: uname })
+            let text = name.to_str().map(|t| t.to_string()).unwrap_or_default();
+            crate::runtime::signal(lua, r, &text)
         })?,
     )?;
     g.set(
