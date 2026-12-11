@@ -3662,7 +3662,7 @@ impl Game {
             if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                 let _g = rustudio_core::bench::scope("gui_world_pass");
                 // The same tone curve rule as the 3D view (lighting::tone_curve_on).
-                let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
+                let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
                 r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, self.effects.drawn(), curve);
                 // ForceField energy bubbles in linear HDR before post-processing (forcefield.rs).
                 r.draw_forcefields(
@@ -5924,7 +5924,7 @@ impl Game {
                 self.forcefield_clock += fx_step_dt.clamp(0.0, 0.1);
             }
             let hl = if hi_q { self.highlight_draws() } else { Vec::new() };
-            let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
+            let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
             if swapped_fx {
                 self.swap_client_window_scene(idx);
             }

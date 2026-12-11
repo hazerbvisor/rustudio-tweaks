@@ -954,13 +954,14 @@ fn fog_amount(d: f32) -> f32 {
     return 1.0 - clamp(exp2((tone.fog.y - d) / max(tone.fog.y - tone.fog.x, 1e-3)) - 1.0, 0.0, 1.0);
 }
 
-// The scene's tone curve (shader.wgsl tonemap: y = x(ax+b)/(x(ax+c)+d)·e),
-// off for Legacy / Voxel / Compatibility.
+// The scene's tone curve y = x(ax+b)/(x(ax+c)+d)·e with a..e from
+// mech::TONE_CURVE_DEFAULT, matching postfx.wgsl apply_tonemap (Default):
+// display-referred, no sqrt after. With the curve off, sqrt(clamp(x)).
 fn tonemap(x: vec3<f32>) -> vec3<f32> {
-    var y = max(x, vec3<f32>(0.0));
+    let y = max(x, vec3<f32>(0.0));
     if (tone.e_on.y > 0.5) {
         let a = tone.curve.x; let b = tone.curve.y; let c = tone.curve.z; let d = tone.curve.w;
-        y = y * (a * y + b) / (y * (a * y + c) + d) * tone.e_on.x;
+        return clamp(y * (a * y + b) / (y * (a * y + c) + d) * tone.e_on.x, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     return sqrt(clamp(y, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
@@ -3263,5 +3264,33 @@ mod tests {
         assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_curve_crazy"));
         assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_curve_modulate"));
         assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_curve_modulate"));
+    }
+
+    /// The world GUI pass and the main view (`postfx.wgsl` `apply_tonemap`,
+    /// Default) use the exact same display-referred tone curve with no extra `sqrt`.
+    #[test]
+    fn world_gui_tone_curve_is_the_main_views() {
+        let [a, b, c, d, e] = rustudio_core::mech::TONE_CURVE_DEFAULT;
+        let postfx = include_str!("postfx.wgsl");
+        let main = &postfx[postfx.find("// Studio Default tonemapper").unwrap()..];
+        let main = &main[..main.find('}').unwrap()];
+        assert!(main.contains(&format!("y * {a:?}")), "{main}");
+        for k in [b, c, d] {
+            assert!(main.contains(&format!("vec3<f32>({k:?})")), "{k} in {main}");
+        }
+        assert_eq!(e, 1.0, "postfx's Default branch has no output scale");
+        let gui = &super::SHADER[super::SHADER.find("fn tonemap(").unwrap()..];
+        let gui = &gui[..gui.find("\n}").unwrap()];
+        let curved = &gui[gui.find("if (tone.e_on.y > 0.5)").unwrap()..];
+        let curved = &curved[..curved.find('}').unwrap()];
+        assert!(
+            curved.contains("return clamp(y * (a * y + b) / (y * (a * y + c) + d) * tone.e_on.x"),
+            "{curved}"
+        );
+        assert!(!curved.contains("sqrt"), "{curved}");
+        let curve = |x: f32| x * (a * x + b) / (x * (a * x + c) + d) * e;
+        for (x, level) in [(0.25, 129.5), (2.0, 245.2), (4.0, 253.4)] {
+            assert!((curve(x) * 255.0 - level).abs() < 0.05, "{x}: {}", curve(x) * 255.0);
+        }
     }
 }

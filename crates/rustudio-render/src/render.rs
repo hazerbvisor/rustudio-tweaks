@@ -506,6 +506,35 @@ fn pass_of(p: &PartDraw) -> Option<Pass> {
     }
 }
 
+/// Semi-transparent parts that still cast a sun shadow, as runs of the
+/// instance buffer (`blended` starts at `base`): parts with alpha at least
+/// `SHADOW_CASTER_MIN_ALPHA` (`Transparency <= 0.748`) cast in full. Plain
+/// parts go to the depth-only caster; `SurfaceAppearance` Transparency parts
+/// go to the alpha-tested caster. Decals and `ForceField` never cast.
+fn blend_casters(
+    blended: &[(f32, (usize, usize), InstanceRaw)],
+    base: u32,
+) -> (Vec<((usize, usize), u32, u32)>, Vec<((usize, usize), u32, u32)>) {
+    let mut plain: Vec<((usize, usize), u32, u32)> = Vec::new();
+    let mut cutout: Vec<((usize, usize), u32, u32)> = Vec::new();
+    for (i, (_, key, raw)) in blended.iter().enumerate() {
+        let force_field = (raw.extra[0] as u32 & 7) == 6;
+        if raw.extra[3] == DECAL_TEX_MODE
+            || force_field
+            || raw.color[3] < rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA
+        {
+            continue;
+        }
+        let at = base + i as u32;
+        let dst = if raw.extra[3] == CUTOUT_TEX_MODE { &mut cutout } else { &mut plain };
+        match dst.last_mut() {
+            Some(l) if l.0 == *key && l.2 == at => l.2 = at + 1,
+            _ => dst.push((*key, at, at + 1)),
+        }
+    }
+    (plain, cutout)
+}
+
 fn transparent_order(a_kind: f32, a_distance: f32, b_kind: f32, b_distance: f32) -> std::cmp::Ordering {
     let a_glass = (a_kind as u32 & 7) == 3;
     let b_glass = (b_kind as u32 & 7) == 3;
@@ -1704,6 +1733,32 @@ mod caster_tests {
         off.extra[1] = NO_SHADOW_BIT as f32;
         assert!(!casts_same(&a, &off));
         assert!(!casts_same(&a, &HIDDEN));
+    }
+
+    #[test]
+    fn semi_transparent_parts_cast_down_to_studios_cutoff() {
+        assert_eq!(rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA, 0.252);
+        let part = |alpha: f32, tex_mode: f32, kind: f32| {
+            let mut r = HIDDEN;
+            r.color[3] = alpha;
+            r.extra = [kind, 0.0, 0.0, tex_mode];
+            (10.0, (0, 0), r)
+        };
+        let blended = [
+            part(0.252, 0.0, 0.0),           // Transparency 0.748: casts
+            part(0.5, 0.0, 0.0),             // casts
+            part(0.25, 0.0, 0.0),            // Transparency 0.75: doesn't
+            part(0.9, CUTOUT_TEX_MODE, 0.0), // SurfaceAppearance Transparency: cutout caster
+            part(0.9, DECAL_TEX_MODE, 0.0),  // Decal: never casts
+            part(0.9, 0.0, 6.0),             // ForceField: never casts
+        ];
+        let (plain, cutout) = blend_casters(&blended, 100);
+        assert_eq!(plain, vec![((0, 0), 100, 102)]);
+        assert_eq!(cutout, vec![((0, 0), 103, 104)]);
+        let src = shader_source_all();
+        assert!(src.contains("const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252;"));
+        assert!(src.contains("v.color.a < SHADOW_CASTER_MIN_ALPHA"));
+        assert!(src.contains("* i.alpha < SHADOW_CASTER_MIN_ALPHA"));
     }
 }
 
@@ -8844,6 +8899,7 @@ impl Renderer {
         base += dyn_decal.len() as u32;
         let surface_decal_runs = runs(&mut surface_decals.iter().map(|e| e.1), base);
         base += surface_decals.len() as u32;
+        let (blend_cast_runs, blend_cast_cutout_runs) = blend_casters(&blended, base);
         let glass_count = blended.iter().take_while(|e| (e.2.extra[0] as u32 & 7) == 3).count();
         let glass_end = base + glass_count as u32;
         let mut blend_runs = runs(&mut blended[..glass_count].iter().map(|e| e.1), base);
@@ -8945,7 +9001,12 @@ impl Renderer {
             self.sun.plan(
                 &frame.sun_cascades,
                 scene_gen,
-                !opaque_runs.is_empty() || !cutout_runs.is_empty() || !shadow_opaque.is_empty() || !shadow_cutout.is_empty(),
+                !opaque_runs.is_empty()
+                    || !cutout_runs.is_empty()
+                    || !shadow_opaque.is_empty()
+                    || !shadow_cutout.is_empty()
+                    || !blend_cast_runs.is_empty()
+                    || !blend_cast_cutout_runs.is_empty(),
             )
         } else {
             if !preserve_shadow_cache {
@@ -9190,7 +9251,13 @@ impl Renderer {
             moving_ranges.extend(moving(&shadow_opaque, shadow_only_base));
             let mut moving_cutout_ranges = moving(&dyn_cutout, dyn_opaque.len() as u32);
             moving_cutout_ranges.extend(moving(&shadow_cutout, shadow_only_base + shadow_opaque.len() as u32));
-            stats.shadow_casters += moving_ranges.iter().chain(&moving_cutout_ranges).map(|r| (r.2 - r.1) as usize).sum::<usize>();
+            stats.shadow_casters += moving_ranges
+                .iter()
+                .chain(&moving_cutout_ranges)
+                .chain(&blend_cast_runs)
+                .chain(&blend_cast_cutout_runs)
+                .map(|r| (r.2 - r.1) as usize)
+                .sum::<usize>();
             let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             // Small casters are trimmed by their distance from the camera. At
@@ -9377,16 +9444,17 @@ impl Renderer {
                     }
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                for r in &moving_ranges {
+                for r in moving_ranges.iter().chain(&blend_cast_runs) {
                     cast(pass, r.0, r.1..r.2);
                 }
                 if include_skinned_static && !shadow_cutout_ranges.is_empty() {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     cast_cutout_list(pass, &shadow_cutout_ranges, Some(true));
                 }
-                if !moving_cutout_ranges.is_empty() {
+                if !moving_cutout_ranges.is_empty() || !blend_cast_cutout_runs.is_empty() {
                     pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     cast_cutout_list(pass, &moving_cutout_ranges, None);
+                    cast_cutout_list(pass, &blend_cast_cutout_runs, None);
                 }
                 terrain(pass, false);
             };
@@ -12151,8 +12219,13 @@ fn shader_source_all() -> String {
         m::EVSM_NEG_EXP,
         m::EVSM_SHADOW_BIAS,
         m::EVSM_BLEED_CUT,
-        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\nconst MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = {:?};\n{}", std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, m::MATERIAL_LQ_DIFFUSE_CUTOFF, format!("{grass}{}", include_str!("shader.wgsl")))
+        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\nconst MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = {:?};\n{}{}", std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, m::MATERIAL_LQ_DIFFUSE_CUTOFF, shadow_consts(), format!("{grass}{}", include_str!("shader.wgsl")))
     )
+}
+
+/// Sun-shadow caster constants injected into `shader.wgsl`.
+fn shadow_consts() -> String {
+    format!("const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\n", rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA)
 }
 
 fn mip_levels(w: u32, h: u32) -> u32 {
