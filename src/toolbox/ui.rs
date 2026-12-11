@@ -612,7 +612,8 @@ impl Editor {
     fn scroll_view(&mut self, ui: &mut egui::Ui, add: impl FnOnce(&mut Self, &mut egui::Ui, Rect) -> ()) -> bool {
         let key = self.view_key();
         let touch_scroll = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui();
+            || rustudio_core::rustudio_settings::mobile_ui()
+            || rustudio_core::rustudio_settings::touch_device();
         let mut sa = egui::ScrollArea::vertical()
             .id_salt(("tbscroll", key.clone()))
             .scroll_source(egui::scroll_area::ScrollSource {
@@ -1449,7 +1450,15 @@ impl Editor {
     fn asset_media(&mut self, ui: &mut egui::Ui, a: &Asset, kind: Kind, three_d: bool, w: f32, cmds: &mut Vec<Cmd>) {
         let id = a.id;
         let side = w.max(80.0);
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(side, side), Sense::click_and_drag());
+        let touch_scroll = cfg!(any(target_os = "android", target_os = "ios"))
+            || rustudio_core::rustudio_settings::mobile_ui()
+            || rustudio_core::rustudio_settings::touch_device();
+        let sense = if !three_d && touch_scroll {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(side, side), sense);
         ui.painter().rect_filled(r, 6.0, tile());
         if three_d {
             let px = ui.ctx().pixels_per_point();
@@ -1771,7 +1780,15 @@ impl Editor {
         let mut close = false;
         let mut f = self.toolbox.st.filters.clone();
         let kind = self.toolbox.current_cat().and_then(|c| categories::find(&c)).map(|c| c.kind).unwrap_or(Kind::Model);
-        egui::Area::new(ui.id().with("tbsheet")).order(egui::Order::Foreground).fixed_pos(full.min).show(ui.ctx(), |ui| {
+        let touch_scroll = cfg!(any(target_os = "android", target_os = "ios"))
+            || rustudio_core::rustudio_settings::mobile_ui()
+            || rustudio_core::rustudio_settings::touch_device();
+        let sheet_order = if rustudio_core::rustudio_settings::mobile_ui() {
+            egui::Order::Tooltip
+        } else {
+            egui::Order::Foreground
+        };
+        egui::Area::new(ui.id().with("tbsheet")).order(sheet_order).fixed_pos(full.min).show(ui.ctx(), |ui| {
             ui.set_style(ui.ctx().style_of(egui::Theme::Dark));
             ui.visuals_mut().override_text_color = Some(theme::text());
             ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha(120));
@@ -1783,7 +1800,18 @@ impl Editor {
             let ui = &mut inner;
             egui::Frame::new().fill(theme::panel()).stroke(Stroke::new(1.0, theme::divider())).corner_radius(4.0).inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(sheet.width() - 20.0);
-                egui::ScrollArea::vertical().max_height(sheet.height() - 20.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(sheet.height() - 20.0)
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        scroll_bar: true,
+                        drag: if touch_scroll {
+                            egui::scroll_area::DragScroll::Always
+                        } else {
+                            egui::scroll_area::DragScroll::Never
+                        },
+                        mouse_wheel: true,
+                    })
+                    .show(ui, |ui| {
                     ui.label(egui::RichText::new("Sort By").font(bold(13.0)).color(theme::text()));
                     ui.radio_value(&mut f.sort, Sort::Relevance, "Relevance");
                     ui.radio_value(&mut f.sort, Sort::Ratings, "Rating");
@@ -1927,7 +1955,12 @@ impl Editor {
                 vec![("Open Store Page", true, false), ("Cancel", false, false)],
             ),
         };
-        egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        let ask_order = if rustudio_core::rustudio_settings::mobile_ui() {
+            egui::Order::Tooltip
+        } else {
+            egui::Order::Foreground
+        };
+        egui::Window::new(title).order(ask_order).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.set_max_width(320.0);
             ui.add(egui::Label::new(text).wrap());
             ui.add_space(8.0);
