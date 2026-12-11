@@ -532,6 +532,9 @@ impl Editor {
             }
         }
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let touch_multi = !mobile
+            && (cfg!(any(target_os = "ios", target_os = "android"))
+                || rustudio_core::rustudio_settings::touch_device());
         if mobile && self.explorer.renaming.is_some() {
             // Pin the rename box at the top of Explorer on mobile so shrinking
             // the drawer above Android's soft keyboard never scrolls or unmounts
@@ -624,11 +627,16 @@ impl Editor {
             }
         } else {
             ui.horizontal(|ui| {
+                let search_w = if touch_multi {
+                    (ui.available_width() - 28.0).max(60.0)
+                } else {
+                    f32::INFINITY
+                };
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.explorer.filter)
                         .id(egui::Id::new("explorer_filter"))
                         .hint_text("Search")
-                        .desired_width(f32::INFINITY),
+                        .desired_width(search_w),
                 );
                 self.ui_rects.insert("explorer.search", r.rect);
                 // An "x" inside the box's right end clears the search.
@@ -644,6 +652,34 @@ impl Editor {
                     self.ui_rects.insert("explorer.search_clear", x_rect);
                     if x.clicked() {
                         self.explorer.filter.clear();
+                    }
+                }
+                if touch_multi {
+                    let (mr, mresp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                    let active = self.explorer.multi_select;
+                    let bg = if active {
+                        theme::accent()
+                    } else if mresp.hovered() {
+                        theme::panel_alt()
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(mr, 4.0, bg);
+                    }
+                    let ic = if active { theme::text_on(theme::accent()) } else { theme::text() };
+                    rustudio_engine::ti::paint(ui.painter(), mr.shrink(3.0), "list-check", ic);
+                    let tip = if active {
+                        "Multi-Select (On — tap rows or viewport parts to toggle)"
+                    } else {
+                        "Multi-Select (Off)"
+                    };
+                    let mresp = mresp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tip);
+                    if mresp.clicked() {
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                        self.explorer.multi_select = !self.explorer.multi_select;
                     }
                 }
             });
@@ -692,7 +728,7 @@ impl Editor {
         let dragging = egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx());
         let list_rect = ui.available_rect_before_wrap();
         let left_third_x = list_rect.min.x + list_rect.width() / 3.0;
-        let multi_on = mobile && self.explorer.multi_select && self.explorer.renaming.is_none();
+        let multi_on = (mobile || touch_multi) && self.explorer.multi_select && self.explorer.renaming.is_none();
         let (ptr_down, ptr_released, ptr_origin, ptr_pos) = ui.input(|i| {
             (
                 i.pointer.primary_down(),
@@ -1025,6 +1061,9 @@ impl Editor {
         let expanded = self.explorer.expanded.contains(&r) || self.explorer.forced_open.contains(&r);
 
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let touch_multi = !mobile
+            && (cfg!(any(target_os = "ios", target_os = "android"))
+                || rustudio_core::rustudio_settings::touch_device());
         let row_h = if mobile { MOBILE_ROW_H } else { ROW_H };
         let row_sense = if mobile {
             Sense::click()
@@ -1500,7 +1539,7 @@ impl Editor {
                 actions.push(RowAction::Toggle(r));
             } else {
                 let m = ui.input(|i| i.modifiers);
-                let toggle = m.command || (mobile && self.explorer.multi_select);
+                let toggle = m.command || ((mobile || touch_multi) && self.explorer.multi_select);
                 actions.push(RowAction::Click(r, toggle, m.shift));
             }
         }
