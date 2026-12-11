@@ -503,13 +503,6 @@ unsafe extern "C-unwind" fn caller_vm(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
-/// debug.* entries Studio has and Luau lacks (presence and metadata are
-/// measured; their behaviour isn't: memory categories are kept, dumps are
-/// no-ops).
-unsafe extern "C-unwind" fn noop(_l: *mut ffi::lua_State) -> c_int {
-    0
-}
-
 /// Seconds east of UTC for the local zone now (Studio's tick() is local
 /// time: it differs from os.time() by the zone offset).
 fn local_offset() -> f64 {
@@ -593,7 +586,8 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
     g.raw_set("__rs_caller_script", named_c(lua, "", caller_script)?)?;
     g.raw_set("__rs_caller_vm", named_c(lua, "", caller_vm)?)?;
 
-    // Studio's debug and utf8 extras.
+    // Studio's debug and utf8 extras. The dump hooks refuse game scripts
+    // with Studio's messages; dumpcodesize answers the command bar.
     let debug: Table = g.raw_get("debug")?;
     for (name, refusal) in [
         ("dumpcodesize", "dumpcodesize can only be called from CommandBar"),
@@ -609,7 +603,7 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
                 }
                 Err(mlua::Error::RuntimeError(refusal.to_owned()))
             })?;
-            debug.raw_set(name, crate::cmeta::wrap(lua, inner, false)?)?;
+            debug.raw_set(name, crate::cmeta::wrap_named(lua, name, inner)?)?;
         }
     }
     let loadmodule = lua.create_function(crate::runtime::load_module_for_debug)?;
