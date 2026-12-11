@@ -95,52 +95,6 @@ static EXTRA_STUBS: &[Stub] = &[
         default: "nil",
         read_only: false,
     },
-    Stub {
-        class: "AudioStreamReader",
-        member: "GetConnectedWires",
-        kind: Kind::Function,
-        default: "{}",
-        read_only: false,
-    },
-    Stub {
-        class: "AudioStreamReader",
-        member: "GetInputPins",
-        kind: Kind::Function,
-        default: "{}",
-        read_only: false,
-    },
-    Stub {
-        class: "AudioStreamReader",
-        member: "GetOutputPins",
-        kind: Kind::Function,
-        default: "{}",
-        read_only: false,
-    },
-    Stub {
-        class: "AudioStreamWriter",
-        member: "GetConnectedWires",
-        kind: Kind::Function,
-        default: "{}",
-        read_only: false,
-    },
-    Stub {
-        class: "AudioStreamWriter",
-        member: "GetInputPins",
-        kind: Kind::Function,
-        default: "{}",
-        read_only: false,
-    },
-    Stub {
-        class: "AudioStreamWriter",
-        member: "GetOutputPins",
-        kind: Kind::Function,
-        default: "{}",
-        read_only: false,
-    },
-    Stub { class: "AudioStreamReader", member: "Peek", kind: Kind::Function, default: "nil", read_only: false },
-    Stub { class: "AudioStreamReader", member: "Read", kind: Kind::Function, default: "nil", read_only: false },
-    Stub { class: "AudioStreamWriter", member: "Space", kind: Kind::Function, default: "0", read_only: false },
-    Stub { class: "AudioStreamWriter", member: "Write", kind: Kind::Function, default: "nil", read_only: false },
     Stub { class: "HapticEffect", member: "GetWaveformKeys", kind: Kind::Function, default: "{}", read_only: false },
     Stub { class: "SocialService", member: "PromptRateExperienceAsync", kind: Kind::Function, default: "nil", read_only: false },
     Stub { class: "Terrain", member: "Decoration", kind: Kind::Property, default: "false", read_only: false },
@@ -158,10 +112,6 @@ static EXTRA_STUBS: &[Stub] = &[
     Stub { class: "StudioTestService", member: "ExecuteRunModeAsync", kind: Kind::Function, default: "nil", read_only: false },
     Stub { class: "TestService", member: "Run", kind: Kind::Function, default: "", read_only: false },
     Stub { class: "TestService", member: "RunAsync", kind: Kind::Function, default: "", read_only: false },
-    Stub { class: "AudioStreamReader", member: "SampleFormat", kind: Kind::Property, default: "Enum.AudioSampleFormat.Float32", read_only: true },
-    Stub { class: "AudioStreamReader", member: "SampleRate", kind: Kind::Property, default: "48000", read_only: true },
-    Stub { class: "AudioStreamWriter", member: "SampleFormat", kind: Kind::Property, default: "Enum.AudioSampleFormat.Float32", read_only: true },
-    Stub { class: "AudioStreamWriter", member: "SampleRate", kind: Kind::Property, default: "48000", read_only: true },
     Stub { class: "FluidForceSensor", member: "BuoyancyForce", kind: Kind::Property, default: "Vector3.zero", read_only: true },
     Stub { class: "FluidForceSensor", member: "BuoyancyTorque", kind: Kind::Property, default: "Vector3.zero", read_only: true },
     Stub { class: "PhysicsActivitySensor", member: "Active", kind: Kind::Property, default: "true", read_only: true },
@@ -182,10 +132,6 @@ pub fn lookup(class: &str, member: &str) -> Option<&'static Stub> {
     {
         return Some(s);
     }
-    let class = match (class, member) {
-        ("AudioStreamReader" | "AudioStreamWriter", "GetConnectedWires") => "AudioAnalyzer",
-        _ => class,
-    };
     let stubs = BY_MEMBER.get(member)?;
     let api = rustudio_core::api::get();
     let mut cur = Some(class);
@@ -990,11 +936,7 @@ pub fn validate_method_args(
     let Some(api) = rustudio_core::api::get() else {
         return Ok(None);
     };
-    let lookup_class = match (class, member) {
-        ("AudioStreamReader" | "AudioStreamWriter", "GetConnectedWires" | "GetInputPins" | "GetOutputPins") => "AudioAnalyzer",
-        _ => class,
-    };
-    let Some((owner_class, m)) = api.lookup(lookup_class, member) else {
+    let Some((owner_class, m)) = api.lookup(class, member) else {
         return Ok(None);
     };
     if m.params.is_empty() {

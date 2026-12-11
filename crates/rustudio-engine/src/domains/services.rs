@@ -75,12 +75,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("FireServer", "BaseRemoteEvent"),
     ("FireClient", "BaseRemoteEvent"),
     ("FireAllClients", "BaseRemoteEvent"),
-    ("GetConnectedWires", "AudioStreamReader"),
-    ("GetInputPins", "AudioStreamReader"),
-    ("GetOutputPins", "AudioStreamReader"),
-    ("GetConnectedWires", "AudioStreamWriter"),
-    ("GetInputPins", "AudioStreamWriter"),
-    ("GetOutputPins", "AudioStreamWriter"),
     ("Clone", "Path"),
     ("Clone", "PathfindingService"),
     ("GetMessage", "DataModel"),
@@ -1104,9 +1098,6 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("BaseRemoteEvent", "FireServer") => remote_fire_server(lua, this, args),
         ("BaseRemoteEvent", "FireClient") => remote_fire_client(lua, this, args),
         ("BaseRemoteEvent", "FireAllClients") => remote_fire_all_clients(lua, this, args),
-        ("AudioStreamReader" | "AudioStreamWriter", "GetConnectedWires" | "GetInputPins" | "GetOutputPins") => {
-            ok(Value::Table(lua.create_table()?))
-        }
         ("Path" | "PathfindingService", "Clone") => ok(Value::Nil),
         // ---------------------------------------------------- DataModel
         ("DataModel", "GetMessage") => ok(s(lua, "")?),

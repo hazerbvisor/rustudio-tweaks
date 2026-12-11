@@ -30,7 +30,7 @@
 //! see media_misc.rs.
 #![allow(unused_imports, unused_variables)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use mlua::{Lua, MultiValue, Table, Value};
@@ -319,6 +319,10 @@ struct WireRec {
 /// (target, pin) → [(source, source pin)] over connected wires.
 type Inputs = HashMap<(Ref, String), Vec<(Ref, String)>>;
 
+/// A stream node's sample queue, one per channel: written at the back,
+/// consumed from the front.
+type Ring = Vec<VecDeque<f32>>;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SinkKind {
     DeviceOutput,
@@ -433,9 +437,9 @@ pub struct Media {
     wind: HashMap<Ref, dsp::Wind>,
     analyzers: HashMap<Ref, AnalyzerState>,
     /// AudioStreamWriter -> frames written and not yet consumed by the graph.
-    writers: HashMap<Ref, Buf>,
+    writers: HashMap<Ref, Ring>,
     /// AudioStreamReader -> frames received from its Input and not yet Read.
-    readers: HashMap<Ref, Buf>,
+    readers: HashMap<Ref, Ring>,
     /// (emitter, listener) → the L/R gains the last block ended on.
     pans: HashMap<(Ref, Ref), (f32, f32)>,
     access: HashMap<Ref, Vec<i64>>,
@@ -2571,7 +2575,7 @@ fn stream_write(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue
     let mut m = media(lua)?;
     let q = m.writers.entry(r).or_default();
     if q.len() != chans {
-        *q = vec![Vec::new(); chans];
+        *q = vec![VecDeque::new(); chans];
     }
     let k = frames.min(cap.saturating_sub(q[0].len()));
     for (c, b) in q.iter_mut().zip(&data) {
@@ -2599,7 +2603,7 @@ fn stream_read(lua: &Lua, r: Ref, args: &MultiValue, consume: bool) -> mlua::Res
                 if consume {
                     q.iter_mut().map(|c| c.drain(..k).collect()).collect()
                 } else {
-                    q.iter().map(|c| c[..k].to_vec()).collect()
+                    q.iter().map(|c| c.iter().take(k).copied().collect()).collect()
                 }
             }
             _ => Vec::new(),
@@ -3160,10 +3164,10 @@ fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n:
                 let mut m = media(lua)?;
                 let q = m.readers.entry(r).or_default();
                 if q.len() != chans {
-                    *q = vec![Vec::new(); chans];
+                    *q = vec![VecDeque::new(); chans];
                 }
                 for (ring, ch) in q.iter_mut().zip(&b) {
-                    ring.extend_from_slice(ch);
+                    ring.extend(ch.iter().copied());
                     let extra = ring.len().saturating_sub(cap);
                     ring.drain(..extra);
                 }
