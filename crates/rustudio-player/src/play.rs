@@ -519,6 +519,7 @@ impl ServerPhase {
                 rt.fire(b, ev, vec![rt.inst(a)]);
                 if *started {
                     rustudio_engine::rig::fire_humanoid_touched(rt, a, b);
+                    rustudio_engine::runtime::domains::world::misc::flag_captured(rt, a, b);
                     if character_touch == map.is_some() {
                         rt.fire(a, "LocalSimulationTouched", vec![rt.inst(b)]);
                     }

@@ -785,6 +785,10 @@ pub const EVENTS: &[(&str, &str)] = &[
     // neither does this.
     ("TagAdded", "CollectionService"),
     ("TagRemoved", "CollectionService"),
+    // Legacy class-collection signals (not fired by AddTag / RemoveTag; tag
+    // listeners use GetInstanceAddedSignal / GetInstanceRemovedSignal).
+    ("ItemAdded", "CollectionService"),
+    ("ItemRemoved", "CollectionService"),
     // GetService making a service / a service leaving (services `step`).
     ("ServiceAdded", "ServiceProvider"),
     ("ServiceRemoving", "ServiceProvider"),
@@ -4945,6 +4949,63 @@ mod offline_data_model_tests {
             "#).exec()
         }).unwrap();
         assert!(!crate::gui::share().core_menu_open);
+        runtime.leave();
+    }
+
+    /// AddTag / RemoveTag fire the tag's instance signals once per real
+    /// change, with the tag already (or no longer) visible to the handler,
+    /// and never the legacy ItemAdded / ItemRemoved.
+    #[test]
+    fn tag_changes_fire_instance_signals_not_item_added() {
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(Document::new_place(), RunMode::Run));
+        runtime.bind_globals().unwrap();
+        runtime
+            .lua
+            .load(
+                r#"
+            local CS = game:GetService("CollectionService")
+            assert(typeof(CS.ItemAdded) == "RBXScriptSignal")
+            assert(typeof(CS.ItemRemoved) == "RBXScriptSignal")
+            _G.log = {}
+            local function seen(what, inst)
+                local tagged = table.find(CS:GetTagged("Coin"), inst) ~= nil
+                table.insert(_G.log, what .. ":" .. inst.Name .. ":" .. tostring(inst:HasTag("Coin"))
+                    .. ":" .. tostring(CS:HasTag(inst, "Coin")) .. ":" .. tostring(tagged)
+                    .. ":" .. #inst:GetTags())
+            end
+            CS:GetInstanceAddedSignal("Coin"):Connect(function(i) seen("added", i) end)
+            CS:GetInstanceRemovedSignal("Coin"):Connect(function(i) seen("removed", i) end)
+            CS.ItemAdded:Connect(function(i) table.insert(_G.log, "ItemAdded:" .. i.Name) end)
+            CS.ItemRemoved:Connect(function(i) table.insert(_G.log, "ItemRemoved:" .. i.Name) end)
+            local p = Instance.new("Part")
+            p.Name = "P"
+            p.Parent = workspace
+            CS:RemoveTag(p, "Coin") -- not tagged: nothing to remove
+            CS:AddTag(p, "Coin")
+            CS:AddTag(p, "Coin") -- already tagged: no second fire
+            p:AddTag("Coin")
+        "#,
+            )
+            .exec()
+            .unwrap();
+        runtime.dispatch();
+        runtime
+            .lua
+            .load(
+                r#"
+            local CS = game:GetService("CollectionService")
+            local p = workspace.P
+            CS:RemoveTag(p, "Coin")
+            CS:RemoveTag(p, "Coin") -- already gone: no second fire
+            p:RemoveTag("Coin")
+        "#,
+            )
+            .exec()
+            .unwrap();
+        runtime.dispatch();
+        let log: String = runtime.lua.load("return table.concat(_G.log, ',')").eval().unwrap();
+        assert_eq!(log, "added:P:true:true:true:1,removed:P:false:false:false:0");
         runtime.leave();
     }
 

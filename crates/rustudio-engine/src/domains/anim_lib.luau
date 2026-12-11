@@ -1059,6 +1059,8 @@ local function apply_collision_rules(h, b)
     local root = h.RootPart
     if not (model and root) then return end
     local single = b.CollisionMode == Enum.AvatarSettingsCollisionMode.SingleCollider
+    -- Humanoid.UsesAvatarCollider / GetCanCollideOnDeath read these (anim.rs).
+    __rs_anim_collision_rules(h, single, b.BodyPartsCollidableOnDeath == true)
     local collider = model:FindFirstChild("CollisionPart")
     if single then
         if not collider then

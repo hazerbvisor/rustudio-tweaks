@@ -34,7 +34,7 @@ local function wrap(class,name,fn)
  local prior=M[name];M[name]=function(self,...)if self.ClassName==class then return fn(self,...)end;if prior then return prior(self,...)end;error('Unsupported '..name..' receiver',0)end
 end
 local function changed()
- for obj,s in pairs(snapshots)do s.props.Outdated=true;fire(obj,'UpdateAvailable',{})end
+ for obj,s in pairs(snapshots)do s.props.Outdated=true;registerProps(obj,s.props);fire(obj,'UpdateAvailable',{})end
 end
 wrap('PlayerDataService','GetRecordConfig',function()error('PlayerDataService:GetRecordConfig(string? recordName) is not yet enabled!',0)end)
 wrap('QueueService','GetStandardQueue',function(_,name)key(name);error('QueueService is not enabled.',0)end)
@@ -64,7 +64,7 @@ wrap('ConfigSnapshot','GetValueChangedSignal',function(self,k)
  k=key(k);local s=state(self);if not s.signals[k]then s.signals[k]=create('BindableEvent')end;return s.signals[k].Event
 end)
 wrap('ConfigSnapshot','Refresh',function(self)
- local s=state(self);local old=s.values;s.values=copy(testing);s.props.Outdated=false
+ local s=state(self);local old=s.values;s.values=copy(testing);s.props.Outdated=false;registerProps(self,s.props)
  local keys={};for k in pairs(old)do keys[k]=true end;for k in pairs(s.values)do keys[k]=true end
  for k in pairs(keys)do if not equal(old[k],s.values[k])and s.signals[k]then s.signals[k]:Fire(copy(s.values[k]))end end
 end)

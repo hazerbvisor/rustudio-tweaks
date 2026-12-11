@@ -7,7 +7,7 @@
 //!   ClassicPants/Shirt/TShirtOverride and BodyPartsCollidableOnDeath are in
 //!   the API dump but flag-gated off in the Studio build we compared with
 //!   ("not a valid member"); they behave like their siblings here.
-//! - WrapLayer TargetShaping / deformation maps (saved), BaseWrap
+//! - WrapLayer TargetShaping / fitting and deformation map properties (saved), BaseWrap
 //!   CageOriginWorld / ImportOriginWorld and WrapLayer ReferenceOriginWorld
 //!   (the parent part's CFrame times the local origin; identity without a
 //!   part, as Studio answers), DebugMode (stored; no debug drawing).
@@ -19,6 +19,10 @@ use rbx_dom_weak::types::{Content, Enum, NumberRange, Ref, Variant, Vector3};
 
 use crate::runtime::*;
 
+#[cfg(test)]
+#[path = "avatar_props_tests.rs"]
+mod tests;
+
 /// How a stored property converts.
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -29,6 +33,7 @@ pub enum Kind {
     F32(f32),
     V3(f32, f32, f32),
     Content,
+    StrictContent,
 }
 
 /// (class, property, kind with default) for the stored properties.
@@ -57,12 +62,17 @@ pub fn stored(class: &str, key: &str) -> Option<Kind> {
         ("AvatarClothingRules", k) if k.ends_with("Override") => I64,
         ("AvatarClothingRules", "ClothingMode") => En("AvatarSettingsClothingMode", 0),
         ("AvatarClothingRules", "LimitBounds") => V3(0.0, 0.0, 0.0),
-        ("AvatarCollisionRules", "BodyPartsCollidableOnDeath") => Bool(false),
+        ("AvatarCollisionRules", "BodyPartsCollidableOnDeath") => return Some(Bool(false)),
         ("AvatarCollisionRules", "CollisionMode") => En("AvatarSettingsCollisionMode", 0),
         ("AvatarCollisionRules", "HitAndTouchDetectionMode") => En("AvatarSettingsHitAndTouchDetectionMode", 0),
         ("AvatarCollisionRules", "SingleColliderSize") => V3(2.0, 3.0, 1.0),
         ("WrapLayer", "TargetShaping") => F32(0.0),
         ("WrapLayer", "RotateScaleDeformationMap" | "ScaleOnlyDeformationMap") => Content,
+        // Fitting maps default to Content.none and reject raw URI strings.
+        // Return directly (explicit names) so they work even against older API dumps.
+        ("WrapLayer", "NonUniformScaleContent" | "RotateUniformScaleContent" | "UniformScaleContent") => {
+            return Some(StrictContent);
+        }
         ("WrapLayer", "DebugMode") => En("WrapLayerDebugMode", 0),
         ("WrapTarget", "DebugMode") => En("WrapTargetDebugMode", 0),
         _ => return None,
@@ -81,7 +91,7 @@ fn default_variant(k: Kind) -> Variant {
         Kind::Bool(b) => Variant::Bool(b),
         Kind::F32(f) => Variant::Float32(f),
         Kind::V3(x, y, z) => Variant::Vector3(Vector3::new(x, y, z)),
-        Kind::Content => Variant::Content(Content::none()),
+        Kind::Content | Kind::StrictContent => Variant::Content(Content::none()),
     }
 }
 
@@ -100,7 +110,7 @@ fn type_name(k: Kind) -> &'static str {
         Kind::Bool(_) => "bool",
         Kind::F32(_) => "float",
         Kind::V3(..) => "Vector3",
-        Kind::Content => "Content",
+        Kind::Content | Kind::StrictContent => "Content",
     }
 }
 
@@ -147,6 +157,9 @@ fn to_variant(class: &str, key: &str, k: Kind, v: &Value) -> mlua::Result<Varian
             Some(c) => Variant::Content(c),
             None => return Err(bad(class, key, want, v)),
         },
+        Kind::StrictContent => opt_ud::<crate::runtime::editable::LContent>(v)
+            .map(|content| Variant::Content(content.0))
+            .ok_or_else(|| bad(class, key, want, v))?,
     })
 }
 

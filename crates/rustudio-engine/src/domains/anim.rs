@@ -121,6 +121,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("BuildRigFromAttachments", "Humanoid"),
     ("SetStateEnabled", "Humanoid"),
     ("GetStateEnabled", "Humanoid"),
+    ("GetCanCollideOnDeath", "Humanoid"),
     ("GetState", "Humanoid"),
     ("ChangeState", "Humanoid"),
     ("TakeDamage", "Humanoid"),
@@ -246,6 +247,47 @@ struct AnimState {
     ik: HashMap<Ref, anim_ik::IkState>,
     /// Motors and IKControls, kept from the document's change journal.
     index: Option<rustudio_core::doc::ClassIndex>,
+    /// Humanoids an AvatarCollisionRules was applied to (ApplyAvatarRulesAsync,
+    /// anim_lib.luau): whether it made the single avatar collider, and the
+    /// rules' BodyPartsCollidableOnDeath.
+    collision_rules: HashMap<Ref, (bool, bool)>,
+}
+
+/// R15 body parts and HumanoidRootPart recognised by Humanoid:GetCanCollideOnDeath.
+const DEATH_BODY_PARTS: [&str; 16] = [
+    "Head", "UpperTorso", "LowerTorso", "LeftFoot", "LeftLowerLeg", "LeftUpperLeg", "RightFoot",
+    "RightLowerLeg", "RightUpperLeg", "LeftHand", "LeftLowerArm", "LeftUpperArm", "RightHand",
+    "RightLowerArm", "RightUpperArm", "HumanoidRootPart",
+];
+
+/// Humanoid:GetCanCollideOnDeath's answer when the Avatar Settings rules
+/// decide it (`None` falls back to the caller's default): only an R15
+/// humanoid's own body parts (direct children of its model, by name) are
+/// decided, and only once collision rules were applied; with the single
+/// collider they take `BodyPartsCollidableOnDeath`, without it `false` when
+/// that is off and the fallback when on; `HumanoidRootPart` is `false`
+/// whenever the rules decide.
+fn can_collide_on_death(
+    d: &rustudio_core::doc::Document,
+    h: Ref,
+    part: Ref,
+    rules: Option<(bool, bool)>,
+) -> Option<bool> {
+    let (single, collidable) = rules?;
+    let r15 = matches!(d.prop(h, "RigType"), Some(Variant::Enum(e)) if e.to_u32() == 1);
+    let model = d.dom.get_by_ref(h)?.parent();
+    let p = d.dom.get_by_ref(part)?;
+    if !r15 || model.is_none() || p.parent() != model || !rustudio_core::doc::is_a(&p.class, "BasePart") {
+        return None;
+    }
+    if !DEATH_BODY_PARTS.contains(&p.name.as_str()) {
+        return None;
+    }
+    let decided = if single { Some(collidable) } else { (!collidable).then_some(false) };
+    if p.name == "HumanoidRootPart" {
+        return decided.map(|_| false);
+    }
+    decided
 }
 
 fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, AnimState> {
@@ -1079,6 +1121,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
             };
             Ok(MultiValue::from_iter([Value::Boolean(on)]))
         }
+        "GetCanCollideOnDeath" => {
+            let part = opt_inst(&arg_at(args, 1))
+                .ok_or_else(|| rt_err("GetCanCollideOnDeath must be passed a non-nil part."))?;
+            let fallback = !matches!(arg_at(args, 2), Value::Nil | Value::Boolean(false));
+            let rules = state(lua).collision_rules.get(&this).copied();
+            let w = world(lua)?;
+            let v = can_collide_on_death(w.d(), this, part, rules).unwrap_or(fallback);
+            Ok(MultiValue::from_iter([Value::Boolean(v)]))
+        }
         "SetDesiredAngle" => {
             let v = match arg_at(args, 1) {
                 Value::Number(n) => n as f32,
@@ -1155,6 +1206,12 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     match (class, key) {
         ("Animator", "EvaluationThrottled") => return Ok(Some(Value::Boolean(false))),
         ("Animator", "RootMotionWeight") => return Ok(Some(Value::Number(0.0))),
+        // Set when ApplyAvatarRulesAsync makes the single avatar collider,
+        // cleared when rules without it remove it.
+        ("Humanoid", "UsesAvatarCollider") => {
+            let on = state(lua).collision_rules.get(&r).is_some_and(|x| x.0);
+            return Ok(Some(Value::Boolean(on)));
+        }
         ("Animator", "RootMotion") => {
             return Ok(Some(mlua::IntoLua::into_lua(
                 crate::ltypes::LCFrame(anim_ik::ident()),
@@ -1407,6 +1464,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "__rs_anim_joint_upgrade",
         lua.create_function(|lua, ()| Ok(crate::rig::joint_upgrade(world(lua)?.d())))?,
+    )?;
+    // ApplyAvatarRulesAsync's collision rules, for UsesAvatarCollider and
+    // GetCanCollideOnDeath: (humanoid, made the single collider, BodyPartsCollidableOnDeath).
+    lua.globals().set(
+        "__rs_anim_collision_rules",
+        lua.create_function(|lua, (h, single, collidable): (Value, bool, bool)| {
+            let h = opt_inst(&h).ok_or_else(|| rt_err("Humanoid expected"))?;
+            state(lua).collision_rules.insert(h, (single, collidable));
+            Ok(())
+        })?,
     )?;
     lua.globals().set(
         "__rs_anim_joint_spec",
@@ -2396,5 +2463,56 @@ print("emote-by-id-pass")
             .collect::<Vec<_>>()
             .join("\n");
         assert!(log.contains("emote-by-id-pass"), "output: {log}");
+    }
+
+    /// Humanoid.UsesAvatarCollider and GetCanCollideOnDeath read the death /
+    /// collision state ApplyAvatarRulesAsync leaves: false and the fallback
+    /// before any rules; SingleCollider sets the flag and gives body parts
+    /// BodyPartsCollidableOnDeath (the root false), other parts and R6 the
+    /// fallback; Default rules clear it again.
+    #[test]
+    fn avatar_collider_flags_follow_the_collision_rules() {
+        run(r#"
+local m = Instance.new("Model")
+local function part(name) local p = Instance.new("Part", m); p.Name = name; return p end
+local root, head, torso, tool = part("HumanoidRootPart"), part("Head"), part("UpperTorso"), part("Sword")
+local h = Instance.new("Humanoid", m)
+h.RigType = Enum.HumanoidRigType.R15
+m.Parent = workspace
+local stray = Instance.new("Part", workspace); stray.Name = "Head"
+assert(h.UsesAvatarCollider == false)
+assert(h:GetCanCollideOnDeath(head, true) == true and h:GetCanCollideOnDeath(head, false) == false)
+assert(select(2, pcall(h.GetCanCollideOnDeath, h, nil, true)) == "GetCanCollideOnDeath must be passed a non-nil part.")
+local function rules(mode, onDeath)
+    local r = Instance.new("AvatarRules")
+    local c = Instance.new("AvatarCollisionRules", r)
+    c.CollisionMode = mode
+    c.BodyPartsCollidableOnDeath = onDeath
+    return r
+end
+h:ApplyAvatarRulesAsync(rules(Enum.AvatarSettingsCollisionMode.SingleCollider, true))
+assert(h.UsesAvatarCollider == true)
+assert(h:GetCanCollideOnDeath(head, false) == true and h:GetCanCollideOnDeath(torso, false) == true)
+assert(h:GetCanCollideOnDeath(root, true) == false, "the root never collides on death")
+assert(h:GetCanCollideOnDeath(tool, false) == false and h:GetCanCollideOnDeath(tool, true) == true)
+assert(h:GetCanCollideOnDeath(m.CollisionPart, true) == true, "the collider is not a body part")
+assert(h:GetCanCollideOnDeath(stray, false) == false, "not a child of the character")
+h.Health = 0
+assert(h.UsesAvatarCollider == true and h:GetCanCollideOnDeath(head, false) == true)
+h:ApplyAvatarRulesAsync(rules(Enum.AvatarSettingsCollisionMode.SingleCollider, false))
+assert(h:GetCanCollideOnDeath(head, true) == false)
+-- Rules without the single collider: the flag clears; body parts are false
+-- while BodyPartsCollidableOnDeath is off, the fallback when it is on.
+h:ApplyAvatarRulesAsync(rules(Enum.AvatarSettingsCollisionMode.Default, false))
+assert(h.UsesAvatarCollider == false and m:FindFirstChild("CollisionPart") == nil)
+assert(h:GetCanCollideOnDeath(head, true) == false and h:GetCanCollideOnDeath(root, true) == false)
+h:ApplyAvatarRulesAsync(rules(Enum.AvatarSettingsCollisionMode.Default, true))
+assert(h:GetCanCollideOnDeath(head, true) == true and h:GetCanCollideOnDeath(head, false) == false)
+-- R6: every part is the fallback.
+h:ApplyAvatarRulesAsync(rules(Enum.AvatarSettingsCollisionMode.SingleCollider, true))
+h.RigType = Enum.HumanoidRigType.R6
+assert(h:GetCanCollideOnDeath(head, false) == false and h:GetCanCollideOnDeath(root, true) == true)
+print("anim-pass")
+"#, 5);
     }
 }

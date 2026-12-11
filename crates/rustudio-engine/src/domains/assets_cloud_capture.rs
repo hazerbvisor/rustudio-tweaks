@@ -7,10 +7,9 @@ static FRAMES:LazyLock<Mutex<FrameQueue>>=LazyLock::new(||Mutex::new(FrameQueue:
 static NEXT:AtomicU64=AtomicU64::new(1);
 #[derive(Default)]
 struct Captures { pending:HashMap<u64,(Ref,Receiver<Result<Vec<u8>,String>>)>, objects:HashMap<Ref,Info>, prompts:Vec<mlua::Function> }
-struct Info {time:i64,id:String,place:i64,universe:i64}
+struct Info {time:i64,id:String}
 pub const LUA_METHODS:&[(&str,&str)]=&[("CaptureScreenshot","CaptureService"),("TakeScreenshotCaptureAsync","CaptureService"),("StartVideoCaptureAsync","CaptureService"),("StopVideoCapture","CaptureService"),("ReadCapturesFromGalleryAsync","CaptureService"),("PromptSaveCapturesToGallery","CaptureService"),("PromptShareCapture","CaptureService")];
 pub const EVENTS:&[(&str,&str)]=&[];
-fn capture_type(lua:&Lua)->mlua::Result<Value>{Ok(Value::UserData(lua.create_userdata(LEnumItem::from_name("CaptureType","Screenshot").unwrap())?))}
 /// Called by the editor after drawing the viewport; captures only its own GPU frame.
 pub fn frame_tick(ctx:&egui::Context, rect:egui::Rect) {
     let mut queue=FRAMES.lock().unwrap_or_else(|e|e.into_inner());
@@ -75,7 +74,18 @@ pub fn install(lua:&Lua)->mlua::Result<()> {
                 rustudio_core::assets::register_generated(&id,bytes);
                 let r=crate::runtime::ext::create_any(lua,"ScreenshotCapture")?;
                 let (place,universe)={let w=world(lua)?;let d=w.d();let root=d.dom.root_ref();let get=|key|match d.prop(root,key){Some(Variant::Int64(n))=>n,_=>0};(get("PlaceId"),get("GameId"))};
-                lua.app_data_mut::<Captures>().unwrap().objects.insert(r,Info{time:LDateTime::now().millis,id:id.clone(),place,universe});
+                lua.app_data_mut::<Captures>().unwrap().objects.insert(r,Info{time:LDateTime::now().millis,id:id.clone()});
+                // The capture's own members, typed as api-dump.json declares
+                // them (CaptureType enum, SourcePlaceId / SourceUniverseId
+                // int64), set once here: the place it was taken in.
+                {
+                    let mut w=world(lua)?;
+                    if let Some(i)=w.dm().dom.get_by_ref_mut(r){
+                        i.properties.insert(ustr("CaptureType"),Variant::EnumItem(rbx_dom_weak::types::EnumItem{ty:"CaptureType".into(),value:1}));
+                        i.properties.insert(ustr("SourcePlaceId"),Variant::Int64(place));
+                        i.properties.insert(ustr("SourceUniverseId"),Variant::Int64(universe));
+                    }
+                }
                 Ok((true,Value::String(lua.create_string(id)?),inst_value(lua,r)?,None))
             },
             Err(e)=>Ok((true,Value::Nil,Value::Nil,Some(e))),
@@ -173,12 +183,71 @@ pub fn prop_get(lua:&Lua,r:Ref,class:&str,key:&str)->mlua::Result<Option<Value>>
     if !rustudio_core::doc::is_a(class,"Capture"){return Ok(None)}
     let captures=lua.app_data_ref::<Captures>().unwrap();
     let Some(info)=captures.objects.get(&r) else{return Ok(None)};
+    // CaptureType / SourcePlaceId / SourceUniverseId are stored on the
+    // instance (__ac_capture_poll).
     Ok(match key {
         "CaptureTime"=>Some(Value::UserData(lua.create_userdata(LDateTime{millis:info.time})?)),
-        "CaptureType"=>Some(capture_type(lua)?),
-        "LocalId"=>Some(Value::String(lua.create_string("")?)),
-        "SourcePlaceId"=>Some(crate::lua_int(info.place)),
-        "SourceUniverseId"=>Some(crate::lua_int(info.universe)),
         _=>None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{RunMode, Runtime};
+    use rbx_dom_weak::{types::EnumItem, InstanceBuilder};
+    use rustudio_core::doc::Document;
+
+    /// The members TakeScreenshotCaptureAsync computes are written onto the
+    /// ScreenshotCapture it returns (api-dump.json: CaptureType enum,
+    /// SourcePlaceId / SourceUniverseId int64), so they read through the
+    /// generic property path with the place the capture was taken in.
+    #[test]
+    fn capture_members_are_typed_instance_properties() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let r = d.dom.get_by_ref_mut(root).unwrap();
+        r.properties.insert(ustr("PlaceId"), Variant::Int64(1234));
+        r.properties.insert(ustr("GameId"), Variant::Int64(5678));
+        let parent = d.find_child(root, "ServerScriptService").unwrap();
+        let script = d.dom.insert(
+            parent,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+game:GetService('CaptureService'):TakeScreenshotCaptureAsync(function(result, capture)
+    assert(result == Enum.ScreenshotCaptureResult.Success, tostring(result))
+    shared.__capture = capture
+    assert(capture.CaptureType == Enum.CaptureType.Screenshot)
+    assert(capture.SourcePlaceId == 1234 and capture.SourceUniverseId == 5678)
+    shared.__capture_done = true
+end)
+"#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.step(1. / 60.);
+        let pending: Vec<_> = FRAMES.lock().unwrap_or_else(|e| e.into_inner()).pending.drain(..).collect();
+        assert!(!pending.is_empty(), "the capture asked for no frame");
+        for tx in pending {
+            let _ = tx.send(Ok(vec![0x89, b'P', b'N', b'G']));
+        }
+        for _ in 0..10 {
+            rt.step(1. / 60.);
+        }
+        let out = rt.world_mut().unwrap().output.clone();
+        let shared = rt.lua.globals().get::<mlua::Table>("shared").unwrap();
+        assert!(shared.get::<bool>("__capture_done").unwrap_or(false), "{out:?}");
+        let c = shared.get::<crate::runtime::LInst>("__capture").unwrap().0;
+        let w = rt.world_mut().unwrap();
+        let d = w.d();
+        let stored = |k: &str| d.dom.get_by_ref(c).unwrap().properties.get(&ustr(k)).cloned();
+        assert_eq!(stored("CaptureType"), Some(Variant::EnumItem(EnumItem { ty: "CaptureType".into(), value: 1 })));
+        assert_eq!(stored("SourcePlaceId"), Some(Variant::Int64(1234)));
+        assert_eq!(stored("SourceUniverseId"), Some(Variant::Int64(5678)));
+    }
 }

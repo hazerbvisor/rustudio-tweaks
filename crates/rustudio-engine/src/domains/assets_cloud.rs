@@ -330,6 +330,19 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         let v=world(lua)?.d().prop(r,key).unwrap_or(Variant::Int32(0));
         return Ok(Some(variant_to_lua(lua,&v,None)?));
     }
+    // A file keeps the link as PackageIdSerialize, which the reflection
+    // database migrates to PackageContent on load; PackageId is the same
+    // asset as a ContentId (both ReadOnly in api-dump.json), so it reads the
+    // loaded link rather than the empty default.
+    if class=="PackageLink" && matches!(key,"PackageContent"|"PackageId") {
+        let stored=world(lua)?.d().dom.get_by_ref(r).and_then(|i|i.properties.get(&ustr("PackageContent")).cloned());
+        let content=match stored {Some(Variant::Content(c))=>c,_=>rbx_dom_weak::types::Content::none()};
+        return Ok(Some(if key=="PackageContent" {
+            variant_to_lua(lua,&Variant::Content(content),None)?
+        } else {
+            Value::String(lua.create_string(content.as_uri().unwrap_or(""))?)
+        }));
+    }
     if matches!(class,"PackageLink"|"MeshImportData"|"MaterialImportData"|"BaseImportData"|"RootImportData") {
         // Preserve actual metadata from a loaded/imported DOM. Missing analysis
         // results stay gaps; do not substitute fabricated cage validation results.
@@ -671,6 +684,27 @@ print('assets-cloud-realtime-ok')
         let rt=Runtime::new().unwrap();rt.enter(World::new(d,RunMode::Run));rt.bind_globals().unwrap();rt.run_script(script);rt.step(1./60.);
         let output=rt.leave().output;
         assert!(output.iter().any(|(_,s)|s.contains("assets-cloud-realtime-ok")),"{output:?}");
+    }
+    /// A loaded PackageLink carries its link as PackageContent (migrated from
+    /// PackageIdSerialize on load), and PackageId is the same asset as a
+    /// ContentId.
+    #[test]
+    fn package_link_reads_its_loaded_link() {
+        let mut d=Document::new_place();
+        let ws=d.workspace().unwrap();
+        let model=d.dom.insert(ws,InstanceBuilder::new("Model").with_name("Pkg"));
+        d.dom.insert(model,InstanceBuilder::new("PackageLink").with_name("PackageLink")
+            .with_property("PackageContent",Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://9111823334"))));
+        let parent=d.find_child(d.dom.root_ref(),"ServerScriptService").unwrap();
+        let script=d.dom.insert(parent,InstanceBuilder::new("Script").with_property("Source",r#"
+local link=workspace.Pkg.PackageLink
+assert(link.PackageId=='rbxassetid://9111823334','PackageId: '..tostring(link.PackageId))
+assert(typeof(link.PackageContent)=='Content' and link.PackageContent.Uri=='rbxassetid://9111823334')
+print('package-link-ok')
+"#.to_string()));
+        let rt=Runtime::new().unwrap();rt.enter(World::new(d,RunMode::Run));rt.bind_globals().unwrap();rt.run_script(script);rt.step(1./60.);
+        let output=rt.leave().output;
+        assert!(output.iter().any(|(_,s)|s.contains("package-link-ok")),"{output:?}");
     }
     /// PreloadAsync on a link that can't keep up: the call returns after
     /// its deadline with TimedOut for what is still downloading, the

@@ -35,14 +35,17 @@
 //!   AlwaysOnTop; text at CFrame × p (Studio ignores the Adornee for text),
 //!   monospace, baseline-left on the point. Thickness has no visible effect
 //!   in Studio's lines.
-//! - DragDetector, outside a drag (rustudio's Play has no 3D drag input
-//!   yet, so DragStart / DragContinue / DragEnd don't fire):
+//! - DragDetector, outside a drag (the drag itself and its DragStart /
+//!   DragContinue / DragEnd are world_drag.rs):
 //!   GetReferenceFrame is ReferenceInstance's frame (an Attachment's world
 //!   CFrame, a part's or model's pivot), else identity; SetDragStyleFunction
 //!   / SetPermissionPolicyFunction keep the function (required);
 //!   AddConstraintFunction(priority, f) keeps it and returns a
 //!   connection; RestartDrag does nothing without a
 //!   drag.
+//! - FlagStand.FlagCaptured(player): `flag_captured`, on the server's touch
+//!   path: fires when a stand is touched by the Handle of an enemy Flag held
+//!   by a player's character whose TeamColor matches the stand's.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -548,10 +551,135 @@ pub fn write_acts(class: &str, key: &str) -> bool {
     class == "Tool" && matches!(key, "GripPos" | "GripForward" | "GripRight" | "GripUp")
 }
 
+/// The player whose capture a touch between parts `a` and `b` is, and the
+/// FlagStand it is at: one of them a FlagStand, the other the Handle of a Flag
+/// parented to a player's character, the flag of another team, the player of
+/// the stand's. Server only.
+pub fn flag_capture(d: &doc::Document, a: Ref, b: Ref) -> Option<(Ref, Ref)> {
+    let class = |r: Ref| d.dom.get_by_ref(r).map(|i| i.class.as_str());
+    let (stand, handle) = match (class(a)?, class(b)?) {
+        ("FlagStand", _) => (a, b),
+        (_, "FlagStand") => (b, a),
+        _ => return None,
+    };
+    let h = d.dom.get_by_ref(handle)?;
+    let flag = h.parent();
+    if h.name != "Handle" || class(flag)? != "Flag" {
+        return None;
+    }
+    let character = d.dom.get_by_ref(flag)?.parent();
+    let players = d.find_child(d.dom.root_ref(), "Players")?;
+    let player = d.dom.get_by_ref(players)?.children().iter().copied().find(|p| {
+        class(*p) == Some("Player") && matches!(d.prop(*p, "Character"), Some(Variant::Ref(c)) if c == character)
+    })?;
+    let color = |r: Ref| match d.prop(r, "TeamColor") {
+        Some(Variant::BrickColor(c)) => Some(c),
+        _ => Some(rbx_dom_weak::types::BrickColor::MediumStoneGrey),
+    };
+    let own = color(stand)?;
+    (color(flag)? != own && color(player)? == own).then_some((stand, player))
+}
+
+/// Fires FlagStand.FlagCaptured(player) for a touch that began between `a`
+/// and `b` (play.rs, with rig.rs's Humanoid.Touched).
+pub fn flag_captured(rt: &Runtime, a: Ref, b: Ref) {
+    let hit = rt
+        .world_mut()
+        .and_then(|w| (w.side == Side::Server).then(|| flag_capture(w.d(), a, b)).flatten());
+    if let Some((stand, player)) = hit {
+        rt.fire(stand, "FlagCaptured", vec![rt.inst(player)]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::runtime::{RunMode, Runtime, World};
     use rustudio_core::doc::Document;
+
+    /// FlagStand.FlagCaptured(player) through a server script, from touches
+    /// the way play.rs reports them (`flag_captured` beside Touched).
+    #[test]
+    fn flag_captured_fires_once_for_an_enemy_flag_touching_the_stand() {
+        use rbx_dom_weak::types::{BrickColor, Ref};
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.workspace().unwrap();
+        let (red, blue) = (BrickColor::BrightRed, BrickColor::BrightBlue);
+        let players = d.find_child(root, "Players").unwrap();
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Hero"));
+        d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        let player = d.dom.insert(
+            players,
+            InstanceBuilder::new("Player")
+                .with_name("P1")
+                .with_property("TeamColor", red)
+                .with_property("Character", character),
+        );
+        let flag = |d: &mut Document, parent: Ref, color: BrickColor| {
+            let f = d.dom.insert(parent, InstanceBuilder::new("Flag").with_property("TeamColor", color));
+            d.dom.insert(f, InstanceBuilder::new("Part").with_name("Handle"))
+        };
+        let blue_handle = flag(&mut d, character, blue);
+        let red_flag_handle = flag(&mut d, character, red);
+        let dropped = flag(&mut d, ws, blue);
+        let arm = d.dom.insert(character, InstanceBuilder::new("Part").with_name("RightArm"));
+        let stand = |d: &mut Document, name: &str, color: BrickColor| {
+            d.dom.insert(
+                ws,
+                InstanceBuilder::new("FlagStand").with_name(name).with_property("TeamColor", color),
+            )
+        };
+        let red_stand = stand(&mut d, "RedStand", red);
+        let blue_stand = stand(&mut d, "BlueStand", blue);
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+for _, s in workspace:GetChildren() do
+    if s:IsA("FlagStand") then
+        s.FlagCaptured:Connect(function(who, extra)
+            print("cap " .. s.Name .. ":" .. (typeof(who) == "Instance" and who.ClassName .. "/" .. who.Name or tostring(who)) .. ":" .. tostring(extra))
+        end)
+    end
+end
+"#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        assert!(
+            rt.world_mut().unwrap().touch_refs.contains(&red_stand),
+            "a FlagCaptured connection asks for the stand's touches"
+        );
+        let touch = |a, b| {
+            super::flag_captured(&rt, a, b);
+            rt.step(1.0 / 60.0);
+        };
+        touch(red_stand, blue_handle);
+        touch(blue_handle, blue_stand);
+        touch(red_flag_handle, red_stand);
+        touch(dropped, red_stand);
+        touch(arm, red_stand);
+        // A touch the client simulates fires nothing there.
+        rt.world_mut().unwrap().side = crate::runtime::Side::Client;
+        touch(blue_handle, red_stand);
+        let _ = player;
+        let caps: Vec<String> = rt
+            .leave()
+            .output
+            .into_iter()
+            .map(|(_, t)| t.split("  —  ").next().unwrap_or_default().to_string())
+            .filter(|t| t.starts_with("cap "))
+            .collect();
+        assert_eq!(caps, ["cap RedStand:Player/P1:nil"]);
+    }
 
     #[test]
     fn api_tail_legacy_lighting_clock_methods() {

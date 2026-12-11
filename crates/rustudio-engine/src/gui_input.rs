@@ -3793,6 +3793,8 @@ impl Gui {
                             self.events.push(up);
                             if b == 1 {
                                 self.events.push(GuiEvent::Fire(pr, "Activated", vec![input.clone(), GuiArg::Num(0.0)]));
+                            } else {
+                                self.events.push(GuiEvent::Fire(pr, "SecondaryActivated", vec![input.clone()]));
                             }
                             self.last_click = Some(pr);
                         } else if release_on_pressed && !block_click {
@@ -3811,6 +3813,10 @@ impl Gui {
                                     "Activated",
                                     vec![input.clone(), GuiArg::Num(1.0)],
                                 ));
+                            } else {
+                                // GuiButton.SecondaryActivated: a right-click press-and-release
+                                // on the button; its argument is the release's InputObject.
+                                self.events.push(GuiEvent::Fire(pr, "SecondaryActivated", vec![input.clone()]));
                             }
                             self.last_click = Some(pr);
                         }

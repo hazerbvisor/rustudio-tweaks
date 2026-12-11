@@ -218,6 +218,10 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("BoundActionAdded", "ContextActionService"),
     ("BoundActionRemoved", "ContextActionService"),
     ("GetActionButtonEvent", "ContextActionService"),
+    // ContextActionService's remaining RobloxScriptSecurity signals (hidden
+    // from game scripts; Connect/Wait requires CoreScript capability).
+    ("InputContextsChanged", "ContextActionService"),
+    ("OpenInputActionManagerSignal", "ContextActionService"),
     ("SafeZoneOffsetsChanged", "GuiService"),
     ("ErrorMessageChanged", "GuiService"),
     ("NativeClose", "GuiService"),
@@ -240,6 +244,8 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("Open9SliceEditor", "GuiService"),
     ("OpenStyleEditor", "GuiService"),
     ("LaserPointerTriggered", "VRService"),
+    // gui_input.rs `Gui::input`: a right-click press and release on the button.
+    ("SecondaryActivated", "GuiButton"),
     ("DragBegin", "GuiObject"),
     ("DragStopped", "GuiObject"),
     ("TouchLongPress", "GuiObject"),
@@ -3110,6 +3116,73 @@ mod prompt_ui_tests {
 
         let missing = apply_prompt_ui_shims("local CoreGui = game:GetService(\"CoreGui\")\n");
         assert_eq!(missing, Err("local CorePackages = game:GetService(\"CorePackages\")\n"));
+    }
+
+    /// ContextActionService's six hidden events are RobloxScriptSecurity in the
+    /// API dump: a game script finds each signal and is refused Connect / Wait
+    /// with the capability error, while a CoreScript identity connects.
+    #[test]
+    fn gui_context_action_service_hidden_events_are_gated_from_game_scripts() {
+        use crate::runtime::{RunMode, Runtime, Side, World};
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+
+        let names = [
+            "BoundActionAdded",
+            "BoundActionChanged",
+            "BoundActionRemoved",
+            "GetActionButtonEvent",
+            "InputContextsChanged",
+            "OpenInputActionManagerSignal",
+        ];
+        let mut src = String::from("local CAS = game:GetService(\"ContextActionService\")\n");
+        for n in names {
+            src.push_str(&format!(
+                "print('type {n}', typeof(CAS.{n}))\nprint('connect {n}', pcall(function() return CAS.{n}:Connect(print) end))\n"
+            ));
+        }
+        let mut d = Document::new_place();
+        let sps = d.find_child(d.dom.root_ref(), "StarterPlayer").unwrap();
+        let sps_scripts = d.find_child(sps, "StarterPlayerScripts").unwrap();
+        let s = d.dom.insert(
+            sps_scripts,
+            InstanceBuilder::new("LocalScript").with_name("T").with_property("Source", src),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let mut core = String::from("local CAS = game:GetService(\"ContextActionService\")\n");
+        for n in names {
+            core.push_str(&format!(
+                "local c = CAS.{n}:Connect(function() end)\nprint('core {n}', typeof(c), c.Connected)\nc:Disconnect()\n"
+            ));
+        }
+        crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
+            rt.lua.load(core).set_name("=harness").exec()
+        })
+        .unwrap();
+        let out = rt
+            .leave()
+            .output
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let deny = |verb: &str, name: &str| {
+            format!("The current thread cannot {verb} '{name}' (lacking capability RobloxScript)")
+        };
+        for n in names {
+            assert!(out.contains(&format!("type {n} RBXScriptSignal")), "missing type for {n} in:\n{out}");
+            assert!(
+                out.contains(&format!("connect {n} false {}", deny("connect", n))),
+                "missing deny for {n} in:\n{out}"
+            );
+            assert!(out.contains(&format!("core {n} RBXScriptConnection true")), "missing core for {n} in:\n{out}");
+        }
     }
 
     #[test]

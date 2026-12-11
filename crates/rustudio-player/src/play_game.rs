@@ -4605,6 +4605,136 @@ mod tool_tests {
 }
 
 #[cfg(test)]
+mod secondary_activated_tests {
+    use super::*;
+    use rbx_dom_weak::types::{UDim, UDim2};
+    use rustudio_engine::gui::{DrawIn, Gui, Roots};
+
+    /// GuiButton.SecondaryActivated through the real input path: egui
+    /// pointer events -> `Gui::input` -> `fire_gui_events` -> a LocalScript.
+    /// A right-click press and release fires it once with an InputObject
+    /// (MouseButton2, End); a left click fires Activated and not it; a right
+    /// press released off the button fires nothing.
+    #[test]
+    fn right_click_fires_secondary_activated_once_and_left_click_does_not() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("P1"));
+        let pg = d.dom.insert(player, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let screen = d.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_name("S"));
+        let at = |x: i32, y: i32| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+        let button = d.dom.insert(
+            screen,
+            InstanceBuilder::new("TextButton")
+                .with_name("B")
+                .with_property("Position", at(100, 100))
+                .with_property("Size", at(200, 100)),
+        );
+        let script = d.dom.insert(
+            button,
+            InstanceBuilder::new("LocalScript").with_property(
+                "Source",
+                r#"
+script.Parent.SecondaryActivated:Connect(function(input, extra)
+    print("gui secondary " .. typeof(input) .. " " .. input.ClassName .. " " .. input.UserInputType.Name .. " " .. input.UserInputState.Name .. " " .. tostring(extra))
+end)
+script.Parent.Activated:Connect(function() print("gui activated") end)
+"#
+                .to_string(),
+            ),
+        );
+        d.dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("LocalPlayer"), Variant::Ref(player));
+        let rt = Runtime::new().unwrap();
+        let mut world = World::new(d, RunMode::Play);
+        world.side = Side::Client;
+        rt.enter(world);
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.step(1.0 / 60.0);
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = rustudio_render::camera::Camera::default();
+        let mut store = rustudio_core::assets::AssetStore::default();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let mut t = 0.0;
+        let mut frame = |gui: &mut Gui, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let painter = ui.painter().clone();
+                let w = rt.world_mut().unwrap();
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc: w.d(),
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+                drop(w);
+                gui.input(ui.ctx(), &resp, rect);
+            });
+            out.textures_delta.clear();
+            fire_gui_events(&rt, std::mem::take(&mut gui.events), None);
+            rt.step(1.0 / 60.0);
+        };
+        let on = egui::pos2(200.0, 150.0 + mech::GUI_TOP_INSET);
+        let off = egui::pos2(600.0, 500.0);
+        let press = |p: egui::Pos2, button, pressed| egui::Event::PointerButton {
+            pos: p,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut gui, vec![egui::Event::PointerMoved(on)]);
+        frame(&mut gui, vec![egui::Event::PointerMoved(on)]);
+        // A left click.
+        frame(&mut gui, vec![press(on, egui::PointerButton::Primary, true)]);
+        frame(&mut gui, vec![press(on, egui::PointerButton::Primary, false)]);
+        // A right click.
+        frame(&mut gui, vec![press(on, egui::PointerButton::Secondary, true)]);
+        frame(&mut gui, vec![press(on, egui::PointerButton::Secondary, false)]);
+        // A right press dragged off the button and released there.
+        frame(&mut gui, vec![press(on, egui::PointerButton::Secondary, true)]);
+        frame(
+            &mut gui,
+            vec![
+                egui::Event::PointerMoved(off),
+                press(off, egui::PointerButton::Secondary, false),
+            ],
+        );
+        frame(&mut gui, vec![]);
+        let log: Vec<String> = rt
+            .leave()
+            .output
+            .into_iter()
+            .map(|(_, t)| t.split("  —  ").next().unwrap_or_default().to_string())
+            .filter(|t| t.starts_with("gui "))
+            .collect();
+        assert_eq!(log, ["gui activated", "gui secondary Instance InputObject MouseButton2 End nil"]);
+    }
+}
+
+#[cfg(test)]
 mod click_tests {
     use super::*;
 

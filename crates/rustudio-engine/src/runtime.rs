@@ -1657,7 +1657,8 @@ impl World {
     /// A connection or waiter on `r`'s event `name`: a touch event marks `r` as
     /// wanting its overlaps tested (`touch_refs`).
     pub fn note_touch_interest(&mut self, r: Ref, name: &str) {
-        if TOUCH_EVENTS.contains(&name) && self.touch_refs.insert(r) {
+        // FlagStand.FlagCaptured comes from the stand's touches (world_misc.rs).
+        if (TOUCH_EVENTS.contains(&name) || name == "FlagCaptured") && self.touch_refs.insert(r) {
             self.touch_rev += 1;
         }
     }
@@ -2460,7 +2461,7 @@ fn script_reads_hidden_prop(name: &str) -> bool {
     name == "Capabilities"
 }
 
-fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>, bool)> {
+fn prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'static>, bool)> {
     // Decal.ColorMapContent is a non-serialized view of the stored texture.
     // Route it through the real Content property, not the string-valued stub.
     // The route cache uses this canonical name for both reads and writes.
@@ -2478,7 +2479,9 @@ fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>
         return prop_desc(class, "CFrame");
     }
     let db = doc::db();
-    let c = db.classes.get(class)?;
+    let Some(c) = db.classes.get(class) else {
+        return dump_prop_desc(class, name);
+    };
     for cls in db.superclasses_iter(c) {
         if let Some(p) = cls.properties.get(name) {
             if let PropertyKind::Alias { alias_for } = &p.kind {
@@ -2489,7 +2492,42 @@ fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>
             return Some((p.name, p.data_type.clone(), read_only));
         }
     }
-    None
+    // The class is in the database but this property is not: fall back to the
+    // API dump for newer enum / plain-value properties.
+    dump_prop_desc(class, name)
+}
+
+/// A property the bundled reflection database does not know yet, resolved from
+/// `api-dump.json` (`rustudio_core::api::get()`). Only enums and plain
+/// primitive values are taken from the dump; complex `DataType` / `Class`
+/// properties require a reflection descriptor.
+fn dump_prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'static>, bool)> {
+    let api = rustudio_core::api::get()?;
+    let (_, member) = api.lookup(class, name)?;
+    if member.kind != rustudio_core::api::Kind::Property {
+        return None;
+    }
+    // Only the dump's ReadOnly tag: a security-gated property stays
+    // writable here, so its capability check (security.rs) answers first
+    // with Studio's error, not a read-only one.
+    let read_only = member.read_only;
+    let (cat, ty_name) = member.value_type.as_ref()?;
+    match cat.as_str() {
+        "Enum" => Some((name, DataType::Enum(ty_name.as_str()), read_only)),
+        "Primitive" => {
+            let ty = match ty_name.as_str() {
+                "bool" => VariantType::Bool,
+                "int" => VariantType::Int32,
+                "int64" => VariantType::Int64,
+                "float" => VariantType::Float32,
+                "double" => VariantType::Float64,
+                "string" => VariantType::String,
+                _ => return None,
+            };
+            Some((name, DataType::Value(ty), read_only))
+        }
+        _ => None,
+    }
 }
 fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua::Result<String> {
     if security::rule(class, p).is_some_and(|rule| !rule.not_scriptable) {
@@ -2516,10 +2554,10 @@ fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua
 
 
 /// Reflected property metadata for `TweenService:Create` validation.
-pub(crate) fn tween_prop_info(
+pub(crate) fn tween_prop_info<'a>(
     class: &str,
-    key: &str,
-) -> Option<(&'static str, VariantType, bool)> {
+    key: &'a str,
+) -> Option<(&'a str, VariantType, bool)> {
     if prop_hidden_from_scripts(class, key) {
         return None;
     }
@@ -16223,6 +16261,96 @@ mod tests {
         let (_, ws, n): (f64, mlua::Value, String) = load(&good).unwrap().call(()).unwrap();
         assert!(ws.is_nil());
         assert_eq!(n, "1000000");
+    }
+
+    /// Properties newer than the bundled reflection database resolve their enum
+    /// or primitive type from `api-dump.json` via `dump_prop_desc`, allowing
+    /// typed reads/writes and rejecting wrong-type assignments.
+    #[test]
+    fn dump_only_enum_and_primitive_properties_resolve_from_api_dump() {
+        let api = rustudio_core::api::get().expect("bundled api-dump.json");
+        let db = doc::db();
+        let in_db = |class: &str, prop: &str| {
+            db.classes
+                .get(class)
+                .is_some_and(|c| db.superclasses_iter(c).any(|cls| cls.properties.contains_key(prop)))
+        };
+
+        // Find a writable, creatable dump-only Enum property with >= 2 enum items.
+        let mut enum_case: Option<(String, String, String, String)> = None;
+        // Find a writable, creatable dump-only Primitive (bool or float) property.
+        let mut prim_case: Option<(String, String, String)> = None;
+
+        for class_name in &api.class_order {
+            let class = &api.classes[class_name];
+            if !class.creatable {
+                continue;
+            }
+            for prop_name in &class.order {
+                let m = &class.members[prop_name];
+                if m.kind != rustudio_core::api::Kind::Property || m.read_only || m.security != "None" {
+                    continue;
+                }
+                if in_db(class_name, prop_name) {
+                    continue;
+                }
+                if let Some((cat, ty)) = m.value_type.as_ref() {
+                    if enum_case.is_none() && cat == "Enum" {
+                        if let Some(items) = api.enums.get(ty) {
+                            if let Some((item_name, _)) = items.iter().find(|(_, v)| *v != 0).or_else(|| items.first()) {
+                                enum_case = Some((class_name.clone(), prop_name.clone(), ty.clone(), item_name.clone()));
+                            }
+                        }
+                    }
+                    if prim_case.is_none()
+                        && cat == "Primitive"
+                        && matches!(ty.as_str(), "float" | "double" | "int" | "int64")
+                    {
+                        prim_case = Some((class_name.clone(), prop_name.clone(), ty.clone()));
+                    }
+                }
+                if enum_case.is_some() && prim_case.is_some() {
+                    break;
+                }
+            }
+            if enum_case.is_some() && prim_case.is_some() {
+                break;
+            }
+        }
+
+        let (e_cls, e_prop, e_ty, e_item) = enum_case.expect("expected at least one dump-only enum property");
+        assert!(matches!(prop_desc(&e_cls, &e_prop), Some((_, DataType::Enum(t), false)) if t == e_ty));
+        let out = run(&format!(
+            r#"
+            local inst = Instance.new("{e_cls}")
+            inst.{e_prop} = Enum.{e_ty}.{e_item}
+            assert(typeof(inst.{e_prop}) == "EnumItem", typeof(inst.{e_prop}))
+            assert(inst.{e_prop} == Enum.{e_ty}.{e_item}, tostring(inst.{e_prop}))
+            local ok = pcall(function() inst.{e_prop} = Enum.Material.Grass end)
+            print("enum-ok:" .. tostring(not ok))
+            "#
+        ));
+        let text = out.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("enum-ok:true"), "{e_cls}.{e_prop}: {text}");
+
+        let (p_cls, p_prop, p_ty) = prim_case.expect("expected at least one dump-only primitive property");
+        assert!(matches!(prop_desc(&p_cls, &p_prop), Some((_, DataType::Value(_), false))));
+        let (good_val, bad_val) = if matches!(p_ty.as_str(), "int" | "int64") {
+            ("7", "\"not a number\"")
+        } else {
+            ("0.5", "\"not a number\"")
+        };
+        let out = run(&format!(
+            r#"
+            local inst = Instance.new("{p_cls}")
+            inst.{p_prop} = {good_val}
+            assert(inst.{p_prop} == {good_val}, tostring(inst.{p_prop}))
+            local ok = pcall(function() inst.{p_prop} = {bad_val} end)
+            print("prim-ok:" .. tostring(not ok))
+            "#
+        ));
+        let text = out.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("prim-ok:true"), "{p_cls}.{p_prop}: {text}");
     }
 
     #[test]
