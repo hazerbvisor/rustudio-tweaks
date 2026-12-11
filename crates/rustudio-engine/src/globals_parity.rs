@@ -1324,10 +1324,6 @@ mod tests {
         let src = r#"
             print(pcall(task.synchronize))
             print(pcall(task.desynchronize))
-            local actor = Instance.new("Actor", script.Parent)
-            script.Parent = Instance.new("Folder", actor)
-            print("in Actor", pcall(task.desynchronize))
-            print("in Actor", pcall(task.synchronize))
         "#;
         for side in [Side::Server, Side::Client] {
             assert_eq!(
@@ -1335,11 +1331,28 @@ mod tests {
                 [
                     "false task.synchronize() may only be called from a script that is a descendant of an Actor",
                     "false task.desynchronize() may only be called from a script that is a descendant of an Actor",
-                    "in Actor true",
-                    "in Actor true",
                 ]
             );
         }
+        // A script that runs under an Actor changes phase.
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let actor = d.dom.insert(sss, InstanceBuilder::new("Actor").with_name("A"));
+        let src = r#"
+            print("in Actor", pcall(task.desynchronize))
+            print("in Actor", pcall(task.synchronize))
+        "#;
+        let script = d.dom.insert(actor, InstanceBuilder::new("Script").with_name("T").with_property("Source", src.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        for _ in 0..10 {
+            rt.step(1.0 / 60.0);
+        }
+        let out: Vec<String> = rt.leave().output.iter().map(|(_, t)| t.lines().next().unwrap_or("").split("  —").next().unwrap_or("").to_string()).collect();
+        assert_eq!(out, ["in Actor true", "in Actor true"]);
     }
 
     #[test]
