@@ -1,7 +1,7 @@
 //! Session-backed persistence-v2 and legacy ordered persistence, captured from
 //! Studio Play against the explicitly authorized scratch experience (data.md).
 use crate::runtime::{LInst, World};
-use mlua::{Lua, Table};
+use mlua::{Lua, Table, Value};
 use rustudio_account::data::{Context, Request};
 use std::collections::HashMap;
 use std::sync::{
@@ -33,6 +33,89 @@ pub(super) fn session() -> Result<Arc<rustudio_account::Session>, String> {
     let s = Arc::new(rustudio_account::Session::validate(cookie).map_err(|e| e.to_string())?);
     *held = Some((key, s.clone()));
     Ok(s)
+}
+enum Ty {
+    Int64,
+    Str,
+    Bool,
+    Enum(&'static str),
+}
+/// The reflected members these objects carry, with their api-dump.json
+/// ValueType. All are ReadOnly to scripts, set only by the call that makes
+/// the object (or, for ConfigSnapshot.Outdated, the testing value or Refresh
+/// that moves it).
+fn metadata_member(class: &str, key: &str) -> Option<(rbx_dom_weak::Ustr, Ty)> {
+    use rbx_dom_weak::ustr;
+    let is = |base| rustudio_core::doc::is_a(class, base);
+    Some(match key {
+        "CreatedTime" if is("DataStoreInfo") || is("DataStoreKeyInfo") || is("DataStoreObjectVersionInfo") => {
+            (ustr("CreatedTime"), Ty::Int64)
+        }
+        "UpdatedTime" if is("DataStoreInfo") || is("DataStoreKeyInfo") => (ustr("UpdatedTime"), Ty::Int64),
+        "DataStoreName" if is("DataStoreInfo") => (ustr("DataStoreName"), Ty::Str),
+        "Version" if is("DataStoreKeyInfo") || is("DataStoreObjectVersionInfo") => (ustr("Version"), Ty::Str),
+        "IsDeleted" if is("DataStoreObjectVersionInfo") => (ustr("IsDeleted"), Ty::Bool),
+        "KeyName" if is("DataStoreKey") => (ustr("KeyName"), Ty::Str),
+        "Cursor" if is("DataStoreKeyPages") || is("DataStoreListingPages") => (ustr("Cursor"), Ty::Str),
+        "Error" if is("ConfigSnapshot") => (ustr("Error"), Ty::Enum("ConfigSnapshotErrorState")),
+        "Outdated" if is("ConfigSnapshot") => (ustr("Outdated"), Ty::Bool),
+        _ => return None,
+    })
+}
+/// Writes the reflected members in `props` onto instance `r` as typed
+/// properties (so `Version` reads as the string Roblox declares even when a
+/// payload carried a number); returns the rest, for the domain's own table.
+pub(super) fn store_metadata(lua: &Lua, r: rbx_dom_weak::types::Ref, props: &Table) -> mlua::Result<Table> {
+    use rbx_dom_weak::types::Variant;
+    let class = {
+        let w = lua
+            .app_data_ref::<World>()
+            .ok_or_else(|| error("the play session has ended"))?;
+        w.d().class_of(r).map(|c| c.to_string()).unwrap_or_default()
+    };
+    let rest = lua.create_table()?;
+    let mut typed = Vec::new();
+    for pair in props.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        let member = match &k {
+            Value::String(s) => metadata_member(&class, &s.to_str()?),
+            _ => None,
+        };
+        let Some((name, ty)) = member else {
+            rest.raw_set(k, v)?;
+            continue;
+        };
+        let value = match (ty, v) {
+            (_, Value::Nil) => continue,
+            (Ty::Int64, Value::Integer(n)) => Variant::Int64(n),
+            (Ty::Int64, Value::Number(n)) => Variant::Int64(n as i64),
+            (Ty::Str, v @ (Value::String(_) | Value::Integer(_) | Value::Number(_))) => match lua.coerce_string(v)? {
+                Some(s) => Variant::String(s.to_str()?.to_string()),
+                None => continue,
+            },
+            (Ty::Bool, Value::Boolean(b)) => Variant::Bool(b),
+            (Ty::Enum(ty), Value::UserData(u))
+                if u.borrow::<crate::ltypes::LEnumItem>().is_ok_and(|e| e.enum_type == ty) =>
+            {
+                let value = u.borrow::<crate::ltypes::LEnumItem>()?.value;
+                Variant::EnumItem(rbx_dom_weak::types::EnumItem { ty: ty.to_string(), value })
+            }
+            (_, v) => return Err(error(format!("{class}.{name} cannot hold a {}", v.type_name()))),
+        };
+        typed.push((name, value));
+    }
+    if !typed.is_empty() {
+        let mut w = lua
+            .app_data_mut::<World>()
+            .ok_or_else(|| error("the play session has ended"))?;
+        let d = w.doc.as_mut().ok_or_else(|| error("the play session has ended"))?;
+        if let Some(i) = d.dom.get_by_ref_mut(r) {
+            for (name, value) in typed {
+                i.properties.insert(name, value);
+            }
+        }
+    }
+    Ok(rest)
 }
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("BatchGetAsync", "GlobalDataStore"),
@@ -84,10 +167,13 @@ pub fn install(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     wire.set(
         "properties",
         lua.create_function(|lua, (obj, props): (LInst, Table)| {
-            lua.app_data_mut::<super::State>()
-                .unwrap()
-                .properties
-                .insert(obj.0, props);
+            let rest = store_metadata(lua, obj.0, &props)?;
+            if !rest.is_empty() {
+                lua.app_data_mut::<super::State>()
+                    .unwrap()
+                    .properties
+                    .insert(obj.0, rest);
+            }
             Ok(())
         })?,
     )?;
@@ -214,7 +300,12 @@ end
 local priorMetadata=M.GetMetadata
 M.GetMetadata=function(self)if infos[self]then return copy(infos[self].metadata)end;if priorMetadata then return priorMetadata(self)end;error('DataStoreKeyInfo has no metadata',0)end
 M.GetUserIds=function(self)return copy(assert(infos[self],'DataStoreKeyInfo has no metadata').ids)end
+local function published()
+ if not game:GetService('RunService'):IsServer()then error("DataStore can't be accessed from client",0)end
+ if game.PlaceId==0 then error('You must publish this place to the web to access DataStore.',0)end
+end
 local function net(method,path,body,headers,operation,units)
+ published()
  for attempt=0,5 do
   local queued=false
   while not wire.consume(method,path,units)do
@@ -239,24 +330,53 @@ local function checked(r,missing)
  local code,message=failure(r);if missing and(code==11 or code==12)then return nil end
  error('502: API Services rejected request with error. Error code: '..code..' Reason: '..message,0)
 end
-local function published()
- if not game:GetService('RunService'):IsServer()then error("DataStore can't be accessed from client",0)end
- if game.PlaceId==0 then error('You must publish this place to the web to access DataStore.',0)end
+local function castStr(v)
+ local t=typeof(v)
+ if t=='string' then return v
+ elseif t=='table' then return '{}'
+ elseif t=='Instance' then return 'Instance'
+ elseif t=='EnumItem' then return v.Name
+ else return tostring(v) end
 end
 local function label(v,what)
- if v==nil then error('Argument 1 missing or nil',0)end;v=tostring(v)
+ if v==nil then error('Argument 1 missing or nil',0)end;v=castStr(v)
  if #v==0 then error('101: '..what.." name can't be empty.",0)end
  if #v>50 then error('102: '..what..' name exceeds the 50 character limit.',0)end
  return v
 end
-local function getStore(name,scope,ordered,options)
- published();if name==nil then error('Argument 1 missing or nil',0)end;name=tostring(name);if #name==0 then error("DataStore name can't be empty string",0)end;if #name>50 then error('DataStore name is too long',0)end;scope=scope==nil and 'global'or tostring(scope);if #scope==0 then error("DataStore scope can't be empty string",0)end;if #scope>50 then error('DataStore scope is too long',0)end
- local all=options and options.AllScopes or false;local id=(ordered and 'ordered:'or'standard:')..name..'\0'..scope..'\0'..tostring(all)
- if not handles[id]then local obj=wire.create(ordered and 'OrderedDataStore'or'DataStore');stores[obj]={name=name,scope=scope,ordered=ordered,all=all,cache={}};handles[id]=obj end;return handles[id]
+local function getStore(name,scope,ordered,options,isGlobal)
+ if not isGlobal then
+  if name==nil then error('Argument 1 missing or nil',0)end
+  name=castStr(name)
+  if #name==0 then error("DataStore name can't be empty string",0)end
+  if #name>50 then error('DataStore name is too long',0)end
+  if scope==nil then
+   scope='global'
+  else
+   scope=castStr(scope)
+   if #scope==0 then error("DataStore scope can't be empty string",0)end
+   if #scope>50 then error('DataStore scope is too long',0)end
+  end
+  if options~=nil then
+   if typeof(options)~='Instance' then error('Unable to cast value to Object',0)end
+   if not options:IsA('DataStoreOptions') then error('510: Options instance not of type DataStoreOptions',0)end
+  end
+ end
+ if not game:GetService('RunService'):IsServer()then error("DataStore can't be accessed from client",0)end
+ local all=options and options.AllScopes or false
+ local id=(isGlobal and 'global' or ((ordered and 'ordered:'or'standard:')..name..'\0'..scope..'\0'..tostring(all)))
+ if not handles[id]then
+  local obj=wire.create(ordered and 'OrderedDataStore'or'DataStore')
+  obj.Name=isGlobal and '' or name
+  obj.Parent=game:GetService('DataStoreService')
+  stores[obj]={name=isGlobal and '__global__3a0c3317-5845-4d63-bd11-1acc26b8a6c3-1' or name,scope=isGlobal and 'u' or scope,ordered=ordered,all=all,cache={}}
+  handles[id]=obj
+ end
+ return handles[id]
 end
-M.GetDataStore=function(_,name,scope,options)return getStore(name,scope,false,options)end
-M.GetOrderedDataStore=function(_,name,scope)return getStore(name,scope,true)end
-M.GetGlobalDataStore=function()return getStore('__global__3a0c3317-5845-4d63-bd11-1acc26b8a6c3-1','u',false)end
+M.GetDataStore=function(_,name,scope,options)return getStore(name,scope,false,options,false)end
+M.GetOrderedDataStore=function(_,name,scope)return getStore(name,scope,true,nil,false)end
+M.GetGlobalDataStore=function()return getStore(nil,nil,false,nil,true)end
 local function state(self)return assert(stores[self],'DataStore handle is unavailable')end
 local function path(s,key,suffix)
  if s.all then if key==nil then error('Argument 1 missing or nil',0)end;key=tostring(key);local split=string.find(key,'/',1,true);if not split or split==1 then error('Invalid key format with allScopes = true.',0)end;label(string.sub(key,split+1),'Key');if split-1>50 then error('DataStore scope is too long',0)end else key=label(key,'Key')end;suffix=suffix or ''
@@ -366,13 +486,13 @@ local function pageFetch(p)
  elseif p.kind=='stores'then for _,row in ipairs(data.datastores or{})do table.insert(rows,props('DataStoreInfo',{DataStoreName=row.name,CreatedTime=timestamp(row.createdTime),UpdatedTime=timestamp(row.updatedTime)}))end
  elseif p.kind=='versions'then for _,row in ipairs(data.versions or{})do table.insert(rows,props('DataStoreObjectVersionInfo',{Version=row.version,CreatedTime=timestamp(row.createdTime),IsDeleted=row.deleted}))end
  else for _,row in ipairs(data.entries or{})do table.insert(rows,{key=row.target,value=row.value})end end
- p.cursor=(p.ordered and data.lastEvaluatedKey or data.lastReturnedKey)or'';if p.props.Cursor~=nil then p.props.Cursor=p.cursor end
+ p.cursor=(p.ordered and data.lastEvaluatedKey or data.lastReturnedKey)or'';if p.props.Cursor~=nil then p.props.Cursor=p.cursor;if p.obj then wire.properties(p.obj,{Cursor=p.cursor})end end
  return rows,p.cursor==''
 end
 -- Shared Pages (src/domains/pages.rs): this file only supplies the source.
 local function pages(class,p)
  p.props={};if class=='DataStoreKeyPages'or class=='DataStoreListingPages'then p.props.Cursor=''end;p.cursor=p.cursor or''
- local o=__rs_pages_new(class,function()return pageFetch(p)end);wire.properties(o,p.props);return o
+ local o=__rs_pages_new(class,function()return pageFetch(p)end);wire.properties(o,p.props);p.obj=o;return o
 end
 local function pageSize(n,default,max)n=n or default;if type(n)~='number'or n%1~=0 or n<(default==0 and 0 or 1) or n>max then error('Invalid page size',0)end;return n end
 wrap('DataStore','ListKeysAsync',function(self,prefix,n,cursor,excludeDeleted)
@@ -627,5 +747,49 @@ shared.dataLiveDone=true;print('SCRATCH ROUNDTRIP PASSED',name)
             "scratch roundtrip failed: {:?}",
             rt.world_mut().unwrap().output
         );
+    }
+
+    /// The metadata a key, version or listing call sets lives on the instance
+    /// as its own typed properties (api-dump.json: int64 / string / bool), so
+    /// a JSON number in the payload still reads as the `string` Roblox holds,
+    /// and the DOM (not only a Lua side table) carries the values.
+    #[test]
+    fn data_store_metadata_members_are_typed_instance_properties() {
+        use crate::runtime::{RunMode, Runtime};
+        use rbx_dom_weak::{types::Variant, ustr};
+        use rustudio_core::doc::Document;
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let wire: Table = rt.lua.named_registry_value("rustudio_data_wire").unwrap();
+        let (key_info, version, store, key): (LInst, LInst, LInst, LInst) = rt
+            .lua
+            .load(
+                r#"
+local wire=...
+local k=wire.create('DataStoreKeyInfo');wire.properties(k,{Version=42,CreatedTime=111,UpdatedTime=222})
+local v=wire.create('DataStoreObjectVersionInfo');wire.properties(v,{Version='v1',CreatedTime=333})
+local s=wire.create('DataStoreInfo');wire.properties(s,{DataStoreName='store',CreatedTime=1,UpdatedTime=2})
+local key=wire.create('DataStoreKey');wire.properties(key,{KeyName='k'})
+assert(k.Version=='42','Version: '..typeof(k.Version)..' '..tostring(k.Version))
+assert(k.CreatedTime==111 and k.UpdatedTime==222)
+assert(v.Version=='v1' and v.CreatedTime==333 and v.IsDeleted==false)
+assert(s.DataStoreName=='store' and s.CreatedTime==1 and s.UpdatedTime==2)
+assert(key.KeyName=='k')
+return k,v,s,key
+"#,
+            )
+            .call(wire)
+            .unwrap();
+        let w = rt.world_mut().unwrap();
+        let stored = |r: LInst, k: &str| w.d().dom.get_by_ref(r.0).unwrap().properties.get(&ustr(k)).cloned();
+        assert_eq!(stored(key_info, "Version"), Some(Variant::String("42".into())));
+        assert_eq!(stored(key_info, "CreatedTime"), Some(Variant::Int64(111)));
+        assert_eq!(stored(key_info, "UpdatedTime"), Some(Variant::Int64(222)));
+        assert_eq!(stored(version, "Version"), Some(Variant::String("v1".into())));
+        assert_eq!(stored(version, "CreatedTime"), Some(Variant::Int64(333)));
+        assert_eq!(stored(store, "DataStoreName"), Some(Variant::String("store".into())));
+        assert_eq!(stored(store, "UpdatedTime"), Some(Variant::Int64(2)));
+        assert_eq!(stored(key, "KeyName"), Some(Variant::String("k".into())));
     }
 }

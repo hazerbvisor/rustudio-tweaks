@@ -135,7 +135,7 @@ pub fn call(
     None
 }
 
-pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
+pub fn prop_get(lua: &Lua, r: Ref, _class: &str, key: &str) -> mlua::Result<Option<Value>> {
     let props = lua
         .app_data_ref::<State>()
         .and_then(|s| s.properties.get(&r).cloned());
@@ -143,14 +143,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         let value: Value = props.raw_get(key)?;
         if !matches!(value, Value::Nil) {
             return Ok(Some(value));
-        }
-    }
-    if class == "ConfigSnapshot" && matches!(key, "Error" | "Outdated") {
-        let props = lua
-            .app_data_ref::<State>()
-            .and_then(|s| s.properties.get(&r).cloned());
-        if let Some(props) = props {
-            return Ok(Some(props.get(key)?));
         }
     }
     Ok(None)
@@ -240,11 +232,13 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     lua.load(messaging::SOURCE)
         .set_name("=rustudio.data.messaging")
         .call::<()>((messaging_local, create.clone(), encode, server.clone(), remote))?;
+    // ConfigSnapshot.Error / Outdated go onto the instance as typed
+    // properties (store::store_metadata); anything else stays in the table.
     let properties = lua.create_function(|lua, (obj, props): (crate::runtime::LInst, Table)| {
-        lua.app_data_mut::<State>()
-            .unwrap()
-            .properties
-            .insert(obj.0, props);
+        let rest = store::store_metadata(lua, obj.0, &props)?;
+        if !rest.is_empty() {
+            lua.app_data_mut::<State>().unwrap().properties.insert(obj.0, rest);
+        }
         Ok(())
     })?;
     let fire = lua.create_function(
@@ -351,6 +345,73 @@ shared.__msg_local_got = got
         let got = rt.lua.globals().get::<Table>("shared").unwrap().get::<i64>("__msg_local_got").unwrap_or(0);
         let out = rt.world_mut().unwrap().output.clone();
         assert_eq!(got, 1, "unpublished MessagingService should deliver locally: {out:?}");
+    }
+    /// ConfigSnapshot.Error and .Outdated are the snapshot instance's own
+    /// typed properties (api-dump.json: ConfigSnapshotErrorState enum, bool),
+    /// set by GetConfigAsync and moved by a testing value / Refresh, so they
+    /// read through the generic property path, not a domain side table.
+    #[test]
+    fn config_snapshot_state_is_typed_instance_properties() {
+        use crate::runtime::{RunMode, Runtime};
+        use rbx_dom_weak::{
+            types::{EnumItem, Variant},
+            ustr, InstanceBuilder,
+        };
+        use rustudio_core::doc::Document;
+        let mut d = Document::new_place();
+        let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let script = d.dom.insert(
+            parent,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+local cs=game:GetService('ConfigService');cs:SetTestingValue('a',1)
+local s=cs:GetConfigAsync();shared.__snapshot=s
+assert(s.Error==Enum.ConfigSnapshotErrorState.None and s.Outdated==false)
+cs:SetTestingValue('a',2);assert(s.Outdated==true)
+shared.__outdated_seen=true
+task.wait(0.5)
+s:Refresh();assert(s.Outdated==false)
+shared.__snapshot_done=true
+"#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        install_mode(&rt.lua, true).unwrap();
+        rt.run_script(script);
+        let stored = |rt: &Runtime, key: &str| {
+            let s = rt
+                .lua
+                .globals()
+                .get::<Table>("shared")
+                .ok()?
+                .get::<crate::runtime::LInst>("__snapshot")
+                .ok()?
+                .0;
+            let w = rt.world_mut().unwrap();
+            let v = w.d().dom.get_by_ref(s).unwrap().properties.get(&ustr(key)).cloned();
+            v
+        };
+        for _ in 0..3 {
+            rt.step(0.05);
+        }
+        let shared = rt.lua.globals().get::<Table>("shared").unwrap();
+        let out = rt.world_mut().unwrap().output.clone();
+        assert!(shared.get::<bool>("__outdated_seen").unwrap_or(false), "{out:?}");
+        assert_eq!(
+            stored(&rt, "Error"),
+            Some(Variant::EnumItem(EnumItem { ty: "ConfigSnapshotErrorState".into(), value: 0 }))
+        );
+        assert_eq!(stored(&rt, "Outdated"), Some(Variant::Bool(true)));
+        for _ in 0..30 {
+            rt.step(0.05);
+        }
+        let out = rt.world_mut().unwrap().output.clone();
+        assert!(shared.get::<bool>("__snapshot_done").unwrap_or(false), "{out:?}");
+        assert_eq!(stored(&rt, "Outdated"), Some(Variant::Bool(false)));
     }
     #[test]
     fn metadata_is_deep_copied() {

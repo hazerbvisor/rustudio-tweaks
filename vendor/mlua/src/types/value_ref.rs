@@ -23,6 +23,15 @@ impl ValueRef {
         }
     }
 
+    #[inline]
+    pub(crate) fn new_with_weak(lua: WeakLua, index: c_int) -> Self {
+        ValueRef {
+            lua,
+            index,
+            count: RefCount::unique(),
+        }
+    }
+
     #[cfg(feature = "async")]
     #[inline]
     pub(crate) fn take_index(&mut self) -> Option<c_int> {

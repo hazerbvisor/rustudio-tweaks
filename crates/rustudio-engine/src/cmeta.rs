@@ -64,7 +64,8 @@ pub struct Spec {
     pub key_first: bool,
 }
 
-pub const INSTANCE: Spec = Spec { self_types: &[c"Instance", c"Object"], key_first: false };
+pub static INSTANCE: Spec = Spec { self_types: &[c"Instance", c"Object"], key_first: false };
+pub static INSTANCE_NEWINDEX: Spec = Spec { self_types: &[c"Instance", c"Object"], key_first: false };
 
 /// Luau's type name for a value, as its argument errors give it (`number`
 /// for every number, a userdata's `__type`).
@@ -79,8 +80,55 @@ pub fn type_name(v: &Value) -> String {
         Value::Table(_) => "table".into(),
         Value::Function(_) => "function".into(),
         Value::Thread(_) => "thread".into(),
-        Value::UserData(u) => crate::ltypes::userdata_type_name(u),
+        Value::Buffer(_) => "buffer".into(),
+        Value::UserData(u) => {
+            let name = crate::ltypes::userdata_type_name(u);
+            if name != "userdata" {
+                name
+            } else if let Ok(mt) = u.metatable() {
+                mt.get::<mlua::LuaString>("__type")
+                    .ok()
+                    .and_then(|s| s.to_str().ok().map(|t| t.to_string()))
+                    .unwrap_or(name)
+            } else {
+                name
+            }
+        }
         _ => "userdata".into(),
+    }
+}
+
+/// Exact Luau `typeof(v)` via `luaL_typename`, handling both Rust `UserData`
+/// and `newproxy(true)` proxies whose metatable has `__type` (e.g. RaycastParams).
+pub fn lua_typeof(lua: &Lua, v: &Value) -> String {
+    match v {
+        Value::UserData(u) => {
+            let name = crate::ltypes::userdata_type_name(u);
+            if name != "userdata" {
+                return name;
+            }
+            if let Ok(Some(s)) = unsafe {
+                lua.exec_raw::<Option<String>>(v.clone(), |l| {
+                    let mut found = false;
+                    if ffi::lua_getmetatable(l, -1) != 0 {
+                        ffi::lua_rawgetfield(l, -1, c"__type".as_ptr());
+                        if ffi::lua_type(l, -1) == ffi::LUA_TSTRING {
+                            ffi::lua_replace(l, 1);
+                            ffi::lua_settop(l, 1);
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        ffi::lua_settop(l, 0);
+                        ffi::lua_pushnil(l);
+                    }
+                })
+            } {
+                return s;
+            }
+            "userdata".into()
+        }
+        _ => type_name(v),
     }
 }
 
@@ -96,18 +144,23 @@ unsafe fn check_self(l: *mut ffi::lua_State, types: &[&CStr]) {
     }
 }
 
-unsafe fn check_key(l: *mut ffi::lua_State) {
+unsafe fn check_key(l: *mut ffi::lua_State, allow_number: bool) {
     unsafe {
         match ffi::lua_type(l, 2) {
             ffi::LUA_TSTRING => {}
-            // `o[1]`: "1 is not a valid member of …"
-            ffi::LUA_TNUMBER => {
+            // `o[1]`: "1 is not a valid member of …" on reads; writes require string.
+            ffi::LUA_TNUMBER if allow_number => {
                 ffi::lua_tolstring(l, 2, std::ptr::null_mut());
             }
             _ => ffi::luaL_typeerror(l, 2, c"string".as_ptr()),
         }
     }
 }
+
+/// Sentinel error string signaling that the actual Lua error object (which may
+/// be a non-string such as a table or nil) has been stashed in the Lua registry
+/// under `"__rs_raw_err"` and should be raised directly without stringification.
+pub const RAW_ERROR: &str = "\x02raw";
 
 /// Raises the failure on top of the stack as a string. `errtext` is the
 /// stack index of the error-to-string function.
@@ -123,6 +176,13 @@ unsafe fn fail(l: *mut ffi::lua_State, errtext: c_int) -> ! {
         }
         let mut len = 0usize;
         let s = ffi::lua_tolstring(l, -1, &mut len);
+        if len == RAW_ERROR.len() && std::slice::from_raw_parts(s as *const u8, len) == RAW_ERROR.as_bytes() {
+            ffi::lua_pop(l, 1);
+            ffi::lua_getfield(l, ffi::LUA_REGISTRYINDEX, c"__rs_raw_err".as_ptr());
+            ffi::lua_pushnil(l);
+            ffi::lua_setfield(l, ffi::LUA_REGISTRYINDEX, c"__rs_raw_err".as_ptr());
+            ffi::lua_error(l);
+        }
         if len > 0 && *s == LOCATED as u8 as c_char {
             ffi::lua_pushlstring(l, s.add(1), len - 1);
             ffi::luaL_where(l, 1);
@@ -160,14 +220,15 @@ unsafe extern "C-unwind" fn meta_trampoline(l: *mut ffi::lua_State) -> c_int {
                 }
             }
         }
-        let spec = ffi::lua_touserdata(l, ffi::lua_upvalueindex(4)) as *const Spec;
-        if let Some(spec) = spec.as_ref() {
+        let spec_ptr = ffi::lua_touserdata(l, ffi::lua_upvalueindex(4)) as *const Spec;
+        if let Some(spec) = spec_ptr.as_ref() {
+            let allow_number = !std::ptr::eq(spec_ptr, &INSTANCE_NEWINDEX);
             if spec.key_first {
-                check_key(l);
+                check_key(l, allow_number);
                 check_self(l, spec.self_types);
             } else {
                 check_self(l, spec.self_types);
-                check_key(l);
+                check_key(l, allow_number);
             }
         }
         let mut n = ffi::lua_gettop(l);
@@ -207,12 +268,26 @@ fn error_text(lua: &Lua) -> mlua::Result<Function> {
     }
     let f = lua.create_function(|_, v: Value| {
         Ok(match v {
-            Value::Error(e) => crate::runtime::describe_error(&e),
+            Value::Error(e) => crate::dtmeta::studio_text(&e),
             Value::String(s) => s.to_string_lossy(),
             other => format!("invalid argument ({})", other.type_name()),
         })
     })?;
     lua.set_named_registry_value("rs_cmeta_errtext", f.clone())?;
+    Ok(f)
+}
+
+fn mlua_error_text(lua: &Lua) -> mlua::Result<Function> {
+    if let Ok(f) = lua.named_registry_value::<Function>("rs_cmeta_mlua_errtext") {
+        return Ok(f);
+    }
+    let f = lua.create_function(|_, v: Value| {
+        Ok(match v {
+            Value::Error(e) => Some(crate::dtmeta::studio_text(&e)),
+            _ => None,
+        })
+    })?;
+    lua.set_named_registry_value("rs_cmeta_mlua_errtext", f.clone())?;
     Ok(f)
 }
 
@@ -225,6 +300,22 @@ pub fn wrap(lua: &Lua, inner: Function, checked: bool) -> mlua::Result<Function>
             (inner, errtext, checked, Value::Nil, false, Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil),
             |l| {
                 ffi::lua_pushcclosurek(l, meta_trampoline, std::ptr::null(), 10, None);
+            },
+        )
+    }
+}
+
+/// `inner` as a named C function (`debug.info(f, "n") == name`) that converts
+/// `mlua::Error` failures into clean Roblox-style string errors without
+/// leaking `"runtime error: ..."` or mlua stack tracebacks into `pcall`.
+pub fn wrap_named(lua: &Lua, name: &str, inner: Function) -> mlua::Result<Function> {
+    let errtext = error_text(lua)?;
+    let cname = CString::new(name).unwrap_or_default();
+    unsafe {
+        lua.exec_raw::<Function>(
+            (inner, errtext, false, Value::Nil, false, Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil),
+            |l| {
+                ffi::lua_pushcclosurek(l, meta_trampoline, cname.as_ptr(), 10, None);
             },
         )
     }
@@ -311,6 +402,42 @@ pub fn cached(
 unsafe extern "C-unwind" fn call_cont(l: *mut ffi::lua_State, status: c_int) -> c_int {
     unsafe {
         if status != ffi::LUA_OK {
+            // If a Lua-written engine method threw an mlua::Error userdata
+            // (from calling an internal Rust helper), convert it to a clean
+            // Roblox error string so raw "runtime error: ...\nstack traceback:"
+            // never leaks into script pcall. Script-thrown tables/nil/userdata
+            // are preserved untouched.
+            if ffi::lua_type(l, -1) == ffi::LUA_TUSERDATA {
+                let lua = Lua::get_or_init_from_ptr(l);
+                let converted = lua.with_current_state(l, || {
+                    mlua_error_text(lua).ok()
+                });
+                if let Some(conv) = converted {
+                    let _ = conv;
+                }
+                // Use upvalue 2 (`errtext`), but only convert if it's an mlua::Error:
+                // check via the registry helper `rs_cmeta_mlua_errtext`.
+                ffi::lua_pushstring(l, c"rs_cmeta_mlua_errtext".as_ptr());
+                ffi::lua_rawget(l, ffi::LUA_REGISTRYINDEX);
+                if ffi::lua_type(l, -1) == ffi::LUA_TFUNCTION {
+                    ffi::lua_pushvalue(l, -2);
+                    if ffi::lua_pcall(l, 1, 1, 0) == 0 && ffi::lua_type(l, -1) == ffi::LUA_TSTRING {
+                        ffi::lua_remove(l, -2);
+                        let mut len = 0usize;
+                        let s = ffi::lua_tolstring(l, -1, &mut len);
+                        if len > 0 && *s == LOCATED as u8 as c_char {
+                            ffi::lua_pushlstring(l, s.add(1), len - 1);
+                            ffi::luaL_where(l, 1);
+                            ffi::lua_insert(l, -2);
+                            ffi::lua_concat(l, 2);
+                        }
+                    } else {
+                        ffi::lua_pop(l, 1);
+                    }
+                } else {
+                    ffi::lua_pop(l, 1);
+                }
+            }
             ffi::lua_error(l);
         }
         ffi::lua_gettop(l)
@@ -356,6 +483,9 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
             lua_hostcall(l, -1);
             if results > 0 {
                 return results;
+            }
+            if results == -3 {
+                return 0;
             }
             handled = results == 0;
         }
@@ -514,6 +644,71 @@ pub fn method(
     unsafe {
         lua.exec_raw::<Function>((check, errtext, imp, self_type), |l| {
             ffi::lua_pushcclosurek(l, method_fn, cname.as_ptr(), 4, Some(call_cont));
+        })
+    }
+}
+
+/// Lightweight C `__namecall` for `LConn` / `LSignal`: avoids allocating a
+/// fresh `method()` C closure on every `sig:Connect(fn)` or `conn:Disconnect()`.
+/// Upvalues: 1 `dispatch(name_ptr, self)` returning either a `Function` to
+/// tail-call with `(self, ...)` (yieldable via `call_lua`), `(true, ...)`, or
+/// `(false, msg)`; 2 `errtext`; 3 optional `__type` for `self` check (skipped
+/// for `ConnectParallel` / `connectParallel` whose Actor check runs first).
+unsafe extern "C-unwind" fn simple_namecall_fn(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let name = ffi::lua_namecallatom(l, std::ptr::null_mut());
+        if name.is_null() {
+            ffi::lua_pushstring(l, c"attempt to call a nil value".as_ptr());
+            fail(l, ffi::lua_upvalueindex(2));
+        }
+        let name_bytes = CStr::from_ptr(name).to_bytes();
+        if ffi::lua_type(l, ffi::lua_upvalueindex(3)) == ffi::LUA_TSTRING
+            && !matches!(name_bytes, b"ConnectParallel" | b"connectParallel")
+        {
+            let want = CStr::from_ptr(ffi::lua_tolstring(
+                l,
+                ffi::lua_upvalueindex(3),
+                std::ptr::null_mut(),
+            ));
+            check_self(l, &[want]);
+        }
+        let n = ffi::lua_gettop(l);
+        ffi::luaL_checkstack(l, 4, std::ptr::null());
+        ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+        ffi::lua_pushlightuserdata(l, name as *mut std::ffi::c_void);
+        ffi::lua_pushvalue(l, 1);
+        if ffi::lua_pcall(l, 2, ffi::LUA_MULTRET, 0) != 0 {
+            fail(l, ffi::lua_upvalueindex(2));
+        }
+        let first = n + 1;
+        match ffi::lua_type(l, first) {
+            ffi::LUA_TFUNCTION => {
+                ffi::lua_settop(l, first);
+                ffi::lua_insert(l, 1);
+                call_lua(l, n)
+            }
+            _ if ffi::lua_toboolean(l, first) == 0 => {
+                ffi::lua_settop(l, first + 1);
+                fail(l, ffi::lua_upvalueindex(2));
+            }
+            _ => ffi::lua_gettop(l) - first,
+        }
+    }
+}
+
+pub fn simple_namecall(
+    lua: &Lua,
+    dispatch: Function,
+    self_type: Option<&str>,
+) -> mlua::Result<Function> {
+    let errtext = error_text(lua)?;
+    let self_type = match self_type {
+        Some(t) => Value::String(lua.create_string(t)?),
+        None => Value::Nil,
+    };
+    unsafe {
+        lua.exec_raw::<Function>((dispatch, errtext, self_type), |l| {
+            ffi::lua_pushcclosurek(l, simple_namecall_fn, std::ptr::null(), 3, Some(call_cont));
         })
     }
 }

@@ -152,6 +152,7 @@ impl ShapedCache {
 fn shape_sections(fonts: &mut FontsImpl, pixels_per_point: f32, job: &LayoutJob) -> Vec<Paragraph> {
     let mut paragraphs = vec![Paragraph::from_section_index(0)];
     let mut shape_buffer = fonts.take_shape_buffer();
+    let mut seen_alpha = false;
     for (section_index, section) in job.sections.iter().enumerate() {
         let mut font = fonts.font(&section.format.font_id.family);
         shape_buffer = layout_section(
@@ -162,6 +163,7 @@ fn shape_sections(fonts: &mut FontsImpl, pixels_per_point: f32, job: &LayoutJob)
             section_index as u32,
             section,
             &mut paragraphs,
+            &mut seen_alpha,
         );
     }
     fonts.return_shape_buffer(shape_buffer);
@@ -598,6 +600,7 @@ fn layout_section(
     section_index: u32,
     section: &LayoutSection,
     out_paragraphs: &mut Vec<Paragraph>,
+    seen_alpha: &mut bool,
 ) -> harfrust::UnicodeBuffer {
     let LayoutSection {
         leading_space,
@@ -712,6 +715,46 @@ fn layout_section(
             ctx.bidi_level = run.bidi_level;
             ctx.bidi_run = paragraph.next_bidi_run;
             paragraph.next_bidi_run = paragraph.next_bidi_run.wrapping_add(1);
+            // Roblox (ICU/HarfBuzz script run itemization): leading Common-script
+            // punctuation before the text's first alphabetic character is shaped in
+            // its own run so it does not kern against the first letter.
+            let alpha_split = if studio_text_size.is_some() && !*seen_alpha {
+                run_text
+                    .char_indices()
+                    .find(|&(_, ch)| ch.is_alphabetic())
+                    .map(|(idx, _)| idx)
+            } else {
+                None
+            };
+            if let Some(split) = alpha_split {
+                *seen_alpha = true;
+                if split > 0 {
+                    let prefix = &run_text[..split];
+                    let pre_run = TextRun {
+                        byte_range: run.byte_range.start..(run.byte_range.start + split),
+                        font_key: run.font_key,
+                        bidi_level: run.bidi_level,
+                    };
+                    let gb = shape_text(font_face, prefix, &format.coords, shape_buffer, flags, explicit_dir);
+                    layout_shaped_run(font, &pre_run, prefix, &gb, &face_metrics, studio_y_scale, &mut ctx, paragraph);
+                    shape_buffer = gb.clear();
+
+                    let rest = &run_text[split..];
+                    let rest_run = TextRun {
+                        byte_range: (run.byte_range.start + split)..run.byte_range.end,
+                        font_key: run.font_key,
+                        bidi_level: run.bidi_level,
+                    };
+                    if let Some(font_face2) = font.fonts_by_id.get(&run.font_key) {
+                        let gb = shape_text(font_face2, rest, &format.coords, shape_buffer, flags, explicit_dir);
+                        layout_shaped_run(font, &rest_run, rest, &gb, &face_metrics, studio_y_scale, &mut ctx, paragraph);
+                        shape_buffer = gb.clear();
+                    }
+                    continue;
+                }
+            } else if !*seen_alpha && run_text.chars().any(char::is_alphabetic) {
+                *seen_alpha = true;
+            }
 
             let glyph_buffer =
                 shape_text(font_face, run_text, &format.coords, shape_buffer, flags, explicit_dir);
@@ -861,6 +904,10 @@ fn line_break(
 ) {
     let wrap_width = job.effective_wrap_width();
     let trim_soft_wrap_ws = job_uses_studio_text_size(job);
+    if trim_soft_wrap_ws && !paragraph.glyphs.is_empty() && wrap_width.is_finite() {
+        line_break_studio(paragraph, job, wrap_width, out_rows, elided);
+        return;
+    }
 
     // Keeps track of good places to insert row break if we exceed `wrap_width`.
     let mut row_break_candidates = RowBreakCandidates::default();
@@ -975,6 +1022,128 @@ fn line_break(
                 }),
                 ends_with_newline: false,
             });
+        }
+    }
+}
+
+/// Roblox Studio greedy line-breaking over shaped glyph clusters (adapted from
+/// `roblox-engine-emulator` `src/text_measure.rs::measure`).
+fn line_break_studio(
+    paragraph: &Paragraph,
+    job: &LayoutJob,
+    wrap_width: f32,
+    out_rows: &mut Vec<PlacedRow>,
+    elided: &mut bool,
+) {
+    let glyphs = &paragraph.glyphs;
+    // Group glyphs into indivisible clusters (joining zero-width continuation
+    // glyphs of a ligature to the preceding glyph so ligatures never split).
+    let mut c_starts: Vec<usize> = Vec::with_capacity(glyphs.len());
+    let mut c_spaces: Vec<bool> = Vec::with_capacity(glyphs.len());
+    for (idx, g) in glyphs.iter().enumerate() {
+        if idx > 0 && g.advance_width == 0.0 && g.uv_rect.size == Vec2::ZERO {
+            continue;
+        }
+        c_starts.push(idx);
+        c_spaces.push(g.chr.is_whitespace() && g.chr != '\u{A0}');
+    }
+    let count = c_starts.len();
+    if count == 0 {
+        return;
+    }
+    let mut pens: Vec<f32> = Vec::with_capacity(count + 1);
+    for &si in &c_starts {
+        pens.push(glyphs[si].pos.x);
+    }
+    pens.push(glyphs.last().unwrap().max_x());
+
+    let width = |from: usize, to: usize| pens[to] - pens[from];
+    let trimmed = |from: usize, mut to: usize| {
+        while to > from && c_spaces[to - 1] {
+            to -= 1;
+        }
+        width(from, to)
+    };
+
+    if !c_spaces[0] && width(0, 1) > wrap_width {
+        if job.wrap.max_rows <= out_rows.len() {
+            *elided = true;
+            return;
+        }
+        out_rows.push(PlacedRow {
+            pos: pos2(0.0, f32::NAN),
+            row: Arc::new(Row {
+                section_index_at_start: paragraph.section_index_at_start,
+                glyphs: vec![],
+                visuals: Default::default(),
+                size: Vec2::ZERO,
+            }),
+            ends_with_newline: false,
+        });
+    }
+
+    let push_row = |out_rows: &mut Vec<PlacedRow>, from: usize, to: usize, row_w: f32| {
+        let g_from = c_starts[from];
+        let g_to = if to < count { c_starts[to] } else { glyphs.len() };
+        let row_start_x = pens[from];
+        let row_glyphs: Vec<Glyph> = glyphs[g_from..g_to]
+            .iter()
+            .copied()
+            .map(|mut g| {
+                g.pos.x -= row_start_x;
+                g
+            })
+            .collect();
+        let section_index_at_start = row_glyphs
+            .first()
+            .map_or(paragraph.section_index_at_start, |g| g.section_index);
+        out_rows.push(PlacedRow {
+            pos: pos2(0.0, f32::NAN),
+            row: Arc::new(Row {
+                section_index_at_start,
+                glyphs: row_glyphs,
+                visuals: Default::default(),
+                size: vec2(row_w.max(0.0), 0.0),
+            }),
+            ends_with_newline: false,
+        });
+    };
+
+    let mut start = 0usize;
+    let mut opening = 0usize;
+    for index in 0..count {
+        if c_spaces[index] {
+            opening = index + 1;
+            continue;
+        }
+        if index > start && width(start, index + 1) > wrap_width {
+            if job.wrap.max_rows <= out_rows.len() {
+                *elided = true;
+                return;
+            }
+            if opening > start && width(opening, index + 1) <= wrap_width {
+                push_row(out_rows, start, opening, trimmed(start, opening));
+                start = opening;
+            } else {
+                push_row(out_rows, start, index, width(start, index));
+                start = index;
+            }
+        }
+    }
+
+    if start < count {
+        if job.wrap.max_rows <= out_rows.len() {
+            *elided = true;
+        } else {
+            let full = width(start, count);
+            let content = trimmed(start, count);
+            let only_spaces = c_spaces[start..].iter().all(|&s| s);
+            let row_w = if full <= wrap_width || content > wrap_width || only_spaces {
+                full
+            } else {
+                content
+            };
+            push_row(out_rows, start, count, row_w);
         }
     }
 }

@@ -68,6 +68,8 @@ pub struct PostFxParams {
     pub is_ortho: bool,
     /// Registry token for `Sky.SunTextureId` (`0` = none / procedural fallback).
     pub sun_texture_token: u32,
+    /// Registry token for `Sky.MoonTextureId` (`0` = none / procedural fallback).
+    pub moon_texture_token: u32,
 }
 
 impl Default for PostFxParams {
@@ -102,6 +104,7 @@ impl Default for PostFxParams {
             near_plane: rustudio_core::mech::NEAR,
             is_ortho: false,
             sun_texture_token: 0,
+            moon_texture_token: 0,
         }
     }
 }

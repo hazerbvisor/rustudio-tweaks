@@ -444,3 +444,103 @@ pub fn restart(lua: &Lua, det: Ref) -> mlua::Result<()> {
     DRAGS.with(|m| m.borrow_mut().insert(id, dr));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{RunMode, Runtime, World};
+    use rbx_dom_weak::InstanceBuilder;
+
+    /// A script connects DragStart / DragContinue / DragEnd (twice each), the
+    /// server state machine is driven through a press, two cursor moves and
+    /// a release; each handler runs once per transition with the expected
+    /// arguments, and nothing fires without a drag.
+    #[test]
+    fn drag_events_fire_once_per_transition_with_the_dump_arguments() {
+        let mut d = doc::Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.workspace().unwrap();
+        let players = d.find_child(root, "Players").unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("P1"));
+        let part = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Box")
+                .with_property("Anchored", true)
+                .with_property(
+                    "CFrame",
+                    Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY }.to_cframe(),
+                ),
+        );
+        let det = d.dom.insert(part, InstanceBuilder::new("DragDetector").with_name("DragDetector"));
+        let other = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("Plain"));
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+local det = workspace.Box.DragDetector
+local p1 = game.Players.P1
+det.DragStart:Connect(function(player, ray, view, hit, clicked, vr, mode, extra)
+    print("start", player == p1, typeof(ray), typeof(view), typeof(hit), clicked == workspace.Box, vr == nil, typeof(mode), extra == nil)
+end)
+det.DragStart:Connect(function() print("start2") end)
+det.DragContinue:Connect(function(player, ray, view, vr, mode, extra)
+    print("continue", player == p1, typeof(ray), typeof(view), vr == nil, typeof(mode), extra == nil)
+end)
+det.DragContinue:Connect(function() print("continue2") end)
+det.DragEnd:Connect(function(player, extra) print("end", player == p1, extra == nil) end)
+det.DragEnd:Connect(function() print("end2") end)
+"#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let lua = &rt.lua;
+        let eye = Vec3::new(0.0, 10.0, 10.0);
+        let ray = |to: Vec3| cursor_ray(eye, to - eye);
+        let view = crate::ltypes::look_at(eye, Vec3::new(0.0, 5.0, 0.0), Vec3::Y);
+        let hit = Vec3::new(0.0, 5.6, 0.0);
+        motion(lua, &ray(hit), view, false).unwrap();
+        end(lua).unwrap();
+        assert_eq!(start(lua, other, player, &ray(hit), view, hit, Vec3::Y, false).unwrap(), None);
+        rt.step(1.0 / 60.0);
+        assert_eq!(start(lua, part, player, &ray(hit), view, hit, Vec3::Y, false).unwrap(), Some(det));
+        rt.step(1.0 / 60.0);
+        motion(lua, &ray(hit + Vec3::X), view, false).unwrap();
+        rt.step(1.0 / 60.0);
+        // A frame with no cursor move: no DragContinue.
+        rt.step(1.0 / 60.0);
+        motion(lua, &ray(hit + Vec3::X * 2.0), view, false).unwrap();
+        rt.step(1.0 / 60.0);
+        end(lua).unwrap();
+        rt.step(1.0 / 60.0);
+        // After the release nothing is being dragged.
+        motion(lua, &ray(hit), view, false).unwrap();
+        end(lua).unwrap();
+        rt.step(1.0 / 60.0);
+        let out: Vec<String> = rt
+            .leave()
+            .output
+            .into_iter()
+            .map(|(_, t)| t.split("  —  ").next().unwrap_or_default().to_string())
+            .collect();
+        let count = |line: &str| out.iter().filter(|o| o.as_str() == line).count();
+        assert_eq!(count("start true Ray CFrame CFrame true true boolean true"), 1, "{out:?}");
+        assert_eq!(count("start2"), 1, "{out:?}");
+        assert_eq!(count("continue true Ray CFrame true boolean true"), 2, "{out:?}");
+        assert_eq!(count("continue2"), 2, "{out:?}");
+        assert_eq!(count("end true true"), 1, "{out:?}");
+        assert_eq!(count("end2"), 1, "{out:?}");
+        assert_eq!(
+            out.iter().filter(|o| o.starts_with("start") || o.starts_with("continue") || o.starts_with("end")).count(),
+            8,
+            "{out:?}"
+        );
+    }
+}

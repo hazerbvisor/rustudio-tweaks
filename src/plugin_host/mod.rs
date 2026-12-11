@@ -1450,7 +1450,7 @@ fn edit_loadstring(rt: &Runtime) -> mlua::Result<()> {
             return Err(mlua::Error::runtime("loadstring() is not available"));
         }
         let src = src.to_str()?.to_string();
-        let env = rustudio_engine::globals_parity::new_env(lua, None)?;
+        let env = rustudio_engine::globals_parity::new_privileged_env(lua, None)?;
         let chunk = lua.load(&src).set_name(name.unwrap_or_else(|| src.clone())).set_environment(env);
         match chunk.into_function() {
             Ok(f) => Ok((Value::Function(f), Value::Nil)),

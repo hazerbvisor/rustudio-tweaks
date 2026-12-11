@@ -129,10 +129,28 @@ impl SnapshotSource {
                 Body::Delta(Delta::capture(displayed, marks, &mut self.scratch))
             }
             _ => {
+                // Share immutable property payloads via COW before cloning so
+                // the presentation mirror does not duplicate property vectors.
+                displayed.dom.share_properties();
                 // The mirror's undo limbo does not use a gameplay referent.
                 let mut mirror = rbx_dom_weak::with_scratch_refs(|| {
                     Document::from_play_dom(displayed.dom.clone(), displayed.title.clone())
                 });
+                // On mobile (tight unified RAM), strip the ~47k CorePackages
+                // ModuleScript children from the presentation mirror (keeping
+                // the CorePackages service node itself): CorePackages has zero
+                // 3D geometry or ScreenGuis and is never rendered by the viewport.
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                if let Some(cp) = mirror.find_child(mirror.dom.root_ref(), "CorePackages") {
+                    let children: Vec<Ref> = mirror
+                        .dom
+                        .get_by_ref(cp)
+                        .map(|i| i.children().to_vec())
+                        .unwrap_or_default();
+                    for child in children {
+                        mirror.dom.destroy(child);
+                    }
+                }
                 mirror.kind = displayed.kind;
                 mirror.path.clone_from(&displayed.path);
                 mirror.cloud.clone_from(&displayed.cloud);

@@ -177,8 +177,10 @@ impl Game {
             } else {
                 if !fixed {
                     rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                    rt.dispatch();
                 }
                 rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                rt.dispatch();
                 rt.fire(rs, "PreSimulation", vec![d.clone()]);
             }
             rt.dispatch();
@@ -203,8 +205,10 @@ impl Game {
                 } else {
                     if !fixed {
                         rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                        rt.dispatch();
                     }
                     rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                    rt.dispatch();
                     rt.fire(rs, "PreSimulation", vec![d.clone()]);
                 }
                 rt.dispatch();
@@ -688,7 +692,13 @@ impl Game {
         // The client's Humanoid values (it owns the character).
         let speed = self.owned_humanoid_f32(humanoid, "WalkSpeed", mech::WALK_SPEED);
         let use_power = matches!(self.owned_humanoid_prop(humanoid, "UseJumpPower"), Some(Variant::Bool(true)));
-        let gravity = self.play.as_ref().map(|s| s.physics.gravity).unwrap_or(mech::GRAVITY);
+        let server_gravity = self.play.as_ref().map(|s| s.physics.gravity).unwrap_or(mech::GRAVITY);
+        let client_gravity = self.play.as_ref()
+            .filter(|s| !s.authority.server)
+            .and_then(|s| s.other_doc.as_ref())
+            .and_then(|cd| cd.workspace().and_then(|w| rustudio_render::scene::f32_of(cd.prop(w, "Gravity"))))
+            .filter(|g| g.is_finite());
+        let gravity = client_gravity.unwrap_or(server_gravity);
         // GetJumpVelocity.
         let jump_velocity = if use_power {
             self.owned_humanoid_f32(humanoid, "JumpPower", mech::JUMP_POWER)
@@ -796,13 +806,23 @@ impl Game {
                 .unwrap_or_else(|| rustudio_core::collision_groups::DEFAULT.to_string());
             s.physics.char_group = g;
         }
-        let own: HashSet<Ref> = self
+        let mut own: HashSet<Ref> = self
             .doc
             .dom
             .descendants_of(model)
             .filter(|i| doc::is_a(&i.class, "BasePart"))
             .map(|i| i.referent())
             .collect();
+        if let Some(s) = self.play.as_ref().filter(|s| !s.authority.server) {
+            if let (Some(cd), Some(&cm)) = (s.other_doc.as_ref(), s.map.s2c.get(&model)) {
+                for i in cd.dom.descendants_of(cm) {
+                    let cr = i.referent();
+                    if doc::is_a(&i.class, "BasePart") && !s.map.c2s.contains_key(&cr) {
+                        own.insert(cr);
+                    }
+                }
+            }
+        }
         // The ladder reach scales with the character Model's scale
         // (Studio: Humanoid = its parent, a Model:), not
         // with the head. Studio 0.747, default R15 (Head.Size.Y 1.182): a
@@ -819,6 +839,8 @@ impl Game {
         let (root_xf, root_v, root_w, shape) = {
             let s = self.play.as_mut().expect("playing");
             s.physics.sync_gravity(&self.doc);
+            let grav_override = client_gravity.filter(|&g| (g - s.physics.gravity).abs() > 1e-4);
+            s.physics.set_humanoid_gravity(model, grav_override);
             let ch = s.character.as_mut().expect("character");
             let Some((root_xf, root_v, root_w)) = s.physics.humanoid_root(model) else { return out };
             (root_xf, root_v, root_w, ch.shape)
@@ -1619,6 +1641,21 @@ impl Game {
                 _ => rustudio_core::collision_groups::DEFAULT,
             }));
         }
+        if let (Some(cd), Some(&cm)) = (client, s.map.s2c.get(&model)) {
+            let key = ustr("CollisionGroup");
+            for i in cd.dom.descendants_of(cm) {
+                let cr = i.referent();
+                if !doc::is_a(&i.class, "BasePart") || s.map.c2s.contains_key(&cr) {
+                    continue;
+                }
+                collide.insert(cr, !matches!(cd.prop(cr, "CanCollide"), Some(Variant::Bool(false))));
+                let g = i.properties.get(&key);
+                groups.push((cr, match g {
+                    Some(Variant::String(g)) if !g.is_empty() => g.as_str(),
+                    _ => rustudio_core::collision_groups::DEFAULT,
+                }));
+            }
+        }
         s.physics.sync_humanoid_collide(model, &collide);
         s.physics.sync_humanoid_groups(model, groups);
     }
@@ -1730,6 +1767,109 @@ impl Game {
         Some((other, cf_mul(&cf_mul(&at, &frame), &to_root)))
     }
 
+    /// Client-only `BasePart`s under the owning client's character model that
+    /// are rigidly welded to the character (e.g. a custom gravity sphere collider
+    /// welded to `HumanoidRootPart`), returned as `(client_ref, local_xform_from_root)`.
+    fn client_extra_parts(
+        s: &PlaySession,
+        model: Ref,
+        root: Ref,
+        base_local: &HashMap<Ref, Xform>,
+    ) -> Vec<(Ref, Xform)> {
+        use rustudio_engine::ltypes::{cf_inv, cf_mul};
+        if s.authority.server {
+            return Vec::new();
+        }
+        let Some(cd) = s.other_doc.as_ref() else { return Vec::new() };
+        let (Some(&cm), Some(&croot)) = (s.map.s2c.get(&model), s.map.s2c.get(&root)) else {
+            return Vec::new();
+        };
+        if !cd.exists(cm) || !cd.exists(croot) {
+            return Vec::new();
+        }
+        let mut client_parts_order: Vec<Ref> = Vec::new();
+        let mut client_parts: HashSet<Ref> = HashSet::new();
+        let mut joints: Vec<(Ref, bool)> = Vec::new();
+        for i in cd.dom.descendants_of(cm) {
+            let r = i.referent();
+            if doc::is_a(&i.class, "BasePart") {
+                if !s.map.c2s.contains_key(&r) && client_parts.insert(r) {
+                    client_parts_order.push(r);
+                }
+            } else if matches!(i.class.as_str(), "Weld" | "Snap" | "ManualWeld" | "Motor6D") {
+                if !matches!(cd.prop(r, "Enabled"), Some(Variant::Bool(false))) {
+                    joints.push((r, false));
+                }
+            } else if i.class.as_str() == "WeldConstraint" {
+                if !matches!(cd.prop(r, "Enabled"), Some(Variant::Bool(false))) {
+                    joints.push((r, true));
+                }
+            }
+        }
+        if client_parts.is_empty() || joints.is_empty() {
+            return Vec::new();
+        }
+        let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let mut placed: HashMap<Ref, Xform> = HashMap::with_capacity(base_local.len() + client_parts.len() + 1);
+        placed.insert(croot, ident);
+        for (&sr, &xf) in base_local {
+            if let Some(&cr) = s.map.s2c.get(&sr) {
+                placed.insert(cr, xf);
+            }
+        }
+        let ref_of = |r: Ref, k: &str| match cd.prop(r, k) {
+            Some(Variant::Ref(p)) if p.is_some() => Some(p),
+            _ => None,
+        };
+        let cf_of = |r: Ref, k: &str| match cd.prop(r, k) {
+            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
+            _ => ident,
+        };
+        loop {
+            let mut progress = false;
+            for &(j, is_constraint) in &joints {
+                let (Some(p0), Some(p1)) = (ref_of(j, "Part0"), ref_of(j, "Part1")) else { continue };
+                let has0 = placed.contains_key(&p0);
+                let has1 = placed.contains_key(&p1);
+                if has0 == has1 {
+                    continue;
+                }
+                let target = if has0 { p1 } else { p0 };
+                if !client_parts.contains(&target) {
+                    continue;
+                }
+                let rel = if is_constraint {
+                    let (Some(x0), Some(x1)) = (
+                        rustudio_render::scene::xform_of(cd, p0),
+                        rustudio_render::scene::xform_of(cd, p1),
+                    ) else {
+                        continue;
+                    };
+                    cf_mul(&cf_inv(&x0), &x1)
+                } else {
+                    let c0 = cf_of(j, "C0");
+                    let c1 = cf_of(j, "C1");
+                    let tr = if cd.class_of(j).as_deref() == Some("Motor6D") { cf_of(j, "Transform") } else { ident };
+                    cf_mul(&cf_mul(&c0, &tr), &cf_inv(&c1))
+                };
+                let xf = if has0 {
+                    cf_mul(&placed[&p0], &rel)
+                } else {
+                    cf_mul(&placed[&p1], &cf_inv(&rel))
+                };
+                placed.insert(target, xf);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        client_parts_order
+            .into_iter()
+            .filter_map(|cr| placed.get(&cr).map(|&xf| (cr, xf)))
+            .collect()
+    }
+
     /// Builds the character's body when it has none (spawn, a rebuilt world).
     fn ensure_hum_body(&mut self, model: Ref, root: Ref) {
         let mut seen = 0usize;
@@ -1820,11 +1960,26 @@ impl Game {
                 }
             }
         }
+        let base_local: HashMap<Ref, Xform> = {
+            use rustudio_engine::ltypes::{cf_inv, cf_mul};
+            let inv = parts.iter().find(|(r, _)| *r == root).map(|(_, x)| cf_inv(x));
+            match inv {
+                Some(inv) => parts.iter().map(|&(r, x)| (r, cf_mul(&inv, &x))).collect(),
+                None => HashMap::new(),
+            }
+        };
+        let extra_parts = Self::client_extra_parts(s, model, root, &base_local);
+        let client_doc_ref = s.other_doc.as_ref().filter(|_| !s.authority.server);
+        let overlay = client_doc_ref.map(|cd| rustudio_physics::physics::hum_body::ClientHumOverlay {
+            doc: cd,
+            s2c: &s.map.s2c,
+            extra_parts: &extra_parts,
+        });
         if s.physics.has_humanoid(model) {
-            s.physics.refresh_humanoid(&self.doc, model, root, &parts);
+            s.physics.refresh_humanoid_with_client(&self.doc, model, root, &parts, overlay.as_ref());
             return;
         }
-        s.physics.add_humanoid(&self.doc, model, root, &parts);
+        s.physics.add_humanoid_with_client(&self.doc, model, root, &parts, overlay.as_ref());
         if let Some(ch) = s.character.as_mut() {
             ch.last_root = rustudio_render::scene::xform_of(&self.doc, root);
         }
@@ -1911,7 +2066,15 @@ impl Game {
             rest.extend(self.tool_pose(&rest));
             (local.into_iter().collect::<HashMap<Ref, Xform>>(), rest.into_iter().collect::<HashMap<Ref, Xform>>())
         };
+        let (mut local, mut rest) = (local, rest);
         let Some(s) = self.play.as_mut() else { return };
+        let Some((model, root)) = s.character.as_ref().map(|c| (c.model, c.rig.root)) else { return };
+        let extra_local = Self::client_extra_parts(s, model, root, &local);
+        if !extra_local.is_empty() {
+            local.extend(extra_local);
+            let extra_rest = Self::client_extra_parts(s, model, root, &rest);
+            rest.extend(extra_rest);
+        }
         let Some(ch) = s.character.as_mut() else { return };
         s.physics.set_humanoid_pose(ch.model, &local, &rest);
         ch.dynamic.transforms = transforms;
@@ -3283,6 +3446,128 @@ mod script_moves_player_character_tests {
                 assert(ch.HumanoidRootPart.CFrame.UpVector.Y > 0.95, "should be upright on shore")
                 local arm = ch:FindFirstChild("LeftUpperArm") or ch:FindFirstChild("Left Arm")
                 assert(arm and not arm.CanCollide, "limbs should return to CanCollide=false after leaving Swimming")
+            "#),
+            None
+        );
+    }
+
+    /// A client-created `Massless` sphere welded below `HumanoidRootPart` (used by
+    /// custom gravity controllers while `Humanoid.PlatformStand = true`) must
+    /// participate in the local character's physics body so the character stands
+    /// at its full hip+sphere height instead of sinking its torso into the floor.
+    #[test]
+    fn client_welded_sphere_supports_platform_stand_character() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 40);
+
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local floor = Instance.new("Part")
+                floor.Anchored = true
+                floor.Size = Vector3.new(30, 2, 30)
+                floor.CFrame = CFrame.new(500, 100, 0)
+                floor.Parent = workspace
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 2);
+
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                local hrp = ch.HumanoidRootPart
+                local hum = ch:FindFirstChildOfClass("Humanoid")
+                hum.PlatformStand = true
+                hum.AutoRotate = false
+
+                local model = Instance.new("Model")
+                model.Name = "GravityCollider"
+                local sphere = Instance.new("Part")
+                sphere.Name = "Sphere"
+                sphere.Shape = Enum.PartType.Ball
+                sphere.Size = Vector3.new(2, 2, 2)
+                sphere.Massless = true
+                sphere.CanCollide = true
+                sphere.CustomPhysicalProperties = PhysicalProperties.new(0.7, 0, 0, 100, 100)
+                sphere.CFrame = hrp.CFrame * CFrame.new(0, -2.05, 0)
+                sphere.Parent = model
+
+                local weld = Instance.new("Weld")
+                weld.C0 = CFrame.new(0, -2.05, 0)
+                weld.Part0 = hrp
+                weld.Part1 = sphere
+                weld.Parent = sphere
+                model.Parent = ch
+
+                local att = Instance.new("Attachment")
+                att.Parent = hrp
+                local ao = Instance.new("AlignOrientation")
+                ao.Attachment0 = att
+                ao.Mode = Enum.OrientationAlignmentMode.OneAttachment
+                ao.MaxTorque = math.huge
+                ao.MaxAngularVelocity = math.huge
+                ao.Responsiveness = 200
+                ao.CFrame = CFrame.identity
+                ao.Parent = hrp
+
+                hrp.CFrame = CFrame.new(500, 107, 0)
+                hrp.AssemblyLinearVelocity = Vector3.zero
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 60);
+
+        // Floor top is at Y = 101.0; sphere bottom is 3.05 studs below HRP (offset -2.05 - radius 1.0).
+        // Without the client-created sphere collider, HRP sinks down to Y ~ 102.0..102.4.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                local hrp = ch.HumanoidRootPart
+                local hum = ch:FindFirstChildOfClass("Humanoid")
+                local sph = ch.GravityCollider.Sphere
+                assert(hrp.Position.Y > 103.7 and hrp.Position.Y < 104.4,
+                    string.format("expected HRP supported by client welded sphere near Y=104.05, got y=%.3f vy=%.2f st=%s anchored=%s sph_y=%.3f",
+                        hrp.Position.Y, hrp.AssemblyLinearVelocity.Y, hum:GetState().Name, tostring(hrp.Anchored), sph.Position.Y))
+            "#),
+            None
+        );
+    }
+
+    /// A client LocalScript writing `workspace.Gravity` (e.g. client-side SpaceZone
+    /// / low-gravity managers) must govern the local character's fall acceleration
+    /// even while the server's `workspace.Gravity` stays at 196.2.
+    #[test]
+    fn client_workspace_gravity_governs_local_character() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 30);
+
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                workspace.Gravity = 20
+                local ch = game.Players.LocalPlayer.Character
+                local hrp = ch.HumanoidRootPart
+                hrp.CFrame = CFrame.new(0, 200, 0)
+                hrp.AssemblyLinearVelocity = Vector3.zero
+            "#),
+            None
+        );
+        // After 0.5 s (30 frames at 60 Hz):
+        // - Under client gravity 20: vy ~ -10 studs/s, drop ~ 2.5 studs (Y ~ 197.5).
+        // - Under server gravity 196.2: vy ~ -98 studs/s, drop ~ 24.5 studs (Y ~ 175.5).
+        tick(&mut game, &ctx, 30);
+
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hrp = game.Players.LocalPlayer.Character.HumanoidRootPart
+                local vy = hrp.AssemblyLinearVelocity.Y
+                assert(vy > -20 and vy < -4, string.format("expected low-gravity vy near -10, got %.2f", vy))
+                assert(hrp.Position.Y > 192, string.format("expected low-gravity drop near 2.5 studs, got Y=%.2f", hrp.Position.Y))
             "#),
             None
         );

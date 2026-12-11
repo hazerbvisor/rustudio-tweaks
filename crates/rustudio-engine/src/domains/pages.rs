@@ -82,6 +82,19 @@ fn insert(lua: &Lua, r: Ref, page: Value, finished: bool, next: Function, yields
         .ok_or_else(|| err("pages not installed"))?
         .pages
         .insert(r, Entry { page, finished, next, yields });
+    store_finished(lua, r, finished)
+}
+
+/// Pages.IsFinished lives on the instance (api-dump.json: bool, ReadOnly),
+/// written whenever the current page changes, so the generic property path
+/// reads it like any other property.
+fn store_finished(lua: &Lua, r: Ref, finished: bool) -> mlua::Result<()> {
+    let Some(mut w) = lua.app_data_mut::<crate::runtime::World>() else {
+        return Ok(());
+    };
+    if let Some(i) = w.doc.as_mut().and_then(|d| d.dom.get_by_ref_mut(r)) {
+        i.properties.insert(rbx_dom_weak::ustr("IsFinished"), rbx_dom_weak::types::Variant::Bool(finished));
+    }
     Ok(())
 }
 
@@ -111,19 +124,11 @@ pub fn register_list(lua: &Lua, r: Ref, mut pages: Vec<Table>, on_advance: Optio
     insert(lua, r, first, finished, next, true)
 }
 
-/// Pages.IsFinished for a registered Pages (None for one nobody registered).
-pub fn is_finished(lua: &Lua, r: Ref) -> Option<bool> {
-    lua.app_data_ref::<State>()?.pages.get(&r).map(|e| e.finished)
-}
-
 pub fn call(_: &Lua, _: &str, _: Ref, _: &MultiValue) -> Option<mlua::Result<MultiValue>> {
     None
 }
 
-pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
-    if key == "IsFinished" && rustudio_core::doc::is_a(class, "Pages") {
-        return Ok(is_finished(lua, r).map(Value::Boolean));
-    }
+pub fn prop_get(_: &Lua, _: Ref, _: &str, _: &str) -> mlua::Result<Option<Value>> {
     Ok(None)
 }
 
@@ -206,11 +211,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?;
     let commit = lua.create_function(|lua, (this, page, finished): (crate::runtime::LInst, Value, bool)| {
         let page = page_of(lua, page)?;
-        let mut s = lua.app_data_mut::<State>().ok_or_else(|| err("pages not installed"))?;
-        let e = s.pages.get_mut(&this.0).ok_or_else(|| err("Pages has no result"))?;
-        e.page = page;
-        e.finished = finished;
-        Ok(())
+        {
+            let mut s = lua.app_data_mut::<State>().ok_or_else(|| err("pages not installed"))?;
+            let e = s.pages.get_mut(&this.0).ok_or_else(|| err("Pages has no result"))?;
+            e.page = page;
+            e.finished = finished;
+        }
+        store_finished(lua, this.0, finished)
     })?;
     lua.load(SOURCE)
         .set_name("=rustudio.pages")
@@ -285,6 +292,57 @@ local ok,e=pcall(function()p:AdvanceToNextPageAsync()end);assert(not ok and e=='
 local q=__rs_pages_list('StandardPages',{});assert(q.IsFinished and #q:GetCurrentPage()==0)
 "#);
         assert!(done, "{out:?}");
+    }
+
+    /// IsFinished is the instance's own bool property, written when the Pages
+    /// is made and each time it advances, so it reads through the generic
+    /// property path.
+    #[test]
+    fn is_finished_is_a_typed_instance_property() {
+        use rbx_dom_weak::{types::Variant, ustr};
+        let mut d = Document::new_place();
+        let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let script = d.dom.insert(
+            parent,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+local p=__rs_pages_list('StandardPages',{{{a=1}},{{a=2}}})
+shared.__pages=p
+assert(p.IsFinished==false)
+shared.__first_read=true
+task.wait(0.5)
+p:AdvanceToNextPageAsync()
+assert(p.IsFinished==true)
+shared.__pages_done=true
+"#,
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        let stored = |rt: &Runtime| {
+            let p = rt
+                .lua
+                .globals()
+                .get::<Table>("shared")
+                .unwrap()
+                .get::<crate::runtime::LInst>("__pages")
+                .unwrap()
+                .0;
+            let w = rt.world_mut().unwrap();
+            let v = w.d().dom.get_by_ref(p).unwrap().properties.get(&ustr("IsFinished")).cloned();
+            v
+        };
+        assert_eq!(stored(&rt), Some(Variant::Bool(false)));
+        for _ in 0..50 {
+            rt.step(0.05);
+        }
+        let shared = rt.lua.globals().get::<Table>("shared").unwrap();
+        let out = rt.world_mut().unwrap().output.clone();
+        assert!(shared.get::<bool>("__pages_done").unwrap_or(false), "{out:?}");
+        assert_eq!(stored(&rt), Some(Variant::Bool(true)));
     }
 
     #[test]

@@ -327,7 +327,12 @@ impl Layout {
         if let Some(v) = self.show_view_selector { ed.ui.show_view_selector = v; }
         if let Some(v) = self.show_status_bar { ed.ui.show_status_bar = v; }
         if let Some(v) = self.show_fly_pad { ed.mobile_ui.show_fly_pad = v; }
-        if let Some(v) = self.orientation_mode { crate::android_bridge::set_orientation(v); }
+        if rustudio_core::rustudio_settings::has_saved_rotation_lock() {
+            crate::android_bridge::set_orientation(rustudio_core::rustudio_settings::rotation_lock_mode());
+        } else if let Some(v) = self.orientation_mode {
+            rustudio_core::rustudio_settings::set_rotation_lock_mode(v);
+            crate::android_bridge::set_orientation(v);
+        }
         if let Some(v) = self.show_welds { ed.show_welds = v; }
         if let Some(v) = self.show_constraint_details { ed.show_constraint_details = v; }
         if let Some(v) = self.draw_constraints_on_top { ed.draw_constraints_on_top = v; }

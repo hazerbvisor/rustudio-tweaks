@@ -99,8 +99,9 @@ pub fn run_hook(lua: &Lua, name: &str, args: &[Value]) {
     }
 }
 
-/// The Animator's step: tracks (anim_tracks.rs), then IKControls.
+/// The Animator's step: humanoids, tracks (anim_tracks.rs), then IKControls.
 fn animate(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    step_humanoids(lua, dt)?;
     anim_tracks::step(lua, dt)?;
     after(lua, dt as f32)
 }
@@ -120,6 +121,11 @@ pub const METHODS: &[(&str, &str)] = &[
     ("BuildRigFromAttachments", "Humanoid"),
     ("SetStateEnabled", "Humanoid"),
     ("GetStateEnabled", "Humanoid"),
+    ("GetCanCollideOnDeath", "Humanoid"),
+    ("GetState", "Humanoid"),
+    ("ChangeState", "Humanoid"),
+    ("TakeDamage", "Humanoid"),
+    ("MoveTo", "Humanoid"),
     // Animator / AnimationController / AnimationTrack
     ("GetTrackByAnimationId", "Animator"),
     ("StepAnimations", "Animator"),
@@ -241,6 +247,47 @@ struct AnimState {
     ik: HashMap<Ref, anim_ik::IkState>,
     /// Motors and IKControls, kept from the document's change journal.
     index: Option<rustudio_core::doc::ClassIndex>,
+    /// Humanoids an AvatarCollisionRules was applied to (ApplyAvatarRulesAsync,
+    /// anim_lib.luau): whether it made the single avatar collider, and the
+    /// rules' BodyPartsCollidableOnDeath.
+    collision_rules: HashMap<Ref, (bool, bool)>,
+}
+
+/// R15 body parts and HumanoidRootPart recognised by Humanoid:GetCanCollideOnDeath.
+const DEATH_BODY_PARTS: [&str; 16] = [
+    "Head", "UpperTorso", "LowerTorso", "LeftFoot", "LeftLowerLeg", "LeftUpperLeg", "RightFoot",
+    "RightLowerLeg", "RightUpperLeg", "LeftHand", "LeftLowerArm", "LeftUpperArm", "RightHand",
+    "RightLowerArm", "RightUpperArm", "HumanoidRootPart",
+];
+
+/// Humanoid:GetCanCollideOnDeath's answer when the Avatar Settings rules
+/// decide it (`None` falls back to the caller's default): only an R15
+/// humanoid's own body parts (direct children of its model, by name) are
+/// decided, and only once collision rules were applied; with the single
+/// collider they take `BodyPartsCollidableOnDeath`, without it `false` when
+/// that is off and the fallback when on; `HumanoidRootPart` is `false`
+/// whenever the rules decide.
+fn can_collide_on_death(
+    d: &rustudio_core::doc::Document,
+    h: Ref,
+    part: Ref,
+    rules: Option<(bool, bool)>,
+) -> Option<bool> {
+    let (single, collidable) = rules?;
+    let r15 = matches!(d.prop(h, "RigType"), Some(Variant::Enum(e)) if e.to_u32() == 1);
+    let model = d.dom.get_by_ref(h)?.parent();
+    let p = d.dom.get_by_ref(part)?;
+    if !r15 || model.is_none() || p.parent() != model || !rustudio_core::doc::is_a(&p.class, "BasePart") {
+        return None;
+    }
+    if !DEATH_BODY_PARTS.contains(&p.name.as_str()) {
+        return None;
+    }
+    let decided = if single { Some(collidable) } else { (!collidable).then_some(false) };
+    if p.name == "HumanoidRootPart" {
+        return decided.map(|_| false);
+    }
+    decided
 }
 
 fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, AnimState> {
@@ -268,36 +315,820 @@ fn arg_at(args: &MultiValue, i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Nil)
 }
 
+/// Per-Humanoid state machine data (adapted from roblox-engine-emulator
+/// world/humanoid.rs).
+#[derive(Clone, Default)]
+struct HumKept {
+    fresh: bool,
+    owned: bool,
+    healthy: [bool; 2],
+    asked: Option<&'static str>,
+    lived: bool,
+    neck: bool,
+    unevaluated: Option<&'static str>,
+    was_in_ws: bool,
+    state: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct HumStore {
+    doc_id: u64,
+    kept: HashMap<Ref, HumKept>,
+    physics_hums: std::collections::HashSet<Ref>,
+}
+
+/// Registers Humanoids currently simulated by the 3D physics controller
+/// (`play_humanoid.rs` / `play_npc.rs`) so `step_humanoids` does not overwrite
+/// their physics states (`Swimming`, `Climbing`, `Seated`, `Dead`, etc.) and
+/// `GetState` reads `World.humanoid_states`.
+pub fn set_physics_humanoids(lua: &Lua, hums: impl IntoIterator<Item = Ref>) {
+    let _ = with_hums(lua, |st| {
+        st.physics_hums.clear();
+        st.physics_hums.extend(hums);
+    });
+}
+
+/// Drops the state machine data of Humanoids the collector freed
+/// (`Runtime::collect`).
+pub fn forget_freed(lua: &Lua, freed: &[Ref]) {
+    if let Some(mut st) = lua.app_data_mut::<HumStore>() {
+        for r in freed {
+            st.kept.remove(r);
+        }
+    }
+}
+
+fn with_hums<R>(lua: &Lua, f: impl FnOnce(&mut HumStore) -> R) -> mlua::Result<R> {
+    let doc_id = world(lua)?.d().id;
+    if lua.app_data_ref::<HumStore>().is_none() {
+        lua.set_app_data(HumStore { doc_id, ..Default::default() });
+    }
+    let mut st = lua.app_data_mut::<HumStore>().expect("HumStore");
+    if st.doc_id != doc_id {
+        *st = HumStore { doc_id, ..Default::default() };
+    }
+    Ok(f(&mut st))
+}
+
+fn hum_in_workspace(d: &rustudio_core::doc::Document, hum: Ref) -> bool {
+    let Some(ws) = d.workspace() else { return false };
+    let mut cur = d.dom.get_by_ref(hum).map_or(Ref::none(), |i| i.parent());
+    while cur.is_some() {
+        if cur == ws {
+            return true;
+        }
+        let Some(inst) = d.dom.get_by_ref(cur) else { return false };
+        if inst.class == "WorldModel" {
+            return false;
+        }
+        cur = inst.parent();
+    }
+    false
+}
+
+fn hum_root(d: &rustudio_core::doc::Document, hum: Ref) -> Option<Ref> {
+    let parent = d.dom.get_by_ref(hum)?.parent();
+    if parent.is_none() {
+        return None;
+    }
+    let pinst = d.dom.get_by_ref(parent)?;
+    let part_named = |target: &str| {
+        pinst.children().iter().copied().find(|&c| {
+            d.dom.get_by_ref(c).is_some_and(|ci| {
+                ci.name == target && rustudio_core::doc::is_a(ci.class.as_str(), "BasePart")
+            })
+        })
+    };
+    if let Some(hrp) = part_named("HumanoidRootPart") {
+        return Some(hrp);
+    }
+    let r15 = rustudio_render::scene::enum_u32(d.prop(hum, "RigType")) == Some(1);
+    part_named(if r15 { "UpperTorso" } else { "Torso" })
+}
+
+fn hum_root_free(d: &rustudio_core::doc::Document, root: Ref) -> bool {
+    if matches!(d.prop(root, "Anchored"), Some(Variant::Bool(true))) {
+        return false;
+    }
+    let Some(parent) = d.dom.get_by_ref(root).map(|i| i.parent()) else { return true };
+    let Some(pinst) = d.dom.get_by_ref(parent) else { return true };
+    // Check connected parts in the character model via joints.
+    for desc in d.dom.descendants_of(parent) {
+        if rustudio_core::doc::is_a(desc.class.as_str(), "JointInstance") {
+            let p0 = match d.prop(desc.referent(), "Part0") {
+                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                _ => None,
+            };
+            let p1 = match d.prop(desc.referent(), "Part1") {
+                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                _ => None,
+            };
+            if p0 == Some(root) || p1 == Some(root) {
+                for pr in [p0, p1].into_iter().flatten() {
+                    if matches!(d.prop(pr, "Anchored"), Some(Variant::Bool(true))) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    let _ = pinst;
+    true
+}
+
+fn hum_protected(d: &rustudio_core::doc::Document, hum: Ref) -> bool {
+    let Some(root) = hum_root(d, hum) else { return false };
+    let ws = d.workspace();
+    let mut cur = root;
+    while cur.is_some() && Some(cur) != ws {
+        if let Some(inst) = d.dom.get_by_ref(cur) {
+            if inst.children().iter().any(|&c| {
+                d.dom.get_by_ref(c).is_some_and(|ci| ci.class == "ForceField")
+            }) {
+                return true;
+            }
+            cur = inst.parent();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn hum_health(d: &rustudio_core::doc::Document, hum: Ref) -> f32 {
+    match d.prop(hum, "Health").or_else(|| d.prop(hum, "Health_XML")) {
+        Some(Variant::Float32(h)) => h,
+        Some(Variant::Float64(h)) => h as f32,
+        _ => hum_max_health(d, hum),
+    }
+}
+
+/// Never below 0 or NaN (as Studio stores it: mech::setter_clamp), so it
+/// can bound a clamp.
+fn hum_max_health(d: &rustudio_core::doc::Document, hum: Ref) -> f32 {
+    match d.prop(hum, "MaxHealth") {
+        Some(Variant::Float32(m)) => m.max(0.0),
+        Some(Variant::Float64(m)) => (m as f32).max(0.0),
+        _ => 100.0,
+    }
+}
+
+fn hum_eval_on(d: &rustudio_core::doc::Document, hum: Ref) -> bool {
+    !matches!(d.prop(hum, "EvaluateStateMachine"), Some(Variant::Bool(false)))
+}
+
+fn hum_state_static(name: &str) -> &'static str {
+    match name {
+        "FallingDown" => "FallingDown",
+        "Ragdoll" => "Ragdoll",
+        "GettingUp" => "GettingUp",
+        "Jumping" => "Jumping",
+        "Swimming" => "Swimming",
+        "Freefall" => "Freefall",
+        "Flying" => "Flying",
+        "Landed" => "Landed",
+        "Running" => "Running",
+        "RunningNoPhysics" => "RunningNoPhysics",
+        "StrafingNoPhysics" => "StrafingNoPhysics",
+        "Climbing" => "Climbing",
+        "Seated" => "Seated",
+        "PlatformStanding" => "PlatformStanding",
+        "Dead" => "Dead",
+        "Physics" => "Physics",
+        _ => "None",
+    }
+}
+
+fn hum_state_arg(args: &MultiValue, at: usize, default: Option<&'static str>) -> mlua::Result<&'static str> {
+    let v = arg_at(args, at);
+    if matches!(v, Value::Nil) {
+        return match default {
+            Some(s) => Ok(s),
+            None => Err(rt_err(format!("Argument {at} missing or nil"))),
+        };
+    }
+    match &v {
+        Value::UserData(_) => {
+            if let Some(e) = opt_ud::<crate::ltypes::LEnumItem>(&v) {
+                if e.enum_type == "HumanoidStateType" {
+                    return Ok(hum_state_static(&e.name));
+                }
+            }
+            Err(rt_err(format!(
+                "Unable to cast {} to HumanoidStateType",
+                crate::runtime::ext::cast_type_name(&v)
+            )))
+        }
+        Value::Integer(n) => u32::try_from(*n)
+            .ok()
+            .and_then(|u| crate::ltypes::LEnumItem::from_value("HumanoidStateType", u))
+            .map(|e| hum_state_static(&e.name))
+            .ok_or_else(|| rt_err("Unable to cast double to HumanoidStateType")),
+        Value::Number(n) => {
+            if n.is_finite() {
+                let tr = n.trunc() as i64;
+                if let Some(e) = u32::try_from(tr)
+                    .ok()
+                    .and_then(|u| crate::ltypes::LEnumItem::from_value("HumanoidStateType", u))
+                {
+                    return Ok(hum_state_static(&e.name));
+                }
+            }
+            Err(rt_err("Unable to cast double to HumanoidStateType"))
+        }
+        Value::String(s) => {
+            let text = s.to_string_lossy();
+            Ok(crate::ltypes::LEnumItem::from_name("HumanoidStateType", &text)
+                .map(|e| hum_state_static(&e.name))
+                .unwrap_or("None"))
+        }
+        other => Err(rt_err(format!(
+            "Unable to cast {} to HumanoidStateType",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+fn hum_switch_arg(args: &MultiValue, at: usize) -> mlua::Result<bool> {
+    let v = arg_at(args, at);
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {at} missing or nil"))),
+        Value::Boolean(b) => Ok(*b),
+        Value::Number(n) => Ok(*n != 0.0),
+        Value::Integer(n) => Ok(*n != 0),
+        Value::String(s) => {
+            let b = s.as_bytes();
+            if b.eq_ignore_ascii_case(b"true") {
+                Ok(true)
+            } else if b.eq_ignore_ascii_case(b"false") {
+                Ok(false)
+            } else {
+                Err(rt_err("Unable to cast string to bool"))
+            }
+        }
+        other => Err(rt_err(format!(
+            "Unable to cast {} to bool",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+fn hum_float_arg(lua: &Lua, args: &MultiValue, at: usize) -> mlua::Result<f32> {
+    let v = arg_at(args, at);
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {at} missing or nil"))),
+        Value::Number(n) => Ok(*n as f32),
+        Value::Integer(n) => Ok(*n as f32),
+        Value::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        Value::String(_) => match lua.coerce_number(v.clone())? {
+            Some(n) => Ok(n as f32),
+            None => Err(rt_err("Unable to cast string to float")),
+        },
+        other => Err(rt_err(format!(
+            "Unable to cast {} to float",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+fn fire_hum_state_events(lua: &Lua, hum: Ref, from: &'static str, to: &'static str) -> mlua::Result<()> {
+    let fire_one = |ev: &str, active: bool| -> mlua::Result<()> {
+        let args = match ev {
+            "Died" => vec![],
+            "Running" | "Climbing" | "Swimming" => vec![Value::Number(0.0)],
+            _ => vec![Value::Boolean(active)],
+        };
+        world(lua)?.fire(hum, ev, args);
+        Ok(())
+    };
+    let state_event = |s: &str| -> Option<&'static str> {
+        match s {
+            "FallingDown" => Some("FallingDown"),
+            "Ragdoll" | "Physics" => Some("Ragdoll"),
+            "GettingUp" => Some("GettingUp"),
+            "Jumping" => Some("Jumping"),
+            "Swimming" => Some("Swimming"),
+            "Freefall" => Some("FreeFalling"),
+            "Running" => Some("Running"),
+            "Climbing" => Some("Climbing"),
+            "Seated" => Some("Seated"),
+            "PlatformStanding" => Some("PlatformStanding"),
+            "Dead" => Some("Died"),
+            _ => None,
+        }
+    };
+    if let Some(ev) = state_event(from) {
+        if from == "Seated" {
+            world(lua)?.fire(hum, "Seated", vec![Value::Boolean(false), Value::Nil]);
+        } else if from == "Died" || from == "Dead" {
+            fire_one("Died", false)?;
+        } else {
+            fire_one(ev, false)?;
+        }
+    }
+    if let Some(ev) = state_event(to) {
+        if to == "Seated" {
+            world(lua)?.fire(hum, "Seated", vec![Value::Boolean(true), Value::Nil]);
+        } else {
+            fire_one(ev, true)?;
+        }
+    }
+    if let (Some(fe), Some(te)) = (
+        crate::ltypes::LEnumItem::from_name("HumanoidStateType", from),
+        crate::ltypes::LEnumItem::from_name("HumanoidStateType", to),
+    ) {
+        let fv = crate::ltypes::enum_value(lua, fe)?;
+        let tv = crate::ltypes::enum_value(lua, te)?;
+        world(lua)?.fire(hum, "StateChanged", vec![fv, tv]);
+    }
+    Ok(())
+}
+
+fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
+    let hums: Vec<Ref> = {
+        let w = match world(lua) {
+            Ok(w) => w,
+            Err(_) => return Ok(()),
+        };
+        let d = w.d();
+        let Some(ws) = d.workspace() else { return Ok(()) };
+        d.dom
+            .descendants_of(ws)
+            .filter(|i| i.class == "Humanoid" && hum_in_workspace(d, i.referent()))
+            .map(|i| i.referent())
+            .collect()
+    };
+    let mut hums = hums;
+    let _ = with_hums(lua, |st| {
+        if !st.physics_hums.is_empty() {
+            hums.retain(|h| !st.physics_hums.contains(h));
+        }
+    });
+    for h in hums {
+        let (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, requires_neck, has_neck, jump_ok, side, cur_state, dead_disabled, fall_disabled, jump_disabled, sit_disabled, ps_disabled) = {
+            let w = world(lua)?;
+            let d = w.d();
+            let eval_on = hum_eval_on(d, h);
+            let root = hum_root(d, h);
+            let health = hum_health(d, h);
+            let jump_set = matches!(d.prop(h, "Jump"), Some(Variant::Bool(true)));
+            let sit_set = matches!(d.prop(h, "Sit"), Some(Variant::Bool(true)));
+            let ps_set = matches!(d.prop(h, "PlatformStand"), Some(Variant::Bool(true)));
+            let break_joints = !matches!(d.prop(h, "BreakJointsOnDeath"), Some(Variant::Bool(false)));
+            let requires_neck = !matches!(d.prop(h, "RequiresNeck"), Some(Variant::Bool(false)));
+            let has_neck = if requires_neck && root.is_some() {
+                let parent = d.dom.get_by_ref(h).map(|i| i.parent()).unwrap_or(Ref::none());
+                let r15 = rustudio_render::scene::enum_u32(d.prop(h, "RigType")) == Some(1);
+                let torso_name = if r15 { "UpperTorso" } else { "Torso" };
+                let find_part = |name: &str| {
+                    d.dom.get_by_ref(parent).and_then(|pi| {
+                        pi.children().iter().copied().find(|&c| {
+                            d.dom.get_by_ref(c).is_some_and(|ci| {
+                                ci.name == name && rustudio_core::doc::is_a(ci.class.as_str(), "BasePart")
+                            })
+                        })
+                    })
+                };
+                match (find_part(torso_name), find_part("Head")) {
+                    (Some(torso), Some(head)) => d.dom.descendants_of(parent).any(|desc| {
+                        if desc.class == "NoCollisionConstraint" {
+                            return false;
+                        }
+                        let (p0, p1) = if rustudio_core::doc::is_a(desc.class.as_str(), "JointInstance")
+                            || desc.class == "WeldConstraint"
+                        {
+                            let p0 = match d.prop(desc.referent(), "Part0") {
+                                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                                _ => None,
+                            };
+                            let p1 = match d.prop(desc.referent(), "Part1") {
+                                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                                _ => None,
+                            };
+                            (p0, p1)
+                        } else if rustudio_core::doc::is_a(desc.class.as_str(), "Constraint") {
+                            let ap = |k: &str| match d.prop(desc.referent(), k) {
+                                Some(Variant::Ref(a)) if a.is_some() => rustudio_core::body::attachment_part(d, a),
+                                _ => None,
+                            };
+                            (ap("Attachment0"), ap("Attachment1"))
+                        } else {
+                            (None, None)
+                        };
+                        (p0 == Some(torso) && p1 == Some(head)) || (p0 == Some(head) && p1 == Some(torso))
+                    }),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let use_jp = !matches!(d.prop(h, "UseJumpPower"), Some(Variant::Bool(false)));
+            let jp = match d.prop(h, "JumpPower") {
+                Some(Variant::Float32(v)) => v,
+                _ => 50.0,
+            };
+            let jh = match d.prop(h, "JumpHeight") {
+                Some(Variant::Float32(v)) => v,
+                _ => 7.2,
+            };
+            let jump_ok = if use_jp { jp > 0.0 } else { jh > 0.0 };
+            let cur = w.humanoid_states.get(&h).copied().unwrap_or("Running");
+            let dis = w.states_disabled.get(&h);
+            let dead_dis = dis.is_some_and(|s| s.contains("Dead"));
+            let fall_dis = dis.is_some_and(|s| s.contains("FallingDown"));
+            let jump_dis = dis.is_some_and(|s| s.contains("Jumping"));
+            let sit_dis = dis.is_some_and(|s| s.contains("Seated"));
+            let ps_dis = dis.is_some_and(|s| s.contains("PlatformStanding"));
+            (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, requires_neck, has_neck, jump_ok, w.side, cur, dead_dis, fall_dis, jump_dis, sit_dis, ps_dis)
+        };
+        if !eval_on {
+            continue;
+        }
+        let free_now = match root {
+            Some(r) => {
+                let w = world(lua)?;
+                hum_root_free(w.d(), r)
+            }
+            None => false,
+        };
+        let (fresh, owned, was_healthy, lived, lost_neck, asked, kept_state) = with_hums(lua, |st| {
+            let k = st.kept.entry(h).or_insert_with(|| HumKept {
+                fresh: true,
+                was_in_ws: true,
+                state: Some("Running"),
+                ..Default::default()
+            });
+            if !k.was_in_ws {
+                k.fresh = true;
+                k.was_in_ws = true;
+                k.state = Some("Running");
+                k.owned = false;
+                k.neck = false;
+            }
+            if free_now {
+                k.owned = true;
+            }
+            let lost_neck = k.neck && !has_neck && requires_neck;
+            k.neck = has_neck;
+            if root.is_some() && health > 0.0 {
+                k.lived = true;
+            }
+            let prev_healthy = k.healthy[1];
+            k.healthy = [prev_healthy, root.is_some() && health > 0.0];
+            let moves = k.owned && root.is_some();
+            let asked = k.asked.take().filter(|_| moves);
+            let fresh = if root.is_none() && k.fresh {
+                false
+            } else {
+                std::mem::take(&mut k.fresh)
+            };
+            (fresh, k.owned, prev_healthy, k.lived, lost_neck, asked, k.state)
+        })?;
+        let cur_state = kept_state.unwrap_or(cur_state);
+        let moves = owned && root.is_some();
+        let mut next: Option<&'static str> = None;
+        if let Some(req) = asked {
+            let norm = match req {
+                "RunningNoPhysics" | "StrafingNoPhysics" => "Running",
+                other => other,
+            };
+            if norm != "None" && norm != cur_state {
+                next = Some(norm);
+            }
+        }
+        if next.is_none() && cur_state != "Dead" {
+            if ((lived && health <= 0.0) || lost_neck) && !dead_disabled && (moves || side == Side::Server) {
+                next = Some("Dead");
+            } else if root.is_some() {
+                if jump_set
+                    && moves
+                    && free_now
+                    && matches!(cur_state, "Running" | "Seated" | "PlatformStanding")
+                    && !jump_disabled
+                    && jump_ok
+                {
+                    next = Some("Jumping");
+                } else {
+                    let seat = sit_set && !sit_disabled;
+                    let stand = ps_set && !ps_disabled;
+                    next = match cur_state {
+                        "Physics" => None,
+                        "Seated" if moves && stand => Some("PlatformStanding"),
+                        "Seated" if moves && !sit_set => Some("Running"),
+                        "Seated" if !sit_set && stand => Some("PlatformStanding"),
+                        "Seated" => None,
+                        "PlatformStanding" if seat => Some("Seated"),
+                        "PlatformStanding" if moves && !ps_set => Some("Running"),
+                        "PlatformStanding" => None,
+                        _ if seat => Some("Seated"),
+                        _ if stand => Some("PlatformStanding"),
+                        _ if !owned && cur_state == "Running" && !fall_disabled => Some("FallingDown"),
+                        _ if !moves => None,
+                        "GettingUp" | "Climbing" => Some("Running"),
+                        "Jumping" => Some("Freefall"),
+                        "Swimming" => Some("GettingUp"),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        let _ = fresh;
+        if let Some(to) = next {
+            if (cur_state == "Seated" || to == "Dead") && sit_set {
+                store_prop(lua, h, "Sit", Variant::Bool(false))?;
+            }
+            if (cur_state == "PlatformStanding" || to == "Dead") && ps_set {
+                store_prop(lua, h, "PlatformStand", Variant::Bool(false))?;
+            }
+            if jump_set {
+                store_prop(lua, h, "Jump", Variant::Bool(false))?;
+            }
+            if to == "Dead" {
+                if health > 0.0 {
+                    store_prop(lua, h, "Health", Variant::Float32(0.0))?;
+                    world(lua)?.fire(h, "HealthChanged", vec![Value::Number(0.0)]);
+                }
+                if break_joints && was_healthy && moves {
+                    let parent = world(lua)?.d().dom.get_by_ref(h).map(|i| i.parent());
+                    if let Some(model) = parent {
+                        if model.is_some() {
+                            let joints: Vec<Ref> = {
+                                let w = world(lua)?;
+                                let d = w.d();
+                                d.dom
+                                    .descendants_of(model)
+                                    .filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "JointInstance"))
+                                    .map(|i| i.referent())
+                                    .collect()
+                            };
+                            for j in joints {
+                                if world(lua)?.d().exists(j) {
+                                    let _ = set_parent(lua, j, Ref::none());
+                                }
+                            }
+                        }
+                    }
+                }
+                if side == Side::Server && health < 0.0 {
+                    store_prop(lua, h, "Health", Variant::Float32(0.0))?;
+                    world(lua)?.fire(h, "HealthChanged", vec![Value::Number(0.0)]);
+                }
+            }
+            with_hums(lua, |st| {
+                if let Some(k) = st.kept.get_mut(&h) {
+                    k.state = Some(to);
+                }
+            })?;
+            world(lua)?.humanoid_states.insert(h, to);
+            fire_hum_state_events(lua, h, cur_state, to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Drops a Humanoid's per-Ref runtime state (SetStateEnabled, the state
+/// machine's data): a copy Instance:Clone recycles from a rolled-back
+/// prediction (runtime.rs) keeps its Ref but starts like a fresh copy.
+pub fn forget_recycled(lua: &Lua, hum: Ref) {
+    if let Ok(mut w) = world(lua) {
+        w.states_disabled.remove(&hum);
+        w.humanoid_states.remove(&hum);
+    }
+    let _ = with_hums(lua, |st| st.kept.remove(&hum));
+}
+
+/// Non-serialized runtime Humanoid properties reset on Clone (Studio
+/// parity): Instance:Clone (runtime.rs) calls this on the copy.
+pub fn reset_cloned_humanoid(inst: &mut rbx_dom_weak::Instance) {
+    if inst.class != "Humanoid" {
+        return;
+    }
+    for k in ["WalkToPoint", "WalkToPart", "PlatformStand", "Sit", "Jump", "CameraOffset", "TargetPoint"] {
+        inst.properties.remove(&rbx_dom_weak::ustr(k));
+    }
+}
+
 fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
-        "SetStateEnabled" => {
-            let e = opt_ud::<crate::ltypes::LEnumItem>(&arg_at(args, 1))
-                .filter(|e| e.enum_type == "HumanoidStateType")
-                .ok_or_else(|| rt_err("SetStateEnabled: HumanoidStateType expected"))?;
-            let on = !matches!(arg_at(args, 2), Value::Boolean(false) | Value::Nil);
-            {
-                let mut w = world(lua)?;
-                let set = w.states_disabled.entry(this).or_default();
-                if on {
-                    set.remove(&*e.name);
+        "GetState" => {
+            let state_name = {
+                let w = world(lua)?;
+                let d = w.d();
+                if !hum_eval_on(d, this) {
+                    drop(w);
+                    with_hums(lua, |st| st.kept.get(&this).and_then(|k| k.unevaluated).unwrap_or("FallingDown"))?
+                } else if !hum_in_workspace(d, this) {
+                    drop(w);
+                    with_hums(lua, |st| {
+                        if let Some(k) = st.kept.get_mut(&this) {
+                            k.was_in_ws = false;
+                            k.fresh = true;
+                            k.state = None;
+                        }
+                    })?;
+                    "None"
                 } else {
-                    set.insert(e.name.to_string());
+                    let fallback = w.humanoid_states.get(&this).copied().unwrap_or("Running");
+                    drop(w);
+                    with_hums(lua, |st| {
+                        if st.physics_hums.contains(&this) {
+                            None
+                        } else {
+                            st.kept.get(&this).and_then(|k| k.state)
+                        }
+                    })?
+                    .unwrap_or(fallback)
                 }
-                w.requests.state_enabled.push((this, e.name.to_string(), on));
+            };
+            match crate::ltypes::LEnumItem::from_name("HumanoidStateType", state_name) {
+                Some(item) => Ok(MultiValue::from_iter([crate::ltypes::enum_value(lua, item)?])),
+                None => Ok(MultiValue::from_iter([Value::Nil])),
             }
-            // Studio fires StateEnabledChanged on every call, changed or not.
-            let item = crate::ltypes::enum_value(lua, e)?;
-            world(lua)?.fire(this, "StateEnabledChanged", vec![item, Value::Boolean(on)]);
+        }
+        "ChangeState" => {
+            let to = hum_state_arg(args, 1, Some("None"))?;
+            let (eval_on, in_ws) = {
+                let w = world(lua)?;
+                (hum_eval_on(w.d(), this), hum_in_workspace(w.d(), this))
+            };
+            if !eval_on {
+                if to != "None" {
+                    let from = with_hums(lua, |st| {
+                        let k = st.kept.entry(this).or_default();
+                        let prev = k.unevaluated.unwrap_or("Running");
+                        k.unevaluated = Some(to);
+                        prev
+                    })?;
+                    if to != from {
+                        fire_hum_state_events(lua, this, from, to)?;
+                    }
+                }
+                return Ok(MultiValue::new());
+            }
+            if !in_ws {
+                return Ok(MultiValue::new());
+            }
+            world(lua)?.requests.change_state.push((this, to.to_string()));
+            with_hums(lua, |st| {
+                st.kept.entry(this).or_insert_with(|| HumKept {
+                    fresh: true,
+                    was_in_ws: true,
+                    ..Default::default()
+                }).asked = Some(to);
+            })?;
+            Ok(MultiValue::new())
+        }
+        "TakeDamage" => {
+            let amount = hum_float_arg(lua, args, 1)?;
+            let (server_rootless, protected, old_h) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let rootless = w.side == Side::Server && hum_root(d, this).is_none();
+                (rootless, hum_protected(d, this), hum_health(d, this))
+            };
+            if server_rootless {
+                // Preserve existing server rootless unit tests (runtime.rs).
+                let shielded = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    d.dom.get_by_ref(this).map(|i| i.parent())
+                        .is_some_and(|p| d.find_child(p, "ForceField").is_some())
+                };
+                if !shielded && old_h > 0.0 {
+                    let next = (old_h - amount).clamp(0.0, hum_max_health(world(lua)?.d(), this));
+                    store_prop(lua, this, "Health", Variant::Float32(next))?;
+                    if next != old_h {
+                        world(lua)?.fire(this, "HealthChanged", vec![Value::Number(f64::from(next))]);
+                        if next <= 0.0 {
+                            world(lua)?.died.push(this);
+                            world(lua)?.fire(this, "Died", vec![]);
+                        }
+                    }
+                }
+                return Ok(MultiValue::new());
+            }
+            if !protected {
+                let hurt = old_h - amount;
+                let changed = if hurt.is_nan() && old_h.is_nan() { false } else { hurt != old_h };
+                if changed {
+                    store_prop(lua, this, "Health", Variant::Float32(hurt))?;
+                    world(lua)?.fire(this, "HealthChanged", vec![Value::Number(f64::from(hurt))]);
+                }
+            }
+            Ok(MultiValue::new())
+        }
+        "MoveTo" => {
+            let part_val = arg_at(args, 2);
+            let part_ref = match &part_val {
+                Value::Nil => None,
+                other => {
+                    let Some(r) = opt_inst(other) else {
+                        return Err(rt_err("Unable to cast value to Object"));
+                    };
+                    Some(r)
+                }
+            };
+            let pt_val = arg_at(args, 1);
+            if matches!(pt_val, Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let point = match &pt_val {
+                Value::Vector(v) => Vec3::new(v.x(), v.y(), v.z()),
+                _ => opt_ud::<crate::ltypes::LVector3>(&pt_val)
+                    .map(|lv| lv.0)
+                    .ok_or_else(|| {
+                        rt_err(format!(
+                            "Unable to cast {} to Vector3",
+                            crate::runtime::ext::cast_type_name(&pt_val)
+                        ))
+                    })?,
+            };
+            let (base_part, local) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let bp = part_ref.filter(|&r| {
+                    d.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "BasePart"))
+                });
+                let loc = match bp.and_then(|r| rustudio_render::scene::xform_of(d, r)) {
+                    Some(xf) => {
+                        let off = point - xf.pos;
+                        Vec3::new(xf.rot.x_axis.dot(off), xf.rot.y_axis.dot(off), xf.rot.z_axis.dot(off))
+                    }
+                    None => point,
+                };
+                (bp, loc)
+            };
+            let prev_part = match world(lua)?.d().prop(this, "WalkToPart") {
+                Some(Variant::Ref(r)) if !r.is_none() => Some(r),
+                _ => None,
+            };
+            if prev_part != base_part {
+                store_prop(lua, this, "WalkToPart", Variant::Ref(base_part.unwrap_or(Ref::none())))?;
+            }
+            let prev_pt = rustudio_render::scene::vec3_of(world(lua)?.d().prop(this, "WalkToPoint"));
+            store_prop(
+                lua,
+                this,
+                "WalkToPoint",
+                Variant::Vector3(rbx_dom_weak::types::Vector3::new(local.x, local.y, local.z)),
+            )?;
+            if prev_pt == Some(local) {
+                notify_prop_in(lua, this, "WalkToPoint");
+            }
+            let prev_md = rustudio_render::scene::vec3_of(world(lua)?.d().prop(this, "MoveDirection")).unwrap_or(Vec3::ZERO);
+            if prev_md != Vec3::ZERO {
+                store_prop(
+                    lua,
+                    this,
+                    "MoveDirection",
+                    Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
+                )?;
+            }
+            world(lua)?.requests.move_to.push((this, point));
+            Ok(MultiValue::new())
+        }
+        "SetStateEnabled" => {
+            // Cast arg 2 (enabled) first, then arg 1 (state), matching Studio.
+            let on = hum_switch_arg(args, 2)?;
+            let state_name = hum_state_arg(args, 1, None)?;
+            if state_name != "None" {
+                {
+                    let mut w = world(lua)?;
+                    let set = w.states_disabled.entry(this).or_default();
+                    if on {
+                        set.remove(state_name);
+                    } else {
+                        set.insert(state_name.to_string());
+                    }
+                    w.requests.state_enabled.push((this, state_name.to_string(), on));
+                }
+                if let Some(e) = crate::ltypes::LEnumItem::from_name("HumanoidStateType", state_name) {
+                    let item = crate::ltypes::enum_value(lua, e)?;
+                    world(lua)?.fire(this, "StateEnabledChanged", vec![item, Value::Boolean(on)]);
+                }
+            }
             Ok(MultiValue::new())
         }
         "GetStateEnabled" => {
-            let off = opt_ud::<crate::ltypes::LEnumItem>(&arg_at(args, 1)).is_some_and(|e| {
-                world(lua)
+            let state_name = hum_state_arg(args, 1, None)?;
+            let on = if state_name == "None" {
+                true
+            } else {
+                !world(lua)
                     .ok()
-                    .and_then(|w| w.states_disabled.get(&this).map(|s| s.contains(&*e.name)))
+                    .and_then(|w| w.states_disabled.get(&this).map(|s| s.contains(state_name)))
                     .unwrap_or(false)
-            });
-            Ok(MultiValue::from_iter([Value::Boolean(!off)]))
+            };
+            Ok(MultiValue::from_iter([Value::Boolean(on)]))
+        }
+        "GetCanCollideOnDeath" => {
+            let part = opt_inst(&arg_at(args, 1))
+                .ok_or_else(|| rt_err("GetCanCollideOnDeath must be passed a non-nil part."))?;
+            let fallback = !matches!(arg_at(args, 2), Value::Nil | Value::Boolean(false));
+            let rules = state(lua).collision_rules.get(&this).copied();
+            let w = world(lua)?;
+            let v = can_collide_on_death(w.d(), this, part, rules).unwrap_or(fallback);
+            Ok(MultiValue::from_iter([Value::Boolean(v)]))
         }
         "SetDesiredAngle" => {
             let v = match arg_at(args, 1) {
@@ -338,12 +1169,21 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
             let index = match arg_at(args, 1) {
                 Value::Number(n) => n as i64,
                 Value::Integer(n) => n as i64,
+                Value::String(ref s) => {
+                    let txt = s.to_string_lossy();
+                    txt.trim().parse::<f64>().map(|n| n as i64).map_err(|_| {
+                        rt_err("Unable to cast string to int")
+                    })?
+                }
                 Value::Nil if !name.starts_with("GetNode") => 0,
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
                 ref v => {
-                    return Err(rt_err(format!(
-                        "Unable to cast {} to int",
+                    let ty = if matches!(v, Value::Table(_)) {
+                        "Array".to_string()
+                    } else {
                         anim_types::cast_name(v)
-                    )))
+                    };
+                    return Err(rt_err(format!("Unable to cast {ty} to int")));
                 }
             };
             let st = state(lua).ik.get(&this).cloned();
@@ -366,6 +1206,12 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     match (class, key) {
         ("Animator", "EvaluationThrottled") => return Ok(Some(Value::Boolean(false))),
         ("Animator", "RootMotionWeight") => return Ok(Some(Value::Number(0.0))),
+        // Set when ApplyAvatarRulesAsync makes the single avatar collider,
+        // cleared when rules without it remove it.
+        ("Humanoid", "UsesAvatarCollider") => {
+            let on = state(lua).collision_rules.get(&r).is_some_and(|x| x.0);
+            return Ok(Some(Value::Boolean(on)));
+        }
         ("Animator", "RootMotion") => {
             return Ok(Some(mlua::IntoLua::into_lua(
                 crate::ltypes::LCFrame(anim_ik::ident()),
@@ -398,10 +1244,14 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             if class == "VelocityMotor" {
                 return Ok(Some(Value::Boolean(false)));
             }
-            if w.mode == RunMode::Edit && matches!(class, "Rotate" | "RotateV" | "RotateP") {
+            let d = w.d();
+            if !matches!(class, "Rotate" | "RotateV" | "RotateP") {
+                let on = super::world::part::with_graph(d, |g| g.is_rigid_active(d, r));
+                return Ok(Some(Value::Boolean(on)));
+            }
+            if w.mode == RunMode::Edit {
                 return Ok(Some(Value::Boolean(false)));
             }
-            let d = w.d();
             let part = |k: &str| match d.prop(r, k) {
                 Some(Variant::Ref(p))
                     if p.is_some()
@@ -442,12 +1292,74 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
 }
 
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
-    match class {
-        "IKControl" | "Motor" | "Motor6D" => {
+    match (class, key) {
+        ("Humanoid", "Health") => {
+            let server_rootless = {
+                let w = world(lua)?;
+                w.side == Side::Server && hum_root(w.d(), r).is_none()
+            };
+            if server_rootless {
+                return Ok(false);
+            }
+            let n = match value {
+                Value::Number(v) => *v as f32,
+                Value::Integer(v) => *v as f32,
+                Value::String(_) => lua.coerce_number(value.clone())?.unwrap_or(0.0) as f32,
+                _ => 0.0,
+            };
+            let (old_h, max_h) = {
+                let w = world(lua)?;
+                (hum_health(w.d(), r), hum_max_health(w.d(), r))
+            };
+            let clamped = if n.is_nan() { n } else { n.clamp(0.0, max_h) };
+            if clamped > 0.0 {
+                with_hums(lua, |st| {
+                    st.kept.entry(r).or_insert_with(|| HumKept { fresh: true, ..Default::default() }).lived = true;
+                })?;
+            }
+            if clamped != old_h {
+                store_prop(lua, r, "Health", Variant::Float32(clamped))?;
+                world(lua)?.fire(r, "HealthChanged", vec![Value::Number(f64::from(clamped))]);
+            }
+            Ok(true)
+        }
+        ("Humanoid", "MaxHealth") => {
+            let server_rootless = {
+                let w = world(lua)?;
+                w.side == Side::Server && hum_root(w.d(), r).is_none()
+            };
+            if server_rootless {
+                return Ok(false);
+            }
+            let n = match value {
+                Value::Number(v) => *v as f32,
+                Value::Integer(v) => *v as f32,
+                Value::String(_) => lua.coerce_number(value.clone())?.unwrap_or(0.0) as f32,
+                _ => 0.0,
+            };
+            let clamped = if n.is_nan() { 0.0 } else { n.max(0.0) };
+            // (Compared with the stored value, not hum_max_health's: a place
+            // file's -1 or NaN reads as 0 there but must still be replaced.)
+            let (old_m, cur_h) = {
+                let w = world(lua)?;
+                let stored = match w.d().prop(r, "MaxHealth") {
+                    Some(Variant::Float32(m)) => m,
+                    Some(Variant::Float64(m)) => m as f32,
+                    _ => 100.0,
+                };
+                (stored, hum_health(w.d(), r))
+            };
+            if clamped != old_m {
+                store_prop(lua, r, "MaxHealth", Variant::Float32(clamped))?;
+                world(lua)?.fire(r, "HealthChanged", vec![Value::Number(f64::from(cur_h))]);
+            }
+            Ok(true)
+        }
+        ("IKControl" | "Motor" | "Motor6D", _) => {
             state(lua).dirty = true;
             Ok(false)
         }
-        "RTAnimationTracker" | "AnimationStreamTrack" => {
+        ("RTAnimationTracker" | "AnimationStreamTrack", _) => {
             let f: Function = lua.named_registry_value("rs_anim_writes")?;
             f.call((inst_value(lua, r)?, class, key, value.clone()))
         }
@@ -552,6 +1464,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "__rs_anim_joint_upgrade",
         lua.create_function(|lua, ()| Ok(crate::rig::joint_upgrade(world(lua)?.d())))?,
+    )?;
+    // ApplyAvatarRulesAsync's collision rules, for UsesAvatarCollider and
+    // GetCanCollideOnDeath: (humanoid, made the single collider, BodyPartsCollidableOnDeath).
+    lua.globals().set(
+        "__rs_anim_collision_rules",
+        lua.create_function(|lua, (h, single, collidable): (Value, bool, bool)| {
+            let h = opt_inst(&h).ok_or_else(|| rt_err("Humanoid expected"))?;
+            state(lua).collision_rules.insert(h, (single, collidable));
+            Ok(())
+        })?,
     )?;
     lua.globals().set(
         "__rs_anim_joint_spec",
@@ -720,21 +1642,38 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
 ///   w_part1 = w_part0 + R_part0 * (axis_angle(delta.rot) / dt)
 /// Skipped when Part1 is anchored or joined to an anchored part via an enabled joint.
 fn apply_joint_velocities(lua: &Lua, arg: &Value) -> mlua::Result<()> {
+    if matches!(arg, Value::Nil) {
+        return Err(rt_err("Argument 1 missing or nil"));
+    }
     let Value::Table(tbl) = arg else {
-        return Ok(());
+        return Err(rt_err("motors must be an array."));
     };
-    let mut motors: Vec<Ref> = Vec::new();
+    let mut max_idx: usize = 0;
+    let mut count: usize = 0;
     for pair in tbl.pairs::<Value, Value>() {
-        let (_, v) = pair?;
-        if let Some(r) = opt_inst(&v) {
-            motors.push(r);
-        } else if let Value::Table(sub) = v {
-            if let Ok(first) = sub.get::<Value>(1) {
-                if let Some(r) = opt_inst(&first) {
-                    motors.push(r);
-                }
-            }
+        let (k, _) = pair?;
+        let idx = match k {
+            Value::Integer(i) if i >= 1 => i as usize,
+            Value::Number(n) if n >= 1.0 && n.fract() == 0.0 => n as usize,
+            _ => return Err(rt_err("motors must be an array.")),
+        };
+        max_idx = max_idx.max(idx);
+        count += 1;
+    }
+    if count != max_idx {
+        return Err(rt_err("motors must be an array."));
+    }
+    let mut motors: Vec<Ref> = Vec::with_capacity(count);
+    for i in 1..=count {
+        let v: Value = tbl.raw_get(i)?;
+        let Some(r) = opt_inst(&v) else {
+            return Err(rt_err(format!("Value at index {i} was not an instance.")));
+        };
+        let is_m6d = world(lua)?.d().class_of(r).is_some_and(|c| c == "Motor6D");
+        if !is_m6d {
+            return Err(rt_err(format!("Value at index {i} was not a Motor6D.")));
         }
+        motors.push(r);
     }
     if motors.is_empty() {
         return Ok(());
@@ -896,6 +1835,122 @@ mod tests {
         }
         let output = rt.leave().output;
         assert!(output.iter().any(|(_, s)| s.contains("anim-pass")), "{output:?}");
+    }
+
+    /// Studio 0.750 (server Script in Play): MaxHealth = -1 and MaxHealth =
+    /// 0/0 both store 0 and leave Health at 100; a later Health = 5 then
+    /// reads 0. Before, a negative or NaN MaxHealth set on a rootless
+    /// Humanoid panicked in f32::clamp on the next Health write or TakeDamage.
+    #[test]
+    fn negative_or_nan_max_health_stores_zero() {
+        run(r#"
+local function eq(a, b, what) assert(a == b, what .. ": " .. tostring(a) .. " ~= " .. tostring(b)) end
+for _, bad in {-1, 0/0} do
+    local h = Instance.new("Humanoid")
+    h.MaxHealth = bad
+    eq(h.MaxHealth, 0, "rootless MaxHealth")
+    eq(h.Health, 100, "rootless Health")
+    h:TakeDamage(1)
+    local m = Instance.new("Model")
+    local root = Instance.new("Part") root.Name = "HumanoidRootPart" root.Anchored = true root.Parent = m
+    local r = Instance.new("Humanoid")
+    r.MaxHealth = bad
+    r.Parent = m
+    m.Parent = workspace
+    r.Health = 5
+    eq(r.Health, 0, "rooted Health after MaxHealth " .. tostring(bad))
+    r.MaxHealth = bad
+    eq(r.MaxHealth, 0, "rooted MaxHealth")
+end
+print("anim-pass")
+"#, 1);
+    }
+
+    /// A place file can hold MaxHealth = -1 or NaN; writing 0 to a rooted
+    /// Humanoid's MaxHealth then stores 0 (the setter compares with what is
+    /// stored, not with the value read as >= 0).
+    #[test]
+    fn max_health_zero_replaces_a_loaded_invalid_value() {
+        run_with(
+            r#"
+for _, name in {"Negative", "NaN"} do
+    local h = workspace[name].Humanoid
+    h.MaxHealth = 0
+    assert(h.MaxHealth == 0, name .. " MaxHealth reads " .. tostring(h.MaxHealth))
+end
+print("anim-pass")
+"#,
+            1,
+            |d| {
+                let ws = d.workspace().unwrap();
+                for (name, bad) in [("Negative", -1.0f32), ("NaN", f32::NAN)] {
+                    let m = d.dom.insert(ws, InstanceBuilder::new("Model").with_name(name));
+                    d.dom.insert(
+                        m,
+                        InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("Anchored", true),
+                    );
+                    d.dom.insert(m, InstanceBuilder::new("Humanoid").with_name("Humanoid").with_property("MaxHealth", bad));
+                }
+            },
+        );
+    }
+
+    /// Humanoid:Clone leaves out the properties that are not saved (Jump,
+    /// Sit, WalkToPoint and the like), as #147 made it; Clone itself is
+    /// Instance:Clone now (runtime.rs).
+    #[test]
+    fn humanoid_clone_resets_unsaved_properties() {
+        run(r#"
+local h = Instance.new("Humanoid")
+h.Jump = true
+h.Sit = true
+h.WalkToPoint = Vector3.new(1, 2, 3)
+h.CameraOffset = Vector3.new(0, 1, 0)
+local c = h:Clone()
+assert(c.Jump == false and c.Sit == false, "Jump / Sit copied")
+assert(c.WalkToPoint == Vector3.zero, "WalkToPoint copied: " .. tostring(c.WalkToPoint))
+assert(c.CameraOffset == Vector3.zero, "CameraOffset copied")
+print("anim-pass")
+"#, 1);
+    }
+
+    /// A Humanoid's state machine data goes with it once the collector
+    /// frees it (an NPC spawner kept every Humanoid it ever made).
+    #[test]
+    fn freed_humanoids_leave_no_state_machine_data() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+for i = 1, 20 do
+    local m = Instance.new("Model")
+    local root = Instance.new("Part") root.Name = "HumanoidRootPart" root.Parent = m
+    local h = Instance.new("Humanoid") h.Parent = m
+    m.Parent = workspace
+    h.Health = 50
+    m:Destroy()
+end
+"#,
+            )
+            .set_name("@ServerScriptService.Script")
+            .exec()
+            .unwrap();
+        rt.dispatch();
+        let kept = |rt: &Runtime| rt.lua.app_data_ref::<super::HumStore>().map_or(0, |s| s.kept.len());
+        assert_eq!(kept(&rt), 20, "the Health writes should have made state machine data");
+        for _ in 0..100 {
+            let _ = rt.lua.gc_collect();
+            let _ = rt.lua.gc_collect();
+            rt.collect(&|_| false, usize::MAX);
+            if rt.world_mut().is_some_and(|w| w.orphans.is_empty()) {
+                break;
+            }
+        }
+        assert!(rt.world_mut().is_some_and(|w| w.orphans.is_empty()), "the destroyed models were not freed");
+        assert_eq!(kept(&rt), 0, "freed Humanoids still have state machine data");
+        rt.leave();
     }
 
     #[test]
@@ -1408,5 +2463,56 @@ print("emote-by-id-pass")
             .collect::<Vec<_>>()
             .join("\n");
         assert!(log.contains("emote-by-id-pass"), "output: {log}");
+    }
+
+    /// Humanoid.UsesAvatarCollider and GetCanCollideOnDeath read the death /
+    /// collision state ApplyAvatarRulesAsync leaves: false and the fallback
+    /// before any rules; SingleCollider sets the flag and gives body parts
+    /// BodyPartsCollidableOnDeath (the root false), other parts and R6 the
+    /// fallback; Default rules clear it again.
+    #[test]
+    fn avatar_collider_flags_follow_the_collision_rules() {
+        run(r#"
+local m = Instance.new("Model")
+local function part(name) local p = Instance.new("Part", m); p.Name = name; return p end
+local root, head, torso, tool = part("HumanoidRootPart"), part("Head"), part("UpperTorso"), part("Sword")
+local h = Instance.new("Humanoid", m)
+h.RigType = Enum.HumanoidRigType.R15
+m.Parent = workspace
+local stray = Instance.new("Part", workspace); stray.Name = "Head"
+assert(h.UsesAvatarCollider == false)
+assert(h:GetCanCollideOnDeath(head, true) == true and h:GetCanCollideOnDeath(head, false) == false)
+assert(select(2, pcall(h.GetCanCollideOnDeath, h, nil, true)) == "GetCanCollideOnDeath must be passed a non-nil part.")
+local function rules(mode, onDeath)
+    local r = Instance.new("AvatarRules")
+    local c = Instance.new("AvatarCollisionRules", r)
+    c.CollisionMode = mode
+    c.BodyPartsCollidableOnDeath = onDeath
+    return r
+end
+h:ApplyAvatarRulesAsync(rules(Enum.AvatarSettingsCollisionMode.SingleCollider, true))
+assert(h.UsesAvatarCollider == true)
+assert(h:GetCanCollideOnDeath(head, false) == true and h:GetCanCollideOnDeath(torso, false) == true)
+assert(h:GetCanCollideOnDeath(root, true) == false, "the root never collides on death")
+assert(h:GetCanCollideOnDeath(tool, false) == false and h:GetCanCollideOnDeath(tool, true) == true)
+assert(h:GetCanCollideOnDeath(m.CollisionPart, true) == true, "the collider is not a body part")
+assert(h:GetCanCollideOnDeath(stray, false) == false, "not a child of the character")
+h.Health = 0
+assert(h.UsesAvatarCollider == true and h:GetCanCollideOnDeath(head, false) == true)
+h:ApplyAvatarRulesAsync(rules(Enum.AvatarSettingsCollisionMode.SingleCollider, false))
+assert(h:GetCanCollideOnDeath(head, true) == false)
+-- Rules without the single collider: the flag clears; body parts are false
+-- while BodyPartsCollidableOnDeath is off, the fallback when it is on.
+h:ApplyAvatarRulesAsync(rules(Enum.AvatarSettingsCollisionMode.Default, false))
+assert(h.UsesAvatarCollider == false and m:FindFirstChild("CollisionPart") == nil)
+assert(h:GetCanCollideOnDeath(head, true) == false and h:GetCanCollideOnDeath(root, true) == false)
+h:ApplyAvatarRulesAsync(rules(Enum.AvatarSettingsCollisionMode.Default, true))
+assert(h:GetCanCollideOnDeath(head, true) == true and h:GetCanCollideOnDeath(head, false) == false)
+-- R6: every part is the fallback.
+h:ApplyAvatarRulesAsync(rules(Enum.AvatarSettingsCollisionMode.SingleCollider, true))
+h.RigType = Enum.HumanoidRigType.R6
+assert(h:GetCanCollideOnDeath(head, false) == false and h:GetCanCollideOnDeath(root, true) == true)
+print("anim-pass")
+"#, 5);
     }
 }

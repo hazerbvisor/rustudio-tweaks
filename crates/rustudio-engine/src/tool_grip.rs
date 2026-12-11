@@ -18,17 +18,26 @@ pub struct GrippedTool {
     pub turn_off_collide: bool,
 }
 
-fn grip_c0(d: &Document, hand: Ref) -> CFrame {
-    let att = d.find_named(hand, "RightGripAttachment").and_then(|a| match d.prop(a, "CFrame") {
-        Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-        _ => None,
-    });
+fn grip_c0(d: &Document, hand: Ref, r15: bool) -> CFrame {
+    let att = if r15 {
+        d.find_named(hand, "RightGripAttachment").and_then(|a| match d.prop(a, "CFrame") {
+            Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+            _ => None,
+        })
+    } else {
+        None
+    };
     let mut c0 = att.unwrap_or(Xform {
         pos: Vec3::new(0.0, -1.0, 0.0),
         rot: Mat3::IDENTITY,
     });
     if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
-        c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        // Exact -90° around X (avoids trig epsilon -4.37e-8 in cos(-pi/2)).
+        c0.rot = Mat3::from_cols(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
     }
     c0.to_cframe()
 }
@@ -77,11 +86,23 @@ pub fn gripped_tools(d: &Document, r: Ref, enters_ws: bool) -> Vec<GrippedTool> 
             let r15 = rustudio_render::scene::enum_u32(d.prop(hum, "RigType")).unwrap_or(0) != 0;
             let hand = child(model, if r15 { "RightHand" } else { "Right Arm" })?;
             let handle = child(t, "Handle")?;
+            let already_gripped = d.dom.get_by_ref(hand).is_some_and(|hi| {
+                hi.children().iter().any(|&c| {
+                    d.dom.get_by_ref(c).is_some_and(|wi| {
+                        wi.name == "RightGrip"
+                            && doc::is_a(&wi.class, "Weld")
+                            && matches!(wi.properties.get(&ustr("Part1")), Some(Variant::Ref(p1)) if *p1 == handle)
+                    })
+                })
+            });
+            if already_gripped {
+                return None;
+            }
             let turn_off_collide = matches!(d.prop(handle, "CanCollide"), Some(Variant::Bool(true)) | None);
             Some(GrippedTool {
                 hand,
                 handle,
-                c0: grip_c0(d, hand),
+                c0: grip_c0(d, hand, r15),
                 c1: grip_c1(d, t),
                 turn_off_collide,
             })
@@ -413,10 +434,9 @@ assert(p:Resize(Enum.NormalId.Left, 1) == true, "Resize Left failed")
 assert((p.Size - Vector3.new(5, 4, 2)).Magnitude < 1e-4, "Size mismatch Left: " .. tostring(p.Size))
 assert((p.Position - Vector3.new(-0.5, 6, 0)).Magnitude < 1e-4, "Pos mismatch Left: " .. tostring(p.Position))
 
--- Shrinking below minimum dimension returns false without changing size
-assert(p:Resize(Enum.NormalId.Right, -10) == false, "Expected false for excessive shrink")
-assert((p.Size - Vector3.new(5, 4, 2)).Magnitude < 1e-4, "Size mutated on failed resize")
-
+-- Shrinking below minimum dimension clamps to 0.001 and returns true (Roblox Studio parity)
+assert(p:Resize(Enum.NormalId.Right, -10) == true, "Expected true for clamped shrink")
+assert(math.abs(p.Size.X - 0.001) < 1e-4, "Size not clamped to 0.001: " .. tostring(p.Size))
 -- GuiBase3d Color (BrickColor) <-> Color3 sync on SelectionBox & SelectionPartLasso
 local sb = Instance.new("SelectionBox")
 sb.Color = BrickColor.new("Bright red")

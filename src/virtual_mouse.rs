@@ -55,6 +55,7 @@ pub const ACTION_DOWN: i32 = 0;
 pub const ACTION_UP: i32 = 1;
 pub const ACTION_MOVE: i32 = 2;
 pub const ACTION_CANCEL: i32 = 3;
+pub const ACTION_HOVER_MOVE: i32 = 7;
 pub const ACTION_SCROLL: i32 = 8;
 pub const ACTION_HOVER_EXIT: i32 = 10;
 pub const ACTION_BUTTON_PRESS: i32 = 11;
@@ -226,13 +227,13 @@ pub fn paint_virtual_cursor(ctx: &egui::Context) {
 
 fn push_op(op: VirtualMouseOp) {
     if let Ok(mut q) = QUEUE.lock() {
-        // Coalesce consecutive pure-motion ACTION_MOVE packets with matching
-        // button/capture/soft state and zero scroll so high-polling mice never
-        // flood egui.
+        // Coalesce consecutive pure-motion ACTION_MOVE / ACTION_HOVER_MOVE
+        // packets with matching button/capture/soft state and zero scroll so
+        // high-polling mice never flood egui.
         let coalesced = match (&op, q.last_mut()) {
             (
                 VirtualMouseOp::MouseCapture {
-                    action: ACTION_MOVE,
+                    action: a_new,
                     button_state: b_new,
                     action_button: 0,
                     dx: dx_new,
@@ -245,7 +246,7 @@ fn push_op(op: VirtualMouseOp) {
                     is_soft: soft_new,
                 },
                 Some(VirtualMouseOp::MouseCapture {
-                    action: ACTION_MOVE,
+                    action: a_old,
                     button_state: b_old,
                     action_button: 0,
                     dx: dx_old,
@@ -257,7 +258,9 @@ fn push_op(op: VirtualMouseOp) {
                     is_captured: cap_old,
                     is_soft: soft_old,
                 }),
-            ) if *b_old == *b_new
+            ) if matches!(*a_new, ACTION_MOVE | ACTION_HOVER_MOVE)
+                && *a_old == *a_new
+                && *b_old == *b_new
                 && *cap_old == *cap_new
                 && *soft_old == *soft_new
                 && *sx_new == 0.0
@@ -420,6 +423,83 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 vm.pos = screen_rect.center();
                 vm.drag_pos = vm.pos;
                 vm.initialized = true;
+            } else {
+                vm.pos.x = vm.pos.x.clamp(screen_rect.min.x, screen_rect.max.x);
+                vm.pos.y = vm.pos.y.clamp(screen_rect.min.y, screen_rect.max.y);
+                vm.drag_pos.x = vm.drag_pos.x.clamp(screen_rect.min.x, screen_rect.max.x);
+                vm.drag_pos.y = vm.drag_pos.y.clamp(screen_rect.min.y, screen_rect.max.y);
+            }
+        }
+    }
+
+    // Keep uncaptured OS/winit mouse position and button state mirrored into
+    // `VIRTUAL_MOUSE` so engaging Android pointer capture mid-RMB-drag never
+    // teleports the cursor to a stale position (e.g. pre-rotation center /
+    // bottom-left) or injects duplicate button presses (#156).
+    let has_touch = raw.events.iter().any(|e| matches!(e, Event::Touch { .. }));
+    if !has_touch {
+        if let Ok(mut vm) = VIRTUAL_MOUSE.lock() {
+            if !vm.is_captured && (!vm.soft_active || vm.active) {
+                for ev in &raw.events {
+                    match ev {
+                        Event::PointerMoved(p) => {
+                            let mut pos = *p;
+                            if screen_rect.is_positive() {
+                                pos.x = pos.x.clamp(screen_rect.min.x, screen_rect.max.x);
+                                pos.y = pos.y.clamp(screen_rect.min.y, screen_rect.max.y);
+                            }
+                            vm.pos = pos;
+                            vm.drag_pos = pos;
+                            vm.initialized = true;
+                            #[cfg(target_os = "android")]
+                            {
+                                vm.active = true;
+                            }
+                        }
+                        Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            ..
+                        } => {
+                            let mut p = *pos;
+                            if screen_rect.is_positive() {
+                                p.x = p.x.clamp(screen_rect.min.x, screen_rect.max.x);
+                                p.y = p.y.clamp(screen_rect.min.y, screen_rect.max.y);
+                            }
+                            vm.pos = p;
+                            vm.drag_pos = p;
+                            vm.initialized = true;
+                            let mask = match button {
+                                PointerButton::Primary => BUTTON_PRIMARY,
+                                PointerButton::Secondary => BUTTON_SECONDARY,
+                                PointerButton::Middle => BUTTON_TERTIARY,
+                                _ => 0,
+                            };
+                            if mask != 0 {
+                                if *pressed {
+                                    vm.buttons |= mask;
+                                    if mask == BUTTON_SECONDARY {
+                                        let can_lock = is_over_unobstructed_viewport(ctx, p);
+                                        vm.right_press_pos = can_lock.then_some(p);
+                                        vm.locked_look = can_lock;
+                                    }
+                                } else {
+                                    vm.buttons &= !mask;
+                                    if mask == BUTTON_SECONDARY {
+                                        vm.right_press_pos = None;
+                                        vm.locked_look = false;
+                                    }
+                                }
+                            }
+                            #[cfg(target_os = "android")]
+                            {
+                                vm.active = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -2832,6 +2912,77 @@ mod tests {
         assert!(!vm.is_visible(false));
         rs::set_virtual_mouse_auto_hide(false);
         assert!(vm.is_visible(false));
+    }
+
+    #[test]
+    fn android_winit_to_pointer_capture_rmb_drag_keeps_position_and_streams_deltas() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let portrait = Rect::from_min_max(Pos2::ZERO, Pos2::new(360.0, 800.0));
+        let landscape = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 360.0));
+        let mut vm = VirtualMousePad::new();
+
+        // First frame initializes in portrait (center = 180, 400).
+        let _ = pump_frame(&ctx, &mut vm, portrait, vec![]);
+
+        // Physical hardware mouse is detected (auto-hides soft virtual touchpad).
+        on_hardware_mouse_detected(true);
+        let _ = pump_frame(&ctx, &mut vm, landscape, vec![]);
+        run_show(&ctx, &mut vm, landscape);
+
+        // Rotate to landscape and move/press RMB via uncaptured winit events at (620, 140).
+        let rmb_pos = Pos2::new(620.0, 140.0);
+        let _ = pump_frame(
+            &ctx,
+            &mut vm,
+            landscape,
+            vec![
+                Event::PointerMoved(rmb_pos),
+                Event::PointerButton {
+                    pos: rmb_pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(cursor_pos(), None, "uncaptured hardware mouse uses the native OS cursor");
+        assert!(is_locked_look(), "RMB press over viewport should engage locked_look");
+
+        // Android grants pointer capture mid-drag and delivers captured ACTION_MOVE + ACTION_HOVER_MOVE.
+        on_pointer_capture_changed(true);
+        on_mouse_capture(ACTION_MOVE, 24.0, -12.0, BUTTON_SECONDARY, 0, 0.0, 0.0, -1.0, -1.0, true);
+        on_mouse_capture(ACTION_HOVER_MOVE, 10.0, 4.0, BUTTON_SECONDARY, 0, 0.0, 0.0, -1.0, -1.0, true);
+        let raw_drag = pump_frame(&ctx, &mut vm, landscape, vec![]);
+        let secondary_presses = raw_drag
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. }))
+            .count();
+        assert_eq!(secondary_presses, 0, "entering capture while RMB is held must not inject duplicate press");
+        let total_delta: Vec2 = raw_drag
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::MouseMoved(d) => Some(*d),
+                _ => None,
+            })
+            .fold(Vec2::ZERO, |a, b| a + b);
+        assert!((total_delta.x - 34.0).abs() < 1e-3 && (total_delta.y + 8.0).abs() < 1e-3, "got {total_delta:?}");
+        assert_eq!(cursor_pos(), Some(rmb_pos), "cursor must not teleport away from RMB anchor");
+
+        // Releasing RMB while captured restores anchor and clears locked_look, then returns to native cursor.
+        on_mouse_capture(ACTION_BUTTON_RELEASE, 0.0, 0.0, 0, BUTTON_SECONDARY, 0.0, 0.0, -1.0, -1.0, true);
+        on_pointer_capture_changed(false);
+        let raw_rel = pump_frame(&ctx, &mut vm, landscape, vec![]);
+        assert!(!is_locked_look());
+        assert_eq!(cursor_pos(), None);
+        assert!(raw_rel.events.iter().any(|e| matches!(
+            e,
+            Event::PointerButton { pos, button: PointerButton::Secondary, pressed: false, .. }
+            if *pos == rmb_pos
+        )));
     }
 
     #[test]

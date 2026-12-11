@@ -5,7 +5,7 @@ use super::*;
 #[derive(Clone)]
 pub(crate) enum Payload {
     Plain(Xfer),
-    Shared(crate::sharedtable::Handle),
+    Shared(std::sync::Arc<crate::sharedtable::Shared>),
     Datatype(actor_datatype::Datatype),
     Table(std::sync::Arc<TableGraph>),
 }

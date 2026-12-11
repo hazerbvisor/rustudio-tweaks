@@ -168,7 +168,16 @@ pub struct GuiShare {
     pub custom_sorts: HashMap<Ref, Vec<Ref>>,
     /// Bumped whenever `custom_sorts` changes so cached ScreenGuis re-walk.
     pub custom_sorts_rev: u64,
-    /// A handle adornment is hovered or held (the scripts' hit test).
+    /// Effective styled properties applied by StyleSheets per document id,
+    /// isolated from DOM `Instance.properties` so scripts read own/default
+    /// values from `inst[k]` while layout & painting read the styled values
+    /// and concurrent documents (Edit / Server / Client) never clobber one another.
+    pub styled_by_doc: rustc_hash::FxHashMap<u64, Arc<StyledPropMap>>,
+    /// Maps a presentation mirror document id (from `RenderSnapshot::apply`) to
+    /// the live source document id whose `styled_by_doc` entry it displays.
+    pub styled_doc_alias: rustc_hash::FxHashMap<u64, u64>,
+    /// Bumped whenever `styled_by_doc` or `styled_doc_alias` changes so cached ScreenGuis re-walk.
+    pub styled_rev: u64,
     pub adorn_hot: bool,
     /// ... and it is a Handles / ArcHandles: the press is processed
     /// (UserInputService gameProcessed, no PluginMouse Button1Down: Studio,
@@ -236,6 +245,296 @@ impl Drop for ShareChannel {
         let was = self.0;
         SHARE_CHANNEL.with(|c| c.set(was));
     }
+}
+
+/// Isolated StyleSheet-applied property values per instance Ref.
+pub type StyledPropMap = rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<rbx_dom_weak::Ustr, Variant>>;
+
+static STYLED_REV: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+static HAS_STYLED: [std::sync::atomic::AtomicBool; 3] = [
+    std::sync::atomic::AtomicBool::new(false),
+    std::sync::atomic::AtomicBool::new(false),
+    std::sync::atomic::AtomicBool::new(false),
+];
+
+thread_local! {
+    /// `(doc_id, styled_rev, snapshot)` for the document currently entered on this thread.
+    static ACTIVE_STYLED: std::cell::RefCell<Option<(u64, u64, Arc<StyledPropMap>)>> = const { std::cell::RefCell::new(None) };
+    /// Fast-path cache for `alias_styled_doc` on the presentation thread: `(channel, mirror_id, source_id)`.
+    static LAST_STYLED_ALIAS: std::cell::Cell<(u8, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+/// RAII guard installing the active `GuiShare::styled_by_doc` snapshot for
+/// `doc_id` on this thread (zero-lock when unstyled or already entered at the current rev).
+pub(crate) struct StyledGuard {
+    prev: Option<Option<(u64, u64, Arc<StyledPropMap>)>>,
+}
+
+impl Drop for StyledGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            ACTIVE_STYLED.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+}
+
+/// Binds the current channel's styled-property snapshot for `doc_id` while the
+/// returned guard lives. Re-entrant calls for the same `(doc_id, styled_rev)` are no-ops.
+#[inline]
+pub(crate) fn enter_styled(doc_id: u64) -> StyledGuard {
+    use std::sync::atomic::Ordering;
+    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    if !HAS_STYLED[ch].load(Ordering::Acquire) {
+        let need_clear = ACTIVE_STYLED.with(|c| c.borrow().is_some());
+        if !need_clear {
+            return StyledGuard { prev: None };
+        }
+        let prev = ACTIVE_STYLED.with(|c| c.borrow_mut().take());
+        return StyledGuard { prev: Some(prev) };
+    }
+    let cur_rev = STYLED_REV[ch].load(Ordering::Acquire);
+    let already = ACTIVE_STYLED.with(|c| c.borrow().as_ref().is_some_and(|(id, rev, _)| *id == doc_id && *rev == cur_rev));
+    if already {
+        return StyledGuard { prev: None };
+    }
+    let snap = {
+        let sh = share();
+        let eff_id = sh.styled_doc_alias.get(&doc_id).copied().unwrap_or(doc_id);
+        sh.styled_by_doc
+            .get(&eff_id)
+            .filter(|m| !m.is_empty())
+            .map(|m| (sh.styled_rev, m.clone()))
+    };
+    let next = snap.map(|(rev, m)| (doc_id, rev, m));
+    let prev = ACTIVE_STYLED.with(|c| std::mem::replace(&mut *c.borrow_mut(), next));
+    StyledGuard { prev: Some(prev) }
+}
+
+/// Associates a presentation mirror document (`mirror_doc_id`) with the live
+/// source document (`source_doc_id`) so `enter_styled(mirror_doc_id)` reads the
+/// source document's StyleSheet overlay without copying it per snapshot.
+pub fn alias_styled_doc(mirror_doc_id: u64, source_doc_id: u64) {
+    use std::sync::atomic::Ordering;
+    if mirror_doc_id == source_doc_id {
+        return;
+    }
+    let ch = SHARE_CHANNEL.with(|c| c.get()).min(2);
+    if LAST_STYLED_ALIAS.with(|c| c.get()) == (ch, mirror_doc_id, source_doc_id) {
+        return;
+    }
+    let mut sh = share();
+    if sh.styled_doc_alias.get(&mirror_doc_id).copied() != Some(source_doc_id) {
+        sh.styled_doc_alias.insert(mirror_doc_id, source_doc_id);
+        if sh.styled_by_doc.contains_key(&source_doc_id) {
+            sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+            STYLED_REV[ch as usize].store(sh.styled_rev, Ordering::Release);
+        }
+    }
+    LAST_STYLED_ALIAS.with(|c| c.set((ch, mirror_doc_id, source_doc_id)));
+}
+
+/// Releases any retained StyleSheet overrides for a finished document so stopped
+/// Play sessions do not accumulate entries in `GuiShare::styled_by_doc`.
+pub fn clear_styled_doc(doc_id: u64) {
+    use std::sync::atomic::Ordering;
+    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    LAST_STYLED_ALIAS.with(|c| {
+        let (_, m, s) = c.get();
+        if m == doc_id || s == doc_id {
+            c.set((0, 0, 0));
+        }
+    });
+    let mut sh = share();
+    let removed_props = sh.styled_by_doc.remove(&doc_id).is_some();
+    let prev_aliases = sh.styled_doc_alias.len();
+    sh.styled_doc_alias.retain(|&m, &mut s| m != doc_id && s != doc_id);
+    if removed_props || sh.styled_doc_alias.len() != prev_aliases {
+        sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+        let has = !sh.styled_by_doc.is_empty();
+        let rev = sh.styled_rev;
+        HAS_STYLED[ch].store(has, Ordering::Release);
+        STYLED_REV[ch].store(rev, Ordering::Release);
+        ACTIVE_STYLED.with(|c| {
+            let mut slot = c.borrow_mut();
+            if slot.as_ref().is_some_and(|(id, _, _)| *id == doc_id) {
+                *slot = None;
+            }
+        });
+    }
+}
+/// Applies a batch of styled-property sets and deletions for `doc_id` into
+/// `GuiShare` and bumps `styled_rev` so layout and painting re-walk.
+pub(crate) fn update_styled_props(
+    doc_id: u64,
+    sets: &[(Ref, rbx_dom_weak::Ustr, Variant)],
+    dels: &[(Ref, Option<rbx_dom_weak::Ustr>)],
+) {
+    use std::sync::atomic::Ordering;
+    if sets.is_empty() && dels.is_empty() {
+        return;
+    }
+    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    let mut sh = share();
+    let entry = sh.styled_by_doc.entry(doc_id).or_default();
+    let map = Arc::make_mut(entry);
+    for &(r, key) in dels {
+        match key {
+            Some(k) => {
+                if let Some(m) = map.get_mut(&r) {
+                    m.remove(&k);
+                    if m.is_empty() {
+                        map.remove(&r);
+                    }
+                }
+            }
+            None => {
+                map.remove(&r);
+            }
+        }
+    }
+    for (r, k, v) in sets {
+        map.entry(*r).or_default().insert(*k, v.clone());
+    }
+    let doc_has = !map.is_empty();
+    let doc_snap = if doc_has {
+        sh.styled_by_doc.get(&doc_id).cloned()
+    } else {
+        sh.styled_by_doc.remove(&doc_id);
+        None
+    };
+    sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+    let has = !sh.styled_by_doc.is_empty();
+    let rev = sh.styled_rev;
+    HAS_STYLED[ch].store(has, Ordering::Release);
+    STYLED_REV[ch].store(rev, Ordering::Release);
+    // Refresh any active thread-local snapshot for this document immediately.
+    let next = doc_snap.map(|m| (doc_id, rev, m));
+    ACTIVE_STYLED.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.as_ref().is_some_and(|(id, _, _)| *id == doc_id) {
+            *slot = next;
+        }
+    });
+}
+
+fn variant_matches_default(own: &Variant, def: &Variant) -> bool {
+    if own == def {
+        return true;
+    }
+    match (own, def) {
+        (Variant::Float32(a), Variant::Float64(b)) => (*a as f64 - *b).abs() <= 1e-5,
+        (Variant::Float64(a), Variant::Float32(b)) => (*a - *b as f64).abs() <= 1e-5,
+        (Variant::Color3(a), Variant::Color3uint8(b)) => {
+            (a.r - b.r as f32 / 255.0).abs() <= 0.004
+                && (a.g - b.g as f32 / 255.0).abs() <= 0.004
+                && (a.b - b.b as f32 / 255.0).abs() <= 0.004
+        }
+        (Variant::Color3uint8(a), Variant::Color3(b)) => {
+            (a.r as f32 / 255.0 - b.r).abs() <= 0.004
+                && (a.g as f32 / 255.0 - b.g).abs() <= 0.004
+                && (a.b as f32 / 255.0 - b.b).abs() <= 0.004
+        }
+        (Variant::Content(a), Variant::ContentId(b)) => a.as_uri().unwrap_or("") == b.as_str(),
+        (Variant::ContentId(a), Variant::Content(b)) => a.as_str() == b.as_uri().unwrap_or(""),
+        (Variant::Content(a), Variant::String(b)) => a.as_uri().unwrap_or("") == b.as_str(),
+        (Variant::String(a), Variant::Content(b)) => a.as_str() == b.as_uri().unwrap_or(""),
+        (Variant::ContentId(a), Variant::String(b)) => a.as_str() == b.as_str(),
+        (Variant::String(a), Variant::ContentId(b)) => a.as_str() == b.as_str(),
+        _ => false,
+    }
+}
+
+fn styled_content_twin(name: &str) -> Option<&'static str> {
+    match name {
+        "Image" => Some("ImageContent"),
+        "HoverImage" => Some("HoverImageContent"),
+        "PressedImage" => Some("PressedImageContent"),
+        "TopImage" => Some("TopImageContent"),
+        "MidImage" => Some("MidImageContent"),
+        "BottomImage" => Some("BottomImageContent"),
+        _ => None,
+    }
+}
+
+fn own_prop_overrides(inst: &rbx_dom_weak::Instance, name: &str) -> bool {
+    let check = |prop_name: &str| -> bool {
+        let Some(k) = rbx_dom_weak::Ustr::from_existing(prop_name) else {
+            return false;
+        };
+        let Some(own_v) = inst.properties.get(&k) else {
+            return false;
+        };
+        let def = doc::class_default(inst.class.as_str(), prop_name)
+            .or_else(|| (prop_name == "Enabled").then_some(Variant::Bool(true)));
+        match def {
+            Some(def_v) => !variant_matches_default(own_v, &def_v),
+            None => true,
+        }
+    };
+    if check(name) {
+        return true;
+    }
+    if let Some(twin) = styled_content_twin(name) {
+        if check(twin) {
+            return true;
+        }
+    }
+    if name == "FontFace" && check("Font") {
+        return true;
+    }
+    false
+}
+
+/// Looks up an active StyleSheet override for `(r, name)` if `r`'s own DOM
+/// property is unset or at its class default.
+#[inline]
+pub(crate) fn styled_override(d: &Document, r: Ref, name: &str) -> Option<Variant> {
+    ACTIVE_STYLED.with(|cell| {
+        let borrow = cell.borrow();
+        let (doc_id, _, map) = borrow.as_ref()?;
+        if *doc_id != d.id {
+            return None;
+        }
+        let props = map.get(&r)?;
+        let styled_v = rbx_dom_weak::Ustr::from_existing(name)
+            .and_then(|k| props.get(&k))
+            .or_else(|| {
+                styled_content_twin(name)
+                    .and_then(rbx_dom_weak::Ustr::from_existing)
+                    .and_then(|k| props.get(&k))
+            })?;
+        let inst = d.dom.get_by_ref(r)?;
+        if own_prop_overrides(inst, name) {
+            return None;
+        }
+        Some(styled_v.clone())
+    })
+}
+
+/// Effective property read for GUI layout & painting: returns the StyleSheet
+/// styled value when active and not overridden by a non-default own property,
+/// otherwise falls back to `d.prop(r, name)`.
+#[inline]
+pub(crate) fn eff_prop(d: &Document, r: Ref, name: &str) -> Option<Variant> {
+    if let Some(v) = styled_override(d, r, name) {
+        return Some(v);
+    }
+    d.prop(r, name)
+}
+
+/// Whether `(r, name)` has either an explicit DOM property or an active styled value.
+#[inline]
+pub(crate) fn has_eff_prop(d: &Document, r: Ref, name: &str) -> bool {
+    if d.dom
+        .get_by_ref(r)
+        .is_some_and(|i| rbx_dom_weak::Ustr::from_existing(name).is_some_and(|k| i.properties.contains_key(&k)))
+    {
+        return true;
+    }
+    styled_override(d, r, name).is_some()
 }
 
 /// Something for the game to hear about (fired on the client).
@@ -747,6 +1046,10 @@ pub struct Gui {
     /// lists start that large (a lobby GUI walked every frame grew its
     /// replayed items by doubling, copying them about twice more).
     walk_sizes: rustc_hash::FxHashMap<Ref, [usize; 3]>,
+    /// Active rotated clip half-planes (`[nx, ny, d]`, canvas space) while walking
+    /// inside a rotated `ClipsDescendants` / `CanvasGroup` / `ScrollingFrame`.
+    rot_clips: Vec<[f32; 3]>,
+    rot_clips_arc: Option<Arc<[[f32; 3]]>>,
     /// The CoreGui roots as listed, kept from the journal (input::CorePlan).
     core_plan: Option<input::CorePlan>,
     /// Each drawn GuiObject's output from its last walk (gui_walk.rs
@@ -792,9 +1095,10 @@ pub struct Gui {
     /// `UIPageLayout` refs from that revision.
     pages_rev: u64,
     last_pages: Vec<Ref>,
-    /// Last `GuiShare::path2d_rev` and `custom_sorts_rev` seen by `cache_check`.
+    /// Last `GuiShare::path2d_rev`, `custom_sorts_rev`, and `styled_rev` seen by `cache_check`.
     path2d_rev: u64,
     custom_sorts_rev: u64,
+    styled_rev: u64,
 }
 
 /// Everything a draw needs from the editor.
@@ -831,14 +1135,14 @@ pub enum Roots {
 // ------------------------------------------------------------------ helpers
 
 fn udim2(d: &Document, r: Ref, name: &str) -> [f32; 4] {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
         _ => [0.0; 4],
     }
 }
 
 fn udim(d: &Document, r: Ref, name: &str) -> [f32; 2] {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
         _ => [0.0; 2],
     }
@@ -852,7 +1156,7 @@ pub(crate) fn constraint_bound(bound: f32, scale: f32) -> f32 {
 }
 
 fn vec2(d: &Document, r: Ref, name: &str, default: [f32; 2]) -> [f32; 2] {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::Vector2(v)) => [v.x, v.y],
         _ => default,
     }
@@ -868,7 +1172,7 @@ pub(crate) fn anchor_point(d: &Document, r: Ref) -> [f32; 2] {
 }
 
 fn color(d: &Document, r: Ref, name: &str, default: [f32; 3]) -> [f32; 3] {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::Color3(c)) => [c.r, c.g, c.b],
         Some(Variant::Color3uint8(c)) => {
             [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0]
@@ -878,18 +1182,18 @@ fn color(d: &Document, r: Ref, name: &str, default: [f32; 3]) -> [f32; 3] {
 }
 
 fn num(d: &Document, r: Ref, name: &str, default: f32) -> f32 {
-    f32_of(d.prop(r, name)).unwrap_or(default)
+    f32_of(eff_prop(d, r, name)).unwrap_or(default)
 }
 
 fn boolp(d: &Document, r: Ref, name: &str, default: bool) -> bool {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::Bool(b)) => b,
         _ => default,
     }
 }
 
 fn text_prop(d: &Document, r: Ref, name: &str) -> String {
-    match d.prop(r, name) {
+    match eff_prop(d, r, name) {
         Some(Variant::String(s)) => s,
         Some(Variant::ContentId(c)) => c.as_str().to_string(),
         Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
@@ -924,7 +1228,7 @@ fn name_of(d: &Document, r: Ref) -> String {
 
 /// Gradient colour and transparency at t (0..1) along a UIGradient.
 fn sample_gradient(d: &Document, g: Ref, t: f32) -> ([f32; 3], f32) {
-    sample_seqs(&d.prop(g, "Color"), &d.prop(g, "Transparency"), t)
+    sample_seqs(&eff_prop(d, g, "Color"), &eff_prop(d, g, "Transparency"), t)
 }
 
 /// Colour and transparency at t (0..1) of a UIGradient's Color and
@@ -1066,6 +1370,150 @@ fn recolor_galley(
     Arc::new(g)
 }
 
+/// Applies a `Grad` (`UIGradient`) to a laid-out galley, slicing glyph triangles
+/// along every interior gradient stop in `grad.cuts` so sharp `NumberSequence`
+/// / `ColorSequence` transitions (e.g. liquid-fill text masks) stay razor-sharp
+/// instead of blurring across glyph quad corners.
+fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Arc<egui::Galley> {
+    let mut g = (**galley).clone();
+    for pr in &mut g.rows {
+        let off = pos.to_vec2() + pr.pos.to_vec2();
+        let row = Arc::make_mut(&mut pr.row);
+        let color_starts = &row.visuals.color_glyph_vertex_starts;
+        let is_color_vert = |vi: usize| -> bool {
+            !color_starts.is_empty() && color_starts.iter().any(|&s| vi >= s as usize && vi < s as usize + 4)
+        };
+        let mesh = &mut row.visuals.mesh;
+        let needs_slice = grad.cuts.len() > 2 && {
+            let mut any = false;
+            for tri in mesh.indices.chunks_exact(3) {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if is_color_vert(i0) {
+                    continue;
+                }
+                let (Some(a), Some(b), Some(c)) = (mesh.vertices.get(i0), mesh.vertices.get(i1), mesh.vertices.get(i2)) else {
+                    continue;
+                };
+                let (ta, tb, tc) = (grad.t(a.pos + off), grad.t(b.pos + off), grad.t(c.pos + off));
+                let (lo, hi) = (ta.min(tb).min(tc), ta.max(tb).max(tc));
+                let first = grad.cuts.partition_point(|&k| k <= lo + 1e-4);
+                if first < grad.cuts.len() && grad.cuts[first] < hi - 1e-4 {
+                    any = true;
+                    break;
+                }
+            }
+            any
+        };
+        if !needs_slice {
+            for (vi, v) in mesh.vertices.iter_mut().enumerate() {
+                if !is_color_vert(vi) {
+                    v.color = grad.tint(v.pos + off, v.color);
+                }
+            }
+            continue;
+        }
+        let mut out = Mesh::with_texture(mesh.texture_id);
+        out.vertices.reserve(mesh.vertices.len());
+        out.indices.reserve(mesh.indices.len());
+        let mut new_color_starts: Vec<u32> = Vec::with_capacity(color_starts.len());
+        let mut shared: Vec<Option<u32>> = vec![None; mesh.vertices.len()];
+        let mut pieces: Vec<Vec<Vertex>> = Vec::new();
+        let mut next: Vec<Vec<Vertex>> = Vec::new();
+        for &s in color_starts {
+            let su = s as usize;
+            if su + 4 <= mesh.vertices.len() {
+                let new_start = out.vertices.len() as u32;
+                new_color_starts.push(new_start);
+                for k in 0..4 {
+                    shared[su + k] = Some(new_start + k as u32);
+                    out.vertices.push(mesh.vertices[su + k]);
+                }
+            }
+        }
+        for tri in mesh.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if is_color_vert(i0) {
+                if let (Some(a), Some(b), Some(c)) = (shared[i0], shared[i1], shared[i2]) {
+                    out.indices.extend_from_slice(&[a, b, c]);
+                }
+                continue;
+            }
+            let (Some(a), Some(b), Some(c)) = (mesh.vertices.get(i0), mesh.vertices.get(i1), mesh.vertices.get(i2)) else {
+                continue;
+            };
+            let (ta, tb, tc) = (grad.t(a.pos + off), grad.t(b.pos + off), grad.t(c.pos + off));
+            let (lo, hi) = (ta.min(tb).min(tc), ta.max(tb).max(tc));
+            let first = grad.cuts.partition_point(|&k| k <= lo + 1e-4);
+            let end = grad.cuts.partition_point(|&k| k < hi - 1e-4).max(first);
+            let inside = &grad.cuts[first..end];
+            if inside.is_empty() {
+                for &i in tri {
+                    let idx = i as usize;
+                    let o = *shared[idx].get_or_insert_with(|| {
+                        let mut v = mesh.vertices[idx];
+                        v.color = grad.tint(v.pos + off, v.color);
+                        out.vertices.push(v);
+                        out.vertices.len() as u32 - 1
+                    });
+                    out.indices.push(o);
+                }
+                continue;
+            }
+            pieces.clear();
+            pieces.push(vec![*a, *b, *c]);
+            for &cut in inside {
+                next.clear();
+                for poly in &pieces {
+                    let ts: Vec<f32> = poly.iter().map(|v| grad.t(v.pos + off)).collect();
+                    if ts.iter().all(|&t| t >= cut) || ts.iter().all(|&t| t <= cut) {
+                        next.push(poly.clone());
+                        continue;
+                    }
+                    let (mut below, mut above) = (Vec::new(), Vec::new());
+                    for k in 0..poly.len() {
+                        let j = (k + 1) % poly.len();
+                        if ts[k] <= cut {
+                            below.push(poly[k]);
+                        }
+                        if ts[k] >= cut {
+                            above.push(poly[k]);
+                        }
+                        if (ts[k] < cut) != (ts[j] < cut) && ts[k] != cut && ts[j] != cut {
+                            let (p, q, tp, tq) = if (poly[k].pos.x, poly[k].pos.y) <= (poly[j].pos.x, poly[j].pos.y) {
+                                (&poly[k], &poly[j], ts[k], ts[j])
+                            } else {
+                                (&poly[j], &poly[k], ts[j], ts[k])
+                            };
+                            let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
+                            below.push(v);
+                            above.push(v);
+                        }
+                    }
+                    for side in [below, above] {
+                        if side.len() >= 3 {
+                            next.push(side);
+                        }
+                    }
+                }
+                std::mem::swap(&mut pieces, &mut next);
+            }
+            for poly in &pieces {
+                let base = out.vertices.len() as u32;
+                for v in poly {
+                    let mut tv = *v;
+                    tv.color = grad.tint(tv.pos + off, tv.color);
+                    out.vertices.push(tv);
+                }
+                for k in 1..poly.len() as u32 - 1 {
+                    out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+                }
+            }
+        }
+        *mesh = out;
+        row.visuals.color_glyph_vertex_starts = new_color_starts;
+    }
+    Arc::new(g)
+}
 /// A UIGradient over a rect: point → (colour, transparency).
 struct Grad {
     color: Option<Variant>,
@@ -1085,7 +1533,7 @@ impl Grad {
         let rot = num(d, g, "Rotation", 0.0).to_radians();
         let offset = vec2(d, g, "Offset", [0.0, 0.0]);
         let (center, dir, full_len) = grad_basis(rect, rot, offset);
-        let (color, transparency) = (d.prop(g, "Color"), d.prop(g, "Transparency"));
+        let (color, transparency) = (eff_prop(d, g, "Color"), eff_prop(d, g, "Transparency"));
         let mut cuts = vec![0.0, 1.0];
         if let Some(Variant::ColorSequence(s)) = &color {
             cuts.extend(s.keypoints.iter().map(|k| k.time));
@@ -1128,6 +1576,13 @@ impl Grad {
     }
     fn at(&self, p: Pos2) -> ([f32; 3], f32) {
         sample_seqs(&self.color, &self.transparency, self.t(p))
+    }
+    /// A premultiplied colour multiplied by the gradient at `p`.
+    fn tint(&self, p: Pos2, c: Color32) -> Color32 {
+        let (g, t) = self.at(p);
+        let k = 1.0 - t;
+        let m = |x: u8, f: f32| (x as f32 * f * k).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgba_premultiplied(m(c.r(), g[0]), m(c.g(), g[1]), m(c.b(), g[2]), m(c.a(), 1.0))
     }
     /// `m` (drawn in white, its vertex alpha the coverage: 0 on an
     /// anti-aliased fringe) coloured by `col` under this gradient. Vertex
@@ -1794,7 +2249,7 @@ impl BorderStroke {
         let short = rect.width().min(rect.height());
         // StrokeSizingMode ScaledSize: Thickness is a fraction of the box's
         // shorter side; FixedSize: pixels, grown by UIScale.
-        let per = if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 { short } else { scale };
+        let per = if enum_u32(eff_prop(d, s, "StrokeSizingMode")).unwrap_or(0) == 1 { short } else { scale };
         let th = num(d, s, "Thickness", 1.0) * per;
         if !(th > 0.0) || transparency >= 1.0 {
             return None;
@@ -1803,7 +2258,7 @@ impl BorderStroke {
         let [k, px] = udim(d, s, "BorderOffset");
         let offset = k * short + px * scale;
         // BorderStrokePosition: Outer 0, Center 1, Inner 2.
-        let (shift, outside) = match enum_u32(d.prop(s, "BorderStrokePosition")).unwrap_or(0) {
+        let (shift, outside) = match enum_u32(eff_prop(d, s, "BorderStrokePosition")).unwrap_or(0) {
             1 => (0.0, offset >= 0.0),
             2 => (-th * 0.5, false),
             _ => (th * 0.5, true),
@@ -1812,7 +2267,7 @@ impl BorderStroke {
             stroke: s,
             th,
             shift: shift + offset,
-            join: StrokeJoin::from_enum(enum_u32(d.prop(s, "LineJoinMode")).unwrap_or(0)),
+            join: StrokeJoin::from_enum(enum_u32(eff_prop(d, s, "LineJoinMode")).unwrap_or(0)),
             outside,
             z: num(d, s, "ZIndex", 1.0) as i32,
             transparency,
@@ -2182,6 +2637,65 @@ fn clip_mesh(m: Mesh, clip: Rect) -> Mesh {
     out
 }
 
+/// Clips a mesh's triangles against arbitrary canvas-space half-planes `[nx, ny, d]`
+/// (`nx * x + ny * y + d >= 0` is inside), used for rotated `ClipsDescendants` / `CanvasGroup`s.
+fn clip_mesh_planes(m: Mesh, planes: &[[f32; 3]]) -> Mesh {
+    if planes.is_empty()
+        || m.vertices
+            .iter()
+            .all(|v| planes.iter().all(|p| p[0] * v.pos.x + p[1] * v.pos.y + p[2] >= -1e-4))
+    {
+        return m;
+    }
+    let mut out = Mesh::with_texture(m.texture_id);
+    let mut poly: Vec<Vertex> = Vec::with_capacity(8);
+    let mut next: Vec<Vertex> = Vec::with_capacity(8);
+    for tri in m.indices.chunks_exact(3) {
+        let (Some(a), Some(b), Some(c)) = (
+            m.vertices.get(tri[0] as usize),
+            m.vertices.get(tri[1] as usize),
+            m.vertices.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
+        poly.clear();
+        poly.extend_from_slice(&[*a, *b, *c]);
+        for &[nx, ny, d] in planes {
+            if poly.is_empty() {
+                break;
+            }
+            next.clear();
+            let dist = |v: &Vertex| nx * v.pos.x + ny * v.pos.y + d;
+            let len = poly.len();
+            for k in 0..len {
+                let va = &poly[k];
+                let vb = &poly[(k + 1) % len];
+                let da = dist(va);
+                let db = dist(vb);
+                let ia = da >= 0.0;
+                let ib = db >= 0.0;
+                if ia {
+                    next.push(*va);
+                }
+                if ia != ib {
+                    let denom = da - db;
+                    let t = if denom.abs() > 1e-12 { (da / denom).clamp(0.0, 1.0) } else { 0.5 };
+                    next.push(lerp_vertex(va, vb, t));
+                }
+            }
+            std::mem::swap(&mut poly, &mut next);
+        }
+        if poly.len() >= 3 {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&poly);
+            for k in 1..poly.len() as u32 - 1 {
+                out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+            }
+        }
+    }
+    out
+}
+
 /// Splits a SurfaceGui mesh (canvas space) where perspective would bend
 /// its colours or texture: `screen` gives a canvas point's screen position
 /// and clip-space w. Projection keeps straight edges straight, so a triangle
@@ -2504,7 +3018,7 @@ pub(crate) fn legacy_text_scale(font: &(String, u32, bool)) -> f32 {
 fn font_of(d: &Document, r: Ref) -> (String, u32, bool) {
     let inst = d.dom.get_by_ref(r);
     let has = |n: &str| inst.is_some_and(|i| i.properties.contains_key(&rbx_dom_weak::ustr(n)));
-    let face = || match d.prop(r, "FontFace") {
+    let face = || match eff_prop(d, r, "FontFace") {
         Some(Variant::Font(f)) => Some((
             // Studio writes Gotham (Font.Gotham*) as GothamSSm.json and
             // Arial as Arial.json, families its content doesn't have; it
@@ -2527,6 +3041,11 @@ fn font_of(d: &Document, r: Ref) -> (String, u32, bool) {
             .map(|(n, _)| n.to_string())?;
         Some(legacy_font(&name))
     };
+    if styled_override(d, r, "FontFace").is_some() {
+        if let Some(f) = face() {
+            return f;
+        }
+    }
     if has("FontFace") {
         if let Some(f) = face() {
             return f;
@@ -3750,14 +4269,14 @@ pub fn vf_request_for(d: &Document, r: Ref, size: [u32; 2]) -> Option<rustudio_r
     let fov = fov.to_radians();
     let ambient = color(d, r, "Ambient", [200.0 / 255.0; 3]);
     let light = color(d, r, "LightColor", [140.0 / 255.0; 3]);
-    let mut ldir = rustudio_render::scene::vec3_of(d.prop(r, "LightDirection")).unwrap_or(Vec3::splat(-1.0));
+    let mut ldir = rustudio_render::scene::vec3_of(eff_prop(d, r, "LightDirection")).unwrap_or(Vec3::splat(-1.0));
     let length2 = ldir.length_squared();
     let tolerance = if (length2.abs() + 1.0).is_infinite() { 1.0e-5 } else { (length2.abs() + 1.0) * 1.0e-5 };
     if !(tolerance < length2.abs()) {
         ldir = Vec3::splat(-1.0);
     }
     let bg = color(d, r, "BackgroundColor3", [1.0; 3]);
-    let bt = f32_of(d.prop(r, "BackgroundTransparency")).unwrap_or(0.0).clamp(0.0, 1.0);
+    let bt = f32_of(eff_prop(d, r, "BackgroundTransparency")).unwrap_or(0.0).clamp(0.0, 1.0);
     Some(rustudio_render::render::vf::Request {
         size: [size[0].clamp(1, 4096), size[1].clamp(1, 4096)],
         cam: xf,
@@ -3804,7 +4323,7 @@ pub fn vf_snapshot_size(d: &Document, r: Ref, laid_out: Option<[u32; 2]>) -> [u3
             return [s[0].clamp(1, 512), s[1].clamp(1, 512)];
         }
     }
-    if let Some(Variant::UDim2(u)) = d.prop(r, "Size") {
+    if let Some(Variant::UDim2(u)) = eff_prop(d, r, "Size") {
         let w = if u.x.offset > 0 { u.x.offset as u32 } else { 128 };
         let h = if u.y.offset > 0 { u.y.offset as u32 } else { 128 };
         return [w.clamp(1, 512), h.clamp(1, 512)];
@@ -5289,9 +5808,12 @@ pub(super) fn note_text_pass(ctx: &egui::Context) {
     if TEXT_CTX.get().is_none_or(|t| t != ctx) {
         return;
     }
+    static MEASURE_ATLAS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ppp = ctx.pixels_per_point().to_bits();
     let ppp_changed = MEASURE_PPP.swap(ppp, Ordering::AcqRel) != ppp;
-    if FONTS_ADDED.swap(false, Ordering::AcqRel) || ppp_changed {
+    let atlas_gen = ctx.fonts(|f| f.font_atlas_generation());
+    let atlas_changed = MEASURE_ATLAS_GEN.swap(atlas_gen, Ordering::AcqRel) != atlas_gen;
+    if FONTS_ADDED.swap(false, Ordering::AcqRel) || ppp_changed || atlas_changed {
         MEASURE_GEN.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -5304,6 +5826,7 @@ pub(super) fn note_text_pass(ctx: &egui::Context) {
 /// with the face the walk last used for this font, else the default face.
 /// None before the GUI has drawn any text.
 pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> Option<[f32; 2]> {
+    let _styled = enter_styled(d.id);
     let ctx = TEXT_CTX.get()?;
     let font = font_of(d, r);
     let (family, em) = {
@@ -5441,6 +5964,7 @@ pub(crate) fn layout_slots(
     size: [f32; 2],
     scale: f32,
 ) -> (HashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
+    let _styled = enter_styled(d.id);
     let mut gui = Gui::default();
     let ctx = egui::Context::default();
     let cam = Camera::default();
@@ -5462,6 +5986,7 @@ pub(crate) fn layout_slots(
 
 /// Grows the requested axes from a resolved box, including a grid cell.
 pub(crate) fn grow_axes(d: &Document, r: Ref, size: [f32; 2], scale: f32, auto: u32, room: f32) -> [f32; 2] {
+    let _styled = enter_styled(d.id);
     let mut sizer = walk::Sizer::new(d, FaceText);
     let c = sizer.content_size_in(r, egui::vec2(size[0], size[1]), scale, auto, 0, room);
     [
@@ -5477,7 +6002,8 @@ pub(crate) fn grow_axes(d: &Document, r: Ref, size: [f32; 2], scale: f32, auto: 
 /// worker the walk's boxes reach scripts a step later, and it read 0).
 /// The walk's rules (`walk::Sizer`) with the text faces available to scripts.
 pub fn auto_grow_now(d: &Document, r: Ref, size: [f32; 2], parent: [f32; 2], position: [f32; 2], scale: f32) -> Option<[f32; 2]> {
-    let auto = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0);
+    let _styled = enter_styled(d.id);
+    let auto = enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
     Some(grow_axes(d, r, size, scale, auto, parent[0] - position[0]))
 }
 
@@ -5521,5 +6047,111 @@ mod unbound_font_tests {
         );
         let galley = measured_layout(&ctx, job);
         assert!(galley.rect.width() > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod ui_fix_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint, NumberSequence, NumberSequenceKeypoint};
+
+    #[test]
+    fn styled_by_doc_isolates_concurrent_documents() {
+        let mut doc_a = Document::new_place();
+        let mut doc_b = Document::new_place();
+        let frame_a = doc_a.dom.insert(doc_a.dom.root_ref(), InstanceBuilder::new("Frame"));
+        let frame_b = doc_b.dom.insert(doc_b.dom.root_ref(), InstanceBuilder::new("Frame"));
+        let key = rbx_dom_weak::Ustr::from("BackgroundColor3");
+        let col_a = Variant::Color3(Color3::new(0.1, 0.2, 0.3));
+        let col_b = Variant::Color3(Color3::new(0.8, 0.7, 0.6));
+
+        update_styled_props(doc_a.id, &[(frame_a, key, col_a.clone())], &[]);
+        update_styled_props(doc_b.id, &[(frame_b, key, col_b.clone())], &[]);
+
+        {
+            let _ga = enter_styled(doc_a.id);
+            assert_eq!(eff_prop(&doc_a, frame_a, "BackgroundColor3").as_ref(), Some(&col_a));
+        }
+        {
+            let _gb = enter_styled(doc_b.id);
+            assert_eq!(eff_prop(&doc_b, frame_b, "BackgroundColor3").as_ref(), Some(&col_b));
+        }
+        clear_styled_doc(doc_a.id);
+        clear_styled_doc(doc_b.id);
+    }
+
+    #[test]
+    fn clip_mesh_planes_clips_rotated_box() {
+        let mut mesh = Mesh::default();
+        let r = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0));
+        mesh.add_colored_rect(r, Color32::WHITE);
+        // Diagonal half-plane: x + y <= 100 -> -x - y + 100 >= 0 (normalized).
+        let inv = std::f32::consts::FRAC_1_SQRT_2;
+        let planes = [[-inv, -inv, 100.0 * inv]];
+        let clipped = clip_mesh_planes(mesh, &planes);
+        assert!(!clipped.vertices.is_empty());
+        for v in &clipped.vertices {
+            assert!(
+                v.pos.x + v.pos.y <= 100.01,
+                "vertex {:?} leaked past diagonal clip plane",
+                v.pos
+            );
+        }
+    }
+
+    #[test]
+    fn recolor_galley_grad_slices_sharp_text_cuts() {
+        let ctx = egui::Context::default();
+        let mut galley_opt = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                "FIGHTERS",
+                0.0,
+                egui::TextFormat::simple(egui::FontId::new(48.0, FontFamily::Proportional), Color32::WHITE),
+            );
+            galley_opt = Some(ui.ctx().fonts_mut(|f| f.layout_job(job)));
+        });
+        out.textures_delta.clear();
+        let galley = galley_opt.unwrap();
+        let orig_verts: usize = galley.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum();
+
+        let mut doc = Document::new_place();
+        let g = doc.dom.insert(
+            doc.dom.root_ref(),
+            InstanceBuilder::new("UIGradient")
+                .with_property("Rotation", 90.0f32)
+                .with_property(
+                    "Color",
+                    ColorSequence {
+                        keypoints: vec![
+                            ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 0.0, 0.0)),
+                            ColorSequenceKeypoint::new(0.49, Color3::new(1.0, 0.0, 0.0)),
+                            ColorSequenceKeypoint::new(0.51, Color3::new(0.0, 0.0, 1.0)),
+                            ColorSequenceKeypoint::new(1.0, Color3::new(0.0, 0.0, 1.0)),
+                        ],
+                    },
+                )
+                .with_property(
+                    "Transparency",
+                    NumberSequence {
+                        keypoints: vec![
+                            NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                            NumberSequenceKeypoint::new(0.49, 0.0, 0.0),
+                            NumberSequenceKeypoint::new(0.51, 1.0, 0.0),
+                            NumberSequenceKeypoint::new(1.0, 1.0, 0.0),
+                        ],
+                    },
+                ),
+        );
+        let rect = Rect::from_min_size(Pos2::ZERO, galley.size());
+        let grad = Grad::new(&doc, g, rect);
+        let colored = recolor_galley_grad(&galley, Pos2::ZERO, &grad);
+        let new_verts: usize = colored.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum();
+        assert!(
+            new_verts > orig_verts,
+            "sharp UIGradient cuts must subdivide glyph triangles ({new_verts} <= {orig_verts})"
+        );
     }
 }

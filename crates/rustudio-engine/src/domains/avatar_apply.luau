@@ -367,16 +367,17 @@ local CLOTHES = {
 	{ "GraphicTShirt", "ShirtGraphic", "Shirt Graphic", "Graphic" },
 }
 
+-- Whether the character's clothing of `class` was replaced or removed.
 local function set_clothing(char, prop, class, name, field, id, old_id, reset)
 	local cur = char:FindFirstChildOfClass(class)
 	if id == old_id and not reset and (id == 0 or cur) then
-		return
+		return false
 	end
 	if cur then
 		cur:Destroy()
 	end
 	if id == 0 then
-		return
+		return cur ~= nil
 	end
 	local m = load(id)
 	local src = first(m, class)
@@ -389,7 +390,15 @@ local function set_clothing(char, prop, class, name, field, id, old_id, reset)
 	if m then
 		m:Destroy()
 	end
+	return cur ~= nil or src ~= nil
 end
+
+-- BasePart.OutfitChanged (no parameters, deprecated): fires once per apply on
+-- each body part covered by a replaced or removed Shirt / Pants (R6 and R15).
+local OUTFIT_PARTS = {
+	Shirt = { "Torso", "UpperTorso", "LowerTorso", "Left Arm", "Right Arm", "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand" },
+	Pants = { "Torso", "UpperTorso", "LowerTorso", "Left Leg", "Right Leg", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot" },
+}
 
 local function set_face(char, id, old_id, reset)
 	local head = char:FindFirstChild("Head")
@@ -550,8 +559,19 @@ local function apply(self, d, reset, name)
 	end
 	apply_colors(char, desc)
 	apply_scales(char, self, desc, fresh)
+	local outfit = {}
 	for _, c in CLOTHES do
-		set_clothing(char, c[1], c[2], c[3], c[4], desc[c[1]], base[c[1]], reset)
+		if set_clothing(char, c[1], c[2], c[3], c[4], desc[c[1]], base[c[1]], reset) and OUTFIT_PARTS[c[2]] then
+			for _, n in OUTFIT_PARTS[c[2]] do
+				outfit[n] = true
+			end
+		end
+	end
+	for _, p in char:GetChildren() do
+		if outfit[p.Name] and p:IsA("BasePart") then
+			outfit[p.Name] = nil
+			fire(p, "OutfitChanged")
+		end
 	end
 	set_face(char, desc.Face, base.Face, reset)
 

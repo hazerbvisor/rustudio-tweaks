@@ -114,15 +114,16 @@ fn could_act(d: &Document, r: Ref, class: &str) -> bool {
 fn active(lua: &Lua, r: Ref, class: &str) -> mlua::Result<bool> {
     let w = world(lua)?;
     let d = w.d();
+    if matches!(class, "WeldConstraint" | "RigidConstraint")
+        || (class == "AnimationConstraint" && boolp(d, r, "IsKinematic", false))
+    {
+        return Ok(crate::runtime::domains::world::part::with_graph(d, |g| g.is_rigid_active(d, r)));
+    }
     if !could_act(d, r, class) {
         return Ok(false);
     }
     if w.mode == RunMode::Edit {
-        // Studio Section 4 oracle: in Edit mode, rigid constraints are Active
-        // immediately while non-rigid mechanical/mover constraints remain false.
-        let rigid_in_edit = matches!(class, "WeldConstraint" | "RigidConstraint")
-            || (class == "AnimationConstraint" && boolp(d, r, "IsKinematic", false));
-        return Ok(rigid_in_edit);
+        return Ok(false);
     }
     Ok(SEEN.with(|s| {
         let mut s = s.borrow_mut();

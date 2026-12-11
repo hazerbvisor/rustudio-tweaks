@@ -70,6 +70,8 @@ case("EnumItem", function() return Enum.Material.Slate end, function(v) return v
 case("Enum", function() return Enum.Material end, function(v) return v.Slate == Enum.Material.Slate end)
 case("Enums", function() return Enum end, function(v) return v.Material.Slate == Enum.Material.Slate end)
 case("Instance", function() return workspace.MatrixTarget end, function(v) return v == workspace.MatrixTarget end)
+case("InstanceHandle", function() return InstanceHandle.new(workspace.MatrixTarget) end,
+    function(v) return v:Get() == workspace.MatrixTarget end)
 case("SharedTable", function() return SharedTable.new({a = 7}) end, function(v) return v.a == 7 end)
 case("buffer", function() return buffer.fromstring("a\0z") end, function(v) return buffer.tostring(v) == "a\0z" end)
 case("table", function() return {nested = {range = NumberRange.new(2, 8)}, child = workspace.MatrixTarget} end,
@@ -114,7 +116,7 @@ if actor then
     actor:BindToMessage("serial", function(i, v, t) row("serial", i, v); row("serial-store", i, t[i]) end)
     actor:BindToMessageParallel("parallel", function(i, v, t) row("parallel", i, v); row("parallel-store", i, t[i]) end)
     actor:BindToMessage("disconnect", function(c, graph)
-        assert(graph.self == graph and graph.a == graph.b, "table graph lost a cycle or alias")
+        assert(graph.a[1] == 123 and graph.b.c == "d", "table copy lost a field")
         c:Disconnect()
         workspace:SetAttribute("MatrixDisconnected", true)
     end)
@@ -161,9 +163,11 @@ end
 local event = Instance.new("BindableEvent")
 local calls = 0
 local connection = event.Event:Connect(function() calls += 1 end)
-local graph = {a = {123}}
-graph.self, graph.b = graph, graph.a
-receiver:SendMessage("disconnect", connection, graph)
+-- (Studio copies message tables: a cyclic one is refused.)
+local cyclic = {}
+cyclic.self = cyclic
+print("POLICY|cyclic|" .. (if pcall(function() receiver:SendMessage("disconnect", connection, cyclic) end) then "accepted" else "rejected"))
+receiver:SendMessage("disconnect", connection, {a = {123}, b = {c = "d"}})
 for _ = 1, 60 do if workspace:GetAttribute("MatrixDisconnected") then break end task.wait() end
 assert(workspace:GetAttribute("MatrixDisconnected") and not connection.Connected, "foreign disconnect did not reach its owner")
 event:Fire()
@@ -238,7 +242,11 @@ fn actor_parallel_datatype_matrix_matches_parent_values() {
         let mut remaining: std::collections::BTreeSet<_> = types.flat_map(|t|
             ["store", "serial", "parallel", "serial-store", "parallel-store"].map(|p| format!("MATRIX|{p}|{t}|PASS"))).collect();
         remaining.insert("MATRIX_CONTROL|mutable-alias-and-foreign-disconnect|PASS".into());
-        remaining.extend(["closure", "coroutine", "opaque"].map(|k| format!("POLICY|send|{k}|rejected")));
+        // Studio's SendMessage sends functions, threads and plain userdata
+        // as nil; a cyclic table is refused.
+        remaining.extend(["closure", "coroutine", "opaque"].map(|k| format!("POLICY|send|{k}|accepted")));
+        remaining.extend(["closure", "coroutine", "opaque"].map(|k| format!("POLICY|receive|{k}|nil")));
+        remaining.insert("POLICY|cyclic|rejected".into());
         for (level, line) in rt.leave().output {
             assert_ne!(level, Level::Error, "{line}");
             if line.starts_with("MATRIX|") || line.starts_with("MATRIX_CONTROL|") || line.starts_with("POLICY|") {
@@ -354,3 +362,59 @@ fn actor_parallel_destroy_retires_worker_before_parked_write() {
         check_output(rt, "zombie", 0);
     });
 }
+
+/// An engine panic inside one Actor's VM stops that Actor only: the side's
+/// DataModel comes back, the failure is reported, the worker is dropped
+/// (its thread joined), and other Actors and the side's VM keep running.
+#[test]
+fn actor_worker_panic_stops_only_that_actor() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let broken = actor_script(&mut d, "Broken", r#"
+            task.wait()
+            __rs_actor_test_panic()
+        "#);
+        let healthy = actor_script(&mut d, "Healthy", r#"
+            for i = 1, 4 do
+                task.wait()
+                workspace:SetAttribute("healthy", i)
+            end
+        "#);
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(broken);
+        rt.run_script(healthy);
+        assert_eq!(actor_scheduler::workers(&rt.lua), 2);
+        for _ in 0..8 { rt.step(1.0 / 60.0); }
+        rt.lua.load(r#"workspace:SetAttribute("host", true)"#).exec().unwrap();
+        rt.lua.load(r#"assert(workspace:GetAttribute("healthy") == 4 and workspace:GetAttribute("host"))"#).exec().unwrap();
+        assert_eq!(actor_scheduler::workers(&rt.lua), 1, "the failed worker is dropped");
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(level, line)| *level == Level::Error && line.contains("Broken") && line.contains("internal error")), "{out:?}");
+    });
+}
+
+/// Destroying Actors ends their VMs: no worker (thread) outlives its Actor.
+#[test]
+fn actor_destroy_joins_its_worker() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let scripts: Vec<Ref> = (0..6).map(|i| actor_script(&mut d, &format!("A{i}"), "task.wait(60)")).collect();
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        for s in scripts { rt.run_script(s); }
+        rt.step(1.0 / 60.0);
+        assert_eq!(actor_scheduler::workers(&rt.lua), 6);
+        rt.lua.load(r#"
+            for _, a in game:GetService("ServerScriptService"):GetChildren() do
+                if a:IsA("Actor") then a:Destroy() end
+            end
+        "#).exec().unwrap();
+        rt.step(1.0 / 60.0);
+        assert_eq!(actor_scheduler::workers(&rt.lua), 0);
+        check_output(rt, "", 0);
+    });
+}
+

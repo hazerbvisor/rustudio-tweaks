@@ -34,6 +34,8 @@
 //! - ControllerBase.Active: the ControllerManager's ActiveController with a
 //!   RootPart under Workspace. AirController.LinearImpulse reads back what
 //!   was written.
+//! - ControllerPartSensor:GetExtents() -> (size, center): the box the
+//!   sensor's search covers, in its parent part's space (`sensor_extents`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -213,6 +215,15 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             _ => return None,
         });
     }
+    if class == "ControllerPartSensor" && name == "GetExtents" {
+        return Some((|| {
+            let (center, size) = {
+                let w = world(lua)?;
+                sensor_extents(w.d(), this)
+            };
+            Ok(MultiValue::from_iter([vec3(lua, size)?, vec3(lua, center)?]))
+        })());
+    }
     if class == "SkateboardPlatform" && name == "ApplySpecificImpulse" {
         return Some((|| {
             let j = vec3_arg(args, 1)?;
@@ -312,6 +323,57 @@ fn control_state(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<
         "GetReplicationWeight" => one(Value::Number(64.0)),
         _ => return None,
     })
+}
+
+/// ControllerPartSensor:GetExtents: (center, size) of the box the sensor's
+/// search sweeps in its parent part's space:
+/// - no parent BasePart in Workspace: two zero vectors;
+/// - each axis of the parent's Size counts at least 0.05;
+/// - Floor (SensorMode 0): a box 0.95 of the part's width and depth (front -Z
+///   reaching 1.5x as far as back), from 0.2 below to 0 above a frame
+///   0.21 - 0.475*Size.Y up the part, padded 0.01;
+/// - ClassicFloor (2): +/-0.4*Size.X wide, +/-0.8*Size.Z deep, +/-0.01 around
+///   -0.4*Size.Y;
+/// - both swept SearchDistance down along world -Y, unioned in the parent
+///   part's space. Ladder modes return zero vectors.
+fn sensor_extents(d: &doc::Document, sensor: Ref) -> (Vec3, Vec3) {
+    let zero = (Vec3::ZERO, Vec3::ZERO);
+    let Some(part) = d
+        .dom
+        .get_by_ref(sensor)
+        .map(|i| i.parent())
+        .filter(|p| is_part(d, *p) && in_workspace(d, *p))
+    else {
+        return zero;
+    };
+    let size = v3p(d, part, "Size").unwrap_or(Vec3::ONE).max(Vec3::splat(0.05));
+    let search = f32p(d, sensor, "SearchDistance", 0.0);
+    let pad = 0.01;
+    let (offset, lo, hi) = match rustudio_render::scene::enum_u32(d.prop(sensor, "SensorMode")).unwrap_or(0) {
+        0 => {
+            let h = size * 0.5 * 0.95;
+            (
+                Vec3::new(0.0, 0.21 - h.y, 0.0),
+                Vec3::new(-h.x - pad, -0.2 - pad, -1.5 * h.z - pad),
+                Vec3::new(h.x + pad, pad, h.z + pad),
+            )
+        }
+        2 => {
+            let y = -0.4 * size.y;
+            (
+                Vec3::ZERO,
+                Vec3::new(-0.4 * size.x - pad, y - pad, -0.8 * size.z - pad),
+                Vec3::new(0.4 * size.x + pad, y + pad, 0.8 * size.z + pad),
+            )
+        }
+        _ => return zero,
+    };
+    let rot = xf(d, part, "CFrame").map(|x| x.rot).unwrap_or(glam::Mat3::IDENTITY);
+    // World -Y in the part's space.
+    let sweep = rot.transpose() * Vec3::new(0.0, -search, 0.0);
+    let (lo, hi) = (lo + offset, hi + offset);
+    let (lo, hi) = (lo.min(lo + sweep), hi.max(hi + sweep));
+    ((lo + hi) * 0.5, hi - lo)
 }
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
@@ -637,6 +699,60 @@ pub fn step(lua: &Lua) -> mlua::Result<()> {
 mod tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
+
+    /// ControllerPartSensor:GetExtents from a script, against a known part
+    /// (Size 4x1x2, turned 90 deg about Y so the box must stay in the part's
+    /// space): Floor's box is 0.95 of the part, its front deeper, hanging
+    /// below the part's middle; ClassicFloor's is +/-0.4*X, +/-0.8*Z around
+    /// -0.4*Y, swept SearchDistance down; no parent part or a ladder mode
+    /// answers zeros.
+    #[test]
+    fn controller_part_sensor_extents_cover_its_search() {
+        use crate::runtime::{RunMode, Runtime, World};
+        let mut d = doc::Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+local function near(v, x, y, z)
+    assert(math.abs(v.X - x) < 1e-4 and math.abs(v.Y - y) < 1e-4 and math.abs(v.Z - z) < 1e-4, tostring(v))
+end
+local p = Instance.new("Part")
+p.Anchored = true
+p.Size = Vector3.new(4, 1, 2)
+p.CFrame = CFrame.new(10, 20, 30) * CFrame.Angles(0, math.pi / 2, 0)
+p.Parent = workspace
+local s = Instance.new("ControllerPartSensor")
+local size, center = s:GetExtents()
+near(size, 0, 0, 0); near(center, 0, 0, 0)
+s.Parent = p
+assert(s.SensorMode == Enum.SensorMode.Floor)
+size, center = s:GetExtents()
+near(size, 3.82, 0.22, 2.395)
+near(center, 0, -0.365, -0.2375)
+s.SensorMode = Enum.SensorMode.ClassicFloor
+s.SearchDistance = 3
+size, center = s:GetExtents()
+near(size, 3.22, 3.02, 3.22)
+near(center, 0, -1.9, 0)
+s.SensorMode = Enum.SensorMode.Ladder
+size, center = s:GetExtents()
+near(size, 0, 0, 0)
+print("extents-pass")
+"#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, t)| t.contains("extents-pass")), "{out:?}");
+    }
 
     #[test]
     fn skateboard_index_follows_subtrees_in_workspace_order() {

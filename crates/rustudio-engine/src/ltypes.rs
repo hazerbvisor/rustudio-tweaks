@@ -8,7 +8,7 @@
 //! [`datatype_to_variant`] / [`variant_to_datatype`] convert the property
 //! datatypes to and from rbx_types `Variant`s.
 
-use glam::{EulerRot, Mat3, Quat, Vec2, Vec3};
+use glam::{Mat3, Vec2, Vec3};
 use mlua::{
     FromLua, IntoLua, Lua, MetaMethod, Result as LResult, Table, UserData, UserDataFields, UserDataMethods,
     Value,
@@ -23,6 +23,17 @@ pub fn rt_err(msg: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(msg.into())
 }
 
+
+/// Float-to-int32 conversion matching x86 `cvttsd2si` (returns `i32::MIN` when out of i32 range or NaN).
+#[inline]
+pub(crate) fn f64_to_i32_x86(v: f64) -> i32 {
+    let t = v.trunc();
+    if t.is_finite() && t >= i32::MIN as f64 && t <= i32::MAX as f64 {
+        t as i32
+    } else {
+        i32::MIN
+    }
+}
 pub fn num(v: &Value) -> Option<f64> {
     match v {
         Value::Number(n) => Some(*n),
@@ -131,15 +142,23 @@ pub fn v3_opt(v: &Value) -> Option<LVector3> {
 /// userdata.
 pub fn vec_any<T: 'static>(v: &Value) -> Option<T> {
     let t = std::any::TypeId::of::<T>();
-    if t == std::any::TypeId::of::<LVector3>() {
-        // (T is LVector3: no boxing per call.)
-        let x = v3_opt(v)?;
-        return (&mut Some(x) as &mut dyn std::any::Any).downcast_mut::<Option<T>>()?.take();
+    macro_rules! try_inline {
+        ($ty:ty, $extract:expr) => {
+            if t == std::any::TypeId::of::<$ty>() {
+                let x: $ty = ($extract)(v)?;
+                return (&mut Some(x) as &mut dyn std::any::Any).downcast_mut::<Option<T>>()?.take();
+            }
+        };
     }
-    if t == std::any::TypeId::of::<LCFrame>() {
-        let x = LCFrame(cframe_value(v)?);
-        return (&mut Some(x) as &mut dyn std::any::Any).downcast_mut::<Option<T>>()?.take();
-    }
+    try_inline!(LVector3, v3_opt);
+    try_inline!(LCFrame, |v| cframe_value(v).map(LCFrame));
+    try_inline!(LVector2, vector2_value);
+    try_inline!(LColor3, color3_value);
+    try_inline!(LUDim, udim_value);
+    try_inline!(LUDim2, udim2_value);
+    try_inline!(LBrickColor, brickcolor_value);
+    try_inline!(LRect, rect_value);
+    try_inline!(LNumberRange, numberrange_value);
     None
 }
 
@@ -156,7 +175,10 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     }
     for n in ["Unit", "unit"] {
         // Studio: the zero vector's Unit is NaN, NaN, NaN (not zero).
-        getters.raw_set(n, get(|v| LVector3(if v == Vec3::ZERO { Vec3::splat(f32::NAN) } else { v / v.length() }).into_value())?)?;
+        getters.raw_set(n, get(|v| {
+            let [ux, uy, uz] = rustudio_core::math::cf32::unit3([v.x, v.y, v.z]);
+            LVector3(Vec3::new(ux, uy, uz)).into_value()
+        })?)?;
     }
     let methods = lua.create_table()?;
     macro_rules! method {
@@ -169,21 +191,60 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     }
     method!("Dot", LVector3, |a, o| Ok(Value::Number(a.dot(o.0) as f64)));
     method!("Cross", LVector3, |a, o| Ok(LVector3(a.cross(o.0)).into_value()));
-    method!("Lerp", (LVector3, f32), |a, (o, t)| Ok(LVector3(a.lerp(o.0, t)).into_value()));
-    // (lowercase too: Studio answers Vector3.new(1, 2, 3):lerp(Vector3.new(3, 4, 5), 0.5) with 2, 3, 4)
-    method!("lerp", (LVector3, f32), |a, (o, t)| Ok(LVector3(a.lerp(o.0, t)).into_value()));
+    let v3_lerp = |lua: &Lua, args: mlua::MultiValue| -> LResult<Value> {
+        let a = luau_ud::<LVector3>(&args, 1, "Lerp", "Vector3")?.0;
+        let o = luau_ud::<LVector3>(&args, 2, "Lerp", "Vector3")?.0;
+        let t = luau_num_arg(lua, &args, 3, "Lerp")? as f32;
+        Ok(LVector3(Vec3::new(a.x + (o.x - a.x) * t, a.y + (o.y - a.y) * t, a.z + (o.z - a.z) * t)).into_value())
+    };
+    methods.raw_set("Lerp", lua.create_function(v3_lerp)?)?;
+    methods.raw_set("lerp", lua.create_function(v3_lerp)?)?;
     method!("Abs", (), |a, ()| Ok(LVector3(a.abs()).into_value()));
     method!("Floor", (), |a, ()| Ok(LVector3(a.floor()).into_value()));
     method!("Ceil", (), |a, ()| Ok(LVector3(a.ceil()).into_value()));
     method!("Sign", (), |a, ()| {
         Ok(LVector3(a.map(|c| if c == 0.0 { 0.0 } else { c.signum() })).into_value())
     });
-    method!("Min", LVector3, |a, o| Ok(LVector3(a.min(o.0)).into_value()));
-    method!("Max", LVector3, |a, o| Ok(LVector3(a.max(o.0)).into_value()));
-    method!("Angle", LVector3, |a, o| Ok(Value::Number(a.angle_between(o.0) as f64)));
-    method!("FuzzyEq", (LVector3, Option<f32>), |a, (o, eps)| {
-        Ok(Value::Boolean((a - o.0).abs().max_element() <= eps.unwrap_or(1e-5)))
-    });
+    methods.raw_set("Min", lua.create_function(|_, args: mlua::MultiValue| {
+        let mut acc = luau_ud::<LVector3>(&args, 1, "Min", "Vector3")?.0;
+        for i in 2..=args.len() {
+            acc = acc.min(luau_ud::<LVector3>(&args, i, "Min", "Vector3")?.0);
+        }
+        Ok(LVector3(acc).into_value())
+    })?)?;
+    methods.raw_set("Max", lua.create_function(|_, args: mlua::MultiValue| {
+        let mut acc = luau_ud::<LVector3>(&args, 1, "Max", "Vector3")?.0;
+        for i in 2..=args.len() {
+            acc = acc.max(luau_ud::<LVector3>(&args, i, "Max", "Vector3")?.0);
+        }
+        Ok(LVector3(acc).into_value())
+    })?)?;
+    methods.raw_set("Angle", lua.create_function(|_, args: mlua::MultiValue| {
+        if args.len() < 2 {
+            return Err(rt_err(format!("Invalid number of arguments: {}, Vector3.Angle expect 2 or 3", args.len())));
+        }
+        let a = luau_ud::<LVector3>(&args, 1, "Angle", "Vector3")?.0;
+        let o = luau_ud::<LVector3>(&args, 2, "Angle", "Vector3")?.0;
+        let axis = if args.len() >= 3 {
+            Some(luau_ud::<LVector3>(&args, 3, "Angle", "Vector3")?.0)
+        } else {
+            None
+        };
+        let c = a.cross(o);
+        let mut ang = c.length().atan2(a.dot(o));
+        if let Some(ax) = axis {
+            if c.dot(ax) < 0.0 {
+                ang = -ang;
+            }
+        }
+        Ok(Value::Number(ang as f64))
+    })?)?;
+    methods.raw_set("FuzzyEq", lua.create_function(|lua, args: mlua::MultiValue| {
+        let a = luau_ud::<LVector3>(&args, 1, "FuzzyEq", "Vector3")?.0;
+        let o = luau_ud::<LVector3>(&args, 2, "FuzzyEq", "Vector3")?.0;
+        let eps = args.get(2).and_then(|v| lua.coerce_number(v.clone()).ok().flatten()).unwrap_or(1e-5) as f32;
+        Ok(Value::Boolean((a - o).abs().max_element() <= eps))
+    })?)?;
     crate::dtmeta::install_vector(lua, getters, methods)
 }
 
@@ -194,11 +255,24 @@ pub struct LVector2(pub Vec2);
 
 impl FromLua for LVector2 {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
-        ud::<LVector2>(&v).ok_or_else(|| rt_err(format!("Vector2 expected, got {}", v.type_name())))
+        ud::<LVector2>(&v)
+            .ok_or_else(|| rt_err(format!("Vector2 expected, got {}", crate::cmeta::type_name(&v))))
+    }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(v) = vector2_at(lua.state(), idx) {
+                return Ok(v);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
     }
 }
 
 impl UserData for LVector2 {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(VECTOR2_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "Vector2");
         for (name, i) in [("X", 0), ("Y", 1), ("x", 0), ("y", 1)] {
@@ -212,24 +286,41 @@ impl UserData for LVector2 {
         // Studio: Vector2.zero.Unit is NAN, NAN (scripts test for it, e.g.
         // a game's 2D emitter turning a still particle to 0, not 180).
         for n in ["Unit", "unit"] {
-            f.add_field_method_get(n, |_, this| Ok(LVector2(if this.0 == glam::Vec2::ZERO { glam::Vec2::splat(f32::NAN) } else { this.0 / this.0.length() })));
+            f.add_field_method_get(n, |_, this| {
+                let v = this.0;
+                let inv = 1.0f32 / (v.x * v.x + v.y * v.y).sqrt();
+                Ok(LVector2(glam::Vec2::new(v.x * inv, v.y * inv)))
+            });
         }
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_method("Dot", |_, this, o: LVector2| Ok(this.0.dot(o.0) as f64));
-        // (lowercase too: Studio answers Vector2.new(1, 2):lerp(Vector2.new(3, 4), 0.5)
-        // with 2, 3; a game's lens flare calls it every frame)
-        for name in ["Lerp", "lerp"] {
-            m.add_method(name, |_, this, (o, a): (LVector2, f32)| Ok(LVector2(this.0.lerp(o.0, a))));
-        }
-        // Roblox's Vector2 component-wise helpers (Min / Max take any
-        // number of vectors).
-        m.add_method("Min", |_, this, o: mlua::Variadic<LVector2>| {
-            Ok(LVector2(o.iter().fold(this.0, |a, b| a.min(b.0))))
+        m.add_function("Dot", |_, args: mlua::MultiValue| {
+            let this = reflected_ud::<LVector2>(&args, 1, "Vector2")?;
+            let o = reflected_ud::<LVector2>(&args, 2, "Vector2")?;
+            Ok(this.0.dot(o.0) as f64)
         });
-        m.add_method("Max", |_, this, o: mlua::Variadic<LVector2>| {
-            Ok(LVector2(o.iter().fold(this.0, |a, b| a.max(b.0))))
+        let v2_lerp = |lua: &Lua, args: mlua::MultiValue| -> LResult<LVector2> {
+            let this = reflected_ud::<LVector2>(&args, 1, "Vector2")?;
+            let a = reflected_float_arg(lua, &args, 3)? as f32;
+            let o = reflected_ud::<LVector2>(&args, 2, "Vector2")?;
+            Ok(LVector2(glam::Vec2::new(this.0.x + (o.0.x - this.0.x) * a, this.0.y + (o.0.y - this.0.y) * a)))
+        };
+        m.add_function("Lerp", v2_lerp);
+        m.add_function("lerp", v2_lerp);
+        m.add_function("Min", |_, args: mlua::MultiValue| {
+            let mut acc = luau_ud::<LVector2>(&args, 1, "Min", "Vector2")?.0;
+            for i in 2..=args.len() {
+                acc = acc.min(luau_ud::<LVector2>(&args, i, "Min", "Vector2")?.0);
+            }
+            Ok(LVector2(acc))
+        });
+        m.add_function("Max", |_, args: mlua::MultiValue| {
+            let mut acc = luau_ud::<LVector2>(&args, 1, "Max", "Vector2")?.0;
+            for i in 2..=args.len() {
+                acc = acc.max(luau_ud::<LVector2>(&args, i, "Max", "Vector2")?.0);
+            }
+            Ok(LVector2(acc))
         });
         m.add_method("Abs", |_, this, ()| Ok(LVector2(this.0.abs())));
         m.add_method("Ceil", |_, this, ()| Ok(LVector2(this.0.ceil())));
@@ -238,14 +329,40 @@ impl UserData for LVector2 {
             let sg = |x: f32| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 };
             Ok(LVector2(glam::Vec2::new(sg(this.0.x), sg(this.0.y))))
         });
-        m.add_method("Cross", |_, this, o: LVector2| Ok(this.0.perp_dot(o.0) as f64));
-        m.add_method("Angle", |_, this, (o, signed): (LVector2, Option<bool>)| {
-            let a = this.0.angle_to(o.0) as f64;
-            Ok(if signed.unwrap_or(false) { a } else { a.abs() })
+        m.add_function("Cross", |_, args: mlua::MultiValue| {
+            let o = reflected_ud::<LVector2>(&args, 2, "Vector2")?;
+            let this = reflected_ud::<LVector2>(&args, 1, "Vector2")?;
+            Ok(this.0.perp_dot(o.0) as f64)
         });
-        m.add_method("FuzzyEq", |_, this, (o, eps): (LVector2, Option<f32>)| {
-            let eps = eps.unwrap_or(1e-5);
-            Ok((this.0 - o.0).abs().max_element() <= eps)
+        m.add_function("Angle", |_, args: mlua::MultiValue| {
+            if args.len() < 2 {
+                return Err(rt_err(format!("Invalid number of arguments: {}, Vector2.Angle expects 2 or 3.", args.len())));
+            }
+            let a = luau_ud::<LVector2>(&args, 1, "Angle", "Vector2")?.0;
+            let b = luau_ud::<LVector2>(&args, 2, "Angle", "Vector2")?.0;
+            let signed = match args.get(2) {
+                None => false,
+                Some(Value::Boolean(s)) => *s,
+                Some(_) => return Err(luau_arg_err(&args, 3, "Angle", "boolean")),
+            };
+            let ang = (a.x * b.y - a.y * b.x).atan2(a.x * b.x + a.y * b.y);
+            Ok((if signed { ang } else { ang.abs() }) as f64)
+        });
+        m.add_function("FuzzyEq", |lua, args: mlua::MultiValue| {
+            if args.len() < 2 {
+                return Err(rt_err(format!("Invalid number of arguments: {}, Vector2.FuzzyEq expects 2 or 3.", args.len())));
+            }
+            let a = luau_ud::<LVector2>(&args, 1, "FuzzyEq", "Vector2")?.0;
+            let b = luau_ud::<LVector2>(&args, 2, "FuzzyEq", "Vector2")?.0;
+            let eps = if args.len() >= 3 {
+                luau_num_arg(lua, &args, 3, "FuzzyEq")? as f32
+            } else {
+                1e-5
+            };
+            if eps.abs() > 0.1 {
+                return Err(rt_err("The eps value provided to FuzzyEq should be a small positive value <= 0.1"));
+            }
+            Ok((a - b).abs().max_element() <= eps)
         });
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             // (Studio prints a Vector2's NaN as NAN, a Vector3's as nan)
@@ -260,8 +377,10 @@ impl UserData for LVector2 {
         m.add_meta_function(MetaMethod::Sub, |_, (a, b): (LVector2, LVector2)| {
             Ok(LVector2(a.0 - b.0))
         });
-        m.add_meta_function(MetaMethod::Mul, |_, (a, b): (Value, Value)| {
-            match (ud::<LVector2>(&a), ud::<LVector2>(&b), num(&a), num(&b)) {
+        m.add_meta_function(MetaMethod::Mul, |lua, (a, b): (Value, Value)| {
+            let na = lua.coerce_number(a.clone())?;
+            let nb = lua.coerce_number(b.clone())?;
+            match (ud::<LVector2>(&a), ud::<LVector2>(&b), na, nb) {
                 (Some(x), Some(y), _, _) => Ok(LVector2(x.0 * y.0)),
                 (Some(x), None, _, Some(k)) => Ok(LVector2(x.0 * k as f32)),
                 (None, Some(y), Some(k), _) => Ok(LVector2(y.0 * k as f32)),
@@ -269,20 +388,24 @@ impl UserData for LVector2 {
                 _ => Err(rt_err("attempt to multiply a Vector2 with an incompatible value type or nil")),
             }
         });
-        m.add_meta_function(MetaMethod::Div, |_, (a, b): (LVector2, Value)| {
-            match (ud::<LVector2>(&b), num(&b)) {
-                (Some(y), _) => Ok(LVector2(a.0 / y.0)),
-                // Studio multiplies by the reciprocal: Vector2.new(1/3, 2/3) / 7
-                // is 0.0476190522 there (as * (1/7)), not 0.0476190485.
-                (None, Some(k)) => Ok(LVector2(a.0 * (1.0 / k) as f32)),
+        m.add_meta_function(MetaMethod::Div, |lua, (a, b): (Value, Value)| {
+            let na = lua.coerce_number(a.clone())?;
+            let nb = lua.coerce_number(b.clone())?;
+            match (ud::<LVector2>(&a), ud::<LVector2>(&b), na, nb) {
+                (Some(x), Some(y), _, _) => Ok(LVector2(x.0 / y.0)),
+                (Some(x), None, _, Some(k)) => Ok(LVector2(x.0 * (1.0 / k) as f32)),
+                (None, Some(y), Some(k), _) => Ok(LVector2(glam::Vec2::splat(k as f32) / y.0)),
                 _ => Err(rt_err("attempt to divide a Vector2 with an incompatible value type or nil")),
             }
         });
-        m.add_meta_function(MetaMethod::IDiv, |_, (a, b): (LVector2, Value)| {
-            match (ud::<LVector2>(&b), num(&b)) {
-                (Some(y), _) => Ok(LVector2((a.0 / y.0).floor())),
-                (None, Some(k)) => Ok(LVector2((a.0 / k as f32).floor())),
-                _ => Err(rt_err("attempt to divide a Vector2 with an incompatible value type or nil")),
+        m.add_meta_function(MetaMethod::IDiv, |lua, (a, b): (Value, Value)| {
+            let na = lua.coerce_number(a.clone())?;
+            let nb = lua.coerce_number(b.clone())?;
+            match (ud::<LVector2>(&a), ud::<LVector2>(&b), na, nb) {
+                (Some(x), Some(y), _, _) => Ok(LVector2((x.0 / y.0).floor())),
+                (Some(x), None, _, Some(k)) => Ok(LVector2((x.0 / k as f32).floor())),
+                (None, Some(y), Some(k), _) => Ok(LVector2((glam::Vec2::splat(k as f32) / y.0).floor())),
+                _ => Err(rt_err("attempt to floor divide a Vector2 with an incompatible value type or nil")),
             }
         });
     }
@@ -305,8 +428,70 @@ pub struct LCFrame(pub Xform);
 /// The Luau userdata tag of CFrames (mlua uses tag 1 for destructed
 /// userdata; Luau's own are past LUA_UTAG_LIMIT).
 pub const CFRAME_TAG: std::ffi::c_int = 70;
+pub const VECTOR2_TAG: std::ffi::c_int = 71;
+pub const COLOR3_TAG: std::ffi::c_int = 72;
+pub const UDIM_TAG: std::ffi::c_int = 73;
+pub const UDIM2_TAG: std::ffi::c_int = 74;
+pub const BRICKCOLOR_TAG: std::ffi::c_int = 75;
+pub const RECT_TAG: std::ffi::c_int = 76;
+pub const NUMBERRANGE_TAG: std::ffi::c_int = 77;
+pub const INST_TAG: std::ffi::c_int = 78;
+pub const OBJ_TAG: std::ffi::c_int = 79;
+pub const CONN_TAG: std::ffi::c_int = 80;
+pub const SIGNAL_TAG: std::ffi::c_int = 81;
 const CFRAME_LEN: usize = std::mem::size_of::<Xform>();
 const _: () = assert!(CFRAME_LEN == 48);
+
+macro_rules! inline_tagged_helpers {
+    ($ty:ty, $tag:ident, $push:ident, $at:ident, $of:ident, $val:ident) => {
+        #[inline]
+        pub unsafe fn $push(l: *mut mlua::ffi::lua_State, v: $ty) {
+            unsafe {
+                let p = mlua::ffi::lua_newuserdatataggedwithmetatable(l, std::mem::size_of::<$ty>(), $tag) as *mut $ty;
+                p.write_unaligned(v);
+            }
+        }
+        #[inline]
+        pub unsafe fn $at(l: *mut mlua::ffi::lua_State, idx: std::ffi::c_int) -> Option<$ty> {
+            unsafe {
+                let p = mlua::ffi::lua_touserdatatagged(l, idx, $tag) as *const $ty;
+                (!p.is_null()).then(|| p.read_unaligned())
+            }
+        }
+        #[inline]
+        pub fn $of(u: &mlua::AnyUserData) -> Option<$ty> {
+            use std::sync::atomic::Ordering;
+            if CF_HEADER.load(Ordering::Relaxed) == 1 {
+                let p = u.to_pointer() as *const u8;
+                if !p.is_null() {
+                    unsafe {
+                        if *p.sub(13) == $tag as u8
+                            && (p.sub(12) as *const i32).read_unaligned() == std::mem::size_of::<$ty>() as i32
+                        {
+                            return Some((p as *const $ty).read_unaligned());
+                        }
+                    }
+                }
+            }
+            u.borrow::<$ty>().ok().map(|r| *r)
+        }
+        #[inline]
+        pub fn $val(v: &Value) -> Option<$ty> {
+            match v {
+                Value::UserData(u) => $of(u),
+                _ => None,
+            }
+        }
+    };
+}
+
+inline_tagged_helpers!(LVector2, VECTOR2_TAG, vector2_push, vector2_at, vector2_of, vector2_value);
+inline_tagged_helpers!(LColor3, COLOR3_TAG, color3_push, color3_at, color3_of, color3_value);
+inline_tagged_helpers!(LUDim, UDIM_TAG, udim_push, udim_at, udim_of, udim_value);
+inline_tagged_helpers!(LUDim2, UDIM2_TAG, udim2_push, udim2_at, udim2_of, udim2_value);
+inline_tagged_helpers!(LBrickColor, BRICKCOLOR_TAG, brickcolor_push, brickcolor_at, brickcolor_of, brickcolor_value);
+inline_tagged_helpers!(LRect, RECT_TAG, rect_push, rect_at, rect_of, rect_value);
+inline_tagged_helpers!(LNumberRange, NUMBERRANGE_TAG, numberrange_push, numberrange_at, numberrange_of, numberrange_value);
 
 /// Pushes a new CFrame on `l`. The VM's CFrame metatable must be
 /// installed (`cframe_ready`); the caller has a free stack slot.
@@ -398,7 +583,29 @@ pub fn cframe_of(u: &mlua::AnyUserData) -> Option<Xform> {
 /// included; mlua's `metatable()` knows only its own userdata), else
 /// "userdata".
 pub fn userdata_type_name(u: &mlua::AnyUserData) -> String {
-    if cframe_of(u).is_some() {
+    if CF_HEADER.load(std::sync::atomic::Ordering::Relaxed) == 1 {
+        let p = u.to_pointer() as *const u8;
+        if !p.is_null() {
+            let tag = unsafe { *p.sub(13) } as std::ffi::c_int;
+            let name = match tag {
+                CFRAME_TAG => Some("CFrame"),
+                VECTOR2_TAG => Some("Vector2"),
+                COLOR3_TAG => Some("Color3"),
+                UDIM_TAG => Some("UDim"),
+                UDIM2_TAG => Some("UDim2"),
+                BRICKCOLOR_TAG => Some("BrickColor"),
+                RECT_TAG => Some("Rect"),
+                NUMBERRANGE_TAG => Some("NumberRange"),
+                INST_TAG => Some("Instance"),
+                OBJ_TAG => Some("Object"),
+                CONN_TAG => Some("RBXScriptConnection"),
+                _ => None,
+            };
+            if let Some(n) = name {
+                return n.into();
+            }
+        }
+    } else if cframe_of(u).is_some() {
         return "CFrame".into();
     }
     u.metatable().ok().and_then(|m| m.get::<String>("__type").ok()).unwrap_or_else(|| "userdata".into())
@@ -416,7 +623,7 @@ impl FromLua for LCFrame {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
         cframe_value(&v)
             .map(LCFrame)
-            .ok_or_else(|| rt_err(format!("CFrame expected, got {}", v.type_name())))
+            .ok_or_else(|| rt_err(format!("CFrame expected, got {}", crate::cmeta::type_name(&v))))
     }
 
     unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
@@ -479,26 +686,23 @@ pub use rustudio_core::math::{cf_inv, cf_mul};
 /// exactly parallel up falls back to look × X (straight down: right +Z,
 /// up +X; straight up: right −Z, up +X; the same with up = X given).
 pub fn look_at(pos: Vec3, target: Vec3, up: Vec3) -> Xform {
-    look_at_eps(pos, target, up, 0.0)
-}
-
-/// The two-Vector3 CFrame.new(pos, lookAt): the older constructor already
-/// takes the fallback 1e-5 off vertical (Studio: right (0, −1e-5, 1) there).
-pub fn look_at_legacy(pos: Vec3, target: Vec3) -> Xform {
-    look_at_eps(pos, target, Vec3::Y, 1e-8)
-}
-
-fn look_at_eps(pos: Vec3, target: Vec3, up: Vec3, eps: f32) -> Xform {
-    let look = (target - pos).normalize_or(Vec3::NEG_Z);
-    let mut right = look.cross(up);
-    if right.length_squared() <= eps {
-        right = look.cross(Vec3::X);
-    }
-    let right = right.normalize_or(Vec3::X);
-    let up2 = right.cross(look);
+    let dir = target - pos;
     Xform {
         pos,
-        rot: Mat3::from_cols(right, up2, -look),
+        rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::look_along(
+            [dir.x, dir.y, dir.z],
+            [up.x, up.y, up.z],
+        )),
+    }
+}
+
+pub fn look_at_legacy(pos: Vec3, target: Vec3) -> Xform {
+    let dir = target - pos;
+    Xform {
+        pos,
+        rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::look_g3d([
+            dir.x, dir.y, dir.z,
+        ])),
     }
 }
 
@@ -538,59 +742,129 @@ impl LCFrame {
     pub(crate) fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method("Inverse", |_, this, ()| Ok(LCFrame(cf_inv(&this.0))));
         m.add_method("inverse", |_, this, ()| Ok(LCFrame(cf_inv(&this.0))));
-        m.add_method("Lerp", |_, this, (o, a): (LCFrame, f32)| {
-            let q = Quat::from_mat3(&this.0.rot).slerp(Quat::from_mat3(&o.0.rot), a);
-            Ok(LCFrame(Xform {
-                pos: this.0.pos.lerp(o.0.pos, a),
-                rot: Mat3::from_quat(q),
-            }))
-        });
-        m.add_method("lerp", |_, this, (o, a): (LCFrame, f32)| {
-            let q = Quat::from_mat3(&this.0.rot).slerp(Quat::from_mat3(&o.0.rot), a);
-            Ok(LCFrame(Xform {
-                pos: this.0.pos.lerp(o.0.pos, a),
-                rot: Mat3::from_quat(q),
-            }))
-        });
-        m.add_method("ToWorldSpace", |_, this, o: LCFrame| {
-            Ok(LCFrame(cf_mul(&this.0, &o.0)))
-        });
-        m.add_method("ToObjectSpace", |_, this, o: LCFrame| {
-            Ok(LCFrame(cf_mul(&cf_inv(&this.0), &o.0)))
-        });
-        m.add_method("PointToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.pos + this.0.rot * v.0))
-        });
-        m.add_method("PointToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * (v.0 - this.0.pos)))
-        });
-        m.add_method("VectorToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot * v.0))
-        });
-        m.add_method("VectorToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * v.0))
-        });
-        // Deprecated spellings still used by Roblox's own scripts (round 19:
-        // Studio also answers lerp, toAxisAngle, toEulerAngles(XYZ / YXZ)
-        // and toOrientation; Place B's Poppercam calls toAxisAngle).
-        m.add_method("toWorldSpace", |_, this, o: LCFrame| {
-            Ok(LCFrame(cf_mul(&this.0, &o.0)))
-        });
-        m.add_method("toObjectSpace", |_, this, o: LCFrame| {
-            Ok(LCFrame(cf_mul(&cf_inv(&this.0), &o.0)))
-        });
-        m.add_method("pointToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.pos + this.0.rot * v.0))
-        });
-        m.add_method("pointToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * (v.0 - this.0.pos)))
-        });
-        m.add_method("vectorToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot * v.0))
-        });
-        m.add_method("vectorToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * v.0))
-        });
+        let cf_lerp = |lua: &Lua, args: mlua::MultiValue| -> LResult<LCFrame> {
+            use rustudio_core::math::cf32;
+            let this = reflected_ud::<LCFrame>(&args, 1, "CoordinateFrame")?;
+            let a = reflected_float_arg(lua, &args, 3)? as f32;
+            let o = reflected_ud::<LCFrame>(&args, 2, "CoordinateFrame")?;
+            let pos = Vec3::new(
+                cf32::lerp(this.0.pos.x, o.0.pos.x, a),
+                cf32::lerp(this.0.pos.y, o.0.pos.y, a),
+                cf32::lerp(this.0.pos.z, o.0.pos.z, a),
+            );
+            let rot = cf32::mat3_of(cf32::lerp_rotation(
+                &cf32::rot_of(&this.0.rot),
+                &cf32::rot_of(&o.0.rot),
+                a,
+            ));
+            Ok(LCFrame(Xform { pos, rot }))
+        };
+        m.add_function("Lerp", cf_lerp);
+        m.add_function("lerp", cf_lerp);
+        for name in ["ToWorldSpace", "toWorldSpace"] {
+            m.add_function(name, move |lua, args: mlua::MultiValue| -> LResult<mlua::MultiValue> {
+                let this = luau_ud::<LCFrame>(&args, 1, name, "CFrame")?;
+                let id = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+                let mut out = mlua::MultiValue::new();
+                if args.len() <= 1 {
+                    out.push_back(LCFrame(cf_mul(&this.0, &id)).into_lua(lua)?);
+                    return Ok(out);
+                }
+                for i in 2..=args.len() {
+                    let o = luau_ud::<LCFrame>(&args, i, name, "CFrame")?;
+                    out.push_back(LCFrame(cf_mul(&this.0, &o.0)).into_lua(lua)?);
+                }
+                Ok(out)
+            });
+        }
+        for name in ["ToObjectSpace", "toObjectSpace"] {
+            m.add_function(name, move |lua, args: mlua::MultiValue| -> LResult<mlua::MultiValue> {
+                let this = luau_ud::<LCFrame>(&args, 1, name, "CFrame")?;
+                let inv = cf_inv(&this.0);
+                let id = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+                let mut out = mlua::MultiValue::new();
+                if args.len() <= 1 {
+                    out.push_back(LCFrame(cf_mul(&inv, &id)).into_lua(lua)?);
+                    return Ok(out);
+                }
+                for i in 2..=args.len() {
+                    let o = luau_ud::<LCFrame>(&args, i, name, "CFrame")?;
+                    out.push_back(LCFrame(cf_mul(&inv, &o.0)).into_lua(lua)?);
+                }
+                Ok(out)
+            });
+        }
+        for name in ["PointToWorldSpace", "pointToWorldSpace"] {
+            m.add_function(name, move |_, args: mlua::MultiValue| -> LResult<mlua::MultiValue> {
+                use rustudio_core::math::cf32;
+                let this = luau_ud::<LCFrame>(&args, 1, name, "CFrame")?;
+                let rot = cf32::rot_of(&this.0.rot);
+                let mut out = mlua::MultiValue::new();
+                if args.len() <= 1 {
+                    out.push_back(LVector3(this.0.pos).into_value());
+                    return Ok(out);
+                }
+                for i in 2..=args.len() {
+                    let v = luau_ud::<LVector3>(&args, i, name, "Vector3")?.0;
+                    let rv = cf32::mat_vec(&rot, [v.x, v.y, v.z]);
+                    out.push_back(LVector3(Vec3::new(rv[0] + this.0.pos.x, rv[1] + this.0.pos.y, rv[2] + this.0.pos.z)).into_value());
+                }
+                Ok(out)
+            });
+        }
+        for name in ["PointToObjectSpace", "pointToObjectSpace"] {
+            m.add_function(name, move |_, args: mlua::MultiValue| -> LResult<mlua::MultiValue> {
+                use rustudio_core::math::cf32;
+                let this = luau_ud::<LCFrame>(&args, 1, name, "CFrame")?;
+                let rot = cf32::rot_of(&this.0.rot);
+                let mut out = mlua::MultiValue::new();
+                if args.len() <= 1 {
+                    let d = [-this.0.pos.x, -this.0.pos.y, -this.0.pos.z];
+                    out.push_back(LVector3(Vec3::from_array(cf32::mat_t_vec(&rot, d))).into_value());
+                    return Ok(out);
+                }
+                for i in 2..=args.len() {
+                    let v = luau_ud::<LVector3>(&args, i, name, "Vector3")?.0;
+                    let d = [v.x - this.0.pos.x, v.y - this.0.pos.y, v.z - this.0.pos.z];
+                    out.push_back(LVector3(Vec3::from_array(cf32::mat_t_vec(&rot, d))).into_value());
+                }
+                Ok(out)
+            });
+        }
+        for name in ["VectorToWorldSpace", "vectorToWorldSpace"] {
+            m.add_function(name, move |_, args: mlua::MultiValue| -> LResult<mlua::MultiValue> {
+                use rustudio_core::math::cf32;
+                let this = luau_ud::<LCFrame>(&args, 1, name, "CFrame")?;
+                let rot = cf32::rot_of(&this.0.rot);
+                let mut out = mlua::MultiValue::new();
+                if args.len() <= 1 {
+                    out.push_back(LVector3(Vec3::ZERO).into_value());
+                    return Ok(out);
+                }
+                for i in 2..=args.len() {
+                    let v = luau_ud::<LVector3>(&args, i, name, "Vector3")?.0;
+                    out.push_back(LVector3(Vec3::from_array(cf32::mat_vec(&rot, [v.x, v.y, v.z]))).into_value());
+                }
+                Ok(out)
+            });
+        }
+        for name in ["VectorToObjectSpace", "vectorToObjectSpace"] {
+            m.add_function(name, move |_, args: mlua::MultiValue| -> LResult<mlua::MultiValue> {
+                use rustudio_core::math::cf32;
+                let this = luau_ud::<LCFrame>(&args, 1, name, "CFrame")?;
+                let rot = cf32::rot_of(&this.0.rot);
+                let mut out = mlua::MultiValue::new();
+                if args.len() <= 1 {
+                    out.push_back(LVector3(Vec3::ZERO).into_value());
+                    return Ok(out);
+                }
+                for i in 2..=args.len() {
+                    let v = luau_ud::<LVector3>(&args, i, name, "Vector3")?.0;
+                    out.push_back(LVector3(Vec3::from_array(cf32::mat_t_vec(&rot, [v.x, v.y, v.z]))).into_value());
+                }
+                Ok(out)
+            });
+        }
         m.add_method("GetComponents", |_, this, ()| {
             Ok(mlua::Variadic::from_iter(components(&this.0)))
         });
@@ -598,76 +872,131 @@ impl LCFrame {
             Ok(mlua::Variadic::from_iter(components(&this.0)))
         });
         m.add_method("ToEulerAnglesXYZ", |_, this, ()| {
-            let (x, y, z) = this.0.rot.to_euler(EulerRot::XYZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("XYZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("toEulerAnglesXYZ", |_, this, ()| {
-            let (x, y, z) = this.0.rot.to_euler(EulerRot::XYZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("XYZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("ToOrientation", |_, this, ()| {
-            let (y, x, z) = this.0.rot.to_euler(EulerRot::YXZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("YXZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("toOrientation", |_, this, ()| {
-            let (y, x, z) = this.0.rot.to_euler(EulerRot::YXZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("YXZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("ToEulerAnglesYXZ", |_, this, ()| {
-            let (y, x, z) = this.0.rot.to_euler(EulerRot::YXZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("YXZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("toEulerAnglesYXZ", |_, this, ()| {
-            let (y, x, z) = this.0.rot.to_euler(EulerRot::YXZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("YXZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
-        m.add_method("ToEulerAngles", |_, this, order: Option<Value>| {
-            let order = rotation_order(order.as_ref())?;
-            let a = this.0.rot.to_euler(euler_rot(&order));
-            let mut out = [0.0f64; 3];
-            for (i, c) in order.chars().enumerate() {
-                out[(c as u8 - b'X') as usize] = [a.0, a.1, a.2][i] as f64;
-            }
-            Ok((out[0], out[1], out[2]))
-        });
-        m.add_method("toEulerAngles", |_, this, order: Option<Value>| {
-            let order = rotation_order(order.as_ref())?;
-            let a = this.0.rot.to_euler(euler_rot(&order));
-            let mut out = [0.0f64; 3];
-            for (i, c) in order.chars().enumerate() {
-                out[(c as u8 - b'X') as usize] = [a.0, a.1, a.2][i] as f64;
-            }
-            Ok((out[0], out[1], out[2]))
-        });
+        for name in ["ToEulerAngles", "toEulerAngles"] {
+            m.add_function(name, move |_, args: mlua::MultiValue| {
+                let this = luau_ud::<LCFrame>(&args, 1, name, "CFrame")?;
+                let order = rotation_order(args.get(1))?;
+                let (x, y, z) = rustudio_core::math::cf32::to_euler(order, &rustudio_core::math::cf32::rot_of(&this.0.rot));
+                Ok((x as f64, y as f64, z as f64))
+            });
+        }
         m.add_method("ToAxisAngle", |_, this, ()| {
-            let (axis, angle) = Quat::from_mat3(&this.0.rot).to_axis_angle();
-            Ok((LVector3(axis), angle as f64))
+            let (axis, angle) = rustudio_core::math::cf32::to_axis_angle(&rustudio_core::math::cf32::rot_of(&this.0.rot));
+            Ok((LVector3(Vec3::from_array(axis)), angle as f64))
         });
         m.add_method("toAxisAngle", |_, this, ()| {
-            let (axis, angle) = Quat::from_mat3(&this.0.rot).to_axis_angle();
-            Ok((LVector3(axis), angle as f64))
+            let (axis, angle) = rustudio_core::math::cf32::to_axis_angle(&rustudio_core::math::cf32::rot_of(&this.0.rot));
+            Ok((LVector3(Vec3::from_array(axis)), angle as f64))
         });
         m.add_method("Orthonormalize", |_, this, ()| {
-            let x = this.0.rot.x_axis.normalize_or(Vec3::X);
-            let y = (this.0.rot.y_axis - x * x.dot(this.0.rot.y_axis))
-                .normalize_or(x.any_orthonormal_vector());
-            Ok(LCFrame(Xform {
-                pos: this.0.pos,
-                rot: Mat3::from_cols(x, y, x.cross(y)),
-            }))
+            use rustudio_core::math::cf32;
+            let rot = cf32::mat3_of(cf32::orthonormalize(&cf32::rot_of(&this.0.rot)));
+            Ok(LCFrame(Xform { pos: this.0.pos, rot }))
         });
-        m.add_method("FuzzyEq", |_, this, (o, eps): (LCFrame, Option<f32>)| {
-            let eps = eps.unwrap_or(1e-5);
-            let close = |a: Vec3, b: Vec3| (a - b).abs().max_element() <= eps;
-            Ok(close(this.0.pos, o.0.pos)
-                && close(this.0.rot.x_axis, o.0.rot.x_axis)
-                && close(this.0.rot.y_axis, o.0.rot.y_axis)
-                && close(this.0.rot.z_axis, o.0.rot.z_axis))
+        m.add_function("AngleBetween", |_, args: mlua::MultiValue| {
+            use rustudio_core::math::cf32;
+            let count = args.len();
+            if count != 2 {
+                return Err(rt_err(format!(
+                    "Invalid number of arguments. CFrame:AngleBetween expected 2, got {count}."
+                )));
+            }
+            let a = match args.front().and_then(ud::<LCFrame>) {
+                Some(cf) => cf,
+                None => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #1 to 'AngleBetween' (CFrame expected, got {})",
+                        crate::cmeta::type_name(args.front().unwrap())
+                    )));
+                }
+            };
+            let b = match args.get(1).and_then(ud::<LCFrame>) {
+                Some(cf) => cf,
+                None => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #2 (CFrame expected, got {})",
+                        crate::cmeta::type_name(args.get(1).unwrap())
+                    )));
+                }
+            };
+            Ok(cf32::angle_between(&cf32::rot_of(&a.0.rot), &cf32::rot_of(&b.0.rot)))
+        });
+        m.add_function("FuzzyEq", |lua, args: mlua::MultiValue| {
+            use rustudio_core::math::cf32;
+            let count = args.len();
+            if count < 2 {
+                return Err(rt_err(format!(
+                    "Invalid number of arguments: {count}, CFrame.FuzzyEq expects 2 or 3."
+                )));
+            }
+            let a = match args.front().and_then(ud::<LCFrame>) {
+                Some(cf) => cf,
+                None => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #1 to 'FuzzyEq' (CFrame expected, got {})",
+                        crate::cmeta::type_name(args.front().unwrap())
+                    )));
+                }
+            };
+            let b = match args.get(1).and_then(ud::<LCFrame>) {
+                Some(cf) => cf,
+                None => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #2 (CFrame expected, got {})",
+                        crate::cmeta::type_name(args.get(1).unwrap())
+                    )));
+                }
+            };
+            let eps = match args.get(2) {
+                None => 1e-5f32,
+                Some(v) => match lua.coerce_number(v.clone())? {
+                    Some(n) => n as f32,
+                    None => {
+                        return Err(crate::cmeta::located(format!(
+                            "invalid argument #3 (number expected, got {})",
+                            crate::cmeta::type_name(v)
+                        )));
+                    }
+                },
+            };
+            if eps.abs() > 0.1 {
+                return Err(rt_err(
+                    "The eps value provided to FuzzyEq should be a small positive value <= 0.1",
+                ));
+            }
+            Ok(cf32::fuzzy_eq_position(a.0.pos, b.0.pos, eps)
+                && cf32::fuzzy_eq_rotation(&a.0.rot, &b.0.rot, eps))
         });
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             let c = components(&this.0);
             Ok(c.iter()
-                .map(|v| g9(*v as f32))
+                .map(|v| {
+                    let f = *v as f32;
+                    if f.is_nan() { "NAN".to_string() } else { g9(f) }
+                })
                 .collect::<Vec<_>>()
                 .join(", "))
         });
@@ -751,11 +1080,21 @@ pub struct LColor3(pub [f32; 3]);
 
 impl FromLua for LColor3 {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
-        ud::<LColor3>(&v).ok_or_else(|| rt_err(format!("Color3 expected, got {}", v.type_name())))
+        ud::<LColor3>(&v)
+            .ok_or_else(|| rt_err(format!("Color3 expected, got {}", crate::cmeta::type_name(&v))))
+    }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(c) = color3_at(lua.state(), idx) {
+                return Ok(c);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
     }
 }
 
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+pub(crate) fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     let h = h * 6.0;
     let sector = h.floor();
     if sector < 0.0 {
@@ -776,26 +1115,32 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     }
 }
 
-fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
-    // C++ std::max / std::min semantics: `(a < b) ? b : a` / `(b < a) ? b : a`.
-    // When R is NaN, both stay NaN → (NaN, NaN, NaN); when G/B are NaN and R
-    // is finite, R is kept → finite (H, S, V), matching Roblox.
+pub(crate) fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
+    // G3D Foley-and-van-Dam HSV in float32 (credit: roblox-engine-emulator),
+    // preserving C++ std::max/std::min NaN propagation.
     let cmax = |a: f32, b: f32| if a < b { b } else { a };
     let cmin = |a: f32, b: f32| if b < a { b } else { a };
-    let max = cmax(cmax(c[0], c[1]), c[2]);
-    let min = cmin(cmin(c[0], c[1]), c[2]);
-    let d = max - min;
-    let h = if d == 0.0 {
-        0.0
-    } else if max == c[0] {
-        ((c[1] - c[2]) / d).rem_euclid(6.0)
-    } else if max == c[1] {
-        (c[2] - c[0]) / d + 2.0
+    let v = cmax(cmax(c[0], c[1]), c[2]);
+    if v == 0.0 {
+        return (0.0, 0.0, v);
+    }
+    let x = cmin(cmin(c[0], c[1]), c[2]);
+    let s = (v - x) / v;
+    if s == 0.0 {
+        return (0.0, s, v);
+    }
+    let d = v - x;
+    let (rn, gn, bn) = ((v - c[0]) / d, (v - c[1]) / d, (v - c[2]) / d);
+    let h = if c[0] == v {
+        if c[1] == x { 5.0 + bn } else { 1.0 - gn }
+    } else if c[1] == v {
+        if c[2] == x { 1.0 + rn } else { 3.0 - bn }
+    } else if c[0] == x {
+        3.0 + gn
     } else {
-        (c[0] - c[1]) / d + 4.0
-    } / 6.0;
-    let s = if max == 0.0 { 0.0 } else { d / max };
-    (h, s, max)
+        5.0 - rn
+    };
+    (h / 6.0, s, v)
 }
 
 /// WCAG relative luminance of an sRGB colour, in f32 as the engine computes
@@ -854,6 +1199,9 @@ fn contrast_methods_enabled(name: &str) -> LResult<()> {
 }
 
 impl UserData for LColor3 {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(COLOR3_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "Color3");
         for (name, i) in [("R", 0), ("G", 1), ("B", 2), ("r", 0), ("g", 1), ("b", 2)] {
@@ -862,16 +1210,38 @@ impl UserData for LColor3 {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_method("Lerp", |_, this, (o, a): (LColor3, f32)| {
+        let c3_lerp = |lua: &Lua, args: mlua::MultiValue| -> LResult<LColor3> {
+            let this = match args.front() {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 1 missing or nil")),
+                Some(v) => ud::<LColor3>(v).ok_or_else(|| {
+                    rt_err(format!("Unable to cast {} to Color3", reflected_cast_name(v)))
+                })?,
+            };
+            let alpha = match args.get(2) {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 3 missing or nil")),
+                Some(Value::Boolean(b)) => if *b { 1.0f32 } else { 0.0f32 },
+                Some(v) => match lua.coerce_number(v.clone())? {
+                    Some(n) => n as f32,
+                    None => {
+                        return Err(rt_err(format!(
+                            "Unable to cast {} to float",
+                            reflected_cast_name(v)
+                        )));
+                    }
+                },
+            };
+            let goal = match args.get(1) {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 2 missing or nil")),
+                Some(v) => ud::<LColor3>(v).ok_or_else(|| {
+                    rt_err(format!("Unable to cast {} to Color3", reflected_cast_name(v)))
+                })?,
+            };
             Ok(LColor3(
-                [0, 1, 2].map(|i| this.0[i] + (o.0[i] - this.0[i]) * a),
+                [0, 1, 2].map(|i| this.0[i] + (goal.0[i] - this.0[i]) * alpha),
             ))
-        });
-        m.add_method("lerp", |_, this, (o, a): (LColor3, f32)| {
-            Ok(LColor3(
-                [0, 1, 2].map(|i| this.0[i] + (o.0[i] - this.0[i]) * a),
-            ))
-        });
+        };
+        m.add_function("Lerp", c3_lerp);
+        m.add_function("lerp", c3_lerp);
         m.add_method("ToHSV", |_, this, ()| {
             let (h, s, v) = rgb_to_hsv(this.0);
             Ok((h as f64, s as f64, v as f64))
@@ -912,50 +1282,96 @@ pub struct LBrickColor(pub BrickColor);
 impl FromLua for LBrickColor {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
         ud::<LBrickColor>(&v)
-            .ok_or_else(|| rt_err(format!("BrickColor expected, got {}", v.type_name())))
+            .ok_or_else(|| rt_err(format!("BrickColor expected, got {}", crate::cmeta::type_name(&v))))
     }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(b) = brickcolor_at(lua.state(), idx) {
+                return Ok(b);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
+    }
+}
+
+/// Roblox's 128-entry `BrickColor.palette(0..127)` table.
+const BRICK_COLOR_PALETTE: &[u16] = &[
+    141, 301, 107, 26, 1012, 303, 1011, 304, 28, 1018, 302, 305, 306, 307, 308, 1021, 309, 310,
+    1019, 135, 102, 23, 1010, 312, 313, 37, 1022, 1020, 1027, 311, 315, 1023, 1031, 316, 151, 317,
+    318, 319, 1024, 314, 1013, 1006, 321, 322, 104, 1008, 119, 323, 324, 325, 320, 11, 1026, 1016,
+    1032, 1015, 327, 1005, 1009, 29, 328, 1028, 208, 45, 329, 330, 331, 1004, 21, 332, 333, 24,
+    334, 226, 1029, 335, 336, 342, 343, 338, 1007, 339, 133, 106, 340, 341, 1001, 1, 9, 1025, 337,
+    344, 345, 1014, 105, 346, 347, 348, 349, 1030, 125, 101, 350, 192, 351, 352, 353, 354, 1002, 5,
+    18, 217, 355, 356, 153, 357, 358, 359, 360, 38, 361, 362, 199, 194, 363, 364, 365, 1003,
+];
+
+/// Nearest BrickColor to float32 0..1 RGB components using Roblox's float32 L1
+/// distance with `1.0f32 / 255.0` scaling and lowest number winning ties
+/// (credit: roblox-engine-emulator).
+pub fn nearest_brick_f32(rgb: [f32; 3]) -> BrickColor {
+    let unit = 1.0f32 / 255.0;
+    let mut best_dist = f32::INFINITY;
+    let mut best = BrickColor::from_number(194).expect("medium stone grey");
+    for n in 1..=1032u16 {
+        if let Some(b) = BrickColor::from_number(n) {
+            let c = b.to_color3uint8();
+            let dist = (rgb[0] - f32::from(c.r) * unit).abs()
+                + (rgb[1] - f32::from(c.g) * unit).abs()
+                + (rgb[2] - f32::from(c.b) * unit).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best = b;
+            }
+        }
+    }
+    best
 }
 
 /// The BrickColor closest to an RGB colour (how Roblox derives BrickColor from Color).
 pub fn nearest_brick(rgb: [u8; 3]) -> BrickColor {
-    let mut best = (
-        u32::MAX,
-        BrickColor::from_number(194).expect("medium stone grey"),
-    );
+    // Part.BrickColor from Color3uint8: exact integer byte L1 distance in number order
+    // (credit: roblox-engine-emulator).
+    let (r, g, b) = (i32::from(rgb[0]), i32::from(rgb[1]), i32::from(rgb[2]));
+    let mut best_dist = i32::MAX;
+    let mut best = BrickColor::from_number(194).expect("medium stone grey");
     for n in 1..=1032u16 {
-        if let Some(b) = BrickColor::from_number(n) {
-            let c = b.to_color3uint8();
-            let d = [
-                c.r as i32 - rgb[0] as i32,
-                c.g as i32 - rgb[1] as i32,
-                c.b as i32 - rgb[2] as i32,
-            ];
-            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as u32;
-            if dist < best.0 {
-                best = (dist, b);
+        if let Some(cand) = BrickColor::from_number(n) {
+            let c = cand.to_color3uint8();
+            let dist = (r - i32::from(c.r)).abs() + (g - i32::from(c.g)).abs() + (b - i32::from(c.b)).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best = cand;
             }
         }
     }
-    best.1
+    best
 }
 
 impl UserData for LBrickColor {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(BRICKCOLOR_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "BrickColor");
         f.add_field_method_get("Name", |_, this| Ok(this.0.to_string()));
+        f.add_field_method_get("name", |_, this| Ok(this.0.to_string()));
         f.add_field_method_get("Number", |_, this| Ok(this.0 as u16 as f64));
+        f.add_field_method_get("number", |_, this| Ok(this.0 as u16 as f64));
         f.add_field_method_get("Color", |_, this| {
             let c = this.0.to_color3uint8();
+            let unit = 1.0f32 / 255.0;
             Ok(LColor3([
-                c.r as f32 / 255.0,
-                c.g as f32 / 255.0,
-                c.b as f32 / 255.0,
+                f32::from(c.r) * unit,
+                f32::from(c.g) * unit,
+                f32::from(c.b) * unit,
             ]))
         });
         for (name, i) in [("r", 0), ("g", 1), ("b", 2)] {
             f.add_field_method_get(name, move |_, this| {
                 let c = this.0.to_color3uint8();
-                Ok([c.r, c.g, c.b][i] as f64 / 255.0)
+                let unit = 1.0f32 / 255.0;
+                Ok((f32::from([c.r, c.g, c.b][i]) * unit) as f64)
             });
         }
     }
@@ -976,11 +1392,24 @@ pub struct LUDim {
 
 impl FromLua for LUDim {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
-        ud::<LUDim>(&v).ok_or_else(|| rt_err(format!("UDim expected, got {}", v.type_name())))
+        ud::<LUDim>(&v)
+            .ok_or_else(|| rt_err(format!("UDim expected, got {}", crate::cmeta::type_name(&v))))
+    }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(u) = udim_at(lua.state(), idx) {
+                return Ok(u);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
     }
 }
 
 impl UserData for LUDim {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(UDIM_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "UDim");
         f.add_field_method_get("Scale", |_, this| Ok(this.scale as f64));
@@ -1018,11 +1447,24 @@ pub struct LUDim2 {
 
 impl FromLua for LUDim2 {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
-        ud::<LUDim2>(&v).ok_or_else(|| rt_err(format!("UDim2 expected, got {}", v.type_name())))
+        ud::<LUDim2>(&v)
+            .ok_or_else(|| rt_err(format!("UDim2 expected, got {}", crate::cmeta::type_name(&v))))
+    }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(u) = udim2_at(lua.state(), idx) {
+                return Ok(u);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
     }
 }
 
 impl UserData for LUDim2 {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(UDIM2_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "UDim2");
         f.add_field_method_get("X", |_, this| Ok(this.x));
@@ -1032,7 +1474,10 @@ impl UserData for LUDim2 {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        let do_lerp = |_: &Lua, this: &LUDim2, (o, a): (LUDim2, f32)| {
+        let do_lerp = |lua: &Lua, args: mlua::MultiValue| -> LResult<LUDim2> {
+            let this = reflected_ud::<LUDim2>(&args, 1, "UDim2")?;
+            let a = reflected_float_arg(lua, &args, 3)? as f32;
+            let o = reflected_ud::<LUDim2>(&args, 2, "UDim2")?;
             let l = |p: LUDim, q: LUDim| LUDim {
                 scale: p.scale + (q.scale - p.scale) * a,
                 offset: (p.offset as f32 + (q.offset - p.offset) as f32 * a).round() as i32,
@@ -1042,8 +1487,8 @@ impl UserData for LUDim2 {
                 y: l(this.y, o.y),
             })
         };
-        m.add_method("Lerp", do_lerp);
-        m.add_method("lerp", do_lerp);
+        m.add_function("Lerp", do_lerp);
+        m.add_function("lerp", do_lerp);
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             Ok(format!(
                 "{{{}, {}}}, {{{}, {}}}",
@@ -1097,7 +1542,7 @@ pub struct LEnumItem {
 impl FromLua for LEnumItem {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
         ud::<LEnumItem>(&v)
-            .ok_or_else(|| rt_err(format!("EnumItem expected, got {}", v.type_name())))
+            .ok_or_else(|| rt_err(format!("EnumItem expected, got {}", crate::cmeta::type_name(&v))))
     }
 }
 
@@ -1127,16 +1572,16 @@ impl LEnumItem {
     pub fn items(enum_type: &str) -> Option<Vec<(String, u32)>> {
         let mut v: Vec<(String, u32)> = match doc::db().enums.get(enum_type) {
             Some(e) => {
-                let mut out: Vec<(String, u32)> =
+                let mut list: Vec<(String, u32)> =
                     e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-                if let Some(extra) = Self::dump_items(enum_type) {
-                    for (n, val) in extra {
-                        if !out.iter().any(|(existing, _)| existing == n) {
-                            out.push((n.clone(), *val));
+                if let Some(dump) = Self::dump_items(enum_type) {
+                    for (n, val) in dump {
+                        if !list.iter().any(|(en, _)| en == n) {
+                            list.push((n.clone(), *val));
                         }
                     }
                 }
-                out
+                list
             }
             None => Self::dump_items(enum_type)?.clone(),
         };
@@ -1150,6 +1595,11 @@ impl LEnumItem {
     }
 
     pub fn from_name(enum_type: &str, name: &str) -> Option<Self> {
+        let name = if enum_type == "FluidForces" && name == "Enabled" {
+            "Experimental"
+        } else {
+            name
+        };
         let (name, value) = doc::enum_item_by_name(enum_type, name)?;
         Some(Self { enum_type: enum_type.to_string(), name: name.to_string(), value })
     }
@@ -1391,6 +1841,7 @@ fn f(v: &Value) -> f32 {
 /// Enum into `globals`.
 pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     crate::dtmeta::install_cframe(lua)?;
+    crate::dtmeta::install_inline_datatypes(lua)?;
     install_font(lua, g)?;
     crate::sharedtable::install(lua, g)?;
     install_vector3(lua)?;
@@ -1411,9 +1862,9 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     v3.set("xAxis", LVector3(Vec3::X))?;
     v3.set("yAxis", LVector3(Vec3::Y))?;
     v3.set("zAxis", LVector3(Vec3::Z))?;
-    let from_normal_id = |func: &'static str| {
-        lua.create_function(move |_, v: Value| {
-            let n = enum_arg_named(&v, "NormalId", func)?;
+    let from_normal_id = |_func: &'static str| {
+        lua.create_function(move |_, args: mlua::MultiValue| {
+            let n = reflected_enum_arg(&args, 1, "NormalId")?;
             Ok(LVector3(match n.name.as_str() {
                 "Right" => Vec3::X,
                 "Top" => Vec3::Y,
@@ -1424,9 +1875,9 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
             }))
         })
     };
-    let from_axis = |func: &'static str| {
-        lua.create_function(move |_, v: Value| {
-            let a = enum_arg_named(&v, "Axis", func)?;
+    let from_axis = |_func: &'static str| {
+        lua.create_function(move |_, args: mlua::MultiValue| {
+            let a = reflected_enum_arg(&args, 1, "Axis")?;
             Ok(LVector3(match a.name.as_str() {
                 "Y" => Vec3::Y,
                 "Z" => Vec3::Z,
@@ -1513,7 +1964,8 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     let cf = lua.create_table()?;
     cf.set(
         "new",
-        lua.create_function(|_, a: mlua::Variadic<Value>| {
+        lua.create_function(|lua, a: mlua::Variadic<Value>| {
+            let f = |v: &Value| lua.coerce_number(v.clone()).ok().flatten().unwrap_or(0.0) as f32;
             let id = Xform {
                 pos: Vec3::ZERO,
                 rot: Mat3::IDENTITY,
@@ -1534,10 +1986,16 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
                     rot: Mat3::IDENTITY,
                 },
                 7 => {
-                    let q = Quat::from_xyzw(f(&a[3]), f(&a[4]), f(&a[5]), f(&a[6])).normalize();
+                    use rustudio_core::math::cf32;
+                    let rot = cf32::mat3_of(cf32::rot_from_quat([
+                        f(&a[3]),
+                        f(&a[4]),
+                        f(&a[5]),
+                        f(&a[6]),
+                    ]));
                     Xform {
                         pos: Vec3::new(f(&a[0]), f(&a[1]), f(&a[2])),
-                        rot: Mat3::from_quat(q),
+                        rot,
                     }
                 }
                 12 => {
@@ -1551,107 +2009,133 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
                         ),
                     }
                 }
-                n => {
-                    return Err(rt_err(format!(
-                        "invalid number of arguments to CFrame.new: {n}"
-                    )))
-                }
+                n => return Err(rt_err(format!("Invalid number of arguments: {n}"))),
             }))
         })?,
     )?;
-    let angles = lua.create_function(|_, (x, y, z): (f32, f32, f32)| {
+    let angles = lua.create_function(|lua, args: mlua::MultiValue| {
+        use rustudio_core::math::cf32;
+        let z = reflected_float_arg(lua, &args, 3)? as f32;
+        let y = reflected_float_arg(lua, &args, 2)? as f32;
+        let x = reflected_float_arg(lua, &args, 1)? as f32;
         Ok(LCFrame(Xform {
             pos: Vec3::ZERO,
-            rot: Mat3::from_euler(EulerRot::XYZ, x, y, z),
+            rot: cf32::mat3_of(cf32::from_euler("XYZ", x, y, z)),
         }))
     })?;
     cf.set("Angles", angles.clone())?;
     cf.set("fromEulerAnglesXYZ", angles)?;
-    let orient = lua.create_function(|_, (x, y, z): (f32, f32, f32)| {
+    let orient = lua.create_function(|lua, args: mlua::MultiValue| {
+        use rustudio_core::math::cf32;
+        let z = reflected_float_arg(lua, &args, 3)? as f32;
+        let y = reflected_float_arg(lua, &args, 2)? as f32;
+        let x = reflected_float_arg(lua, &args, 1)? as f32;
         Ok(LCFrame(Xform {
             pos: Vec3::ZERO,
-            rot: Mat3::from_euler(EulerRot::YXZ, y, x, z),
+            rot: cf32::mat3_of(cf32::from_euler("YXZ", x, y, z)),
         }))
     })?;
     cf.set("fromOrientation", orient.clone())?;
     cf.set("fromEulerAnglesYXZ", orient)?;
     cf.set(
         "fromEulerAngles",
-        lua.create_function(|_, (x, y, z, order): (f32, f32, f32, Option<Value>)| {
-            let order = rotation_order(order.as_ref())?;
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            use rustudio_core::math::cf32;
+            let z = luau_num_arg(lua, &args, 3, "fromEulerAngles")? as f32;
+            let y = luau_num_arg(lua, &args, 2, "fromEulerAngles")? as f32;
+            let x = luau_num_arg(lua, &args, 1, "fromEulerAngles")? as f32;
+            let order = rotation_order(args.get(3))?;
             Ok(LCFrame(Xform {
                 pos: Vec3::ZERO,
-                rot: euler_mat(&order, [x, y, z]),
+                rot: cf32::mat3_of(cf32::from_euler(order, x, y, z)),
             }))
         })?,
     )?;
     cf.set(
         "fromMatrix",
-        lua.create_function(
-            |_, (p, vx, vy, vz): (LVector3, LVector3, LVector3, Option<LVector3>)| {
-                let vz = vz
-                    .map(|v| v.0)
-                    .unwrap_or_else(|| vx.0.cross(vy.0).normalize_or_zero());
-                Ok(LCFrame(Xform {
-                    pos: p.0,
-                    rot: Mat3::from_cols(vx.0, vy.0, vz),
-                }))
-            },
-        )?,
+        lua.create_function(|_, args: mlua::MultiValue| {
+            use rustudio_core::math::cf32;
+            let p = luau_ud::<LVector3>(&args, 1, "fromMatrix", "Vector3")?;
+            let vx = luau_ud::<LVector3>(&args, 2, "fromMatrix", "Vector3")?;
+            let vy = luau_ud::<LVector3>(&args, 3, "fromMatrix", "Vector3")?;
+            let vz = if args.len() >= 4 {
+                Some(luau_ud::<LVector3>(&args, 4, "fromMatrix", "Vector3")?)
+            } else {
+                None
+            };
+            let x = [vx.0.x, vx.0.y, vx.0.z];
+            let y = [vy.0.x, vy.0.y, vy.0.z];
+            let z = match vz {
+                Some(v) => [v.0.x, v.0.y, v.0.z],
+                None => {
+                    let c = cf32::cross3(x, y);
+                    if cf32::dot3(c, c) > 1e-12 {
+                        cf32::unit3(c)
+                    } else {
+                        c
+                    }
+                }
+            };
+            Ok(LCFrame(Xform {
+                pos: p.0,
+                rot: cf32::mat3_of(cf32::from_columns(x, y, z)),
+            }))
+        })?,
     )?;
     cf.set(
         "lookAlong",
-        lua.create_function(|_, (p, dir, up): (LVector3, LVector3, Option<LVector3>)| {
-            Ok(LCFrame(look_at(
-                p.0,
-                p.0 + dir.0,
-                up.map(|u| u.0).unwrap_or(Vec3::Y),
-            )))
+        lua.create_function(|_, args: mlua::MultiValue| {
+            use rustudio_core::math::cf32;
+            let p = luau_ud::<LVector3>(&args, 1, "lookAlong", "Vector3")?;
+            let dir = luau_ud::<LVector3>(&args, 2, "lookAlong", "Vector3")?;
+            let u = if args.len() >= 3 {
+                luau_ud::<LVector3>(&args, 3, "lookAlong", "Vector3")?.0
+            } else {
+                Vec3::Y
+            };
+            Ok(LCFrame(Xform {
+                pos: p.0,
+                rot: cf32::mat3_of(cf32::look_along(
+                    [dir.0.x, dir.0.y, dir.0.z],
+                    [u.x, u.y, u.z],
+                )),
+            }))
         })?,
     )?;
     cf.set(
         "fromAxisAngle",
-        lua.create_function(|_, (axis, a): (LVector3, f32)| {
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            use rustudio_core::math::cf32;
+            let a = reflected_float_arg(lua, &args, 2)? as f32;
+            let axis = reflected_ud::<LVector3>(&args, 1, "Vector3")?;
             Ok(LCFrame(Xform {
                 pos: Vec3::ZERO,
-                rot: Mat3::from_axis_angle(axis.0.normalize_or(Vec3::Y), a),
+                rot: cf32::mat3_of(cf32::from_axis_angle([axis.0.x, axis.0.y, axis.0.z], a)),
             }))
         })?,
     )?;
     cf.set(
         "fromRotationBetweenVectors",
         lua.create_function(|_, (from, to): (LVector3, LVector3)| {
-            let a = from.0;
-            let b = to.0;
-            let rot = if a.length_squared() <= 1e-12 || b.length_squared() <= 1e-12 {
-                Mat3::IDENTITY
-            } else {
-                let a = a.normalize();
-                let b = b.normalize();
-                let dot = a.dot(b);
-                if dot >= 1.0 - 1e-6 {
-                    Mat3::IDENTITY
-                } else if dot <= -1.0 + 1e-6 {
-                    let mut axis = Vec3::X.cross(a);
-                    if axis.length_squared() <= 1e-6 {
-                        axis = Vec3::Y.cross(a);
-                    }
-                    Mat3::from_axis_angle(axis.normalize(), std::f32::consts::PI)
-                } else {
-                    Mat3::from_quat(glam::Quat::from_rotation_arc(a, b))
-                }
-            };
+            use rustudio_core::math::cf32;
+            let rot = cf32::mat3_of(cf32::rotation_between(
+                [from.0.x, from.0.y, from.0.z],
+                [to.0.x, to.0.y, to.0.z],
+            ));
             Ok(LCFrame(Xform { pos: Vec3::ZERO, rot }))
         })?,
     )?;
     cf.set(
         "lookAt",
-        lua.create_function(|_, (p, t, up): (LVector3, LVector3, Option<LVector3>)| {
-            Ok(LCFrame(look_at(
-                p.0,
-                t.0,
-                up.map(|u| u.0).unwrap_or(Vec3::Y),
-            )))
+        lua.create_function(|_, args: mlua::MultiValue| {
+            let p = luau_ud::<LVector3>(&args, 1, "lookAt", "Vector3")?;
+            let t = luau_ud::<LVector3>(&args, 2, "lookAt", "Vector3")?;
+            let u = if args.len() >= 3 {
+                luau_ud::<LVector3>(&args, 3, "lookAt", "Vector3")?.0
+            } else {
+                Vec3::Y
+            };
+            Ok(LCFrame(look_at(p.0, t.0, u)))
         })?,
     )?;
     cf.set(
@@ -1687,11 +2171,24 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     )?;
     c3.set(
         "fromHSV",
-        lua.create_function(|_, (h, s, v): (f32, f32, f32)| Ok(LColor3(hsv_to_rgb(h, s, v))))?,
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            if args.len() < 3 {
+                return Err(rt_err("Color3.fromHSV requires three arguments"));
+            }
+            let comp = |i: usize| args.get(i).and_then(|v| lua.coerce_number(v.clone()).ok().flatten()).unwrap_or(0.0) as f32;
+            Ok(LColor3(hsv_to_rgb(comp(0), comp(1), comp(2))))
+        })?,
     )?;
     c3.set(
         "fromHex",
-        lua.create_function(|_, hex: String| {
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let hex = match args.front() {
+                None => return Err(rt_err("Color3.fromHex requires one argument")),
+                Some(v @ (Value::String(_) | Value::Number(_) | Value::Integer(_))) => {
+                    lua.coerce_string(v.clone())?.map(|s| s.to_string_lossy()).unwrap_or_default()
+                }
+                Some(_) => return Err(rt_err("Unable to convert characters to hex value")),
+            };
             let hex = hex.split('\0').next().unwrap_or(&hex);
             let h = hex.trim_start_matches('#');
             if h.len() != 3 && h.len() != 6 {
@@ -1722,34 +2219,85 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
 
     // BrickColor
     let bc = lua.create_table()?;
-    bc.set(
-        "new",
-        lua.create_function(|_, a: mlua::Variadic<Value>| {
-            let b = match (a.first(), a.len()) {
-                (Some(Value::String(s)), _) => BrickColor::from_name(&s.to_str()?),
-                (Some(v), 1) if num(v).is_some() => {
-                    BrickColor::from_number(num(v).unwrap_or(0.0) as u16)
+    let bc_new = lua.create_function(|lua, a: mlua::Variadic<Value>| {
+        let default_bc = || BrickColor::from_number(194).expect("default brick");
+        let from_f64 = |n: f64| {
+            let t = n.trunc();
+            if t.is_finite() && (0.0..=f64::from(u16::MAX)).contains(&t) {
+                BrickColor::from_number(t as u16).unwrap_or_else(default_bc)
+            } else {
+                default_bc()
+            }
+        };
+        let b = match a.len() {
+            0 => BrickColor::from_number(1003).expect("really black"),
+            1 => match &a[0] {
+                Value::Number(n) => from_f64(*n),
+                Value::Integer(n) => u16::try_from(*n)
+                    .ok()
+                    .and_then(BrickColor::from_number)
+                    .unwrap_or_else(default_bc),
+                Value::String(s) => {
+                    if let Some(n) = lua.coerce_number(Value::String(s.clone()))? {
+                        from_f64(n)
+                    } else {
+                        BrickColor::from_name(&s.to_string_lossy()).unwrap_or_else(default_bc)
+                    }
                 }
-                (Some(v), 1) => ud::<LColor3>(v)
-                    .map(|c| nearest_brick(c.0.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8))),
-                (Some(_), 3) => Some(nearest_brick(
-                    [f(&a[0]), f(&a[1]), f(&a[2])]
-                        .map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8),
-                )),
-                _ => None,
-            };
-            Ok(LBrickColor(b.unwrap_or_else(|| {
-                BrickColor::from_number(194).expect("default brick")
-            })))
-        })?,
-    )?;
+                other => match ud::<LColor3>(other) {
+                    Some(c) => nearest_brick_f32(c.0),
+                    None => {
+                        return Err(crate::cmeta::located(format!(
+                            "invalid argument #1 to 'new' (Color3 expected, got {})",
+                            crate::cmeta::type_name(other)
+                        )));
+                    }
+                },
+            },
+            _ => {
+                let comp = |i: usize| {
+                    a.get(i)
+                        .and_then(|v| lua.coerce_number(v.clone()).ok().flatten())
+                        .unwrap_or(0.0) as f32
+                };
+                nearest_brick_f32([comp(0), comp(1), comp(2)])
+            }
+        };
+        Ok(LBrickColor(b))
+    })?;
+    bc.set("new", bc_new.clone())?;
+    bc.set("New", bc_new)?;
     bc.set(
         "palette",
-        lua.create_function(|_, i: u16| {
-            Ok(LBrickColor(
-                BrickColor::from_number(i.max(1))
-                    .unwrap_or_else(|| BrickColor::from_number(194).expect("default")),
-            ))
+        lua.create_function(|lua, a: mlua::Variadic<Value>| {
+            let v = match a.first() {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 1 missing or nil")),
+                Some(v) => v,
+            };
+            let idx = match v {
+                Value::Number(n) => Some(*n),
+                Value::Integer(n) => Some(*n as f64),
+                Value::Boolean(b) => Some(if *b { 1.0 } else { 0.0 }),
+                Value::String(_) => lua.coerce_number(v.clone())?,
+                _ => None,
+            }
+            .ok_or_else(|| {
+                let tn = match v {
+                    Value::Table(t) => if t.raw_len() > 0 || t.is_empty() { "Array".to_string() } else { "Dictionary".to_string() },
+                    Value::Function(_) => "Function".to_string(),
+                    _ => crate::cmeta::type_name(v),
+                };
+                rt_err(format!("Unable to cast {tn} to int"))
+            })?
+            .trunc();
+            if idx >= 0.0 && idx < BRICK_COLOR_PALETTE.len() as f64 {
+                Ok(LBrickColor(
+                    BrickColor::from_number(BRICK_COLOR_PALETTE[idx as usize])
+                        .unwrap_or_else(|| BrickColor::from_number(194).expect("default")),
+                ))
+            } else {
+                Err(rt_err(format!("palette index out of bounds ({})", idx as i64)))
+            }
         })?,
     )?;
     let random_brick = lua.create_function(|lua, ()| {
@@ -1792,7 +2340,7 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
         lua.create_function(|_, (s, o): (Option<f32>, Option<f64>)| {
             Ok(LUDim {
                 scale: s.unwrap_or(0.0),
-                offset: o.unwrap_or(0.0) as i32,
+                offset: f64_to_i32_x86(o.unwrap_or(0.0)),
             })
         })?,
     )?;
@@ -1801,27 +2349,22 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     u2.set(
         "new",
         lua.create_function(|_, a: mlua::Variadic<Value>| {
-            if a.len() == 2 {
+            if a.len() == 2 && ud::<LUDim>(&a[0]).is_some() && ud::<LUDim>(&a[1]).is_some() {
                 return Ok(LUDim2 {
-                    x: ud::<LUDim>(&a[0]).unwrap_or(LUDim {
-                        scale: 0.0,
-                        offset: 0,
-                    }),
-                    y: ud::<LUDim>(&a[1]).unwrap_or(LUDim {
-                        scale: 0.0,
-                        offset: 0,
-                    }),
+                    x: ud::<LUDim>(&a[0]).unwrap(),
+                    y: ud::<LUDim>(&a[1]).unwrap(),
                 });
             }
-            let g = |i: usize| a.get(i).map(f).unwrap_or(0.0);
+            let g_f32 = |i: usize| a.get(i).map(f).unwrap_or(0.0);
+            let g_f64 = |i: usize| a.get(i).and_then(num).unwrap_or(0.0);
             Ok(LUDim2 {
                 x: LUDim {
-                    scale: g(0),
-                    offset: g(1) as i32,
+                    scale: g_f32(0),
+                    offset: f64_to_i32_x86(g_f64(1)),
                 },
                 y: LUDim {
-                    scale: g(2),
-                    offset: g(3) as i32,
+                    scale: g_f32(2),
+                    offset: f64_to_i32_x86(g_f64(3)),
                 },
             })
         })?,
@@ -1847,11 +2390,11 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
             Ok(LUDim2 {
                 x: LUDim {
                     scale: 0.0,
-                    offset: x.unwrap_or(0.0) as i32,
+                    offset: f64_to_i32_x86(x.unwrap_or(0.0)),
                 },
                 y: LUDim {
                     scale: 0.0,
-                    offset: y.unwrap_or(0.0) as i32,
+                    offset: f64_to_i32_x86(y.unwrap_or(0.0)),
                 },
             })
         })?,
@@ -1875,7 +2418,7 @@ macro_rules! from_ud {
         impl FromLua for $t {
             fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
                 ud::<$t>(&v).ok_or_else(|| {
-                    rt_err(format!(concat!($name, " expected, got {}"), v.type_name()))
+                    rt_err(format!(concat!($name, " expected, got {}"), crate::cmeta::type_name(&v)))
                 })
             }
         }
@@ -1886,41 +2429,126 @@ fn fnum(x: f32) -> String {
     fmt_num(x)
 }
 
-/// `Enum.RotationOrder` argument (EnumItem, name string or nil → "XYZ").
-fn rotation_order(v: Option<&Value>) -> LResult<String> {
-    let name = match v {
-        None | Some(Value::Nil) => return Ok("XYZ".into()),
-        Some(Value::String(s)) => s.to_str()?.to_string(),
-        Some(v) => ud::<LEnumItem>(v)
-            .map(|e| e.name)
-            .ok_or_else(|| rt_err("Enum.RotationOrder expected"))?,
-    };
-    match name.as_str() {
-        "XYZ" | "XZY" | "YXZ" | "YZX" | "ZXY" | "ZYX" => Ok(name),
-        _ => Err(rt_err(format!("invalid rotation order '{name}'"))),
+/// `Enum.RotationOrder` argument (EnumItem or omitted → "XYZ").
+fn rotation_order(v: Option<&Value>) -> LResult<&'static str> {
+    match v {
+        None => Ok("XYZ"),
+        Some(v) => match ud::<LEnumItem>(v) {
+            Some(e) if e.enum_type == "RotationOrder" => match e.name.as_str() {
+                "XYZ" => Ok("XYZ"),
+                "XZY" => Ok("XZY"),
+                "YXZ" => Ok("YXZ"),
+                "YZX" => Ok("YZX"),
+                "ZXY" => Ok("ZXY"),
+                "ZYX" => Ok("ZYX"),
+                _ => Err(rt_err("Invalid value for enum 'RotationOrder'")),
+            },
+            Some(e) => Err(rt_err(format!(
+                "Invalid type '{}' for enum 'RotationOrder'",
+                e.enum_type
+            ))),
+            None => Err(rt_err("Invalid value for enum 'RotationOrder'")),
+        },
     }
 }
 
-fn euler_rot(order: &str) -> EulerRot {
-    match order {
-        "XZY" => EulerRot::XZY,
-        "YXZ" => EulerRot::YXZ,
-        "YZX" => EulerRot::YZX,
-        "ZXY" => EulerRot::ZXY,
-        "ZYX" => EulerRot::ZYX,
-        _ => EulerRot::XYZ,
-    }
-}
-
-/// R = R_a * R_b * R_c for order "abc" (so "XYZ" matches CFrame.Angles).
-fn euler_mat(order: &str, xyz: [f32; 3]) -> Mat3 {
-    order.chars().fold(Mat3::IDENTITY, |m, c| {
-        m * match c {
-            'X' => Mat3::from_rotation_x(xyz[0]),
-            'Y' => Mat3::from_rotation_y(xyz[1]),
-            _ => Mat3::from_rotation_z(xyz[2]),
+fn reflected_cast_name(v: &Value) -> String {
+    match v {
+        Value::Number(_) | Value::Integer(_) => "double".into(),
+        Value::Boolean(_) => "bool".into(),
+        Value::String(_) => "string".into(),
+        Value::Table(t) => if t.raw_len() > 0 || t.is_empty() { "Array" } else { "Dictionary" }.into(),
+        Value::Function(_) => "Function".into(),
+        Value::Vector(_) => "Vector3".into(),
+        Value::UserData(u) => {
+            let name = userdata_type_name(u);
+            if name == "CFrame" {
+                "CoordinateFrame".into()
+            } else if name == "EnumItem" {
+                u.borrow::<LEnumItem>().map(|e| e.enum_type.clone()).unwrap_or(name)
+            } else {
+                name
+            }
         }
-    })
+        other => other.type_name().into(),
+    }
+}
+
+fn reflected_ud<T: 'static + Clone>(args: &mlua::MultiValue, pos: usize, target: &str) -> LResult<T> {
+    match args.get(pos - 1) {
+        None | Some(Value::Nil) => Err(rt_err(format!("Argument {pos} missing or nil"))),
+        Some(v) => ud::<T>(v).ok_or_else(|| rt_err(format!("Unable to cast {} to {target}", reflected_cast_name(v)))),
+    }
+}
+
+fn reflected_float_arg(lua: &Lua, args: &mlua::MultiValue, pos: usize) -> LResult<f64> {
+    match args.get(pos - 1) {
+        None | Some(Value::Nil) => Err(rt_err(format!("Argument {pos} missing or nil"))),
+        Some(Value::Boolean(b)) => Ok(if *b { 1.0 } else { 0.0 }),
+        Some(v) => lua
+            .coerce_number(v.clone())?
+            .ok_or_else(|| rt_err(format!("Unable to cast {} to float", reflected_cast_name(v)))),
+    }
+}
+
+fn reflected_enum_arg(args: &mlua::MultiValue, pos: usize, enum_type: &str) -> LResult<LEnumItem> {
+    match args.get(pos - 1) {
+        None | Some(Value::Nil) => Err(rt_err(format!("Argument {pos} missing or nil"))),
+        Some(v) => {
+            if let Some(e) = ud::<LEnumItem>(v) {
+                if e.enum_type == enum_type {
+                    return Ok(e);
+                }
+            } else if let Value::String(s) = v {
+                if let Some(e) = LEnumItem::from_name(enum_type, &s.to_string_lossy()) {
+                    return Ok(e);
+                }
+            } else if let Some(n) = num(v) {
+                if n.is_finite() && n >= 0.0 && n <= u32::MAX as f64 {
+                    if let Some(e) = LEnumItem::from_value(enum_type, n as u32) {
+                        return Ok(e);
+                    }
+                }
+            }
+            Err(rt_err(format!("Unable to cast {} to {enum_type}", reflected_cast_name(v))))
+        }
+    }
+}
+
+fn luau_arg_err(args: &mlua::MultiValue, pos: usize, fname: &str, want: &str) -> mlua::Error {
+    match args.get(pos - 1) {
+        Some(v) => crate::cmeta::located(format!(
+            "invalid argument #{pos} to '{fname}' ({want} expected, got {})",
+            crate::cmeta::type_name(v)
+        )),
+        None => crate::cmeta::located(format!("missing argument #{pos} to '{fname}' ({want} expected)")),
+    }
+}
+
+fn luau_ud<T: 'static + Clone>(args: &mlua::MultiValue, pos: usize, fname: &str, want: &str) -> LResult<T> {
+    match args.get(pos - 1) {
+        Some(v) => ud::<T>(v).ok_or_else(|| luau_arg_err(args, pos, fname, want)),
+        None => Err(luau_arg_err(args, pos, fname, want)),
+    }
+}
+
+fn luau_num_arg(lua: &Lua, args: &mlua::MultiValue, pos: usize, fname: &str) -> LResult<f64> {
+    match args.get(pos - 1) {
+        Some(v @ (Value::Number(_) | Value::Integer(_) | Value::String(_))) => lua
+            .coerce_number(v.clone())?
+            .ok_or_else(|| luau_arg_err(args, pos, fname, "number")),
+        _ => Err(luau_arg_err(args, pos, fname, "number")),
+    }
+}
+
+fn luau_str_arg(lua: &Lua, args: &mlua::MultiValue, pos: usize, fname: &str) -> LResult<String> {
+    match args.get(pos - 1) {
+        Some(v @ (Value::String(_) | Value::Number(_) | Value::Integer(_))) => Ok(lua
+            .coerce_string(v.clone())?
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default()),
+        _ => Err(luau_arg_err(args, pos, fname, "string")),
+    }
 }
 
 /// An EnumItem argument of `enum_type`, accepting the item, its name or its
@@ -1953,7 +2581,7 @@ pub fn enum_arg(v: Option<&Value>, enum_type: &str, default: &str) -> LResult<LE
             ))),
             None => Err(rt_err(format!(
                 "Enum.{enum_type} expected, got {}",
-                v.type_name()
+                crate::cmeta::type_name(v)
             ))),
         },
     }
@@ -1995,8 +2623,12 @@ from_ud!(LRay, "Ray");
 
 impl LRay {
     pub fn closest_point(&self, p: Vec3) -> Vec3 {
-        let d = self.direction.normalize_or_zero();
-        self.origin + d * (p - self.origin).dot(d).max(0.0)
+        let len_sq = self.direction.length_squared();
+        if len_sq == 0.0 {
+            return self.origin;
+        }
+        let t = ((p - self.origin).dot(self.direction) / len_sq).max(0.0);
+        self.origin + self.direction * t
     }
 }
 
@@ -2064,7 +2696,9 @@ impl UserData for LRegion3 {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_method("ExpandToGrid", |_, this, res: f32| {
+        m.add_function("ExpandToGrid", |lua, args: mlua::MultiValue| {
+            let res = reflected_float_arg(lua, &args, 2)? as f32;
+            let this = reflected_ud::<LRegion3>(&args, 1, "Region3")?;
             if !(res > 0.0) {
                 return Err(rt_err("Region3:ExpandToGrid: resolution must be positive"));
             }
@@ -2129,23 +2763,55 @@ macro_rules! int16_vector {
                 m.add_meta_method(MetaMethod::Unm, |_, this, ()| Ok($t(this.0.map(|c| c.wrapping_neg()))));
                 m.add_meta_function(MetaMethod::Add, |_, (a, b): ($t, $t)| Ok($t::zip(a, b, i16::wrapping_add)));
                 m.add_meta_function(MetaMethod::Sub, |_, (a, b): ($t, $t)| Ok($t::zip(a, b, i16::wrapping_sub)));
-                m.add_meta_function(MetaMethod::Mul, |_, (a, b): (Value, Value)| {
-                    match (ud::<$t>(&a), ud::<$t>(&b), num(&a), num(&b)) {
-                        (Some(x), Some(y), _, _) => Ok($t::zip(x, y, i16::wrapping_mul)),
-                        (Some(x), None, _, Some(k)) => Ok($t::scale(x, |c| c * k)),
-                        (None, Some(y), Some(k), _) => Ok($t::scale(y, |c| c * k)),
-                        // Studio: Vector3int16 * Color3 is 0, 0, 0.
-                        (Some(x), None, _, None) => Ok($t::scale(x, |_| 0.0)),
-                        (None, Some(y), None, _) => Ok($t::scale(y, |_| 0.0)),
+                m.add_meta_function(MetaMethod::Mul, |lua, (a, b): (Value, Value)| {
+                    let op_num = |v: &Value| lua.coerce_number(v.clone()).ok().flatten().unwrap_or(0.0);
+                    match (ud::<$t>(&a), ud::<$t>(&b)) {
+                        (Some(x), Some(y)) => Ok($t::zip(x, y, i16::wrapping_mul)),
+                        (Some(x), None) => {
+                            let k = op_num(&b);
+                            if $n == 3 {
+                                let ki = f64_to_i32_x86(k) as i16;
+                                Ok($t(x.0.map(|c| c.wrapping_mul(ki))))
+                            } else {
+                                Ok($t(x.0.map(|c| f64_to_i32_x86(f64::from(c) * k) as i16)))
+                            }
+                        }
+                        (None, Some(y)) => {
+                            let k = op_num(&a);
+                            if $n == 3 {
+                                let ki = f64_to_i32_x86(k) as i16;
+                                Ok($t(y.0.map(|c| c.wrapping_mul(ki))))
+                            } else {
+                                Ok($t(y.0.map(|c| f64_to_i32_x86(f64::from(c) * k) as i16)))
+                            }
+                        }
                         _ => Err(crate::cmeta::located(concat!("missing argument #1 (", $name, " expected)"))),
                     }
                 });
-                m.add_meta_function(MetaMethod::Div, |_, (a, b): (Value, Value)| {
-                    match (ud::<$t>(&a), ud::<$t>(&b), num(&a), num(&b)) {
-                        (Some(x), Some(y), _, _) => Ok($t::zip(x, y, |p, q| to_i16(p as f64 / q as f64))),
-                        (Some(x), None, _, Some(k)) => Ok($t::scale(x, |c| c / k)),
-                        (None, Some(y), Some(k), _) => Ok($t::scale(y, |c| k / c)),
-                        _ => Err(rt_err(concat!("invalid ", $name, " division"))),
+                m.add_meta_function(MetaMethod::Div, |lua, (a, b): (Value, Value)| {
+                    let op_num = |v: &Value| lua.coerce_number(v.clone()).ok().flatten().unwrap_or(0.0);
+                    match (ud::<$t>(&a), ud::<$t>(&b)) {
+                        (Some(x), Some(y)) => {
+                            if y.0.iter().any(|&c| c == 0) {
+                                return Err(rt_err("Divide by zero exception"));
+                            }
+                            Ok($t::zip(x, y, |p, q| (i32::from(p).wrapping_div(i32::from(q))) as i16))
+                        }
+                        (Some(x), None) => {
+                            let k = op_num(&b);
+                            if $n == 2 && k == 0.0 {
+                                return Err(rt_err("Divide by zero exception"));
+                            }
+                            Ok($t(x.0.map(|c| f64_to_i32_x86(f64::from(c) / k) as i16)))
+                        }
+                        (None, Some(y)) => {
+                            if y.0.iter().any(|&c| c == 0) {
+                                return Err(rt_err("Divide by zero exception"));
+                            }
+                            let ki = f64_to_i32_x86(op_num(&a));
+                            Ok($t(y.0.map(|c| (ki.wrapping_div(i32::from(c))) as i16)))
+                        }
+                        _ => Err(rt_err("Divide by zero exception")),
                     }
                 });
             }
@@ -2153,8 +2819,8 @@ macro_rules! int16_vector {
     };
 }
 
-int16_vector!(LVector3int16, "Vector3int16", 3, ["X" => 0, "Y" => 1, "Z" => 2]);
-int16_vector!(LVector2int16, "Vector2int16", 2, ["X" => 0, "Y" => 1]);
+int16_vector!(LVector3int16, "Vector3int16", 3, ["X" => 0, "Y" => 1, "Z" => 2, "x" => 0, "y" => 1, "z" => 2]);
+int16_vector!(LVector2int16, "Vector2int16", 2, ["X" => 0, "Y" => 1, "x" => 0, "y" => 1]);
 
 // ------------------------------------------------------------ Region3int16
 
@@ -2193,9 +2859,26 @@ pub struct LNumberRange {
     pub min: f32,
     pub max: f32,
 }
-from_ud!(LNumberRange, "NumberRange");
+impl FromLua for LNumberRange {
+    fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
+        ud::<LNumberRange>(&v)
+            .ok_or_else(|| rt_err(format!("NumberRange expected, got {}", crate::cmeta::type_name(&v))))
+    }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(nr) = numberrange_at(lua.state(), idx) {
+                return Ok(nr);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
+    }
+}
 
 impl UserData for LNumberRange {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(NUMBERRANGE_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "NumberRange");
         f.add_field_method_get("Min", |_, this| Ok(this.min as f64));
@@ -2252,10 +2935,10 @@ pub struct LDockWidgetPluginGuiInfo {
     pub initial_dock_state: LEnumItem,
     pub initial_enabled: bool,
     pub initial_enabled_should_override_restore: bool,
-    pub floating_x_size: f32,
-    pub floating_y_size: f32,
-    pub min_width: f32,
-    pub min_height: f32,
+    pub floating_x_size: i32,
+    pub floating_y_size: i32,
+    pub min_width: i32,
+    pub min_height: i32,
 }
 from_ud!(LDockWidgetPluginGuiInfo, "DockWidgetPluginGuiInfo");
 
@@ -2444,14 +3127,10 @@ fn check_keypoints(name: &str, times: &[f32]) -> LResult<()> {
         return Err(rt_err(format!("{name}: requires at least 2 keypoints")));
     }
     if times.len() > 20 {
-        return Err(rt_err(format!(
-            "{name}: table is too long (max 20 keypoints)"
-        )));
+        return Err(rt_err(format!("{name}.new(): table is too long.")));
     }
     if times.windows(2).any(|w| w[1] < w[0]) {
-        return Err(rt_err(format!(
-            "{name}: all keypoints must be ordered by time"
-        )));
+        return Err(rt_err(format!("{name}: all keypoints must be ordered by time")));
     }
     if times[0].abs() > 1e-4 {
         return Err(rt_err(format!("{name} must start at time=0.0")));
@@ -2462,14 +3141,25 @@ fn check_keypoints(name: &str, times: &[f32]) -> LResult<()> {
     Ok(())
 }
 
-fn keypoint_list<T: 'static + Clone>(t: &Table, what: &str) -> LResult<Vec<T>> {
-    t.sequence_values::<Value>()
-        .map(|v| {
-            v.and_then(|v| {
-                ud::<T>(&v).ok_or_else(|| rt_err(format!("{what} expected, got {}", v.type_name())))
-            })
-        })
-        .collect()
+fn keypoint_list<T: 'static + Clone>(t: &Table, kind: &str) -> LResult<Vec<T>> {
+    let count = t.raw_len();
+    if count > 20 {
+        return Err(rt_err(format!("{kind}.new(): table is too long.")));
+    }
+    let stop = if kind == "ColorSequence" { "." } else { "" };
+    let mut out = Vec::with_capacity(count);
+    for idx in 1..=count {
+        let v: Value = t.raw_get(idx)?;
+        match ud::<T>(&v) {
+            Some(kp) => out.push(kp),
+            None => {
+                return Err(rt_err(format!(
+                    "{kind}.new(): expected '{kind}Keypoint' at index {idx}{stop}"
+                )));
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------- Rect
@@ -2479,9 +3169,26 @@ pub struct LRect {
     pub min: Vec2,
     pub max: Vec2,
 }
-from_ud!(LRect, "Rect");
+impl FromLua for LRect {
+    fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
+        ud::<LRect>(&v)
+            .ok_or_else(|| rt_err(format!("Rect expected, got {}", crate::cmeta::type_name(&v))))
+    }
+
+    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
+        unsafe {
+            if let Some(r) = rect_at(lua.state(), idx) {
+                return Ok(r);
+            }
+            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
+        }
+    }
+}
 
 impl UserData for LRect {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(RECT_TAG)
+    }
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "Rect");
         f.add_field_method_get("Min", |_, this| Ok(LVector2(this.min)));
@@ -2551,12 +3258,12 @@ impl UserData for LPhysicalProperties {
             }
             Ok(format!(
                 "{}, {}, {}, {}, {}, {}",
-                g6(this.density),
-                g6(this.friction),
-                g6(this.elasticity),
-                g6(this.friction_weight),
-                g6(this.elasticity_weight),
-                g6(this.acoustic_absorption)
+                g9(this.density),
+                g9(this.friction),
+                g9(this.elasticity),
+                g9(this.friction_weight),
+                g9(this.elasticity_weight),
+                g9(this.acoustic_absorption)
             ))
         });
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LPhysicalProperties| {
@@ -2593,10 +3300,17 @@ impl UserData for LTweenInfo {
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            let fmt_ti = |x: f32| -> String {
+                if x.is_nan() && x.is_sign_negative() {
+                    "-nan(ind)".into()
+                } else {
+                    g6(x)
+                }
+            };
             Ok(format!(
                 "Time:{} DelayTime:{} RepeatCount:{} Reverses:{} EasingDirection:{} EasingStyle:{}",
-                g6(this.time as f32),
-                g6(this.delay_time as f32),
+                fmt_ti(this.time as f32),
+                fmt_ti(this.delay_time as f32),
                 this.repeat_count,
                 if this.reverses { "True" } else { "False" },
                 this.easing_direction.name,
@@ -2687,15 +3401,40 @@ impl LRandom {
     /// Uniform integer in [min, max], both inclusive: one 32-bit draw
     /// scaled by the span (Studio's NextInteger, matched to its sequence;
     /// wider spans take 64 bits).
+    /// Uniform integer in [min, max], both inclusive, matching Roblox's
+    /// 32-bit/64-bit split multiply (adapted from roblox-engine-emulator).
     pub fn next_int(&mut self, min: i64, max: i64) -> i64 {
-        let span = (max.wrapping_sub(min) as u64).wrapping_add(1);
-        if span == 0 {
-            return self.next_u64() as i64;
+        let (lo, hi) = if min > max { (max, min) } else { (min, max) };
+        let count = (hi as i128 - lo as i128 + 1) as u64;
+        if count < u32::MAX as u64 {
+            let offset = (count * self.next_u32() as u64) >> 32;
+            return lo.wrapping_add(offset as i64);
         }
-        if span <= 1 << 32 {
-            return min.wrapping_add(((self.next_u32() as u64 * span) >> 32) as i64);
+        let (x_low, x_high) = (self.next_u32() as u64, self.next_u32() as u64);
+        let (c_low, c_high) = (count & 0xFFFF_FFFF, count >> 32);
+        let offset = c_high
+            .wrapping_mul(x_high)
+            .wrapping_add((c_high.wrapping_mul(x_low)) >> 32)
+            .wrapping_add((c_low.wrapping_mul(x_high)) >> 32);
+        lo.wrapping_add(offset as i64)
+    }
+
+    pub fn seed_bits(seed: f64) -> u64 {
+        if seed.is_nan() {
+            1u64 << 63
+        } else if seed.abs() >= 9_007_199_254_740_992.0 {
+            0
+        } else {
+            seed as i64 as u64
         }
-        min.wrapping_add(((self.next_u64() as u128 * span as u128) >> 64) as i64)
+    }
+
+    fn int64_cast(v: f64) -> i64 {
+        if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&v) {
+            v as i64
+        } else {
+            i64::MIN
+        }
     }
 }
 
@@ -2707,31 +3446,79 @@ impl UserData for LRandom {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method_mut(
             "NextNumber",
-            |_, this, (a, b): (Option<f64>, Option<f64>)| {
-                match (a, b) {
-                    (None, None) => Ok(this.next_unit()),
-                    (Some(lo), Some(hi)) => Ok(this.next_range(lo, hi)),
-                    _ => Err(rt_err("Random:NextNumber requires 0 or 2 arguments")),
+            |lua, this, args: mlua::Variadic<Value>| match args.len() {
+                0 => Ok(this.next_unit()),
+                1 => Err(crate::cmeta::located("Random:NextNumber requires 0 or 2 arguments")),
+                _ => {
+                    let lo = lua.coerce_number(args[0].clone())?.ok_or_else(|| {
+                        crate::cmeta::located(format!(
+                            "invalid argument #2 (number expected, got {})",
+                            crate::cmeta::type_name(&args[0])
+                        ))
+                    })?;
+                    let hi = lua.coerce_number(args[1].clone())?.ok_or_else(|| {
+                        crate::cmeta::located(format!(
+                            "invalid argument #3 (number expected, got {})",
+                            crate::cmeta::type_name(&args[1])
+                        ))
+                    })?;
+                    Ok(this.next_range(lo, hi))
                 }
             },
         );
-        m.add_method_mut("NextInteger", |_, this, (a, b): (f64, f64)| {
-            let (lo, hi) = (a.floor() as i64, b.floor() as i64);
-            if hi < lo {
-                return Err(rt_err(
-                    "invalid argument #2 to 'NextInteger' (interval is empty)",
-                ));
-            }
+        m.add_method_mut("NextInteger", |lua, this, args: mlua::Variadic<Value>| {
+            let a = match args.first() {
+                None => return Err(crate::cmeta::located("missing argument #2 (number expected)")),
+                Some(v) => lua.coerce_number(v.clone())?.ok_or_else(|| {
+                    crate::cmeta::located(format!(
+                        "invalid argument #2 (number expected, got {})",
+                        crate::cmeta::type_name(v)
+                    ))
+                })?,
+            };
+            let b = match args.get(1) {
+                None => return Err(crate::cmeta::located("missing argument #3 (number expected)")),
+                Some(v) => lua.coerce_number(v.clone())?.ok_or_else(|| {
+                    crate::cmeta::located(format!(
+                        "invalid argument #3 (number expected, got {})",
+                        crate::cmeta::type_name(v)
+                    ))
+                })?,
+            };
+            let (lo, hi) = (LRandom::int64_cast(a), LRandom::int64_cast(b));
             Ok(this.next_int(lo, hi) as f64)
         });
         m.add_method_mut("NextUnitVector", |_, this, ()| {
-            let phi = (this.next_u32() as f32) * (-32f32).exp2() * std::f32::consts::TAU;
-            let z = (this.next_u32() as f32) * (-32f32).exp2() * 2.0 - 1.0;
-            let r = (1.0 - z * z).max(0.0).sqrt();
-            Ok(LVector3(Vec3::new(r * phi.cos(), r * phi.sin(), z)))
+            const TWO32: f64 = 4_294_967_296.0;
+            let u = (this.next_u32() as f64 / TWO32) as f32;
+            let v = (this.next_u32() as f64 / TWO32) as f32;
+            let angle = std::f32::consts::TAU * u;
+            let z = 2.0f32 * v - 1.0;
+            let r = (1.0f32 - z * z).max(0.0).sqrt();
+            let x = r * ((angle as f64).cos() as f32);
+            let y = r * ((angle as f64).sin() as f32);
+            Ok(LVector3(Vec3::new(x, y, z)))
         });
-        m.add_method_mut("Shuffle", |_, this, t: Table| {
-            let mut i = t.raw_len() as i64;
+        m.add_method_mut("Shuffle", |_, this, args: mlua::Variadic<Value>| {
+            let t = match args.first() {
+                None => return Err(crate::cmeta::located("missing argument #2 (table expected)")),
+                Some(Value::Table(t)) => t,
+                Some(v) => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #2 (table expected, got {})",
+                        crate::cmeta::type_name(v)
+                    )));
+                }
+            };
+            let len = t.raw_len() as i64;
+            for idx in 1..=len {
+                if t.raw_get::<Value>(idx)?.is_nil() {
+                    return Err(rt_err(
+                        "Attempted to shuffle table containing nil values. This is not allowed because the table length may change.",
+                    ));
+                }
+            }
+            let mut i = len;
             while i > 1 {
                 let j = this.next_int(1, i);
                 if j != i {
@@ -2863,10 +3650,13 @@ impl LDateTime {
         s: i64,
         ms: i64,
     ) -> LResult<Self> {
-        if !(1400..=9999).contains(&y) || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
+        if y < 1400 || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
             return Err(rt_err(
                 "Error interpreting year, month, day, hour, minute, second as a precise point in time. Fields out of range.",
             ));
+        }
+        if y > 9999 {
+            return Err(rt_err("Over the max DateTime supported: 9999-12-31T23:59:59Z"));
         }
         let days = days_from_civil(y, mo, d) as i128;
         let total = days * 86_400_000
@@ -2914,120 +3704,318 @@ impl LDateTime {
 
     /// ISO 8601, e.g. `2020-01-02T10:30:45Z` (milliseconds appended only when
     /// non-zero — estimated).
+    /// ISO 8601 without fractional seconds, matching Roblox's `DateTime:ToIsoDate()`.
     pub fn iso(&self) -> String {
         let c = self.civil();
-        let mut s = format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
             c.year, c.month, c.day, c.hour, c.minute, c.second
-        );
-        if c.milli != 0 {
-            s.push_str(&format!(".{:03}", c.milli));
-        }
-        s.push('Z');
-        s
+        )
     }
 
     /// Parses `YYYY-MM-DD[THH:MM[:SS[.fff]]][Z|±HH[:MM]]`.
-    pub fn parse_iso(s: &str) -> Option<Self> {
-        let s = s.trim();
-        let b = s.as_bytes();
-        let int = |r: std::ops::Range<usize>| -> Option<i64> {
-            let t = s.get(r)?;
-            if t.is_empty() || !t.bytes().all(|c| c.is_ascii_digit()) {
-                return None;
+    /// Parses ISO-8601 date strings matching Roblox Studio 0.747 (credit: roblox-engine-emulator).
+    pub fn parse_iso(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        let space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r');
+        let alpha = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphabetic);
+        let digits = |at: &mut usize, least: usize, most: usize| -> Option<u32> {
+            let (mut count, mut value) = (0, 0u32);
+            while count < most && bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                value = value * 10 + u32::from(bytes[*at] - b'0');
+                *at += 1;
+                count += 1;
             }
-            t.parse().ok()
+            (count >= least).then_some(value)
         };
-        if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
-            return None;
-        }
-        let (y, mo, d) = (int(0..4)?, int(5..7)?, int(8..10)?);
-        let (mut h, mut mi, mut sec, mut ms) = (0, 0, 0, 0);
-        let mut i = 10;
-        if i < b.len() && (b[i] == b'T' || b[i] == b't' || b[i] == b' ') {
-            h = int(i + 1..i + 3)?;
-            if b.get(i + 3) != Some(&b':') {
-                return None;
+        let skip_space = |at: &mut usize| {
+            while bytes.get(*at).copied().is_some_and(space) {
+                *at += 1;
             }
-            mi = int(i + 4..i + 6)?;
-            i += 6;
-            if b.get(i) == Some(&b':') {
-                sec = int(i + 1..i + 3)?;
-                i += 3;
-                if b.get(i) == Some(&b'.') || b.get(i) == Some(&b',') {
-                    let start = i + 1;
-                    let mut end = start;
-                    while end < b.len() && b[end].is_ascii_digit() {
-                        end += 1;
-                    }
-                    if end == start {
-                        return None;
-                    }
-                    let frac = &s[start..end.min(start + 3)];
-                    ms = frac.parse::<i64>().ok()? * 10i64.pow(3 - frac.len() as u32);
-                    i = end;
+        };
+        let separator = |at: &mut usize| -> bool {
+            if *at >= bytes.len() {
+                return false;
+            }
+            *at += 1;
+            *at < bytes.len()
+        };
+        let mut at = 0;
+        skip_space(&mut at);
+        let year = digits(&mut at, 4, 4)? as i64;
+        let (mut month, mut day, mut hour, mut minute, mut second, mut millis, mut offset) =
+            (1i64, 1i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+        'fields: {
+            if !separator(&mut at) {
+                break 'fields;
+            }
+            skip_space(&mut at);
+            month = digits(&mut at, 1, 2)? as i64;
+            if !separator(&mut at) {
+                break 'fields;
+            }
+            day = digits(&mut at, 2, 2)? as i64;
+            if !separator(&mut at) {
+                break 'fields;
+            }
+            hour = digits(&mut at, 2, 2)? as i64;
+            if !separator(&mut at) {
+                break 'fields;
+            }
+            minute = digits(&mut at, 2, 2)? as i64;
+            if !separator(&mut at) {
+                break 'fields;
+            }
+            second = digits(&mut at, 2, 2)? as i64;
+            if bytes.get(at) == Some(&b'.') {
+                at += 1;
+                let start = at;
+                while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                    at += 1;
+                }
+                let fraction = &bytes[start..at.min(start + 3)];
+                let value = fraction.iter().fold(0i64, |v, d| v * 10 + i64::from(d - b'0'));
+                millis = value * 10i64.pow(3 - fraction.len() as u32);
+            }
+            skip_space(&mut at);
+            if alpha(at) {
+                while alpha(at) {
+                    at += 1;
+                }
+                if !matches!(bytes.get(at), Some(b'+' | b'-')) {
+                    break 'fields;
                 }
             }
-        }
-        let mut offset = 0i64;
-        match b.get(i) {
-            None => {}
-            Some(b'Z') | Some(b'z') if i + 1 == b.len() => {}
-            Some(&sign @ (b'+' | b'-')) => {
-                let oh = int(i + 1..i + 3)?;
-                let rest = s.get(i + 3..)?;
-                let om = match rest.len() {
-                    0 => 0,
-                    2 => int(i + 3..i + 5)?,
-                    3 if rest.starts_with(':') => int(i + 4..i + 6)?,
-                    _ => return None,
-                };
-                offset = (oh * 60 + om) * if sign == b'+' { 1 } else { -1 };
+            let Some(&sign) = bytes.get(at) else { break 'fields };
+            if !matches!(sign, b'+' | b',' | b'-' | b':') {
+                return None;
             }
-            _ => return None,
+            at += 1;
+            if sign == b',' {
+                let from = at;
+                while alpha(at) || bytes.get(at) == Some(&b',') {
+                    at += 1;
+                }
+                if !bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                    if at > from {
+                        break 'fields;
+                    }
+                    return None;
+                }
+            }
+            let (mut hours, mut parts) = (0u32, [0u32; 2]);
+            match digits(&mut at, 1, 2) {
+                Some(value) => {
+                    hours = value;
+                    let mut index = 0;
+                    while matches!(bytes.get(at), Some(b':' | b'-')) {
+                        at += 1;
+                        let value = digits(&mut at, 0, 2).unwrap_or(0);
+                        if let Some(part) = parts.get_mut(index) {
+                            *part = value;
+                        }
+                        index += 1;
+                    }
+                }
+                None if sign == b'-' => {}
+                None => return None,
+            }
+            let seconds = i64::from(hours * 3600 + parts[0] * 60 + parts[1]);
+            if seconds > if sign == b'-' { 12 * 3600 } else { 14 * 3600 } {
+                return None;
+            }
+            offset = seconds * 1000 * if sign == b'-' { -1 } else { 1 };
+            if bytes.get(at).is_some_and(|byte| !space(*byte)) {
+                return None;
+            }
         }
-        if h > 24 || mi > 59 || sec > 60 {
+        if year < 1400 || !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
             return None;
         }
-        let dt = LDateTime::from_universal(y, mo, d, h, mi, sec, ms)?;
-        Some(LDateTime {
-            millis: dt.millis - offset * 60_000,
-        })
+        let instant = (days_from_civil(year, month, day) as i128) * 86_400_000
+            + (hour as i128) * 3_600_000
+            + (minute as i128) * 60_000
+            + (second as i128) * 1000
+            + (millis as i128)
+            - (offset as i128);
+        (Self::MIN_MILLIS as i128..=Self::MAX_MILLIS as i128)
+            .contains(&instant)
+            .then_some(LDateTime { millis: instant as i64 })
     }
 
     /// Moment.js-style formatting (the token set the reference lists), en-us
     /// only; `[text]` is literal.
-    pub fn format(&self, fmt: &str) -> String {
-        const MONTHS: [&str; 12] = [
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December",
+    /// Moment.js-style formatting with locale support (en-us, en-gb, fr-fr, de-de, ja-jp).
+    pub fn format_locale(&self, fmt: &str, locale: &str) -> String {
+        struct DateLocale {
+            months: [&'static str; 12],
+            months_short: [&'static str; 12],
+            days: [&'static str; 7],
+            days_short: [&'static str; 7],
+            days_min: [&'static str; 7],
+            am: (&'static str, &'static str),
+            pm: (&'static str, &'static str),
+            formats: [(&'static str, &'static str); 10],
+        }
+        const EN_MONTHS: [&str; 12] = [
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
         ];
-        const DAYS: [&str; 7] = [
-            "Sunday",
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
+        const EN_MONTHS_SHORT: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        const TOKENS: &[&str] = &[
-            "LLLL", "llll", "LLL", "lll", "LTS", "LL", "ll", "LT", "L", "l", "YYYY", "YY", "MMMM",
-            "MMM", "MM", "M", "DDDD", "DDD", "DD", "D", "dddd", "ddd", "dd", "d", "HH", "H", "hh",
-            "h", "mm", "m", "ss", "s", "SSS", "SS", "S", "A", "a",
+        const EN_DAYS: [&str; 7] = [
+            "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        ];
+        const EN_DAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const EN_DAYS_MIN: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+        const LOC_EN_US: DateLocale = DateLocale {
+            months: EN_MONTHS, months_short: EN_MONTHS_SHORT,
+            days: EN_DAYS, days_short: EN_DAYS_SHORT, days_min: EN_DAYS_MIN,
+            am: ("AM", "am"), pm: ("PM", "pm"),
+            formats: [
+                ("LLLL", "dddd, MMMM D, YYYY h:mm A"), ("llll", "ddd, MMM D, YYYY h:mm A"),
+                ("LTS", "h:mm:ss A"), ("LLL", "MMMM D, YYYY h:mm A"), ("lll", "MMM D, YYYY h:mm A"),
+                ("LL", "MMMM D, YYYY"), ("ll", "MMM D, YYYY"), ("LT", "h:mm A"),
+                ("L", "MM/DD/YYYY"), ("l", "M/D/YYYY"),
+            ],
+        };
+        const LOC_EN_GB: DateLocale = DateLocale {
+            months: EN_MONTHS, months_short: EN_MONTHS_SHORT,
+            days: EN_DAYS, days_short: EN_DAYS_SHORT, days_min: EN_DAYS_MIN,
+            am: ("AM", "am"), pm: ("PM", "pm"),
+            formats: [
+                ("LLLL", "dddd, D MMMM YYYY HH:mm"), ("llll", "ddd, D MMM YYYY HH:mm"),
+                ("LTS", "HH:mm:ss"), ("LLL", "D MMMM YYYY HH:mm"), ("lll", "D MMM YYYY HH:mm"),
+                ("LL", "D MMMM YYYY"), ("ll", "D MMM YYYY"), ("LT", "HH:mm"),
+                ("L", "DD/MM/YYYY"), ("l", "D/M/YYYY"),
+            ],
+        };
+        const LOC_FR_FR: DateLocale = DateLocale {
+            months: ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"],
+            months_short: ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."],
+            days: ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"],
+            days_short: ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."],
+            days_min: ["di", "lu", "ma", "me", "je", "ve", "sa"],
+            am: ("AM", "am"), pm: ("PM", "pm"),
+            formats: [
+                ("LLLL", "dddd D MMMM YYYY HH:mm"), ("llll", "ddd D MMM YYYY HH:mm"),
+                ("LTS", "HH:mm:ss"), ("LLL", "D MMMM YYYY HH:mm"), ("lll", "D MMM YYYY HH:mm"),
+                ("LL", "D MMMM YYYY"), ("ll", "D MMM YYYY"), ("LT", "HH:mm"),
+                ("L", "DD/MM/YYYY"), ("l", "D/M/YYYY"),
+            ],
+        };
+        const LOC_DE_DE: DateLocale = DateLocale {
+            months: ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"],
+            months_short: ["Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sep.", "Okt.", "Nov.", "Dez."],
+            days: ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"],
+            days_short: ["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."],
+            days_min: ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
+            am: ("AM", "am"), pm: ("PM", "pm"),
+            formats: [
+                ("LLLL", "dddd, D. MMMM YYYY HH:mm"), ("llll", "ddd, D. MMM YYYY HH:mm"),
+                ("LTS", "HH:mm:ss"), ("LLL", "D. MMMM YYYY HH:mm"), ("lll", "D. MMM YYYY HH:mm"),
+                ("LL", "D. MMMM YYYY"), ("ll", "D. MMM YYYY"), ("LT", "HH:mm"),
+                ("L", "DD.MM.YYYY"), ("l", "D.M.YYYY"),
+            ],
+        };
+        const LOC_JA_JP: DateLocale = DateLocale {
+            months: [
+                "\u{4e00}\u{6708}", "\u{4e8c}\u{6708}", "\u{4e09}\u{6708}", "\u{56db}\u{6708}",
+                "\u{4e94}\u{6708}", "\u{516d}\u{6708}", "\u{4e03}\u{6708}", "\u{516b}\u{6708}",
+                "\u{4e5d}\u{6708}", "\u{5341}\u{6708}", "\u{5341}\u{4e00}\u{6708}", "\u{5341}\u{4e8c}\u{6708}",
+            ],
+            months_short: [
+                "1\u{6708}", "2\u{6708}", "3\u{6708}", "4\u{6708}",
+                "5\u{6708}", "6\u{6708}", "7\u{6708}", "8\u{6708}",
+                "9\u{6708}", "10\u{6708}", "11\u{6708}", "12\u{6708}",
+            ],
+            days: [
+                "\u{65e5}\u{66dc}\u{65e5}", "\u{6708}\u{66dc}\u{65e5}", "\u{706b}\u{66dc}\u{65e5}",
+                "\u{6c34}\u{66dc}\u{65e5}", "\u{6728}\u{66dc}\u{65e5}", "\u{91d1}\u{66dc}\u{65e5}",
+                "\u{571f}\u{66dc}\u{65e5}",
+            ],
+            days_short: ["\u{65e5}", "\u{6708}", "\u{706b}", "\u{6c34}", "\u{6728}", "\u{91d1}", "\u{571f}"],
+            days_min: ["\u{65e5}", "\u{6708}", "\u{706b}", "\u{6c34}", "\u{6728}", "\u{91d1}", "\u{571f}"],
+            am: ("\u{5348}\u{524d}", "\u{5348}\u{524d}"),
+            pm: ("\u{5348}\u{5f8c}", "\u{5348}\u{5f8c}"),
+            formats: [
+                ("LLLL", "YYYY\u{5e74}M\u{6708}D\u{65e5} dddd HH:mm"),
+                ("llll", "YYYY\u{5e74}M\u{6708}D\u{65e5}(ddd) HH:mm"),
+                ("LTS", "HH:mm:ss"),
+                ("LLL", "YYYY\u{5e74}M\u{6708}D\u{65e5} HH:mm"),
+                ("lll", "YYYY\u{5e74}M\u{6708}D\u{65e5} HH:mm"),
+                ("LL", "YYYY\u{5e74}M\u{6708}D\u{65e5}"),
+                ("ll", "YYYY\u{5e74}M\u{6708}D\u{65e5}"),
+                ("LT", "HH:mm"),
+                ("L", "YYYY/MM/DD"),
+                ("l", "YYYY/MM/DD"),
+            ],
+        };
+        let loc = if locale.eq_ignore_ascii_case("en-gb") {
+            &LOC_EN_GB
+        } else if locale.eq_ignore_ascii_case("fr-fr") {
+            &LOC_FR_FR
+        } else if locale.eq_ignore_ascii_case("de-de") {
+            &LOC_DE_DE
+        } else if locale.eq_ignore_ascii_case("ja-jp") {
+            &LOC_JA_JP
+        } else {
+            &LOC_EN_US
+        };
+        const SIMPLE_TOKENS: &[&str] = &[
+            "YYYY", "MMMM", "DDDD", "dddd", "MMM", "DDD", "ddd", "SSS", "YY", "MM", "DD", "dd",
+            "HH", "hh", "mm", "ss", "SS", "M", "D", "d", "H", "h", "m", "s", "S", "A", "a",
         ];
         let c = self.civil();
         let h12 = if c.hour % 12 == 0 { 12 } else { c.hour % 12 };
+        let mi = (c.month - 1).clamp(0, 11) as usize;
+        let wd = c.weekday as usize;
+        let emit_tok = |tok: &str, out: &mut String| {
+            use std::fmt::Write;
+            match tok {
+                "YYYY" => { let _ = write!(out, "{:04}", c.year); }
+                "YY" => { let _ = write!(out, "{:02}", c.year.rem_euclid(100)); }
+                "MMMM" => out.push_str(loc.months[mi]),
+                "MMM" => out.push_str(loc.months_short[mi]),
+                "MM" => { let _ = write!(out, "{:02}", c.month); }
+                "M" => { let _ = write!(out, "{}", c.month); }
+                "DDDD" => { let _ = write!(out, "{:03}", c.yday); }
+                "DDD" => { let _ = write!(out, "{}", c.yday); }
+                "DD" => { let _ = write!(out, "{:02}", c.day); }
+                "D" => { let _ = write!(out, "{}", c.day); }
+                "dddd" => out.push_str(loc.days[wd]),
+                "ddd" => out.push_str(loc.days_short[wd]),
+                "dd" => out.push_str(loc.days_min[wd]),
+                "d" => { let _ = write!(out, "{wd}"); }
+                "HH" => { let _ = write!(out, "{:02}", c.hour); }
+                "H" => { let _ = write!(out, "{}", c.hour); }
+                "hh" => { let _ = write!(out, "{:02}", h12); }
+                "h" => { let _ = write!(out, "{h12}"); }
+                "mm" => { let _ = write!(out, "{:02}", c.minute); }
+                "m" => { let _ = write!(out, "{}", c.minute); }
+                "ss" => { let _ = write!(out, "{:02}", c.second); }
+                "s" => { let _ = write!(out, "{}", c.second); }
+                "SSS" => { let _ = write!(out, "{:03}", c.milli); }
+                "SS" => { let _ = write!(out, "{:02}", c.milli / 10); }
+                "S" => { let _ = write!(out, "{}", c.milli / 100); }
+                "A" => out.push_str(if c.hour < 12 { loc.am.0 } else { loc.pm.0 }),
+                _ => out.push_str(if c.hour < 12 { loc.am.1 } else { loc.pm.1 }),
+            }
+        };
+        let emit_simple = |s: &str, out: &mut String| {
+            let mut rest = s;
+            while let Some(ch) = rest.chars().next() {
+                if let Some(tok) = SIMPLE_TOKENS.iter().find(|t| rest.starts_with(**t)) {
+                    emit_tok(tok, out);
+                    rest = &rest[tok.len()..];
+                } else {
+                    out.push(ch);
+                    rest = &rest[ch.len_utf8()..];
+                }
+            }
+        };
         let mut out = String::new();
         let mut rest = fmt;
         while let Some(ch) = rest.chars().next() {
@@ -3038,54 +4026,24 @@ impl LDateTime {
                     continue;
                 }
             }
-            let Some(tok) = TOKENS.iter().find(|t| rest.starts_with(**t)) else {
-                out.push(ch);
-                rest = &rest[ch.len_utf8()..];
+            if let Some((tok, exp)) = loc.formats.iter().find(|(t, _)| rest.starts_with(*t)) {
+                emit_simple(exp, &mut out);
+                rest = &rest[tok.len()..];
                 continue;
-            };
-            rest = &rest[tok.len()..];
-            let text = match *tok {
-                "LT" => self.format("h:mm A"),
-                "LTS" => self.format("h:mm:ss A"),
-                "L" => self.format("MM/DD/YYYY"),
-                "l" => self.format("M/D/YYYY"),
-                "LL" => self.format("MMMM D, YYYY"),
-                "ll" => self.format("MMM D, YYYY"),
-                "LLL" => self.format("MMMM D, YYYY h:mm A"),
-                "lll" => self.format("MMM D, YYYY h:mm A"),
-                "LLLL" => self.format("dddd, MMMM D, YYYY h:mm A"),
-                "llll" => self.format("ddd, MMM D, YYYY h:mm A"),
-                "YYYY" => format!("{:04}", c.year),
-                "YY" => format!("{:02}", c.year.rem_euclid(100)),
-                "MMMM" => MONTHS[(c.month - 1) as usize].to_string(),
-                "MMM" => MONTHS[(c.month - 1) as usize][..3].to_string(),
-                "MM" => format!("{:02}", c.month),
-                "M" => c.month.to_string(),
-                "DDDD" => format!("{:03}", c.yday),
-                "DDD" => c.yday.to_string(),
-                "DD" => format!("{:02}", c.day),
-                "D" => c.day.to_string(),
-                "dddd" => DAYS[c.weekday as usize].to_string(),
-                "ddd" => DAYS[c.weekday as usize][..3].to_string(),
-                "dd" => DAYS[c.weekday as usize][..2].to_string(),
-                "d" => c.weekday.to_string(),
-                "HH" => format!("{:02}", c.hour),
-                "H" => c.hour.to_string(),
-                "hh" => format!("{:02}", h12),
-                "h" => h12.to_string(),
-                "mm" => format!("{:02}", c.minute),
-                "m" => c.minute.to_string(),
-                "ss" => format!("{:02}", c.second),
-                "s" => c.second.to_string(),
-                "SSS" => format!("{:03}", c.milli),
-                "SS" => format!("{:02}", c.milli / 10),
-                "S" => (c.milli / 100).to_string(),
-                "A" => (if c.hour < 12 { "AM" } else { "PM" }).to_string(),
-                _ => (if c.hour < 12 { "am" } else { "pm" }).to_string(),
-            };
-            out.push_str(&text);
+            }
+            if let Some(tok) = SIMPLE_TOKENS.iter().find(|t| rest.starts_with(**t)) {
+                emit_tok(tok, &mut out);
+                rest = &rest[tok.len()..];
+                continue;
+            }
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
         }
         out
+    }
+
+    pub fn format(&self, fmt: &str) -> String {
+        self.format_locale(fmt, "en-us")
     }
 
     fn table(&self, lua: &Lua) -> LResult<Table> {
@@ -3110,16 +4068,36 @@ impl UserData for LDateTime {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "DateTime");
         f.add_field_method_get("UnixTimestamp", |_, this| {
-            Ok(this.millis.div_euclid(1000) as f64)
+            Ok((this.millis / 1000) as f64)
         });
         f.add_field_method_get("UnixTimestampMillis", |_, this| Ok(this.millis as f64));
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        // Local time: the machine's zone offset at that instant (as the
-        // Roblox client does; Argon's waypoint names show the local clock).
-        m.add_method("ToUniversalTime", |lua, this, ()| this.table(lua));
-        m.add_method("ToLocalTime", |lua, this, ()| {
+        let dt_self = |args: &mlua::MultiValue| -> LResult<LDateTime> {
+            match args.front() {
+                None | Some(Value::Nil) => Err(rt_err("Argument 1 missing or nil")),
+                Some(Value::String(s)) => {
+                    let txt = s.to_string_lossy();
+                    let trimmed = txt.trim_start();
+                    let mut it = trimmed.chars().peekable();
+                    let mut buf = String::new();
+                    if matches!(it.peek(), Some('+' | '-')) {
+                        buf.push(it.next().unwrap());
+                    }
+                    while matches!(it.peek(), Some(c) if c.is_ascii_digit()) {
+                        buf.push(it.next().unwrap());
+                    }
+                    let millis = buf.parse::<i64>().unwrap_or(0);
+                    Ok(LDateTime { millis })
+                }
+                Some(v) => ud::<LDateTime>(v)
+                    .ok_or_else(|| rt_err(format!("Unable to cast {} to DateTime", reflected_cast_name(v)))),
+            }
+        };
+        m.add_function("ToUniversalTime", move |lua, args: mlua::MultiValue| dt_self(&args)?.table(lua));
+        m.add_function("ToLocalTime", move |lua, args: mlua::MultiValue| {
+            let this = dt_self(&args)?;
             let is_server = lua
                 .app_data_ref::<crate::runtime::World>()
                 .is_some_and(|w| w.side == crate::runtime::Side::Server);
@@ -3135,25 +4113,21 @@ impl UserData for LDateTime {
             }
             loc.table(lua)
         });
-        m.add_method("ToIsoDate", |_, this, ()| Ok(this.iso()));
-        m.add_method(
-            "FormatUniversalTime",
-            |_, this, (fmt, _locale): (String, Option<String>)| Ok(this.format(&fmt)),
-        );
-        m.add_method(
-            "FormatLocalTime",
-            |_, this, (fmt, _locale): (String, Option<String>)| Ok(this.local().format(&fmt)),
-        );
-        // Studio prints the Unix time in milliseconds (`DateTime.fromUnixTimestamp(0)` → "0").
+        m.add_function("ToIsoDate", move |_, args: mlua::MultiValue| Ok(dt_self(&args)?.iso()));
+        m.add_function("FormatUniversalTime", |lua, args: mlua::MultiValue| {
+            let this = luau_ud::<LDateTime>(&args, 1, "FormatUniversalTime", "DateTime")?;
+            let fmt = luau_str_arg(lua, &args, 2, "FormatUniversalTime")?;
+            let locale = luau_str_arg(lua, &args, 3, "FormatUniversalTime")?;
+            Ok(this.format_locale(&fmt, &locale))
+        });
+        m.add_function("FormatLocalTime", |lua, args: mlua::MultiValue| {
+            let this = luau_ud::<LDateTime>(&args, 1, "FormatLocalTime", "DateTime")?;
+            let fmt = luau_str_arg(lua, &args, 2, "FormatLocalTime")?;
+            let locale = luau_str_arg(lua, &args, 3, "FormatLocalTime")?;
+            Ok(this.local().format_locale(&fmt, &locale))
+        });
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.millis.to_string()));
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LDateTime| Ok(*this == o));
-        m.add_meta_function(
-            MetaMethod::Lt,
-            |_, (a, b): (LDateTime, LDateTime)| Ok(a < b),
-        );
-        m.add_meta_function(MetaMethod::Le, |_, (a, b): (LDateTime, LDateTime)| {
-            Ok(a <= b)
-        });
     }
 }
 
@@ -3497,11 +4471,19 @@ impl UserData for LRaycastResult {
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(MetaMethod::ToString, |_, r, ()| {
+        m.add_meta_method(MetaMethod::ToString, |lua, r, ()| {
+            let live_name = if let Some(rf) = crate::runtime::opt_inst(&r.instance) {
+                crate::runtime::world(lua)
+                    .ok()
+                    .and_then(|w| w.d().dom.get_by_ref(rf).map(|i| i.name.clone()))
+                    .unwrap_or_default()
+            } else {
+                r.name.clone()
+            };
             let v = |p: Vec3| format!("{}, {}, {}", fmt_g(p.x as f64, 9), fmt_g(p.y as f64, 9), fmt_g(p.z as f64, 9));
             Ok(format!(
                 "RaycastResult{{{} @ {}; normal = {}; material = {}}}",
-                r.name,
+                live_name,
                 v(r.position),
                 v(r.normal),
                 r.material.as_ref().map(|m| m.name.as_str()).unwrap_or("")
@@ -3911,11 +4893,10 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let ray = lua.create_table()?;
     ray.set(
         "new",
-        lua.create_function(|_, (o, d): (Option<LVector3>, Option<LVector3>)| {
-            Ok(LRay {
-                origin: o.map(|v| v.0).unwrap_or(Vec3::ZERO),
-                direction: d.map(|v| v.0).unwrap_or(Vec3::ZERO),
-            })
+        lua.create_function(|_, args: mlua::MultiValue| {
+            let o = if args.is_empty() { Vec3::ZERO } else { luau_ud::<LVector3>(&args, 1, "new", "Vector3")?.0 };
+            let d = if args.len() < 2 { Vec3::ZERO } else { luau_ud::<LVector3>(&args, 2, "new", "Vector3")?.0 };
+            Ok(LRay { origin: o, direction: d })
         })?,
     )?;
     g.set("Ray", ray)?;
@@ -3923,15 +4904,10 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let r3 = lua.create_table()?;
     r3.set(
         "new",
-        lua.create_function(|_, (a, b): (Option<LVector3>, Option<LVector3>)| {
-            let (a, b) = (
-                a.map(|v| v.0).unwrap_or(Vec3::ZERO),
-                b.map(|v| v.0).unwrap_or(Vec3::ZERO),
-            );
-            Ok(LRegion3 {
-                min: a.min(b),
-                max: a.max(b),
-            })
+        lua.create_function(|_, args: mlua::MultiValue| {
+            let a = if args.is_empty() { Vec3::ZERO } else { luau_ud::<LVector3>(&args, 1, "new", "Vector3")?.0 };
+            let b = if args.len() < 2 { Vec3::ZERO } else { luau_ud::<LVector3>(&args, 2, "new", "Vector3")?.0 };
+            Ok(LRegion3 { min: a, max: b })
         })?,
     )?;
     g.set("Region3", r3)?;
@@ -3939,18 +4915,14 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let r3i = lua.create_table()?;
     r3i.set(
         "new",
-        lua.create_function(
-            |_, (a, b): (Option<LVector3int16>, Option<LVector3int16>)| {
-                let z = LVector3int16([0; 3]);
-                Ok(LRegion3int16 {
-                    min: a.unwrap_or(z),
-                    max: b.unwrap_or(z),
-                })
-            },
-        )?,
+        lua.create_function(|_, args: mlua::MultiValue| {
+            let z = LVector3int16([0; 3]);
+            let a = if args.is_empty() { z } else { luau_ud::<LVector3int16>(&args, 1, "new", "Vector3int16")? };
+            let b = if args.len() < 2 { z } else { luau_ud::<LVector3int16>(&args, 2, "new", "Vector3int16")? };
+            Ok(LRegion3int16 { min: a, max: b })
+        })?,
     )?;
     g.set("Region3int16", r3i)?;
-
     let v3i = lua.create_table()?;
     v3i.set(
         "new",
@@ -3976,8 +4948,13 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let nr = lua.create_table()?;
     nr.set(
         "new",
-        lua.create_function(|_, (lo, hi): (f32, Option<f32>)| {
-            let hi = hi.unwrap_or(lo);
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let lo = luau_num_arg(lua, &args, 1, "new")? as f32;
+            let hi = args
+                .get(1)
+                .and_then(|v| lua.coerce_number(v.clone()).ok().flatten())
+                .map(|x| x as f32)
+                .unwrap_or(lo);
             if hi < lo {
                 return Err(rt_err("NumberRange: invalid range"));
             }
@@ -3989,12 +4966,14 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let nsk = lua.create_table()?;
     nsk.set(
         "new",
-        lua.create_function(|_, (t, v, e): (f32, f32, Option<f32>)| {
-            Ok(LNumberSequenceKeypoint {
-                time: t,
-                value: v,
-                envelope: e.unwrap_or(0.0),
-            })
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let t = luau_num_arg(lua, &args, 1, "new")? as f32;
+            let v = luau_num_arg(lua, &args, 2, "new")? as f32;
+            let e = args
+                .get(2)
+                .and_then(|v| lua.coerce_number(v.clone()).ok().flatten())
+                .unwrap_or(0.0) as f32;
+            Ok(LNumberSequenceKeypoint { time: t, value: v, envelope: e })
         })?,
     )?;
     g.set("NumberSequenceKeypoint", nsk)?;
@@ -4015,15 +4994,28 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     g.set("FloatCurveKey", fck)?;
 
     let ns = lua.create_table()?;
-    ns.set("new", lua.create_function(|_, a: mlua::Variadic<Value>| {
+    ns.set("new", lua.create_function(|lua, a: mlua::Variadic<Value>| {
         let kp = |time, value| LNumberSequenceKeypoint { time, value, envelope: 0.0 };
-        let keypoints = match (a.first(), a.get(1)) {
-            (Some(Value::Table(t)), _) => keypoint_list::<LNumberSequenceKeypoint>(t, "NumberSequenceKeypoint")?,
-            (Some(x), None) if num(x).is_some() => vec![kp(0.0, arg_f32(&a, 0)), kp(1.0, arg_f32(&a, 0))],
-            (Some(x), Some(y)) if num(x).is_some() && num(y).is_some() => vec![kp(0.0, arg_f32(&a, 0)), kp(1.0, arg_f32(&a, 1))],
+        let mut keypoints = match (a.first(), a.get(1)) {
+            (Some(Value::Table(t)), _) => keypoint_list::<LNumberSequenceKeypoint>(t, "NumberSequence")?,
+            (Some(x), None) if lua.coerce_number(x.clone())?.is_some() => {
+                let v0 = lua.coerce_number(x.clone())?.unwrap() as f32;
+                vec![kp(0.0, v0), kp(1.0, v0)]
+            }
+            (Some(x), Some(y)) if lua.coerce_number(x.clone())?.is_some() => {
+                let v0 = lua.coerce_number(x.clone())?.unwrap() as f32;
+                let Some(v1) = lua.coerce_number(y.clone())? else {
+                    return Err(rt_err("NumberSequence.new() arg #2: Number expected."));
+                };
+                vec![kp(0.0, v0), kp(1.0, v1 as f32)]
+            }
             _ => return Err(rt_err("NumberSequence.new(): table of NumberSequenceKeypoints expected.")),
         };
         check_keypoints("NumberSequence", &keypoints.iter().map(|k| k.time).collect::<Vec<_>>())?;
+        keypoints[0].time = 0.0;
+        if let Some(last) = keypoints.last_mut() {
+            last.time = 1.0;
+        }
         Ok(LNumberSequence { keypoints })
     })?)?;
     g.set("NumberSequence", ns)?;
@@ -4031,11 +5023,12 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let csk = lua.create_table()?;
     csk.set(
         "new",
-        lua.create_function(|_, (t, c): (f32, LColor3)| {
-            Ok(LColorSequenceKeypoint {
-                time: t,
-                value: c.0,
-            })
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let t = luau_num_arg(lua, &args, 1, "new")? as f32;
+            let Some(c) = args.get(1).and_then(ud::<LColor3>) else {
+                return Err(rt_err("could not parse arg #2 to ColorSequenceKeypoint.new(), Color3 expected."));
+            };
+            Ok(LColorSequenceKeypoint { time: t, value: c.0 })
         })?,
     )?;
     g.set("ColorSequenceKeypoint", csk)?;
@@ -4043,8 +5036,8 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let cs = lua.create_table()?;
     cs.set("new", lua.create_function(|_, a: mlua::Variadic<Value>| {
         let kp = |time, c: LColor3| LColorSequenceKeypoint { time, value: c.0 };
-        let keypoints = match (a.first(), a.first().and_then(ud::<LColor3>)) {
-            (Some(Value::Table(t)), _) => keypoint_list::<LColorSequenceKeypoint>(t, "ColorSequenceKeypoint")?,
+        let mut keypoints = match (a.first(), a.first().and_then(ud::<LColor3>)) {
+            (Some(Value::Table(t)), _) => keypoint_list::<LColorSequenceKeypoint>(t, "ColorSequence")?,
             (_, Some(c0)) => {
                 let c1 = a.get(1).and_then(ud::<LColor3>).unwrap_or(c0);
                 vec![kp(0.0, c0), kp(1.0, c1)]
@@ -4052,6 +5045,10 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
             _ => return Err(rt_err("ColorSequence.new(): table expected.")),
         };
         check_keypoints("ColorSequence", &keypoints.iter().map(|k| k.time).collect::<Vec<_>>())?;
+        keypoints[0].time = 0.0;
+        if let Some(last) = keypoints.last_mut() {
+            last.time = 1.0;
+        }
         Ok(LColorSequence { keypoints })
     })?)?;
     g.set("ColorSequence", cs)?;
@@ -4059,66 +5056,63 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let rect = lua.create_table()?;
     rect.set(
         "new",
-        lua.create_function(|_, a: mlua::Variadic<Value>| {
-            if !matches!(a.len(), 0 | 2 | 4) {
-                return Err(rt_err(format!("Invalid number of arguments: {}", a.len())));
+        lua.create_function(|lua, args: mlua::MultiValue| match args.len() {
+            0 => Ok(LRect { min: Vec2::ZERO, max: Vec2::ZERO }),
+            2 => {
+                let lo = luau_ud::<LVector2>(&args, 1, "new", "Vector2")?.0;
+                let hi = luau_ud::<LVector2>(&args, 2, "new", "Vector2")?.0;
+                Ok(LRect { min: lo.min(hi), max: hi.max(lo) })
             }
-            match a.first().and_then(ud::<LVector2>) {
-                Some(lo) => Ok(LRect {
-                    min: lo.0,
-                    max: a
-                        .get(1)
-                        .and_then(ud::<LVector2>)
-                        .map(|v| v.0)
-                        .unwrap_or(Vec2::ZERO),
-                }),
-                None => Ok(LRect {
-                    min: Vec2::new(arg_f32(&a, 0), arg_f32(&a, 1)),
-                    max: Vec2::new(arg_f32(&a, 2), arg_f32(&a, 3)),
-                }),
+            4 => {
+                let c = |i: usize| args.get(i).and_then(|v| lua.coerce_number(v.clone()).ok().flatten()).unwrap_or(0.0) as f32;
+                let lo = Vec2::new(c(0), c(1));
+                let hi = Vec2::new(c(2), c(3));
+                Ok(LRect { min: lo.min(hi), max: lo.max(hi) })
             }
+            n => Err(rt_err(format!("Invalid number of arguments: {n}"))),
         })?,
     )?;
     g.set("Rect", rect)?;
 
     let pp = lua.create_table()?;
-    pp.set("new", lua.create_function(|_, a: mlua::Variadic<Value>| {
-        if let Some(m) = a.first().and_then(ud::<LEnumItem>) {
-            if m.enum_type != "Material" {
-                return Err(rt_err(format!("Enum.Material expected, got Enum.{}", m.enum_type)));
-            }
-            return Ok(LPhysicalProperties::for_material(&m.name));
-        }
-        // Studio casts a lone non-Material argument (bad string, table, etc.)
-        // to the default PhysicalProperties (RE-DATATYPES.md constructor.bad).
-        if a.len() == 1 {
-            if let Value::String(s) = &a[0] {
-                let name = s.to_string_lossy();
-                if LEnumItem::from_name("Material", &name).is_some() {
-                    return Ok(LPhysicalProperties::for_material(&name));
+    pp.set("new", lua.create_function(|lua, a: mlua::Variadic<Value>| {
+        match a.len() {
+            1 => {
+                if let Some(m) = a.first().and_then(ud::<LEnumItem>) {
+                    if m.enum_type != "Material" {
+                        return Err(rt_err("PhysicalProperties.new with 1 argument expects Enum.Material inputs"));
+                    }
+                    return Ok(LPhysicalProperties::for_material(&m.name));
                 }
-            }
-            if num(&a[0]).is_none() {
-                return Ok(LPhysicalProperties(PhysicalProperties {
+                if let Value::String(s) = &a[0] {
+                    let name = s.to_string_lossy();
+                    if LEnumItem::from_name("Material", &name).is_some() {
+                        return Ok(LPhysicalProperties::for_material(&name));
+                    }
+                }
+                Ok(LPhysicalProperties(PhysicalProperties {
                     default: true,
                     ..*LPhysicalProperties::for_material("Plastic")
-                }));
+                }))
             }
+            3 | 5 | 6 => {
+                let n = |i: usize| a.get(i).and_then(|v| lua.coerce_number(v.clone()).ok().flatten()).unwrap_or(0.0) as f32;
+                let opt = |i: usize, d: f32| a.get(i).map_or(d, |v| lua.coerce_number(v.clone()).ok().flatten().unwrap_or(0.0) as f32);
+                Ok(LPhysicalProperties(PhysicalProperties {
+                    density: n(0),
+                    friction: n(1),
+                    elasticity: n(2),
+                    friction_weight: opt(3, 1.0),
+                    elasticity_weight: opt(4, 1.0),
+                    acoustic_absorption: opt(5, DEFAULT_ACOUSTIC_ABSORPTION),
+                    default: false,
+                }
+                .clamped()))
+            }
+            count => Err(rt_err(format!(
+                "Invalid number of arguments: {count}. Four ways to call PhysicalProperties.new:\n\t\t\t\t\t1. new(material: Material)  -- returns default properties for the given material\n\t\t\t\t\t2. new(density: number, friction: number, elasticity: number)\n\t\t\t\t\t3. new(density: number, friction: number, elasticity: number, frictionWeight: number, elasticityWeight: number)\n\t\t\t\t\t4. new(density: number, friction: number, elasticity: number, frictionWeight: number, elasticityWeight: number, acousticAbsorption: number)\n"
+            ))),
         }
-        if a.len() < 3 || a.iter().take(3).any(|v| num(v).is_none()) {
-            return Err(rt_err("PhysicalProperties.new expects a Material or (density, friction, elasticity[, frictionWeight, elasticityWeight[, acousticAbsorption]])"));
-        }
-        let opt = |i: usize, d: f32| a.get(i).and_then(num).map(|x| x as f32).unwrap_or(d);
-        Ok(LPhysicalProperties(PhysicalProperties {
-            density: arg_f32(&a, 0),
-            friction: arg_f32(&a, 1),
-            elasticity: arg_f32(&a, 2),
-            friction_weight: opt(3, 1.0),
-            elasticity_weight: opt(4, 1.0),
-            acoustic_absorption: opt(5, DEFAULT_ACOUSTIC_ABSORPTION),
-            default: false,
-        }
-        .clamped()))
     })?)?;
     g.set("PhysicalProperties", pp)?;
 
@@ -4126,17 +5120,72 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     ti.set(
         "new",
         lua.create_function(|_, a: mlua::Variadic<Value>| {
-            if a.first().is_some_and(|v| !v.is_nil() && num(v).is_none()) {
-                return Err(rt_err("TweenInfo.new first argument expects a number for time."));
+            let strict_num = |v: &Value| -> Option<f64> {
+                match v {
+                    Value::Number(n) => Some(*n),
+                    Value::Integer(n) => Some(*n as f64),
+                    _ => None,
+                }
+            };
+            let strict_enum = |v: &Value, ty: &str| -> Option<LEnumItem> {
+                if let Some(e) = ud::<LEnumItem>(v) {
+                    return (e.enum_type == ty).then_some(e);
+                }
+                let n = strict_num(v)?;
+                if !n.is_finite() || n < 0.0 || n >= u32::MAX as f64 {
+                    return None;
+                }
+                LEnumItem::from_value(ty, n.trunc() as u32)
+            };
+            let time = match a.first() {
+                None => 1.0,
+                Some(v) => strict_num(v)
+                    .ok_or_else(|| rt_err("TweenInfo.new first argument expects a number for time."))?,
+            };
+            let easing_style = match a.get(1) {
+                None => LEnumItem::from_name("EasingStyle", "Quad").unwrap(),
+                Some(v) => strict_enum(v, "EasingStyle")
+                    .ok_or_else(|| rt_err("TweenInfo.new second argument expects Enum.EasingStyle input"))?,
+            };
+            if matches!(easing_style.name.as_str(), "Spring" | "Bezier") {
+                return Err(rt_err(
+                    "TweenInfo.new does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier",
+                ));
             }
-            let n = |i: usize, d: f64| a.get(i).and_then(num).unwrap_or(d);
+            let easing_direction = match a.get(2) {
+                None => LEnumItem::from_name("EasingDirection", "Out").unwrap(),
+                Some(v) => strict_enum(v, "EasingDirection")
+                    .ok_or_else(|| rt_err("TweenInfo.new third argument expects Enum.EasingDirection input"))?,
+            };
+            let rep_f = match a.get(3) {
+                None => 0.0,
+                Some(v) => strict_num(v)
+                    .ok_or_else(|| rt_err("TweenInfo.new fourth arg should be a number for RepeatCount."))?,
+            };
+            let repeat_count = if !rep_f.is_finite() || rep_f < i32::MIN as f64 || rep_f >= 2147483648.0 {
+                i32::MIN
+            } else {
+                rep_f as i32
+            };
+            let reverses = match a.get(4) {
+                None => false,
+                Some(Value::Boolean(b)) => *b,
+                Some(_) => {
+                    return Err(rt_err("TweenInfo.new fifth arg should be a boolean for Reverses."));
+                }
+            };
+            let delay_time = match a.get(5) {
+                None => 0.0,
+                Some(v) => strict_num(v)
+                    .ok_or_else(|| rt_err("TweenInfo.new sixth arg should be a number for DelayTime."))?,
+            };
             Ok(LTweenInfo {
-                time: n(0, 1.0),
-                easing_style: enum_arg(a.get(1), "EasingStyle", "Quad")?,
-                easing_direction: enum_arg(a.get(2), "EasingDirection", "Out")?,
-                repeat_count: n(3, 0.0) as i32,
-                reverses: matches!(a.get(4), Some(Value::Boolean(true))),
-                delay_time: n(5, 0.0),
+                time,
+                easing_style,
+                easing_direction,
+                repeat_count,
+                reverses,
+                delay_time,
             })
         })?,
     )?;
@@ -4145,11 +5194,17 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let rnd = lua.create_table()?;
     rnd.set(
         "new",
-        lua.create_function(|lua, seed: Option<f64>| {
-            Ok(match seed {
-                Some(s) if s.is_finite() => LRandom::new(s.trunc() as i64 as u64),
-                _ => LRandom::from_entropy(lua),
-            })
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if args.is_empty() || matches!(args.first(), Some(Value::Nil)) {
+                return Ok(LRandom::from_entropy(lua));
+            }
+            match lua.coerce_number(args[0].clone())? {
+                Some(s) => Ok(LRandom::new(LRandom::seed_bits(s))),
+                None => Err(crate::cmeta::located(format!(
+                    "invalid argument #1 to 'new' (number expected, got {})",
+                    crate::cmeta::type_name(&args[0])
+                ))),
+            }
         })?,
     )?;
     g.set("Random", rnd)?;
@@ -4158,7 +5213,12 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     dt.set("now", lua.create_function(|_, ()| Ok(LDateTime::now()))?)?;
     dt.set(
         "fromUnixTimestamp",
-        lua.create_function(|_, s: f64| {
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let s = if args.is_empty() {
+                0.0
+            } else {
+                luau_num_arg(lua, &args, 1, "fromUnixTimestamp")?
+            };
             let sec = s.trunc();
             if !sec.is_finite()
                 || sec < LDateTime::MIN_SECS as f64
@@ -4175,7 +5235,12 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     )?;
     dt.set(
         "fromUnixTimestampMillis",
-        lua.create_function(|_, ms: f64| {
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let ms = if args.is_empty() {
+                0.0
+            } else {
+                luau_num_arg(lua, &args, 1, "fromUnixTimestampMillis")?
+            };
             let m = ms.trunc();
             if !m.is_finite()
                 || m < LDateTime::MIN_MILLIS as f64
@@ -4188,34 +5253,62 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
             Ok(LDateTime { millis: m as i64 })
         })?,
     )?;
-    let from_parts = lua.create_function(|_, a: mlua::Variadic<Value>| {
-        let p = |i: usize, d: f64| -> i64 {
-            let v = a.get(i).and_then(num).unwrap_or(d);
-            if v.is_nan() {
-                0
-            } else if v >= i64::MAX as f64 {
-                i64::MAX
-            } else if v <= i64::MIN as f64 {
-                i64::MIN
-            } else {
-                v.trunc() as i64
+    let make_from_parts = |fname: &'static str| {
+        lua.create_function(move |lua, args: mlua::MultiValue| {
+            let i32_unit = |v: f64| -> i32 {
+                let w = v.trunc();
+                if (-2_147_483_648.0..=2_147_483_647.0).contains(&w) {
+                    w as i32
+                } else {
+                    i32::MIN
+                }
+            };
+            for i in (0..args.len().min(7)).rev() {
+                luau_num_arg(lua, &args, i + 1, fname)?;
             }
-        };
-        LDateTime::from_universal_checked(
-            p(0, 1970.0),
-            p(1, 1.0),
-            p(2, 1.0),
-            p(3, 0.0),
-            p(4, 0.0),
-            p(5, 0.0),
-            p(6, 0.0),
-        )
-    })?;
-    dt.set("fromUniversalTime", from_parts.clone())?;
-    dt.set("fromLocalTime", from_parts)?;
+            let opt_num = |idx: usize| -> LResult<Option<f64>> {
+                match args.get(idx) {
+                    None => Ok(None),
+                    Some(_) => Ok(Some(luau_num_arg(lua, &args, idx + 1, fname)?)),
+                }
+            };
+            let y = opt_num(0)?.map_or(1970, i32_unit) as i64;
+            let mo = opt_num(1)?.map_or(1, i32_unit) as i64;
+            let d = opt_num(2)?.map_or(1, i32_unit) as i64;
+            let time_unit = |idx: usize| -> LResult<i64> {
+                Ok(match opt_num(idx)?.map_or(0, i32_unit) {
+                    i32::MIN => 2_147_483_648,
+                    n => n as i64,
+                })
+            };
+            let h = time_unit(3)?;
+            let mi = time_unit(4)?;
+            let s = time_unit(5)?;
+            let ms = match opt_num(6)? {
+                None => 0i64,
+                Some(m) => {
+                    let micros = m.trunc() * 1000.0;
+                    if (-2_147_483_648.0..=2_147_483_647.0).contains(&micros) {
+                        (micros as i64).div_euclid(1000)
+                    } else {
+                        (-2_147_483_648_i64).div_euclid(1000)
+                    }
+                }
+            };
+            LDateTime::from_universal_checked(y, mo, d, h, mi, s, ms)
+        })
+    };
+    dt.set("fromUniversalTime", make_from_parts("fromUniversalTime")?)?;
+    dt.set("fromLocalTime", make_from_parts("fromLocalTime")?)?;
     dt.set(
         "fromIsoDate",
-        lua.create_function(|_, s: String| Ok(LDateTime::parse_iso(&s)))?,
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            if args.is_empty() {
+                return Ok(None);
+            }
+            let s = luau_str_arg(lua, &args, 1, "fromIsoDate")?;
+            Ok(LDateTime::parse_iso(&s))
+        })?,
     )?;
     g.set("DateTime", dt)?;
 
@@ -4338,11 +5431,19 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
                     }
                 },
             };
-            let n = |i: usize| a.get(i).and_then(num).unwrap_or(0.0) as f32;
+            let n = |i: usize| -> i32 {
+                let v = a.get(i).and_then(num).unwrap_or(0.0);
+                if v >= i32::MIN as f64 && v <= i32::MAX as f64 {
+                    v as i32
+                } else {
+                    i32::MIN
+                }
+            };
+            let truthy = |i: usize| !matches!(a.get(i), None | Some(Value::Nil | Value::Boolean(false)));
             Ok(LDockWidgetPluginGuiInfo {
                 initial_dock_state: dock_state,
-                initial_enabled: matches!(a.get(1), Some(Value::Boolean(true))),
-                initial_enabled_should_override_restore: matches!(a.get(2), Some(Value::Boolean(true))),
+                initial_enabled: truthy(1),
+                initial_enabled_should_override_restore: truthy(2),
                 floating_x_size: n(3),
                 floating_y_size: n(4),
                 min_width: n(5),
@@ -4693,7 +5794,7 @@ mod tests {
             local sum = 0
             for i = 1, 8 do sum += t[i]; assert(t[i] == t2[i]) end
             assert(sum == 36)
-            assert(not pcall(function() a:NextInteger(5, 1) end))
+            local sw = a:NextInteger(5, 1); assert(sw >= 1 and sw <= 5)
             return tostring(Random.new(1):NextInteger(1, 1e9) == Random.new(1):NextInteger(1, 1e9))
                 .. tostring(Random.new(1):NextNumber() ~= Random.new(2):NextNumber())
             "#,
@@ -4722,7 +5823,7 @@ mod tests {
             table.insert(out, tostring(pcall(DateTime.fromUniversalTime, 2021, 2, 29)))
             table.insert(out, DateTime.fromUniversalTime(2024, 2, 29, 25):ToIsoDate())
             table.insert(out, DateTime.fromUniversalTime(1969, 12, 31, 23, 59, 59, 500).UnixTimestampMillis)
-            table.insert(out, tostring(DateTime.fromUnixTimestamp(0) < DateTime.now()))
+            table.insert(out, tostring(DateTime.fromUnixTimestamp(0).UnixTimestampMillis < DateTime.now().UnixTimestampMillis))
             return table.concat(out, ";")
             "#,
         );
@@ -4840,13 +5941,19 @@ fn font_from_parts(
     weight: Option<&Value>,
     style: Option<&Value>,
 ) -> LResult<LFont> {
-    let weight = match weight.and_then(|v| ud::<LEnumItem>(v)) {
-        Some(e) => rbx_types::FontWeight::from_u16(e.value as u16).unwrap_or_default(),
-        None => rbx_types::FontWeight::default(),
+    let weight = match weight {
+        None | Some(Value::Nil) => rbx_types::FontWeight::default(),
+        Some(v) => match ud::<LEnumItem>(v) {
+            Some(e) if e.enum_type == "FontWeight" => rbx_types::FontWeight::from_u16(e.value as u16).unwrap_or_default(),
+            _ => return Err(rt_err("Invalid value for enum 'FontWeight'")),
+        },
     };
-    let style = match style.and_then(|v| ud::<LEnumItem>(v)) {
-        Some(e) => rbx_types::FontStyle::from_u8(e.value as u8).unwrap_or_default(),
-        None => rbx_types::FontStyle::default(),
+    let style = match style {
+        None | Some(Value::Nil) => rbx_types::FontStyle::default(),
+        Some(v) => match ud::<LEnumItem>(v) {
+            Some(e) if e.enum_type == "FontStyle" => rbx_types::FontStyle::from_u8(e.value as u8).unwrap_or_default(),
+            _ => return Err(rt_err("Invalid value for enum 'FontStyle'")),
+        },
     };
     Ok(LFont(rbx_types::Font {
         family,
@@ -4912,20 +6019,28 @@ impl UserData for LFont {
 /// tables (an admin script's Wrap copied their fields and lost Connect; another admin script
 /// Admin's Flux assigned to FocusLost).
 pub struct LSignal {
-    data: Table,
-    methods: Table,
+    pub(crate) inst: rbx_dom_weak::types::Ref,
+    pub(crate) name: rbx_dom_weak::Ustr,
+    /// `None` for standard Instance signals (zero Table allocation / zero registry refs);
+    /// `Some((data, methods))` only for custom Lua signals (`LuaSignal.new()`).
+    custom: Option<(Table, Table)>,
 }
 
 impl LSignal {
-    /// The event's state table (shared by every object for one event).
-    pub fn data(&self) -> &Table {
-        &self.data
+    #[inline]
+    pub fn inst_signal(inst: rbx_dom_weak::types::Ref, name: rbx_dom_weak::Ustr) -> LSignal {
+        LSignal { inst, name, custom: None }
     }
-    pub fn methods(&self) -> &Table {
-        &self.methods
+    /// The Instance signal this is (None: a custom Lua signal).
+    pub(crate) fn instance_signal(&self) -> Option<(rbx_dom_weak::types::Ref, rbx_dom_weak::Ustr)> {
+        self.custom.is_none().then_some((self.inst, self.name))
     }
     pub fn new(data: Table, methods: Table) -> LSignal {
-        LSignal { data, methods }
+        LSignal {
+            inst: rbx_dom_weak::types::Ref::none(),
+            name: rbx_dom_weak::Ustr::default(),
+            custom: Some((data, methods)),
+        }
     }
 }
 
@@ -4943,16 +6058,30 @@ impl UserData for LSignal {
                 let inner = lua.create_function(|lua, (this, key): (mlua::AnyUserData, String)| {
                     let key = key.split('\0').next().unwrap_or(&key);
                     let this = this.borrow::<LSignal>()?;
-                    let v: Value = this.data.raw_get(key)?;
-                    if !v.is_nil() {
-                        return Ok(v);
-                    }
-                    if let Value::Function(f) = this.methods.raw_get::<Value>(key)? {
-                        // ConnectParallel checks its Actor rule before self
-                        //.
-                        let self_type = (!matches!(key, "ConnectParallel" | "connectParallel")).then_some("RBXScriptSignal");
-                        return crate::cmeta::method(lua, key, None, Some(f), self_type)
-                            .map(Value::Function);
+                    if let Some((data, methods)) = &this.custom {
+                        let v: Value = data.raw_get(key)?;
+                        if !v.is_nil() {
+                            return Ok(v);
+                        }
+                        if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                            let self_type = (!matches!(key, "ConnectParallel" | "connectParallel")).then_some("RBXScriptSignal");
+                            return crate::cmeta::method(lua, key, None, Some(f), self_type)
+                                .map(Value::Function);
+                        }
+                    } else {
+                        if key == "__inst" {
+                            return crate::runtime::inst_value(lua, this.inst);
+                        }
+                        if key == "__name" {
+                            return Ok(Value::String(lua.create_string(this.name.as_str())?));
+                        }
+                        if let Ok(methods) = lua.named_registry_value::<Table>("rs_sig_methods") {
+                            if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                                let self_type = (!matches!(key, "ConnectParallel" | "connectParallel")).then_some("RBXScriptSignal");
+                                return crate::cmeta::method(lua, key, None, Some(f), self_type)
+                                    .map(Value::Function);
+                            }
+                        }
                     }
                     Err(rt_err(format!("{key} is not a valid member of RBXScriptSignal")))
                 })?;
@@ -4967,6 +6096,93 @@ impl UserData for LSignal {
                 crate::cmeta::wrap_meta(lua, inner, false, &SIGNAL)
             })
         });
+        f.add_meta_field_with("__namecall", |lua| {
+            crate::cmeta::cached(lua, "rs_signal_namecall", |lua| {
+                let dispatch = lua.create_function(
+                    |lua, (name_ptr, this): (mlua::LightUserData, mlua::AnyUserData)| {
+                        let key = unsafe {
+                            std::ffi::CStr::from_ptr(name_ptr.0 as *const std::ffi::c_char)
+                                .to_string_lossy()
+                        };
+                        let key = key.split('\0').next().unwrap_or(&key);
+                        let this = this.borrow::<LSignal>()?;
+                        if let Some((data, methods)) = &this.custom {
+                            if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                                return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                            }
+                            if let Value::Function(f) = data.raw_get::<Value>(key)? {
+                                return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                            }
+                        } else if let Ok(methods) = lua.named_registry_value::<Table>("rs_sig_methods") {
+                            if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                                return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                            }
+                        }
+                        Ok(mlua::MultiValue::from_iter([
+                            Value::Boolean(false),
+                            Value::String(lua.create_string(format!(
+                                "{key} is not a valid member of RBXScriptSignal"
+                            ))?),
+                        ]))
+                    },
+                )?;
+                let fallback = crate::cmeta::simple_namecall(lua, dispatch, Some("RBXScriptSignal"))?;
+                unsafe extern "C-unwind" fn signal_namecall_fast(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+                    use mlua::ffi;
+                    unsafe {
+                        let n = ffi::lua_gettop(l);
+                        if n == 2 && ffi::lua_type(l, 2) == ffi::LUA_TFUNCTION {
+                            let name = ffi::lua_namecallatom(l, std::ptr::null_mut());
+                            if !name.is_null() {
+                                let bytes = std::ffi::CStr::from_ptr(name).to_bytes();
+                                let once = if bytes == b"Connect" || bytes == b"connect" {
+                                    Some(false)
+                                } else if bytes == b"Once" {
+                                    Some(true)
+                                } else {
+                                    None
+                                };
+                                if let Some(once) = once {
+                                    let lua = Lua::get_or_init_from_ptr(l);
+                                    if let Some((inst, uname)) = lua.peek_userdata_scoped::<LSignal, _>(l, 1, |s| (s.inst, s.name)) {
+                                        if inst.is_some()
+                                            && crate::runtime::connect_signal_fast(lua, l, inst, uname, once)
+                                        {
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+                        ffi::lua_insert(l, 1);
+                        ffi::lua_pcallyieldable(l, n, ffi::LUA_MULTRET, 0)
+                    }
+                }
+                unsafe extern "C-unwind" fn signal_namecall_cont(
+                    l: *mut mlua::ffi::lua_State,
+                    status: std::ffi::c_int,
+                ) -> std::ffi::c_int {
+                    unsafe {
+                        if status != mlua::ffi::LUA_OK {
+                            mlua::ffi::lua_error(l);
+                        }
+                        mlua::ffi::lua_gettop(l)
+                    }
+                }
+                unsafe {
+                    lua.exec_raw::<mlua::Function>(fallback, |l| {
+                        mlua::ffi::lua_pushcclosurek(
+                            l,
+                            signal_namecall_fast,
+                            std::ptr::null(),
+                            1,
+                            Some(signal_namecall_cont),
+                        );
+                    })
+                }
+            })
+        });
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
@@ -4974,73 +6190,306 @@ impl UserData for LSignal {
         // RBXScriptSignal.values: `a == b`, not rawequal); equal when they
         // are the same event.
         m.add_meta_function(mlua::MetaMethod::Eq, |_, (a, b): (Value, Value)| {
-            let data = |v: &Value| match v {
-                Value::UserData(u) => u.borrow::<LSignal>().ok().map(|s| s.data.clone()),
-                _ => None,
+            let (Value::UserData(ua), Value::UserData(ub)) = (&a, &b) else {
+                return Ok(false);
             };
-            Ok(match (data(&a), data(&b)) {
-                (Some(x), Some(y)) => x == y,
+            let (Ok(sa), Ok(sb)) = (ua.borrow::<LSignal>(), ub.borrow::<LSignal>()) else {
+                return Ok(false);
+            };
+            Ok(match (&sa.custom, &sb.custom) {
+                (None, None) => sa.inst == sb.inst && sa.name == sb.name,
+                (Some((da, _)), Some((db, _))) => da == db,
                 _ => false,
             })
         });
         m.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
-            let name: Option<String> = this.data.raw_get("__name")?;
-            Ok(format!("Signal {}", name.as_deref().unwrap_or("Event")))
+            let custom_name;
+            let raw: &str = if let Some((data, _)) = &this.custom {
+                custom_name = data.raw_get::<Option<String>>("__name")?;
+                custom_name.as_deref().unwrap_or("Event")
+            } else {
+                let s = this.name.as_str();
+                if s.is_empty() { "Event" } else { s }
+            };
+            if let Some(prop) = raw.strip_prefix("Changed:") {
+                Ok(format!("Signal {prop}Changed"))
+            } else {
+                Ok(format!("Signal {raw}"))
+            }
+        });
+    }
+}
+
+/// Zero-table, zero-heap-box inline tagged Luau userdata (`SIGNAL_TAG`) for all Instance signals
+/// (`part.Changed`, `part:GetPropertyChangedSignal(...)`, `RunService.Heartbeat`, `be.Event`, etc.).
+/// 16 bytes inline, `Copy`, zero Drop; `AnyUserData::is::<LSignal>()` matches via `inline_tag_aliases`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LInstSignal {
+    pub inst: rbx_dom_weak::types::Ref,
+    pub name: rbx_dom_weak::Ustr,
+}
+
+#[inline]
+pub unsafe fn inst_signal_push(
+    l: *mut mlua::ffi::lua_State,
+    inst: rbx_dom_weak::types::Ref,
+    name: rbx_dom_weak::Ustr,
+) {
+    unsafe {
+        let p = mlua::ffi::lua_newuserdatataggedwithmetatable(
+            l,
+            std::mem::size_of::<LInstSignal>(),
+            SIGNAL_TAG,
+        ) as *mut LInstSignal;
+        p.write_unaligned(LInstSignal { inst, name });
+    }
+}
+
+impl UserData for LInstSignal {
+    fn inline_tag() -> Option<std::ffi::c_int> {
+        Some(SIGNAL_TAG)
+    }
+    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+        f.add_meta_field("__type", "RBXScriptSignal");
+        f.add_meta_field_with("__index", |lua| {
+            crate::cmeta::cached(lua, "rs_inst_signal_index", |lua| {
+                let inner = lua.create_function(|lua, (this, key): (mlua::AnyUserData, String)| {
+                    let key = key.split('\0').next().unwrap_or(&key);
+                    let sig = *this.borrow::<LInstSignal>()?;
+                    if key == "__inst" {
+                        return crate::runtime::inst_value(lua, sig.inst);
+                    }
+                    if key == "__name" {
+                        return Ok(Value::String(lua.create_string(crate::runtime::sig_text(lua, sig.name.as_str()))?));
+                    }
+                    if let Ok(methods) = lua.named_registry_value::<Table>("rs_sig_methods") {
+                        if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                            let self_type = (!matches!(key, "ConnectParallel" | "connectParallel"))
+                                .then_some("RBXScriptSignal");
+                            return crate::cmeta::method(lua, key, None, Some(f), self_type)
+                                .map(Value::Function);
+                        }
+                    }
+                    Err(rt_err(format!("{key} is not a valid member of RBXScriptSignal")))
+                })?;
+                crate::cmeta::wrap_meta(lua, inner, false, &SIGNAL)
+            })
+        });
+        f.add_meta_field_with("__newindex", |lua| {
+            crate::cmeta::cached(lua, "rs_signal_newindex", |lua| {
+                let inner = lua.create_function(|_, (_, key): (Value, String)| {
+                    Err::<(), _>(rt_err(format!("{key} is not a valid member of RBXScriptSignal")))
+                })?;
+                crate::cmeta::wrap_meta(lua, inner, false, &SIGNAL)
+            })
+        });
+        f.add_meta_field_with("__namecall", |lua| {
+            crate::cmeta::cached(lua, "rs_inst_signal_namecall", |lua| {
+                let dispatch = lua.create_function(
+                    |lua, (name_ptr, _this): (mlua::LightUserData, mlua::AnyUserData)| {
+                        let key = unsafe {
+                            std::ffi::CStr::from_ptr(name_ptr.0 as *const std::ffi::c_char)
+                                .to_string_lossy()
+                        };
+                        let key = key.split('\0').next().unwrap_or(&key);
+                        if let Ok(methods) = lua.named_registry_value::<Table>("rs_sig_methods") {
+                            if let Value::Function(f) = methods.raw_get::<Value>(key)? {
+                                return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                            }
+                        }
+                        Ok(mlua::MultiValue::from_iter([
+                            Value::Boolean(false),
+                            Value::String(lua.create_string(format!(
+                                "{key} is not a valid member of RBXScriptSignal"
+                            ))?),
+                        ]))
+                    },
+                )?;
+                let fallback = crate::cmeta::simple_namecall(lua, dispatch, Some("RBXScriptSignal"))?;
+                unsafe extern "C-unwind" fn inst_signal_namecall_fast(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+                    use mlua::ffi;
+                    unsafe {
+                        let n = ffi::lua_gettop(l);
+                        if n == 2 && ffi::lua_type(l, 2) == ffi::LUA_TFUNCTION {
+                            let name = ffi::lua_namecallatom(l, std::ptr::null_mut());
+                            if !name.is_null() {
+                                let bytes = std::ffi::CStr::from_ptr(name).to_bytes();
+                                let once = if bytes == b"Connect" || bytes == b"connect" {
+                                    Some(false)
+                                } else if bytes == b"Once" {
+                                    Some(true)
+                                } else {
+                                    None
+                                };
+                                if let Some(once) = once {
+                                    let p = ffi::lua_touserdatatagged(l, 1, SIGNAL_TAG) as *const LInstSignal;
+                                    if !p.is_null() {
+                                        let sig = p.read_unaligned();
+                                        let lua = Lua::get_or_init_from_ptr(l);
+                                        if sig.inst.is_some()
+                                            && crate::runtime::connect_signal_fast(lua, l, sig.inst, sig.name, once)
+                                        {
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+                        ffi::lua_insert(l, 1);
+                        ffi::lua_pcallyieldable(l, n, ffi::LUA_MULTRET, 0)
+                    }
+                }
+                unsafe extern "C-unwind" fn inst_signal_namecall_cont(
+                    l: *mut mlua::ffi::lua_State,
+                    status: std::ffi::c_int,
+                ) -> std::ffi::c_int {
+                    unsafe {
+                        if status != mlua::ffi::LUA_OK {
+                            mlua::ffi::lua_error(l);
+                        }
+                        mlua::ffi::lua_gettop(l)
+                    }
+                }
+                unsafe {
+                    lua.exec_raw::<mlua::Function>(fallback, |l| {
+                        mlua::ffi::lua_pushcclosurek(
+                            l,
+                            inst_signal_namecall_fast,
+                            std::ptr::null(),
+                            1,
+                            Some(inst_signal_namecall_cont),
+                        );
+                    })
+                }
+            })
+        });
+        f.add_meta_field_with("__eq", |lua| {
+            unsafe extern "C-unwind" fn inst_signal_eq(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+                use mlua::ffi;
+                unsafe {
+                    let pa = ffi::lua_touserdatatagged(l, 1, SIGNAL_TAG) as *const LInstSignal;
+                    let pb = ffi::lua_touserdatatagged(l, 2, SIGNAL_TAG) as *const LInstSignal;
+                    let eq = if !pa.is_null() && !pb.is_null() {
+                        let a = pa.read_unaligned();
+                        let b = pb.read_unaligned();
+                        a.inst == b.inst && a.name == b.name
+                    } else {
+                        false
+                    };
+                    ffi::lua_pushboolean(l, eq as _);
+                    1
+                }
+            }
+            unsafe {
+                lua.exec_raw::<mlua::Function>((), |l| {
+                    mlua::ffi::lua_pushcclosurek(l, inst_signal_eq, std::ptr::null(), 0, None);
+                })
+            }
+        });
+        f.add_meta_field_with("__tostring", |lua| {
+            unsafe extern "C-unwind" fn inst_signal_tostring(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+                use mlua::ffi;
+                unsafe {
+                    let p = ffi::lua_touserdatatagged(l, 1, SIGNAL_TAG) as *const LInstSignal;
+                    let name = if !p.is_null() { Some(p.read_unaligned().name) } else { None };
+                    // (a script-named signal's key is a slot: its name)
+                    let full = name
+                        .filter(|n| n.as_str().starts_with('\u{1}'))
+                        .map(|n| crate::runtime::sig_text(Lua::get_or_init_from_ptr(l), n.as_str()));
+                    let raw = match (&full, name) {
+                        (Some(t), _) => t.as_str(),
+                        (None, Some(n)) if !n.as_str().is_empty() => n.as_str(),
+                        _ => "Event",
+                    };
+                    let text = if let Some(prop) = raw.strip_prefix("Changed:") {
+                        format!("Signal {prop}Changed")
+                    } else if let Some(attr) = raw.strip_prefix("AttributeChanged:") {
+                        format!("Signal {attr}AttributeChanged")
+                    } else {
+                        format!("Signal {raw}")
+                    };
+                    ffi::lua_pushlstring(l, text.as_ptr() as *const _, text.len());
+                    1
+                }
+            }
+            unsafe {
+                lua.exec_raw::<mlua::Function>((), |l| {
+                    mlua::ffi::lua_pushcclosurek(l, inst_signal_tostring, std::ptr::null(), 0, None);
+                })
+            }
         });
     }
 }
 
 pub fn install_font(lua: &Lua, g: &Table) -> LResult<()> {
     g.set(
+        "__rs_set_signal_methods",
+        lua.create_function(|lua, methods: Table| {
+            lua.set_named_registry_value("rs_sig_methods", methods)
+        })?,
+    )?;
+    g.set(
+        "__rs_make_inst_signal",
+        lua.create_function(|lua, (inst, name): (Value, mlua::LuaString)| {
+            let r = crate::runtime::opt_inst(&inst).unwrap_or_else(rbx_dom_weak::types::Ref::none);
+            let text = name.to_str().map(|t| t.to_string()).unwrap_or_default();
+            crate::runtime::signal(lua, r, &text)
+        })?,
+    )?;
+    g.set(
         "__rs_make_signal",
-        lua.create_function(|_, (data, methods): (Table, Table)| Ok(LSignal { data, methods }))?,
+        lua.create_function(|_, (data, methods): (Table, Table)| {
+            Ok(LSignal::new(data, methods))
+        })?,
     )?;
     let t = lua.create_table()?;
     t.set(
         "new",
-        lua.create_function(
-            |_, (family, weight, style): (String, Option<Value>, Option<Value>)| {
-                font_from_parts(family, weight.as_ref(), style.as_ref())
-            },
-        )?,
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let family = luau_str_arg(lua, &args, 1, "new")?;
+            font_from_parts(family, args.get(1), args.get(2))
+        })?,
     )?;
     t.set(
         "fromName",
-        lua.create_function(
-            |_, (name, weight, style): (String, Option<Value>, Option<Value>)| {
-                font_from_parts(
-                    format!("rbxasset://fonts/families/{name}.json"),
-                    weight.as_ref(),
-                    style.as_ref(),
-                )
-            },
-        )?,
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let name = luau_str_arg(lua, &args, 1, "fromName")?;
+            font_from_parts(
+                format!("rbxasset://fonts/families/{name}.json"),
+                args.get(1),
+                args.get(2),
+            )
+        })?,
     )?;
     t.set(
         "fromId",
-        lua.create_function(
-            |_, (id, weight, style): (f64, Option<Value>, Option<Value>)| {
-                font_from_parts(
-                    format!("rbxassetid://{}", id as u64),
-                    weight.as_ref(),
-                    style.as_ref(),
-                )
-            },
-        )?,
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let id = luau_num_arg(lua, &args, 1, "fromId")?;
+            font_from_parts(
+                format!("rbxassetid://{}", id as u64),
+                args.get(1),
+                args.get(2),
+            )
+        })?,
     )?;
     t.set(
         "fromEnum",
         lua.create_function(|_, e: Value| {
-            // Studio's face for the item (font_enum.rs): Arial.json and
-            // GothamSSm.json, as a TextLabel's FontFace gets them.
-            let item = ud::<LEnumItem>(&e)
-                .filter(|i| i.enum_type == "Font")
-                .unwrap_or_else(|| LEnumItem::from_name("Font", "SourceSans").expect("Enum.Font.SourceSans"));
-            let Some(face) = crate::font_enum::face_of_enum(item.value) else {
-                return Err(rt_err(format!("Enum.Font.{} can't be passed to Font.fromEnum", item.name)));
+            let item = match ud::<LEnumItem>(&e) {
+                Some(i) if i.enum_type == "Font" => i,
+                Some(i) => {
+                    return Err(rt_err(format!(
+                        "Invalid type '{}' for enum 'Font'",
+                        i.enum_type
+                    )));
+                }
+                None => return Err(rt_err("Invalid value for enum 'Font'")),
             };
-            let f = LFont(face);
-            Ok(f)
+            let Some(face) = crate::font_enum::face_of_enum(item.value) else {
+                return Err(crate::cmeta::located(format!("Enum.Font.{} can't be passed to Font.fromEnum", item.name)));
+            };
+            Ok(LFont(face))
         })?,
     )?;
     g.set("Font", t)?;
@@ -5081,26 +6530,73 @@ pub fn enum_value(lua: &Lua, item: LEnumItem) -> LResult<Value> {
 /// so a property read of an enum (Material, …) finds it without making the
 /// item's names or the registry table's text key first.
 #[derive(Default)]
-struct EnumItems(rustc_hash::FxHashMap<(rbx_dom_weak::Ustr, u32), mlua::AnyUserData>);
+pub(crate) struct EnumItems {
+    map: rustc_hash::FxHashMap<(rbx_dom_weak::Ustr, u32), (mlua::AnyUserData, i32)>,
+    next_slot: i32,
+    pub(crate) reg_key: Option<mlua::RegistryKey>,
+}
+
 
 /// `enum_value(LEnumItem::from_value(enum_type, value))`, the same userdata
 /// (None: no such item).
 pub fn enum_value_of(lua: &Lua, enum_type: &str, value: u32) -> LResult<Option<Value>> {
     let k = (rustudio_core::doc::key(enum_type), value);
-    if let Some(u) = lua.app_data_ref::<EnumItems>().and_then(|c| c.0.get(&k).cloned()) {
+    if let Some(u) = lua.app_data_ref::<EnumItems>().and_then(|c| c.map.get(&k).map(|(u, _)| u.clone())) {
         return Ok(Some(Value::UserData(u)));
     }
     let Some(item) = LEnumItem::from_value(enum_type, value) else { return Ok(None) };
     let v = enum_value(lua, item)?;
     if let Value::UserData(u) = &v {
         if lua.app_data_ref::<EnumItems>().is_none() {
-            lua.set_app_data(EnumItems::default());
+            let slots_tbl = lua.create_table()?;
+            let reg_key = lua.create_registry_value(slots_tbl)?;
+            lua.set_app_data(EnumItems { map: Default::default(), next_slot: 0, reg_key: Some(reg_key) });
         }
-        if let Some(mut c) = lua.app_data_mut::<EnumItems>() {
-            c.0.insert(k, u.clone());
+        let slot_and_tbl = if let Some(mut c) = lua.app_data_mut::<EnumItems>() {
+            c.next_slot += 1;
+            let slot = c.next_slot;
+            c.map.insert(k, (u.clone(), slot));
+            c.reg_key.as_ref().and_then(|rk| lua.registry_value::<Table>(rk).ok()).map(|t| (slot, t))
+        } else {
+            None
+        };
+        if let Some((slot, tbl)) = slot_and_tbl {
+            let _ = tbl.raw_set(slot, u.clone());
         }
     }
     Ok(Some(v))
+}
+
+/// Pushes the cached `EnumItem` for `(enum_type, value)` onto `l` using a single `lua_rawgeti`,
+/// returning `true` on cache hit (pushing nothing on miss).
+///
+/// # Safety
+/// `l` is a running thread of `lua` with 2 free stack slots.
+#[inline]
+pub(crate) unsafe fn enum_push_cached_ustr(lua: &Lua, l: *mut mlua::ffi::lua_State, enum_type: rbx_dom_weak::Ustr, value: u32) -> bool {
+    let hit = unsafe {
+        lua.with_app_data_ref::<EnumItems, _>(|c| {
+            let rk = c.reg_key.as_ref()?;
+            let slot = c.map.get(&(enum_type, value)).map(|(_, slot)| *slot)?;
+            Some((rk.id(), slot))
+        })
+    }
+    .flatten();
+    if let Some((tbl_id, slot)) = hit {
+        unsafe {
+            if mlua::ffi::lua_rawgeti(l, mlua::ffi::LUA_REGISTRYINDEX, tbl_id as _) == mlua::ffi::LUA_TTABLE {
+                let ty = mlua::ffi::lua_rawgeti(l, -1, slot as _);
+                mlua::ffi::lua_remove(l, -2);
+                if ty == mlua::ffi::LUA_TUSERDATA {
+                    return true;
+                }
+                mlua::ffi::lua_pop(l, 1);
+            } else {
+                mlua::ffi::lua_pop(l, 1);
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -5170,7 +6666,7 @@ mod direct_call_tests {
 
 /// An enum argument as Roblox reads one: the EnumItem, its name, or its value.
 fn enum_arg_named(v: &Value, en: &str, func: &str) -> mlua::Result<LEnumItem> {
-    let bad = || mlua::Error::runtime(format!("invalid argument #1 to '{func}' (EnumItem expected, got {})", v.type_name()));
+    let bad = || mlua::Error::runtime(format!("invalid argument #1 to '{func}' (EnumItem expected, got {})", crate::cmeta::type_name(v)));
     match v {
         Value::UserData(u) => u.borrow::<LEnumItem>().map(|e| e.clone()).map_err(|_| bad()),
         Value::String(s) => LEnumItem::from_name(en, &s.to_string_lossy()).ok_or_else(bad),

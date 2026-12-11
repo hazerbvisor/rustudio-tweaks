@@ -56,7 +56,7 @@ pub struct RawLua {
     // The state is dynamic and depends on context
     pub(super) state: Cell<*mut ffi::lua_State>,
     pub(super) main_state: Option<NonNull<ffi::lua_State>>,
-    pub(super) extra: ManuallyDrop<XRc<UnsafeCell<ExtraData>>>,
+    pub(crate) extra: ManuallyDrop<XRc<UnsafeCell<ExtraData>>>,
     owned: bool,
 }
 
@@ -111,6 +111,12 @@ impl RawLua {
     #[doc(hidden)]
     pub unsafe fn rs_stack_value(&self, idx: c_int) -> Result<Value> {
         self.try_stack_value(idx, None)
+    }
+
+    /// rustudio: unwrap a Lua error at the top of `co` using mlua's own `pop_error`.
+    #[doc(hidden)]
+    pub unsafe fn rs_pop_error(&self, co: *mut ffi::lua_State, err_code: c_int) -> Error {
+        unsafe { crate::util::pop_error(co, err_code) }
     }
 
     #[inline(always)]
@@ -1129,6 +1135,38 @@ impl RawLua {
         })
     }
 
+    /// rustudio: whether an inline userdata tag (64..128) is registered on this VM.
+    #[cfg(feature = "luau")]
+    #[inline(always)]
+    pub(crate) unsafe fn inline_tag_registered(&self, tag: c_int) -> bool {
+        (64..128).contains(&tag) && (*self.extra.get()).inline_tag_types[tag as usize].is_some()
+    }
+
+    /// rustudio: pushes a Copy `T` directly as an inline tagged Luau userdata (zero heap cell/destructor).
+    #[cfg(feature = "luau")]
+    #[inline]
+    pub(crate) unsafe fn push_inline_userdata<T: 'static>(&self, data: T, tag: c_int) -> Result<()> {
+        debug_assert!(!mem::needs_drop::<T>());
+        let state = self.state();
+        check_stack(state, 2)?;
+        let p = ffi::lua_newuserdatataggedwithmetatable(state, mem::size_of::<T>(), tag) as *mut T;
+        ptr::write_unaligned(p, data);
+        Ok(())
+    }
+
+    /// rustudio: creates an `AnyUserData` backed by an inline tagged Luau userdata.
+    #[cfg(feature = "luau")]
+    #[inline]
+    pub(crate) unsafe fn make_inline_userdata<T: 'static>(&self, data: T, tag: c_int) -> Result<AnyUserData> {
+        debug_assert!(!mem::needs_drop::<T>());
+        let state = self.state();
+        let _sg = StackGuard::new(state);
+        check_stack(state, 2)?;
+        let p = ffi::lua_newuserdatataggedwithmetatable(state, mem::size_of::<T>(), tag) as *mut T;
+        ptr::write_unaligned(p, data);
+        Ok(AnyUserData(self.try_pop_ref()?))
+    }
+
     pub(crate) unsafe fn make_any_userdata<T>(&self, data: UserDataStorage<T>) -> Result<AnyUserData>
     where
         T: 'static,
@@ -1424,6 +1462,15 @@ impl RawLua {
         state: *mut ffi::lua_State,
         idx: c_int,
     ) -> Result<Option<TypeId>> {
+        #[cfg(feature = "luau")]
+        if ffi::lua_type(state, idx) == ffi::LUA_TUSERDATA {
+            let tag = ffi::lua_userdatatag(state, idx);
+            if (64..128).contains(&tag) {
+                if let Some(tid) = (*self.extra.get()).inline_tag_types[tag as usize] {
+                    return Ok(Some(tid));
+                }
+            }
+        }
         let mt_ptr = get_metatable_ptr(state, idx);
         if mt_ptr.is_null() {
             return Err(Error::UserDataTypeMismatch);

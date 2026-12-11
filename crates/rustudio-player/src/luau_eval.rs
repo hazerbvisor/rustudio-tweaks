@@ -40,7 +40,11 @@ fn key(id: u64) -> String {
 /// `Runtime::dispatch` after.
 pub fn start(lua: &Lua, code: &str, id: u64, identity: u8) -> Result<(), String> {
     rustudio_engine::runtime::security::with_main_identity(lua, identity, || -> mlua::Result<()> {
-        let env = rustudio_engine::globals_parity::harness_env(lua)?;
+        // A script's environment (public globals, locked), as Studio's
+        // command bar has: not the harness one, whose host globals (rustudio
+        // internals) a game function called from here could reach with
+        // getfenv(0).
+        let env = rustudio_engine::globals_parity::new_env(lua, None)?;
         let f = lua.load(code).set_name("=mcp").set_environment(env).into_function()?;
         let sink = lua.create_table()?;
         lua.set_named_registry_value(&key(id), sink.clone())?;
@@ -217,5 +221,20 @@ mod tests {
         assert_eq!(j["self"], json!("<table: cycle>"));
         let holes: Value = lua.load(r#"return { [1] = 1, [3] = 3 }"#).eval().unwrap();
         assert!(to_json(&lua, &holes, 0, &mut Vec::new()).is_object());
+    }
+
+    /// The chunk runs in a script's environment: neither its env nor its
+    /// thread's (getfenv(0)) reaches the host globals (rustudio internals).
+    #[test]
+    fn eval_env_hides_host_globals() {
+        use rustudio_engine::runtime::{RunMode, Runtime, World};
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(rustudio_core::doc::Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let code = "return getfenv(0).__rs_caller_script == nil, getfenv().__rs_caller_script == nil, typeof(game)";
+        start(&rt.lua, code, 1, rustudio_engine::runtime::security::COMMAND).unwrap();
+        rt.dispatch();
+        assert_eq!(poll(&rt.lua, 1), Some(json!({ "ok": true, "values": [true, true, "Instance"] })));
+        rt.leave();
     }
 }

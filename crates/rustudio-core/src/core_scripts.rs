@@ -155,6 +155,38 @@ struct CachedPatch {
 
 static PATCH_CACHE: Mutex<Option<CachedPatch>> = Mutex::new(None);
 
+#[cfg(target_os = "android")]
+fn android_low_ram() -> bool {
+    if crate::android_ffi::low_memory() {
+        return true;
+    }
+    static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOW.get_or_init(|| {
+        const FOUR_GIB_KB: u64 = 4 * 1024 * 1024;
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemTotal:")?;
+                    rest.split_whitespace().next()?.parse::<u64>().ok()
+                })
+            })
+            .is_some_and(|kb| kb <= FOUR_GIB_KB)
+    })
+}
+
+/// Releases the decoded `DataModelPatch.rbxm` cache (~95 MB) to reclaim RAM
+/// under mobile memory pressure or Android suspend.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn clear_cache() {
+    if let Ok(mut guard) = PATCH_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn clear_cache() {}
+
 /// Reads (or reuses the process-wide decoded cache of) `path` and installs it
 /// into `doc`. Returns `(installed, from_cache)`.
 pub fn install_cached(doc: &mut Document, path: &Path) -> Result<(Installed, bool), String> {
@@ -172,6 +204,24 @@ pub fn install_cached(doc: &mut Document, path: &Path) -> Result<(Installed, boo
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        #[cfg(target_os = "android")]
+        if android_low_ram() {
+            // On <= 4 GiB Android devices, avoid pinning a second ~95 MB decoded
+            // WeakDom in PATCH_CACHE alongside the live client DataModel: take
+            // any prefetched patch directly (zero 51k-node clone), else decode
+            // straight into `doc`.
+            let taken = {
+                let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                let matches = guard.as_ref().is_some_and(|c| c.path == path);
+                if matches { guard.take().map(|c| c.patch) } else { None }
+            };
+            let (patch, hit) = match taken {
+                Some(p) => (p, true),
+                None => (read(path)?, false),
+            };
+            let installed = install(doc, patch)?;
+            return Ok((installed, hit));
+        }
         let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let hit = fill_cache(&mut guard, path)?;
         let cached = guard.as_ref().expect("just populated");
