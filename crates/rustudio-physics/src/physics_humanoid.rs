@@ -98,6 +98,9 @@ pub struct HumBody {
     /// slot 0, the bounding box's, and slot 6, the position correction's
     /// (0 = none yet).
     arb: [u8; 2],
+    /// Owning client's `Workspace.Gravity` when it differs from the server's
+    /// (e.g. client-side low-gravity / space zones).
+    gravity_override: Option<f32>,
 }
 
 /// World ticks a loose floor keeps the character's level after the character's last
@@ -716,10 +719,34 @@ fn repl_delay(role: OwnRole) -> f32 {
     if role == OwnRole::GhostOfClient { d.0 } else { d.1 }
 }
 
+/// Client-owned character overrides: client-side `CustomPhysicalProperties`
+/// on replicated body parts and client-only parts rigidly welded to the
+/// character (e.g. a custom gravity sphere collider welded to HumanoidRootPart).
+pub struct ClientHumOverlay<'a> {
+    pub doc: &'a Document,
+    /// Server part Ref -> Client part Ref.
+    pub s2c: &'a rustudio_core::RefMap,
+    /// Client-only BaseParts welded to the character: `(client_ref, local_xform_from_root)`.
+    pub extra_parts: &'a [(Ref, Xform)],
+}
+
 impl Physics {
     /// Builds (or rebuilds) a character's body at its parts' current poses.
     /// `parts`: every BasePart of the character with its world pose.
     pub fn add_humanoid(&mut self, doc: &Document, model: Ref, root: Ref, parts: &[(Ref, Xform)]) {
+        self.add_humanoid_with_client(doc, model, root, parts, None);
+    }
+
+    /// Builds (or rebuilds) a character's body, incorporating client-owned
+    /// physical property overrides and client-only welded parts when provided.
+    pub fn add_humanoid_with_client(
+        &mut self,
+        doc: &Document,
+        model: Ref,
+        root: Ref,
+        parts: &[(Ref, Xform)],
+        client: Option<&ClientHumOverlay<'_>>,
+    ) {
         self.remove_humanoid(model);
         let Some(root_xf) = parts.iter().find(|(r, _)| *r == root).map(|(_, x)| *x) else { return };
         let root_pose = pose(&root_xf);
@@ -728,7 +755,7 @@ impl Physics {
         self.dyn_version += 1;
         let inv = root_pose.inverse();
         let mut list = Vec::new();
-        let sig_hash = Self::humanoid_sig(doc, root, parts);
+        let sig_hash = Self::humanoid_sig_with(doc, root, parts, client);
         for (r, xf) in parts {
             let Some((_, mut sig)) = part_sig(doc, *r) else { continue };
             // A part's volume comes from its physics geometry
@@ -760,7 +787,12 @@ impl Physics {
                 rp::MassProperties::new(com, pm.mass, rv(pm.inertia))
             };
             // Contacts use the part's own friction () and elasticity.
-            let props = crate::physics::phys_props(doc, *r);
+            let props = client
+                .and_then(|c| c.s2c.get(r).map(|cr| crate::physics::phys_props(c.doc, *cr)))
+                .unwrap_or_else(|| crate::physics::phys_props(doc, *r));
+            let groups = client
+                .and_then(|c| c.s2c.get(r).map(|cr| self.part_groups(c.doc, *cr)))
+                .unwrap_or_else(|| self.part_groups(doc, *r));
             let b = b
                 .mass_properties(rp::MassProperties::default())
                 .friction(props.friction)
@@ -769,7 +801,7 @@ impl Physics {
                 // the manifolds' points itself)
                 .active_hooks(if self.studio.is_some() { rp::ActiveHooks::empty() } else { rp::ActiveHooks::MODIFY_SOLVER_CONTACTS })
                 .user_data(weights_data(props.friction_weight, props.elasticity_weight))
-                .collision_groups(self.part_groups(doc, *r));
+                .collision_groups(groups);
             let local = inv * pose(xf);
             let c = self.world.insert_collider(b.position(local * offset), Some(body));
             if let Some(sv) = self.studio.as_mut() {
@@ -780,6 +812,39 @@ impl Physics {
             let size = sig.size.max(Vec3::splat(0.05));
             let volume = if props.density > 1e-6 { pm.mass / props.density } else { 0.0 };
             list.push(HumPart { part: *r, collider: c, offset, friction: props.friction, mp, size, volume });
+        }
+        if let Some(ov) = client {
+            for &(cr, local_xf) in ov.extra_parts {
+                let Some((_, sig)) = part_sig(ov.doc, cr) else { continue };
+                let (b, offset, _) = collider(&sig);
+                let massless = matches!(ov.doc.prop(cr, "Massless"), Some(Variant::Bool(true)));
+                let pm = part_mass(ov.doc, cr);
+                let mp = if massless {
+                    rp::MassProperties::default()
+                } else {
+                    let com = offset.inverse() * rv(pm.com);
+                    rp::MassProperties::new(com, pm.mass, rv(pm.inertia))
+                };
+                let props = crate::physics::phys_props(ov.doc, cr);
+                let collide = !matches!(ov.doc.prop(cr, "CanCollide"), Some(Variant::Bool(false)));
+                let b = b
+                    .mass_properties(rp::MassProperties::default())
+                    .friction(props.friction)
+                    .restitution(props.elasticity)
+                    .sensor(!collide)
+                    .active_hooks(if self.studio.is_some() { rp::ActiveHooks::empty() } else { rp::ActiveHooks::MODIFY_SOLVER_CONTACTS })
+                    .user_data(weights_data(props.friction_weight, props.elasticity_weight))
+                    .collision_groups(self.part_groups(ov.doc, cr));
+                let c = self.world.insert_collider(b.position(pose(&local_xf) * offset), Some(body));
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.note_character_collider(c);
+                }
+                self.register_collider(c, cr);
+                self.hums.of_part.insert(cr, model);
+                let size = sig.size.max(Vec3::splat(0.05));
+                let volume = if props.density > 1e-6 { pm.mass / props.density } else { 0.0 };
+                list.push(HumPart { part: cr, collider: c, offset, friction: props.friction, mp, size, volume });
+            }
         }
         let total = list
             .iter()
@@ -798,14 +863,28 @@ impl Physics {
                 eprintln!("HUMDBG   {name} {:?} doc {:.4}", p.mp.mass(), part_mass(doc, p.part).mass);
             }
         }
-        self.hums.by_model.insert(model, HumBody { body, root, parts: list, ctl: None, seat: None, seat_local: rp::Pose::IDENTITY, anchored: false, shown: None, lvl: 1, debounce: 0, rose: false, hold: None, span: 1, ref_v: None, hits: Vec::new(), lambda: HashMap::default(), sig: sig_hash, solve0: None, arb: [0, 0] });
+        self.hums.by_model.insert(model, HumBody { body, root, parts: list, ctl: None, seat: None, seat_local: rp::Pose::IDENTITY, anchored: false, shown: None, lvl: 1, debounce: 0, rose: false, hold: None, span: 1, ref_v: None, hits: Vec::new(), lambda: HashMap::default(), sig: sig_hash, solve0: None, arb: [0, 0], gravity_override: None });
     }
 
     /// What a character's body depends on besides its pose: each part's
     /// size, shape, mesh (and whether it has loaded), mass and Massless.
     fn humanoid_sig(doc: &Document, root: Ref, parts: &[(Ref, Xform)]) -> u64 {
+        Self::humanoid_sig_with(doc, root, parts, None)
+    }
+
+    fn humanoid_sig_with(
+        doc: &Document,
+        root: Ref,
+        parts: &[(Ref, Xform)],
+        client: Option<&ClientHumOverlay<'_>>,
+    ) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        let hash_props = |h: &mut std::collections::hash_map::DefaultHasher, p: rustudio_core::mech::PhysicalProperties| {
+            for v in [p.density, p.friction, p.elasticity, p.friction_weight, p.elasticity_weight] {
+                v.to_bits().hash(h);
+            }
+        };
         root.hash(&mut h);
         for (r, _) in parts {
             let Some((_, mut sig)) = part_sig(doc, *r) else { continue };
@@ -829,6 +908,29 @@ impl Physics {
             pending.hash(&mut h);
             part_mass(doc, *r).mass.to_bits().hash(&mut h);
             matches!(doc.prop(*r, "Massless"), Some(Variant::Bool(true))).hash(&mut h);
+            let props = client
+                .and_then(|c| c.s2c.get(r).map(|cr| crate::physics::phys_props(c.doc, *cr)))
+                .unwrap_or_else(|| crate::physics::phys_props(doc, *r));
+            hash_props(&mut h, props);
+        }
+        if let Some(ov) = client {
+            ov.extra_parts.len().hash(&mut h);
+            for &(cr, _) in ov.extra_parts {
+                let Some((_, sig)) = part_sig(ov.doc, cr) else { continue };
+                cr.hash(&mut h);
+                for v in [sig.size.x, sig.size.y, sig.size.z] {
+                    v.to_bits().hash(&mut h);
+                }
+                sig.kind.hash(&mut h);
+                sig.fidelity.hash(&mut h);
+                sig.mesh.as_deref().hash(&mut h);
+                let (b, _, pending) = collider(&sig);
+                std::mem::discriminant(&b.shape.shape_type()).hash(&mut h);
+                pending.hash(&mut h);
+                part_mass(ov.doc, cr).mass.to_bits().hash(&mut h);
+                matches!(ov.doc.prop(cr, "Massless"), Some(Variant::Bool(true))).hash(&mut h);
+                hash_props(&mut h, crate::physics::phys_props(ov.doc, cr));
+            }
         }
         h.finish()
     }
@@ -893,13 +995,28 @@ impl Physics {
     /// its velocity, its controller and its seat. Studio's assembly takes
     /// its mass from the parts as they are (AssemblyMass follows a resize).
     pub fn refresh_humanoid(&mut self, doc: &Document, model: Ref, root: Ref, parts: &[(Ref, Xform)]) {
+        self.refresh_humanoid_with_client(doc, model, root, parts, None);
+    }
+
+    /// Rebuilds the character's body when its parts, client physical properties,
+    /// or client-only welded parts changed, preserving velocity, controller, seat,
+    /// and per-humanoid gravity override.
+    pub fn refresh_humanoid_with_client(
+        &mut self,
+        doc: &Document,
+        model: Ref,
+        root: Ref,
+        parts: &[(Ref, Xform)],
+        client: Option<&ClientHumOverlay<'_>>,
+    ) {
         let Some(h) = self.hums.by_model.get(&model) else { return };
-        if h.sig == Self::humanoid_sig(doc, root, parts) {
+        if h.sig == Self::humanoid_sig_with(doc, root, parts, client) {
             return;
         }
         let Some((xf, _, _)) = self.humanoid_root_now(model) else { return };
         let vel = self.world.bodies.get(h.body).map(|b| (b.linvel(), b.angvel()));
         let seat = h.seat.map(|(s, _)| s);
+        let grav_override = h.gravity_override;
         let ctl = self.hums.by_model.get_mut(&model).and_then(|h| h.ctl.take());
         // The parts' poses relative to the root as the document has them,
         // at the body's own pose.
@@ -907,9 +1024,10 @@ impl Physics {
         use rustudio_core::math::{cf_inv, cf_mul};
         let inv = cf_inv(&doc_root);
         let placed: Vec<(Ref, Xform)> = parts.iter().map(|(r, x)| (*r, cf_mul(&xf, &cf_mul(&inv, x)))).collect();
-        self.add_humanoid(doc, model, root, &placed);
+        self.add_humanoid_with_client(doc, model, root, &placed, client);
         if let Some(h) = self.hums.by_model.get_mut(&model) {
             h.ctl = ctl;
+            h.gravity_override = grav_override;
             if let (Some((v, w)), Some(b)) = (vel, self.world.bodies.get_mut(h.body)) {
                 b.set_linvel(v, true);
                 b.set_angvel(w, true);
@@ -923,6 +1041,14 @@ impl Physics {
             if let Some(at) = at {
                 self.seat_humanoid(model, Some((seat, at)));
             }
+        }
+    }
+
+    /// Sets the owning client's `Workspace.Gravity` override for a character
+    /// (None = use the world's server gravity).
+    pub fn set_humanoid_gravity(&mut self, model: Ref, gravity: Option<f32>) {
+        if let Some(h) = self.hums.by_model.get_mut(&model) {
+            h.gravity_override = gravity.filter(|g| g.is_finite());
         }
     }
 
@@ -2538,6 +2664,7 @@ impl Physics {
         let (fx, tx) = self.hums.fext.get(&h.body).copied().unwrap_or((Vec3::ZERO, Vec3::ZERO));
         let hrp = h.ctl.as_ref().map(|c| c.hrp).unwrap_or(h.root);
         let hrp_xf = self.humanoid_part_pose(h, hrp).unwrap_or(xf);
+        let grav = h.gravity_override.unwrap_or(self.gravity);
         Some(Body {
             mass,
             rot: xf.rot,
@@ -2545,12 +2672,12 @@ impl Physics {
             v: gv(b.velocity_at_point(rv(xf.pos))),
             w: gv(b.angvel()),
             inertia,
-            fext: fx + Vec3::new(0.0, -mass * self.gravity, 0.0),
+            fext: fx + Vec3::new(0.0, -mass * grav, 0.0),
             text: tx,
             hrp_up: hrp_xf.rot.y_axis,
             hrp_back: hrp_xf.rot.z_axis,
             hrp_y: hrp_xf.pos.y,
-            gravity: self.gravity,
+            gravity: grav,
             contacts: if force && h.ctl.as_ref().is_some_and(|ctl| ctl.hum.needs_force_contacts(xf.pos.y)) {
                 self.humanoid_contacts(model)
             } else {
@@ -2751,15 +2878,20 @@ impl Physics {
                     );
                 }
                 let floor_part = ctl.floor_part;
+                let (g_scale, extra_grav_y) = match hb.gravity_override {
+                    Some(g) if self.gravity.abs() > 1e-6 => (g / self.gravity, 0.0),
+                    Some(g) => (0.0, -body.mass * g),
+                    None => (1.0, 0.0),
+                };
                 if let Some(b) = self.world.bodies.get_mut(handle) {
                     if f.dv != Vec3::ZERO {
                         let v = gv(b.linvel()) + f.dv;
                         b.set_linvel(rv(v), true);
                     }
-                    b.add_force(rv(f.force + f_buoy), true);
+                    b.add_force(rv(f.force + f_buoy + Vec3::new(0.0, extra_grav_y, 0.0)), true);
                     b.add_torque(rv(f.torque + t_buoy), true);
-                    if b.gravity_scale() != 1.0 {
-                        b.set_gravity_scale(1.0, true);
+                    if (b.gravity_scale() - g_scale).abs() > 1e-6 {
+                        b.set_gravity_scale(g_scale, true);
                     }
                     self.pushed.insert(handle);
                 }
@@ -2873,15 +3005,21 @@ impl Physics {
                 );
             }
             let floor_part = ctl.floor_part;
+            let (g_scale, extra_grav_y) = match hb.gravity_override {
+                Some(g) if self.gravity.abs() > 1e-6 => (g / self.gravity, 0.0),
+                Some(g) => (0.0, -body.mass * g),
+                None => (1.0, 0.0),
+            };
             if let Some(b) = self.world.bodies.get_mut(handle) {
                 if f.dv != Vec3::ZERO {
                     let v = gv(b.linvel()) + f.dv;
                     b.set_linvel(rv(v), true);
                 }
-                b.add_force(rv((f.force + f_buoy) * scale), true);
+                b.add_force(rv((f.force + f_buoy + Vec3::new(0.0, extra_grav_y, 0.0)) * scale), true);
                 b.add_torque(rv((f.torque + t_buoy) * scale), true);
-                if b.gravity_scale() != scale {
-                    b.set_gravity_scale(scale, true);
+                let target_gs = scale * g_scale;
+                if (b.gravity_scale() - target_gs).abs() > 1e-6 {
+                    b.set_gravity_scale(target_gs, true);
                 }
                 self.pushed.insert(handle);
             }

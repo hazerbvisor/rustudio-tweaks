@@ -9,13 +9,13 @@
 //!   Cages are cut from Roblox's one cage template, so a garment's inner cage
 //!   vertex and a body cage vertex are the same point of the template when
 //!   their UVs are equal: that pairs them.
-//! - Layers go on in Order (lowest first): the first fits the body's cages,
-//!   each next one the previous layer's fitted outer cage.
-//! - The fit is Studio's cage field (cage_rbf.rs, measured through
-//!   WrapDeformer): radial basis interpolation whose centres are the inner
-//!   cage points found on the target (to their target point) and their outer
-//!   cage partners (to that point plus their height over the inner cage;
-//!   Puffiness doesn't change it, measured). Against Studio's jacket silhouette: IoU 0.95 front, 0.88 side.
+//! - Layers go on in Order (lowest first): each layer fits its inner cage onto
+//!   the current target surface via Studio's radial basis cage field
+//!   (`cage_rbf.rs`). The same inner-cage field deforms the garment's render
+//!   mesh and expands its covered outer-cage vertices (scaled by `Puffiness`,
+//!   which controls how far the outer cage sits for subsequent layers while
+//!   leaving the layer's own mesh unchanged). Uncovered regions carry the
+//!   previous surface forward unchanged.
 //! - The fit is made once, in the pose the character has then; per frame the
 //!   garment is skinned (skin_gpu.rs), not fitted again: Studio moves a
 //!   garment point by the garment mesh's own weights, each mesh bone being
@@ -79,6 +79,7 @@ struct Target {
     name: String,
     xf: Xform,
     size: Vec3,
+    initial_size: Option<Vec3>,
     mesh: String,
     cage: String,
     origin: Xform,
@@ -88,6 +89,7 @@ struct Layer {
     handle: Ref,
     xf: Xform,
     size: Vec3,
+    initial_size: Option<Vec3>,
     mesh: String,
     inner: String,
     inner_origin: Xform,
@@ -234,7 +236,7 @@ fn content(doc: &Document, r: Ref, keys: &[&str]) -> Option<String> {
 }
 
 /// Whether a part is a layered garment's Handle (drawn through its
-/// character's fitting, not on its own).
+/// character/mannequin's fitting, not on its own).
 pub fn is_layered_handle(doc: &Document, part: Ref) -> bool {
     child_of_class(doc, part, "WrapLayer")
         .is_some_and(|w| !matches!(doc.prop(w, "Enabled"), Some(Variant::Bool(false))))
@@ -244,9 +246,12 @@ pub fn is_layered_handle(doc: &Document, part: Ref) -> bool {
             .and_then(|p| doc.dom.get_by_ref(p.parent()))
             .and_then(|acc| doc.dom.get_by_ref(acc.parent()))
             .is_some_and(|m| {
-                m.children()
-                    .iter()
-                    .any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
+                m.children().iter().any(|c| {
+                    doc.class_of(*c).is_some_and(|k| {
+                        k == "Humanoid"
+                            || (k == "MeshPart" && child_of_class(doc, *c, "WrapTarget").is_some())
+                    })
+                })
             })
 }
 
@@ -275,6 +280,7 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
                     name: doc.dom.get_by_ref(*c).map(|i| i.name.clone()).unwrap_or_default(),
                     xf,
                     size: vec3_of(doc.prop(*c, "Size")).unwrap_or(Vec3::ONE),
+                    initial_size: crate::skin::initial_size_of(doc, *c),
                     mesh,
                     cage,
                     origin: cf(doc, w, "CageOrigin"),
@@ -302,6 +308,7 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
                 handle: h,
                 xf,
                 size: vec3_of(doc.prop(h, "Size")).unwrap_or(Vec3::ONE),
+                initial_size: crate::skin::initial_size_of(doc, h),
                 mesh,
                 inner,
                 inner_origin: cf(doc, w, "ReferenceOrigin"),
@@ -440,14 +447,31 @@ fn place(xf: &Xform, origin: &Xform, fit: Vec3, p: Vec3) -> Vec3 {
     xf.apply(origin.apply(p * fit))
 }
 
-fn fit_scale(size: Vec3, m: &rustudio_core::mesh::MeshData) -> Vec3 {
-    size / (m.max - m.min).max(Vec3::splat(1e-4))
+fn fit_scale(size: Vec3, initial_size: Option<Vec3>, m: &rustudio_core::mesh::MeshData) -> Vec3 {
+    let base = initial_size.unwrap_or_else(|| m.max - m.min);
+    size / base.max(Vec3::splat(1e-4))
 }
 
 /// UV key for pairing template vertices.
 fn uv_key(uv: Vec2) -> (i64, i64) {
     ((uv.x * 1e4).round() as i64, (uv.y * 1e4).round() as i64)
 }
+
+/// Applies Studio's `Puffiness` interpolation to an expanded outer-cage vertex:
+/// positive puffiness lerps from the previous surface toward the expanded outer
+/// cage (`1.0` = full expansion, `0.0` = flush with previous surface); negative
+/// puffiness compresses from the previous surface toward the base body cage.
+fn apply_puffiness(prev: Vec3, expanded: Vec3, base: Vec3, puffiness: f32) -> Vec3 {
+    if puffiness >= 0.0 {
+        prev.lerp(expanded, puffiness)
+    } else {
+        prev.lerp(base, -puffiness)
+    }
+}
+
+/// Minimum outer-vs-inner displacement squared (`1e-3` studs) for a cage vertex
+/// to count as covered by a garment layer.
+const COVER_EPS_SQ: f32 = 1e-6;
 
 /// A cage the next layer fits onto: world positions, uvs, owning part.
 struct Surface {
@@ -480,13 +504,22 @@ fn fit(job: &Job) -> Result<Fitted, String> {
     for (ti, t) in job.targets.iter().enumerate() {
         let render = mesh(&t.mesh)?;
         let cage = mesh(&t.cage)?;
-        let s = fit_scale(t.size, &render);
+        let s = fit_scale(t.size, t.initial_size, &render);
         for (p, uv) in cage_points(&cage) {
             surface.points.push(place(&t.xf, &t.origin, s, p));
             surface.uvs.push(uv);
             surface.parts.push(ti);
         }
     }
+    let base_points = surface.points.clone();
+    // Static UV index over the body's composed template cage (kept in place across
+    // layers so uncovered regions never drift or drop template vertices).
+    let by_uv: HashMap<(i64, i64), usize> = surface
+        .uvs
+        .iter()
+        .enumerate()
+        .map(|(i, uv)| (uv_key(*uv), i))
+        .collect();
     let mut pieces = Vec::new();
     let mut garments = Vec::new();
     let mut matched = Vec::new();
@@ -494,13 +527,7 @@ fn fit(job: &Job) -> Result<Fitted, String> {
         let render = mesh(&l.mesh)?;
         let inner = mesh(&l.inner)?;
         let outer = mesh(&l.outer)?;
-        let s = fit_scale(l.size, &render);
-        let by_uv: HashMap<(i64, i64), usize> = surface
-            .uvs
-            .iter()
-            .enumerate()
-            .map(|(i, uv)| (uv_key(*uv), i))
-            .collect();
+        let s = fit_scale(l.size, l.initial_size, &render);
         // Inner cage: where it is, and where its template point is on the target.
         let inner_pts = cage_points(&inner);
         let mut rest = Vec::with_capacity(inner_pts.len());
@@ -508,25 +535,32 @@ fn fit(job: &Job) -> Result<Fitted, String> {
         let mut owner = Vec::with_capacity(inner_pts.len());
         let mut hits = 0;
         let mut on_target = Vec::with_capacity(inner_pts.len());
+        let mut matched_inner: HashMap<(i64, i64), (Vec3, usize)> = HashMap::new();
         for (p, uv) in &inner_pts {
             let at = place(&l.xf, &l.inner_origin, s, *p);
-            on_target.push(by_uv.contains_key(&uv_key(*uv)));
-            let j = match by_uv.get(&uv_key(*uv)) {
-                Some(j) => {
+            let k = uv_key(*uv);
+            let j = match by_uv.get(&k) {
+                Some(&j) => {
                     hits += 1;
-                    *j
+                    on_target.push(true);
+                    matched_inner.insert(k, (at, j));
+                    j
                 }
-                // Not on the template: the nearest target point by UV.
-                None => surface
-                    .uvs
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| {
-                        a.1.distance_squared(*uv)
-                            .total_cmp(&b.1.distance_squared(*uv))
-                    })
-                    .map(|(j, _)| j)
-                    .unwrap_or(0),
+                // Not on the template: the nearest target point by UV (used only
+                // by the IDW fallback / part-ownership lookup, not RBF centres).
+                None => {
+                    on_target.push(false);
+                    surface
+                        .uvs
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| {
+                            a.1.distance_squared(*uv)
+                                .total_cmp(&b.1.distance_squared(*uv))
+                        })
+                        .map(|(j, _)| j)
+                        .unwrap_or(0)
+                }
             };
             rest.push(at);
             goal.push(surface.points.get(j).copied().unwrap_or(at));
@@ -536,38 +570,50 @@ fn fit(job: &Job) -> Result<Fitted, String> {
         if rest.is_empty() {
             continue;
         }
-        // Where the garment goes (Studio's cage field, cage_rbf.rs): radial
-        // basis interpolation whose centres are the inner cage points found
-        // on the target by UV (to their target point) and the outer cage
-        // points paired with them (to that target point plus their height
-        // over the inner cage; not × Puffiness). Inner points not on the target
-        // aren't centres: snapping them to the nearest UV threw the sleeves
-        // out (silhouette against Studio's jacket, AUDIT.md (d)).
+        // Studio's layered-clothing cage field (cage_rbf.rs): solve a single
+        // inner-cage RBF from matched template inner vertices to the current
+        // surface, then evaluate it on both the garment's render mesh and its
+        // covered outer-cage vertices (those displaced from the inner cage).
+        // Because the inner-cage RBF includes a linear polynomial, garment
+        // thickness and flare scale and rotate with the body's local shape
+        // instead of clamping to unscaled mannequin offsets, while also solving
+        // a ~2x smaller (8x faster) system per layer.
         let outer_pts = cage_points(&outer);
+        let mut covered_by_surf: HashMap<usize, (Vec3, f32)> = HashMap::new();
+        for (p, uv) in &outer_pts {
+            let at_out = place(&l.xf, &l.outer_origin, s, *p);
+            if let Some(&(at_in, surf_idx)) = matched_inner.get(&uv_key(*uv)) {
+                let d2 = at_out.distance_squared(at_in);
+                if d2 > COVER_EPS_SQ {
+                    match covered_by_surf.get_mut(&surf_idx) {
+                        Some(entry) if d2 > entry.1 => *entry = (at_out, d2),
+                        None => {
+                            covered_by_surf.insert(surf_idx, (at_out, d2));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let covered_outer: Vec<(usize, Vec3)> = covered_by_surf
+            .into_iter()
+            .map(|(surf_idx, (at_out, _))| (surf_idx, at_out))
+            .collect();
         let corner_world: Vec<Vec3> = render
             .positions
             .iter()
             .map(|p| l.xf.apply((*p - (render.min + render.max) * 0.5) * s))
             .collect();
         let rbf_fit = {
-            let mut c_rest = Vec::new();
-            let mut c_goal = Vec::new();
-            let mut by_uv_inner: HashMap<(i64, i64), (Vec3, Vec3)> = HashMap::new();
-            for (k, (_, uv)) in inner_pts.iter().enumerate() {
+            let mut c_rest = Vec::with_capacity(hits);
+            let mut c_goal = Vec::with_capacity(hits);
+            for k in 0..inner_pts.len() {
                 if on_target[k] {
                     c_rest.push(rest[k]);
                     c_goal.push(goal[k]);
-                    by_uv_inner.insert(uv_key(*uv), (rest[k], goal[k]));
                 }
             }
-            for (p, uv) in &outer_pts {
-                let at = place(&l.xf, &l.outer_origin, s, *p);
-                if let Some((r, g)) = by_uv_inner.get(&uv_key(*uv)) {
-                    c_rest.push(at);
-                    c_goal.push(*g + (at - *r));
-                }
-            }
-            // Each distinct render vertex once, then the outer cage.
+            // Each distinct render vertex once, followed by the covered outer-cage points.
             let mut uniq: Vec<Vec3> = Vec::new();
             let mut at: HashMap<[u32; 3], usize> = HashMap::new();
             let corner_ix: Vec<usize> = corner_world
@@ -578,7 +624,7 @@ fn fit(job: &Job) -> Result<Fitted, String> {
                 }))
                 .collect();
             let nu = uniq.len();
-            uniq.extend(outer_pts.iter().map(|(p, _)| place(&l.xf, &l.outer_origin, s, *p)));
+            uniq.extend(covered_outer.iter().map(|(_, p)| *p));
             rustudio_core::cage_rbf::fit_points(&c_rest, &c_goal, &uniq).map(|q| {
                 let corners: Vec<Vec3> = corner_ix.iter().map(|i| q[*i]).collect();
                 (corners, q[nu..].to_vec())
@@ -603,28 +649,86 @@ fn fit(job: &Job) -> Result<Fitted, String> {
             }
             (to + (p - base), owner[near[0].0], per)
         };
-        // Fit a point bound to the inner cage.
-        let fit_point = |p: Vec3| -> (Vec3, usize) {
-            let (q, o, _) = fit_weighted(p);
-            (q, o)
-        };
-        // The garment itself, cut by body part.
-        let mut by_part: HashMap<usize, Piece> = HashMap::new();
-        for tri in 0..render.positions.len() / 3 {
-            let mut fitted = [Vec3::ZERO; 3];
-            let mut owners = [0usize; 3];
-            for k in 0..3 {
-                let i = tri * 3 + k;
-                // The render mesh is drawn centred on its bounds.
-                (fitted[k], owners[k]) = fit_point(corner_world[i]);
-                if let Some((q, _)) = &rbf_fit {
-                    fitted[k] = q[i];
+        // Compute fitted world positions, per-part skin weights, and post-RBF
+        // deformed normals in one pass (avoids evaluating fit_weighted twice).
+        let n_corners = render.positions.len();
+        let mut pos_w = Vec::with_capacity(n_corners);
+        let mut primary_owner = Vec::with_capacity(n_corners);
+        let mut infl: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n_corners);
+        let mut weight_by_part = vec![0f32; parts.len()];
+        // The garment's own weights (Studio, AutoSkin Disabled: sleeve
+        // markers weighted to the upper arm stay with it when the elbow
+        // bends): each mesh bone is the body part of the same name, a
+        // bone with no such part its nearest named ancestor's.
+        let own = render.skin.as_ref().filter(|_| l.auto_skin != AutoSkin::EnabledOverride);
+        let bone_part: Vec<Option<usize>> = own
+            .map(|sk| {
+                (0..sk.bones.len())
+                    .map(|b| {
+                        let mut at = Some(b);
+                        while let Some(i) = at {
+                            if let Some(t) = job.targets.iter().position(|t| t.name == sk.bones[i].name) {
+                                return Some(t);
+                            }
+                            at = sk.bones[i].parent;
+                        }
+                        None
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fallback = job
+            .targets
+            .iter()
+            .position(|t| t.name == "LowerTorso")
+            .or_else(|| job.targets.iter().position(|t| t.name == "UpperTorso"))
+            .unwrap_or(0);
+        for i in 0..n_corners {
+            let (q, o, mut per) = fit_weighted(corner_world[i]);
+            let q = rbf_fit.as_ref().map_or(q, |(f, _)| f[i]);
+            if let Some(sk) = own {
+                // Raw u8/255 weights, as a skinned MeshPart uses them.
+                per.clear();
+                for k in 0..4 {
+                    let (b, w) = (sk.corner_bones[i][k] as usize, sk.corner_weights[i][k]);
+                    if w <= 0.0 || b >= sk.bones.len() {
+                        continue;
+                    }
+                    let t = bone_part[b].unwrap_or(fallback);
+                    match per.iter_mut().find(|e| e.0 == t) {
+                        Some(e) => e.1 += w,
+                        None => per.push((t, w)),
+                    }
+                }
+                for e in &per {
+                    weight_by_part[e.0] += e.1;
+                }
+            } else {
+                per.sort_by(|a, b| b.1.total_cmp(&a.1));
+                per.truncate(4);
+                let t: f32 = per.iter().map(|e| e.1).sum();
+                for e in &mut per {
+                    e.1 /= t.max(1e-6);
+                    weight_by_part[e.0] += e.1;
                 }
             }
-            let o = if owners[1] == owners[2] {
-                owners[1]
+            pos_w.push(q);
+            primary_owner.push(o);
+            infl.push(per);
+        }
+        let src_nrm_w: Vec<Vec3> = (0..n_corners)
+            .map(|i| (l.xf.rot * render.normals.get(i).copied().unwrap_or(Vec3::Y)).normalize_or_zero())
+            .collect();
+        let nrm_w = deformed_normals(&corner_world, &src_nrm_w, &pos_w);
+
+        // The garment itself, cut by body part.
+        let mut by_part: HashMap<usize, Piece> = HashMap::new();
+        for tri in 0..n_corners / 3 {
+            let i0 = tri * 3;
+            let o = if primary_owner[i0 + 1] == primary_owner[i0 + 2] {
+                primary_owner[i0 + 1]
             } else {
-                owners[0]
+                primary_owner[i0]
             };
             let (part, pxf) = parts[o];
             let inv = pxf.inverse();
@@ -636,11 +740,9 @@ fn fit(job: &Job) -> Result<Fitted, String> {
                 uvs: Vec::new(),
             });
             for k in 0..3 {
-                let i = tri * 3 + k;
-                piece.positions.push(inv.apply(fitted[k]));
-                piece
-                    .normals
-                    .push(inv.rot * (l.xf.rot * render.normals.get(i).copied().unwrap_or(Vec3::Y)));
+                let i = i0 + k;
+                piece.positions.push(inv.apply(pos_w[i]));
+                piece.normals.push((inv.rot * nrm_w[i]).normalize_or_zero());
                 piece
                     .uvs
                     .push(render.uvs.get(i).copied().unwrap_or_default());
@@ -649,68 +751,6 @@ fn fit(job: &Job) -> Result<Fitted, String> {
         pieces.extend(by_part.into_values());
         // The same garment as one mesh skinned to the body parts.
         {
-            let mut pos_w = Vec::with_capacity(render.positions.len());
-            let mut infl: Vec<Vec<(usize, f32)>> = Vec::with_capacity(render.positions.len());
-            let mut weight_by_part = vec![0f32; parts.len()];
-            // The garment's own weights (Studio, AutoSkin Disabled: sleeve
-            // markers weighted to the upper arm stay with it when the elbow
-            // bends): each mesh bone is the body part of the same name, a
-            // bone with no such part its nearest named ancestor's.
-            let own = render.skin.as_ref().filter(|_| l.auto_skin != AutoSkin::EnabledOverride);
-            let bone_part: Vec<Option<usize>> = own
-                .map(|sk| {
-                    (0..sk.bones.len())
-                        .map(|b| {
-                            let mut at = Some(b);
-                            while let Some(i) = at {
-                                if let Some(t) = job.targets.iter().position(|t| t.name == sk.bones[i].name) {
-                                    return Some(t);
-                                }
-                                at = sk.bones[i].parent;
-                            }
-                            None
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let fallback = job
-                .targets
-                .iter()
-                .position(|t| t.name == "LowerTorso")
-                .or_else(|| job.targets.iter().position(|t| t.name == "UpperTorso"))
-                .unwrap_or(0);
-            for i in 0..render.positions.len() {
-                let (q, _, mut per) = fit_weighted(corner_world[i]);
-                let q = rbf_fit.as_ref().map_or(q, |(f, _)| f[i]);
-                if let Some(sk) = own {
-                    // Raw u8/255 weights, as a skinned MeshPart uses them.
-                    per.clear();
-                    for k in 0..4 {
-                        let (b, w) = (sk.corner_bones[i][k] as usize, sk.corner_weights[i][k]);
-                        if w <= 0.0 || b >= sk.bones.len() {
-                            continue;
-                        }
-                        let t = bone_part[b].unwrap_or(fallback);
-                        match per.iter_mut().find(|e| e.0 == t) {
-                            Some(e) => e.1 += w,
-                            None => per.push((t, w)),
-                        }
-                    }
-                    for e in &per {
-                        weight_by_part[e.0] += e.1;
-                    }
-                } else {
-                    per.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    per.truncate(4);
-                    let t: f32 = per.iter().map(|e| e.1).sum();
-                    for e in &mut per {
-                        e.1 /= t.max(1e-6);
-                        weight_by_part[e.0] += e.1;
-                    }
-                }
-                pos_w.push(q);
-                infl.push(per);
-            }
             // Drawn with the part the accessory is held to (scene.rs redraws
             // that part when the others move), else the one with most weight.
             let main = l
@@ -758,7 +798,7 @@ fn fit(job: &Job) -> Result<Fitted, String> {
             let base = crate::skin::Base {
                 positions: local.iter().map(|p| (*p - center) / extent).collect(),
                 normals: (0..n)
-                    .map(|i| (inv.rot * (l.xf.rot * render.normals.get(i).copied().unwrap_or(Vec3::Y))) * extent)
+                    .map(|i| (inv.rot * nrm_w[i]).normalize_or_zero() * extent)
                     .collect(),
                 uvs: (0..n).map(|i| render.uvs.get(i).copied().unwrap_or_default()).collect(),
                 colors: Vec::new(),
@@ -785,24 +825,98 @@ fn fit(job: &Job) -> Result<Fitted, String> {
                 key: format!("wrap:{}:{:?}", GENERATION.load(Ordering::Relaxed), l.handle),
             });
         }
-        // This layer's outer cage, fitted, is what the next layer wears.
-        let mut next = Surface {
-            points: Vec::new(),
-            uvs: Vec::new(),
-            parts: Vec::new(),
-        };
-        for (k, (p, uv)) in outer_pts.into_iter().enumerate() {
-            let (q, o) = fit_point(place(&l.xf, &l.outer_origin, s, p));
-            let q = rbf_fit.as_ref().map_or(q, |(_, f)| f[k]);
-            next.points.push(q);
-            next.uvs.push(uv);
-            next.parts.push(o);
-        }
-        if !next.points.is_empty() {
-            surface = next;
+        // Advance only the template vertices covered by this layer's outer cage
+        // (scaled by Puffiness), carrying uncovered body regions forward
+        // unchanged so unrelated layers (e.g. shoes, jackets) never drift or
+        // corrupt the surface worn by subsequent layers (e.g. skirts).
+        for (k, &(surf_idx, at_out)) in covered_outer.iter().enumerate() {
+            let expanded = match &rbf_fit {
+                Some((_, f)) => f[k],
+                None => fit_weighted(at_out).0,
+            };
+            let prev = surface.points[surf_idx];
+            surface.points[surf_idx] =
+                apply_puffiness(prev, expanded, base_points[surf_idx], l.puffiness);
         }
     }
     Ok(Fitted { pieces, garments, matched })
+}
+
+/// Recomputes vertex normals after non-rigid RBF cage deformation by rotating
+/// each authored vertex normal with its incident triangles' local tangent-frame
+/// deformation rotation (`D * S^T`), weighted by deformed triangle area and
+/// welded across coincident corners sharing the same authored normal (preserving
+/// both smooth curved cloth and crisp authored hard edges, and bit-exact when
+/// undeformed). Runs once during background fit (zero per-frame cost).
+fn deformed_normals(src_pos: &[Vec3], src_nrm: &[Vec3], dst_pos: &[Vec3]) -> Vec<Vec3> {
+    let n = src_pos.len();
+    if n < 3 || src_nrm.len() != n || dst_pos.len() != n {
+        return src_nrm.to_vec();
+    }
+    let key_of = |i: usize| -> ([i64; 3], [i32; 3]) {
+        let p = src_pos[i];
+        let nn = src_nrm[i];
+        (
+            [
+                (p.x * 1e4).round() as i64,
+                (p.y * 1e4).round() as i64,
+                (p.z * 1e4).round() as i64,
+            ],
+            [
+                (nn.x * 100.0).round() as i32,
+                (nn.y * 100.0).round() as i32,
+                (nn.z * 100.0).round() as i32,
+            ],
+        )
+    };
+    let mut keys = Vec::with_capacity(n);
+    let mut accum: HashMap<([i64; 3], [i32; 3]), Vec3> = HashMap::with_capacity(n / 2);
+    for i in 0..n {
+        keys.push(key_of(i));
+    }
+    for tri in 0..n / 3 {
+        let i0 = tri * 3;
+        let sa = src_pos[i0 + 1] - src_pos[i0];
+        let sb = src_pos[i0 + 2] - src_pos[i0];
+        let sn_raw = sa.cross(sb);
+        let da = dst_pos[i0 + 1] - dst_pos[i0];
+        let db = dst_pos[i0 + 2] - dst_pos[i0];
+        let dn_raw = da.cross(db);
+        let area = dn_raw.length();
+        let rot = if sn_raw.length_squared() > 1e-12
+            && area > 1e-6
+            && sa.length_squared() > 1e-12
+            && da.length_squared() > 1e-12
+        {
+            let ns = sn_raw.normalize();
+            let us = sa.normalize();
+            let vs = ns.cross(us);
+            let nd = dn_raw / area;
+            let ud = da.normalize();
+            let vd = nd.cross(ud);
+            let s_mat = glam::Mat3::from_cols(us, vs, ns);
+            let d_mat = glam::Mat3::from_cols(ud, vd, nd);
+            d_mat * s_mat.transpose()
+        } else {
+            glam::Mat3::IDENTITY
+        };
+        let w = area.max(1e-6);
+        for k in 0..3 {
+            let idx = i0 + k;
+            let rotated = rot * src_nrm[idx];
+            *accum.entry(keys[idx]).or_insert(Vec3::ZERO) += rotated * w;
+        }
+    }
+    (0..n)
+        .map(|i| {
+            let sum = accum.get(&keys[i]).copied().unwrap_or(src_nrm[i]);
+            if sum.length_squared() > 1e-12 {
+                sum.normalize()
+            } else {
+                src_nrm[i].normalize_or_zero()
+            }
+        })
+        .collect()
 }
 
 /// This frame's palette for a garment (bone i: its body part's motion since
@@ -826,4 +940,87 @@ pub fn garment_palette(doc: &Document, g: &Garment) -> Option<Vec<Xform>> {
     }
     let _ = moved;
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    #[test]
+    fn deformed_normals_preserve_identity_and_rotate_with_bend() {
+        let src_pos = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let src_nrm = vec![Vec3::Y; 3];
+        // Undeformed: bit-exact preservation.
+        let same = deformed_normals(&src_pos, &src_nrm, &src_pos);
+        for n in &same {
+            assert!((*n - Vec3::Y).length() < 1e-5, "undeformed normal drifted: {n:?}");
+        }
+        // Rotated 90 deg around X so +Y becomes +Z (or -Z): normal must follow.
+        let rot = glam::Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let dst_pos: Vec<Vec3> = src_pos.iter().map(|&p| rot * p).collect();
+        let bent = deformed_normals(&src_pos, &src_nrm, &dst_pos);
+        let expected = rot * Vec3::Y;
+        for n in &bent {
+            assert!((*n - expected).length() < 1e-5, "expected {expected:?}, got {n:?}");
+        }
+    }
+
+    #[test]
+    fn is_layered_handle_accepts_mannequin_with_wrap_target() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let mannequin = dom.insert(ws, InstanceBuilder::new("Model").with_name("Mannequin"));
+        let torso = dom.insert(mannequin, InstanceBuilder::new("MeshPart").with_name("Torso"));
+        let _target = dom.insert(torso, InstanceBuilder::new("WrapTarget").with_name("WrapTarget"));
+        let acc = dom.insert(mannequin, InstanceBuilder::new("Accessory").with_name("Jacket"));
+        let handle = dom.insert(acc, InstanceBuilder::new("MeshPart").with_name("Handle"));
+        let _layer = dom.insert(handle, InstanceBuilder::new("WrapLayer").with_name("WrapLayer"));
+        let doc = Document::from_play_dom(dom, "wrap_test".into());
+        assert!(is_layered_handle(&doc, handle), "WrapLayer on non-Humanoid Model with WrapTarget must fit");
+    }
+
+    #[test]
+    fn apply_puffiness_interpolates_positive_and_negative() {
+        let base = Vec3::new(0.0, 0.0, 1.0);
+        let prev = Vec3::new(0.0, 0.0, 1.2);
+        let expanded = Vec3::new(0.0, 0.0, 1.6);
+        assert!((apply_puffiness(prev, expanded, base, 1.0) - expanded).length() < 1e-6);
+        assert!((apply_puffiness(prev, expanded, base, 0.0) - prev).length() < 1e-6);
+        assert!(
+            (apply_puffiness(prev, expanded, base, 0.5) - Vec3::new(0.0, 0.0, 1.4)).length() < 1e-6
+        );
+        assert!(
+            (apply_puffiness(prev, expanded, base, -0.5) - Vec3::new(0.0, 0.0, 1.1)).length() < 1e-6
+        );
+        assert!((apply_puffiness(prev, expanded, base, -1.0) - base).length() < 1e-6);
+    }
+
+    #[test]
+    fn inner_cage_rbf_scales_garment_flare_with_body_proportions() {
+        // An inner mannequin cube scaled 2x onto a larger body must scale an
+        // exterior garment point (e.g. flared skirt / garter) by 2x rather than
+        // pinning it to an unscaled mannequin offset.
+        let inner: Vec<Vec3> = [-1.0f32, 1.0]
+            .into_iter()
+            .flat_map(|x| {
+                [-1.0f32, 1.0]
+                    .into_iter()
+                    .flat_map(move |y| [-1.0f32, 1.0].into_iter().map(move |z| Vec3::new(x, y, z)))
+            })
+            .collect();
+        let body: Vec<Vec3> = inner.iter().map(|&p| p * Vec3::new(2.0, 1.5, 2.0)).collect();
+        let flare = Vec3::new(1.5, 0.0, -1.5);
+        let fitted = rustudio_core::cage_rbf::fit_points(&inner, &body, &[flare]).unwrap();
+        assert!(
+            (fitted[0] - Vec3::new(3.0, 0.0, -3.0)).length() < 1e-4,
+            "expected 2x scaled flare (3, 0, -3), got {:?}",
+            fitted[0]
+        );
+    }
 }

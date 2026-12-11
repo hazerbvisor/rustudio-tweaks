@@ -89,8 +89,11 @@ struct FloatKey {
     v: f64,
     left: f64,
     right: f64,
+    /// For KeyframeSequence `NumberPose` keys: exact `(EasingStyle, EasingDirection)`.
+    /// `None` for CurveAnimation `FloatCurve` keys.
+    pose_ease: Option<(Ustr, Ustr)>,
+    packed: bool,
 }
-
 /// Studio ignores track contributions below 0.001 (measured: 0.0009 -> 0, 0.001 -> included).
 const MIN_BLEND_WEIGHT: f64 = 0.001;
 
@@ -121,6 +124,10 @@ type Retargeter = super::anim_retarget::Retargeter;
 
 struct Frame {
     t: f64,
+    /// Time returned by `GetTimeOfKeyframe` (NaN for packed 1-keyframe clips).
+    lookup_t: f64,
+    /// Whether this frame emits KeyframeReached / MarkerReached during playback.
+    fire: bool,
     name: String,
     markers: Vec<(String, String)>,
 }
@@ -238,6 +245,7 @@ fn tracks(lua: &Lua) -> mlua::AppDataRefMut<'_, Tracks> {
 /// the main WeakDom or allocates Lua tables for `__rs_kfs_parts` + `convert`.
 struct ParsedKfs {
     keys: KeyframeJoints,
+    facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
     frames: Vec<Frame>,
     length: f64,
     looped: bool,
@@ -268,6 +276,120 @@ fn numeric_asset_id(id: &str) -> Option<u64> {
     s[start..].parse().ok()
 }
 
+/// Adapted from `roblox-engine-emulator` (`src/animation/clip.rs`):
+/// Check whether a KeyframeSequence qualifies for Studio's evenly-keyed packed
+/// representation and pack keyframe times, 15-bit translations, and 15-bit
+/// smallest-3 quaternions in place.
+fn maybe_pack_kfs(
+    frames: &mut Vec<Frame>,
+    keys: &mut KeyframeJoints,
+    facs: &mut rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
+    length: f64,
+    numbers_linear: bool,
+) {
+    let count = frames.len();
+    if count == 0 || !numbers_linear {
+        return;
+    }
+    let mut times: Vec<f32> = frames.iter().map(|f| f.t as f32).collect();
+    times.sort_by(f32::total_cmp);
+    let first_gap = times.get(1).map_or(0.0f32, |second| second - times[0]);
+    let even_times = times
+        .windows(2)
+        .all(|pair| (pair[1] - pair[0] - first_gap).abs() <= first_gap * 0.1);
+    if !even_times {
+        return;
+    }
+    if !keys.values().all(|list| list.len() == count && list.iter().all(|k| k.style.as_str() == "Linear")) {
+        return;
+    }
+    if !facs.values().all(|list| list.len() == count) {
+        return;
+    }
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by(|&a, &b| (frames[a].t as f32).total_cmp(&(frames[b].t as f32)));
+    let mut place = vec![0f32; count];
+    for (index, &ordinal) in order.iter().enumerate() {
+        place[ordinal] = index as f32;
+    }
+    let len_f32 = length as f32;
+    if count > 1 {
+        let step = len_f32 / (count - 1) as f32;
+        let at = |ordinal: usize| (place[ordinal] * step) as f64;
+        for list in keys.values_mut() {
+            for (ordinal, k) in list.iter_mut().enumerate() {
+                k.t = at(ordinal);
+            }
+        }
+        for list in facs.values_mut() {
+            for (ordinal, k) in list.iter_mut().enumerate() {
+                k.t = at(ordinal);
+                k.packed = true;
+            }
+        }
+        for (ordinal, f) in frames.iter_mut().enumerate() {
+            let nt = at(ordinal);
+            f.t = nt;
+            f.lookup_t = nt;
+        }
+    } else if let Some(only) = frames.first_mut() {
+        // Packed single-keyframe sequence: GetTimeOfKeyframe returns nil (NaN),
+        // while playback fires markers/name only if the keyframe is at t > 0.
+        only.lookup_t = f64::NAN;
+        only.fire = only.t > 0.0;
+        for list in facs.values_mut() {
+            for k in list.iter_mut() {
+                k.packed = true;
+            }
+        }
+    }
+    const PACKED_TRANSLATION: f32 = 32767.0;
+    const PACKED_ROTATION: f32 = 16383.0;
+    let rot_step = std::f32::consts::SQRT_2 / (2.0 * PACKED_ROTATION);
+    let packed_style = ustr("Packed");
+    for list in keys.values_mut() {
+        let most = list.iter().fold(0.0f32, |m, k| m.max(k.cf.pos.abs().max_element()));
+        for k in list.iter_mut() {
+            k.style = packed_style;
+            if most > 0.0 {
+                k.cf.pos = (k.cf.pos / most * PACKED_TRANSLATION).floor() * most / PACKED_TRANSLATION;
+            }
+            let mut q = k.rotation.to_array();
+            let largest = (0..4).fold(0, |best, idx| if q[idx].abs() > q[best].abs() { idx } else { best });
+            let sign = if q[largest] < 0.0 { -1.0f32 } else { 1.0f32 };
+            let mut rest = 0.0f32;
+            for idx in (0..4).filter(|&i| i != largest) {
+                q[idx] = (q[idx] * sign / rot_step).trunc() * rot_step;
+                rest += q[idx] * q[idx];
+            }
+            q[largest] = (1.0 - rest).max(0.0).sqrt();
+            k.rotation = Quat::from_array(q);
+            k.cf.rot = Mat3::from_quat(k.rotation);
+        }
+    }
+    if count > 1 && len_f32 <= 0.0 {
+        let first = order[0];
+        for list in keys.values_mut() {
+            let kept = std::mem::replace(
+                &mut list[first],
+                Key { t: 0.0, cf: super::anim_ik::ident(), rotation: Quat::IDENTITY, style: packed_style, dir: ustr("In") },
+            );
+            list.clear();
+            list.push(kept);
+        }
+        for list in facs.values_mut() {
+            let kept = list[first];
+            list.clear();
+            list.push(kept);
+        }
+        // Keep all frame entries at lookup_t = 0 so GetTimeOfKeyframe finds all names,
+        // while only the first keyframe fires markers/KeyframeReached during playback.
+        for (idx, f) in frames.iter_mut().enumerate() {
+            f.fire = idx == first;
+        }
+    }
+}
+
 fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
     let enum_name = |v: Option<Variant>, e: &str, dflt: &str| match v {
         Some(Variant::Enum(x)) => LEnumItem::from_value(e, x.to_u32())
@@ -287,12 +409,43 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         parent_name: Ustr,
         t: f64,
         out: &mut KeyframeJoints,
+        facs: &mut rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
+        numbers_linear: &mut bool,
         enum_name: &dyn Fn(Option<Variant>, &str, &str) -> String,
         num: &dyn Fn(Option<Variant>, f64) -> f64,
     ) {
         let Some(i) = d.dom.get_by_ref(parent) else { return };
         for &c in i.children() {
             let Some(ci) = d.dom.get_by_ref(c) else { continue };
+            if doc::is_a(&ci.class, "NumberPose") {
+                let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
+                if style.as_str() != "Linear" {
+                    *numbers_linear = false;
+                }
+                if num(d.prop(c, "Weight"), 1.0) > 0.0 {
+                    let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
+                    let mode = match style.as_str() {
+                        "Constant" => 0,
+                        "Cubic" | "CubicV2" => 2,
+                        _ => 1,
+                    };
+                    facs.entry(ustr(&ci.name)).or_default().push(FloatKey {
+                        t,
+                        mode,
+                        v: num(d.prop(c, "Value"), 0.0),
+                        left: 0.0,
+                        right: 0.0,
+                        pose_ease: Some((ustr(&style), ustr(&dir))),
+                        packed: false,
+                    });
+                }
+                walk(d, c, parent_name, t, out, facs, numbers_linear, enum_name, num);
+                continue;
+            }
+            if ci.class == "Folder" {
+                walk(d, c, parent_name, t, out, facs, numbers_linear, enum_name, num);
+                continue;
+            }
             if !doc::is_a(&ci.class, "Pose") {
                 continue;
             }
@@ -310,12 +463,14 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
                     dir: enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In").into(),
                 });
             }
-            walk(d, c, cname, t, out, enum_name, num);
+            walk(d, c, cname, t, out, facs, numbers_linear, enum_name, num);
         }
     }
     let mut keys = KeyframeJoints::default();
+    let mut facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>> = rustc_hash::FxHashMap::default();
     let mut frames = Vec::new();
     let mut length = 0.0f64;
+    let mut numbers_linear = true;
     let empty = ustr("");
     let mut rig_ref = None;
     if let Some(ki) = d.dom.get_by_ref(kfs) {
@@ -331,7 +486,7 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
             if t > length {
                 length = t;
             }
-            walk(d, k, empty, t, &mut keys, &enum_name, &num);
+            walk(d, k, empty, t, &mut keys, &mut facs, &mut numbers_linear, &enum_name, &num);
             let markers = kk
                 .children()
                 .iter()
@@ -345,10 +500,14 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
                     (m.name.clone(), v)
                 })
                 .collect();
-            frames.push(Frame { t, name: kk.name.clone(), markers });
+            frames.push(Frame { t, lookup_t: t, fire: true, name: kk.name.clone(), markers });
         }
     }
+    maybe_pack_kfs(&mut frames, &mut keys, &mut facs, length, numbers_linear);
     for list in keys.values_mut() {
+        list.sort_by(|a, b| a.t.total_cmp(&b.t));
+    }
+    for list in facs.values_mut() {
         list.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
     frames.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -358,7 +517,7 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         _ => None,
     };
     let rig = rig_ref.and_then(|r| super::anim_retarget::clip_rig(d, r));
-    ParsedKfs { keys, frames, length, looped, priority, rig }
+    ParsedKfs { keys, facs, frames, length, looped, priority, rig }
 }
 
 fn decode_and_parse_clip(bytes: &[u8]) -> Option<DecodedClip> {
@@ -386,7 +545,7 @@ fn seq_from_parsed(lua: &Lua, p: ParsedKfs) -> mlua::Result<Seq> {
     Ok(Seq {
         keys: p.keys,
         curves: Default::default(),
-        facs: Default::default(),
+        facs: p.facs,
         frames: p.frames,
         length: p.length,
         looped: p.looped,
@@ -443,7 +602,8 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
                 markers.push((m.get::<String>(1)?, m.get::<Option<String>>(2)?.unwrap_or_default()));
             }
         }
-        frames.push(Frame { t: f.get("t")?, name: f.get::<Option<String>>("name")?.unwrap_or_default(), markers });
+        let ft: f64 = f.get("t")?;
+        frames.push(Frame { t: ft, lookup_t: ft, fire: true, name: f.get::<Option<String>>("name")?.unwrap_or_default(), markers });
     }
     let mut facs = rustc_hash::FxHashMap::default();
     if let Ok(Some(ft)) = t.get::<Option<Table>>("facs") {
@@ -452,18 +612,37 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
             let mut keys = Vec::new();
             for k in list.sequence_values::<Table>() {
                 let k = k?;
+                let pose_ease = match (k.get::<Option<String>>("style")?, k.get::<Option<String>>("dir")?) {
+                    (Some(s), Some(d)) => Some((ustr(&s), ustr(&d))),
+                    _ => None,
+                };
                 keys.push(FloatKey {
                     t: k.get("t")?,
                     mode: k.get::<Option<u8>>("mode")?.unwrap_or(1),
                     v: k.get::<Option<f64>>("v")?.unwrap_or(0.0),
                     left: k.get::<Option<f64>>("left")?.unwrap_or(0.0),
                     right: k.get::<Option<f64>>("right")?.unwrap_or(0.0),
+                    pose_ease,
+                    packed: false,
                 });
             }
             if !keys.is_empty() {
                 facs.insert(ustr(&name), keys);
             }
         }
+    }
+    let length = t.get::<Option<f64>>("length")?.unwrap_or(0.0);
+    let curve = t.get::<Option<bool>>("curve")?.unwrap_or(false);
+    if !curve {
+        let numbers_linear = t.get::<Option<bool>>("numbers_linear")?.unwrap_or(true);
+        maybe_pack_kfs(&mut frames, &mut keyframes, &mut facs, length, numbers_linear);
+        for list in keyframes.values_mut() {
+            list.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+        for list in facs.values_mut() {
+            list.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+        frames.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
     let rig = match opt_inst(&t.get::<Value>("rig")?) {
         Some(r) => {
@@ -478,10 +657,10 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
         curves,
         facs,
         frames,
-        length: t.get::<Option<f64>>("length")?.unwrap_or(0.0),
+        length,
         looped: t.get::<Option<bool>>("loop")?.unwrap_or(false),
         priority: t.get("priority")?,
-        curve: t.get::<Option<bool>>("curve")?.unwrap_or(false),
+        curve,
     })
 }
 
@@ -547,8 +726,10 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
     };
 
     let mut keys = KeyframeJoints::default();
+    let mut facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>> = Default::default();
     let mut frames = Vec::new();
     let mut length = 0.0f64;
+    let mut numbers_linear = true;
 
     fn walk_poses(
         d: &rustudio_core::doc::Document,
@@ -556,32 +737,61 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
         parent_name: Ustr,
         t: f64,
         keys: &mut KeyframeJoints,
+        facs: &mut rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
+        numbers_linear: &mut bool,
         enum_name: &dyn Fn(Option<Variant>, &str, &str) -> Ustr,
         num: &dyn Fn(Option<Variant>, f64) -> f64,
     ) {
         let Some(i) = d.dom.get_by_ref(parent) else { return };
         for &c in i.children() {
             let Some(ci) = d.dom.get_by_ref(c) else { continue };
-            if !rustudio_core::doc::is_a(&ci.class, "Pose") {
+            let cname = ustr(&ci.name);
+            if rustudio_core::doc::is_a(&ci.class, "NumberPose") {
+                let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
+                if style.as_str() != "Linear" {
+                    *numbers_linear = false;
+                }
+                if num(d.prop(c, "Weight"), 1.0) > 0.0 {
+                    let val = num(d.prop(c, "Value"), 0.0);
+                    let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
+                    let mode = match style.as_str() {
+                        "Constant" => 0,
+                        "Cubic" | "CubicV2" => 2,
+                        _ => 1,
+                    };
+                    facs.entry(cname).or_default().push(FloatKey {
+                        t,
+                        mode,
+                        v: val,
+                        left: 0.0,
+                        right: 0.0,
+                        pose_ease: Some((style, dir)),
+                        packed: false,
+                    });
+                }
+                walk_poses(d, c, parent_name, t, keys, facs, numbers_linear, enum_name, num);
                 continue;
             }
-            let cname = ustr(&ci.name);
-            if num(d.prop(c, "Weight"), 1.0) > 0.0 {
-                let cf = match d.prop(c, "CFrame") {
-                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-                    _ => super::anim_ik::ident(),
-                };
-                let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
-                let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
-                keys.entry((parent_name, cname)).or_default().push(Key {
-                    t,
-                    cf,
-                    rotation: Quat::from_mat3(&cf.rot),
-                    style,
-                    dir,
-                });
+            if rustudio_core::doc::is_a(&ci.class, "Pose") {
+                if num(d.prop(c, "Weight"), 1.0) > 0.0 {
+                    let cf = match d.prop(c, "CFrame") {
+                        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                        _ => super::anim_ik::ident(),
+                    };
+                    let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
+                    let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
+                    keys.entry((parent_name, cname)).or_default().push(Key {
+                        t,
+                        cf,
+                        rotation: Quat::from_mat3(&cf.rot),
+                        style,
+                        dir,
+                    });
+                }
+                walk_poses(d, c, cname, t, keys, facs, numbers_linear, enum_name, num);
+            } else if ci.class == "Folder" {
+                walk_poses(d, c, parent_name, t, keys, facs, numbers_linear, enum_name, num);
             }
-            walk_poses(d, c, cname, t, keys, enum_name, num);
         }
     }
 
@@ -592,7 +802,7 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
                 continue;
             }
             let t = num(tmp.prop(k, "Time"), 0.0);
-            walk_poses(&tmp, k, ustr(""), t, &mut keys, &enum_name, &num);
+            walk_poses(&tmp, k, ustr(""), t, &mut keys, &mut facs, &mut numbers_linear, &enum_name, &num);
             let markers = kk
                 .children()
                 .iter()
@@ -606,15 +816,18 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
                     (m.name.clone(), v)
                 })
                 .collect();
-            frames.push(Frame { t, name: kk.name.clone(), markers });
+            frames.push(Frame { t, lookup_t: t, fire: true, name: kk.name.clone(), markers });
             length = length.max(t);
         }
     }
+    maybe_pack_kfs(&mut frames, &mut keys, &mut facs, length, numbers_linear);
     for list in keys.values_mut() {
         list.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
+    for list in facs.values_mut() {
+        list.sort_by(|a, b| a.t.total_cmp(&b.t));
+    }
     frames.sort_by(|a, b| a.t.total_cmp(&b.t));
-
     let looped = matches!(tmp.prop(kfs, "Loop"), Some(Variant::Bool(true)));
     let prio_item = match tmp.prop(kfs, "Priority") {
         Some(Variant::Enum(x)) => crate::ltypes::LEnumItem::from_value("AnimationPriority", x.to_u32()),
@@ -639,7 +852,7 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
     let s = Rc::new(Seq {
         keys,
         curves: rustc_hash::FxHashMap::default(),
-        facs: rustc_hash::FxHashMap::default(),
+        facs,
         frames,
         length,
         looped,
@@ -877,19 +1090,23 @@ fn pose_lerp(a: &Key, b: &Key, t: f64, slerp: bool) -> Xform {
     }
     let tf = t as f32;
     let rot = if slerp {
-        let delta = (qa.conjugate() * qb).normalize();
-        let (axis, angle) = delta.to_axis_angle();
-        if angle.abs() < 1e-7 {
-            Mat3::from_quat(qa.normalize())
+        if (0.0..=1.0).contains(&tf) {
+            Mat3::from_quat(qa.slerp(qb, tf))
         } else {
-            let q = (qa * Quat::from_axis_angle(axis, (angle as f64 * t) as f32)).normalize();
-            Mat3::from_quat(q)
+            let delta = (qa.conjugate() * qb).normalize();
+            let (axis, angle) = delta.to_axis_angle();
+            if angle.abs() < 1e-7 {
+                Mat3::from_quat(qa.normalize())
+            } else {
+                let q = (qa * Quat::from_axis_angle(axis, (angle as f64 * t) as f32)).normalize();
+                Mat3::from_quat(q)
+            }
         }
     } else {
         let q = qa * (1.0 - tf) + qb * tf;
         if q.length() > 1e-8 { Mat3::from_quat(q.normalize()) } else { Mat3::IDENTITY }
     };
-    Xform { pos: a.cf.pos.lerp(b.cf.pos, tf), rot }
+    Xform { pos: a.cf.pos + (b.cf.pos - a.cf.pos) * tf, rot }
 }
 
 fn sample_float_keys(keys: &[FloatKey], t: f64) -> f64 {
@@ -904,10 +1121,23 @@ fn sample_float_keys(keys: &[FloatKey], t: f64) -> f64 {
     let next = keys.partition_point(|k| k.t <= t);
     let b = &keys[next.min(keys.len() - 1)];
     let a = &keys[next.saturating_sub(1)];
-    if a.mode == 0 || b.t <= a.t {
-        return a.v;
+    if b.t <= a.t {
+        return b.v;
     }
     let dt = b.t - a.t;
+    if let Some((style, dir)) = a.pose_ease {
+        if a.packed {
+            let u = (((t as f32) - (a.t as f32)) / (dt as f32)).clamp(0.0, 1.0);
+            let alpha = pose_alpha(u as f64, style.as_str(), dir.as_str()) as f32;
+            return ((a.v as f32) + ((b.v as f32) - (a.v as f32)) * alpha) as f64;
+        }
+        let u = (1.0 - (b.t - t) / dt).clamp(0.0, 1.0);
+        let alpha = pose_alpha(u, style.as_str(), dir.as_str());
+        return a.v + (b.v - a.v) * alpha;
+    }
+    if a.mode == 0 {
+        return a.v;
+    }
     let u = (t - a.t) / dt;
     if a.mode == 1 {
         return a.v + (b.v - a.v) * u;
@@ -922,22 +1152,37 @@ fn sample_float_keys(keys: &[FloatKey], t: f64) -> f64 {
 
 fn sample_keys(list: &[Key], t: f64) -> Option<Xform> {
     let first = list.first()?;
-    if t <= first.t {
-        return Some(first.cf);
+    let packed = first.style.as_str() == "Packed";
+    if t.is_nan() {
+        return list.last().map(|k| k.cf);
+    }
+    if t < first.t {
+        return if packed { Some(first.cf) } else { None };
     }
     // The clip loader sorts the keys by time. Exact hits use the last
-    // key at that time, except at the first endpoint.
-    let next = list.partition_point(|key| t.is_nan() || key.t <= t);
+    // key at that time (including duplicate keys at the first keyframe time).
+    let next = list.partition_point(|key| key.t <= t);
     let Some(b) = list.get(next) else { return list.last().map(|k| k.cf) };
     let a = &list[next.saturating_sub(1)];
     if b.t <= a.t {
-        return Some(a.cf);
+        return Some(b.cf);
     }
-    let alpha = pose_alpha((t - a.t) / (b.t - a.t), a.style.as_str(), a.dir.as_str());
-    let slerp = a.style.as_str() != "Linear" && a.style.as_str() != "Constant";
+    let (at, bt, tf) = (a.t as f32, b.t as f32, t as f32);
+    let span = bt - at;
+    let u = if packed {
+        ((tf - at) / span).clamp(0.0, 1.0) as f64
+    } else {
+        (1.0f32 - (bt - tf) / span).clamp(0.0, 1.0) as f64
+    };
+    let alpha = if packed {
+        u
+    } else {
+        pose_alpha(u, a.style.as_str(), a.dir.as_str())
+    };
+    // Unpacked KeyframeSequences (including Linear) use SLERP; packed sequences use NLERP.
+    let slerp = !packed && a.style.as_str() != "Constant";
     Some(pose_lerp(a, b, alpha, slerp))
 }
-
 fn rank(priority: &Value) -> i64 {
     match priority {
         Value::UserData(u) => match u.borrow::<LEnumItem>() {
@@ -1131,6 +1376,11 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
                 };
                 if length <= 0.0 {
                     st.time = after;
+                    if st.speed >= 0.0 {
+                        events_fwd(before_f64, st.time, false, &mut crossed);
+                    } else {
+                        events_rev(st.time, before_f64, true, false, &mut crossed);
+                    }
                 } else if st.looped {
                     if st.speed >= 0.0 {
                         let wraps = (after / length).floor().max(0.0) as i64;
@@ -1211,6 +1461,9 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
             // then (on natural end) flip IsPlaying=false + begin 0.3s fade-out,
             // then Stopped, then DidLoop.
             for &i in &crossed {
+                if !seq.frames[i].fire {
+                    continue;
+                }
                 for (name, value) in &seq.frames[i].markers {
                     if same_generation() {
                         fire(lua, r, &format!("MarkerReached:{name}"), vec![Value::String(lua.create_string(value)?)])?;
@@ -1219,7 +1472,7 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
             }
             for &i in &crossed {
                 let f = &seq.frames[i];
-                if f.name != "Keyframe" && same_generation() {
+                if f.fire && f.name != "Keyframe" && same_generation() {
                     fire(lua, r, "KeyframeReached", vec![Value::String(lua.create_string(&f.name)?)])?;
                 }
             }
@@ -1410,21 +1663,18 @@ fn joints_of(lua: &Lua, rig: Ref) -> mlua::Result<RigBindings> {
             continue;
         };
         let name = (ustr(&parent.name), ustr(&child.name));
-        if let Some(binding) = out.iter_mut().find(|binding| binding.name == name) {
-            // Prefer a live joint to a disabled duplicate of the same channel.
-            // Keep the existing last-match rule when both have equal status,
-            // and still animate a unique disabled joint's Transform.
-            if rustudio_core::body::joint_enabled(d, i.referent())
-                || !rustudio_core::body::joint_enabled(d, binding.instance)
-            {
-                binding.instance = i.referent();
-            }
-        } else {
-            out.push(BoundJoint { name, instance: i.referent(), unqualified: false });
+        let enabled = rustudio_core::body::joint_enabled(d, i.referent());
+        if enabled {
+            // If an enabled duplicate exists for this channel, drop any earlier disabled ones
+            // while keeping all enabled Motor6Ds with the same endpoint names.
+            out.retain(|b| b.name != name || rustudio_core::body::joint_enabled(d, b.instance));
+            out.push(BoundJoint { name, instance: i.referent(), unqualified: true });
+        } else if !out.iter().any(|b| b.name == name && rustudio_core::body::joint_enabled(d, b.instance)) {
+            out.push(BoundJoint { name, instance: i.referent(), unqualified: true });
         }
     }
-    // A skinned rig targets Bones by name within their parent. If a part and
-    // a Bone share the same endpoints' names, the animated joint takes precedence.
+    // A skinned rig targets every Bone by (parent.Name, bone.Name), even when a
+    // Motor6D shares the same endpoint names; flat CurveAnimations match by bone.Name.
     let mut face_controls = Vec::new();
     for i in nodes {
         if i.class == "FaceControls" {
@@ -1438,13 +1688,7 @@ fn joints_of(lua: &Lua, rig: Ref) -> mlua::Result<RigBindings> {
         note_hierarchy(i.referent(), &mut dependencies);
         let parent = d.dom.get_by_ref(i.parent()).map_or("", |p| p.name.as_str());
         let name = (ustr(parent), ustr(&i.name));
-        if !out.iter().any(|binding| binding.name == name) {
-            out.push(BoundJoint { name, instance: i.referent(), unqualified: false });
-        }
-    }
-    let mut seen = FxHashSet::default();
-    for binding in out.iter_mut().rev() {
-        binding.unqualified = seen.insert(binding.name.1);
+        out.push(BoundJoint { name, instance: i.referent(), unqualified: true });
     }
     Ok(RigBindings { joints: Rc::new(out), face_controls: Rc::new(face_controls), root_part, dependencies })
 }
@@ -1599,10 +1843,13 @@ fn blend_scalar(samples: &mut [(i64, f64, f64)]) -> Option<f64> {
 }
 
 fn write_facs(lua: &Lua, face_controls: &[Ref], tracks_list: &[PoseTrack]) -> mlua::Result<()> {
-    if face_controls.is_empty() || tracks_list.iter().all(|t| t.seq.facs.is_empty()) {
+    if face_controls.is_empty()
+        || tracks_list.iter().all(|t| t.seq.facs.is_empty())
+        || world(lua).is_ok_and(|w| w.side == Side::Server)
+    {
         return Ok(());
     }
-    let mut keys: FxHashSet<Ustr> = FxHashSet::default();
+    let mut keys = rustc_hash::FxHashSet::default();
     for tr in tracks_list {
         keys.extend(tr.seq.facs.keys().copied());
     }
@@ -2413,7 +2660,7 @@ fn set(lua: &Lua, (me, key, value): (Value, String, Value)) -> mlua::Result<bool
                 // Preserve requested seek position while the KeyframeSequence is
                 // still decoding so mirrored/replicated tracks don't reset to 0.
                 None => v.max(0.0),
-                Some(seq) if seq.length <= 0.0 => 0.0,
+                Some(seq) if seq.length <= 0.0 => v as f32 as f64,
                 Some(seq) if st.looped => v.rem_euclid(seq.length),
                 Some(seq) => v.clamp(0.0, seq.length),
             };
@@ -2447,7 +2694,7 @@ fn keyframe_time(lua: &Lua, (me, name): (Value, String)) -> mlua::Result<Value> 
     if q.curve {
         return Ok(Value::Boolean(false));
     }
-    Ok(q.frames.iter().find(|f| f.name == name).map(|f| Value::Number(f.t)).unwrap_or(Value::Nil))
+    Ok(q.frames.iter().filter(|f| f.name == name && !f.lookup_t.is_nan()).map(|f| f.lookup_t).reduce(f64::min).map(Value::Number).unwrap_or(Value::Nil))
 }
 
 /// Animator:GetTrackByAnimationId: an active track of this Animator.
@@ -2513,7 +2760,7 @@ mod tests {
             make_key(0.0, 1.0), make_key(0.0, 2.0),
             make_key(1.0, 4.0), make_key(1.0, 6.0), make_key(2.0, 10.0),
         ];
-        for (time, position) in [(0.0, 1.0), (0.5, 3.0), (1.0, 6.0), (1.5, 8.0), (3.0, 10.0)] {
+        for (time, position) in [(0.0, 2.0), (0.5, 3.0), (1.0, 6.0), (1.5, 8.0), (3.0, 10.0)] {
             assert_eq!(sample_keys(&keys, time).unwrap().pos.x, position);
         }
     }

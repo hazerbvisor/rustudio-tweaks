@@ -73,7 +73,13 @@ function extractRoblosecurity(headers) {
 
 function publicCacheTtl(host, upstreamPath, method, rbxCookie) {
   if (rbxCookie || (method !== "GET" && method !== "HEAD")) return 0;
-  if (RBXCDN_HOST_RE.test(host)) return 86400;
+  if (RBXCDN_HOST_RE.test(host) || host === "contentdelivery.roblox.com") return 86400;
+  if (
+    host === "assetdelivery.roblox.com" &&
+    /^\/v2\/assetId\/\d+(?:\/version\/\d+)?$/i.test(upstreamPath)
+  ) {
+    return 300;
+  }
   if (host === "develop.roblox.com" && upstreamPath === "/v1/gametemplates") return 3600;
   if (
     host === "economy.roblox.com" &&

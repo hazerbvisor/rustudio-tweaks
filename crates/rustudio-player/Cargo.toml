@@ -26,7 +26,7 @@ rustudio-account = { path = "../rustudio-account" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
-pollster = "0.4"
+pollster = "1"
 mlua = { version = "0.12", features = ["luau"] }
 libc = "0.2"
 

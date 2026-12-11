@@ -398,6 +398,53 @@ impl WeakDom {
         root_referent
     }
 
+    /// rustudio: fast leaf insertion for `Instance.new(class)` with pre-interned `class`
+    /// and empty properties/children — avoids `InstanceBuilder`, `UstrMap`→`PropMap`
+    /// conversion, `UniqueId` checks, and per-call ChaCha12 RNG (`Ref::new()`).
+    #[inline]
+    pub fn insert_leaf(&mut self, parent_ref: Ref, class: crate::Ustr, name: String) -> Ref {
+        thread_local! {
+            static FAST_REF_STATE: std::cell::Cell<(u64, u64)> = std::cell::Cell::new((0, 0));
+        }
+        let referent = FAST_REF_STATE.with(|c| {
+            let (mut hi, mut lo) = c.get();
+            if hi == 0 {
+                // Seed per-thread high 64 bits once from Ref::new() so refs stay
+                // globally collision-free across threads, DOMs, and loaded files.
+                let seed = Ref::new();
+                let bits: u128 = unsafe { std::mem::transmute(seed) };
+                hi = ((bits >> 64) as u64) | 1;
+                lo = 1;
+            } else {
+                lo = lo.wrapping_add(1);
+                if lo == 0 {
+                    hi = hi.wrapping_add(1).max(1);
+                }
+            }
+            c.set((hi, lo));
+            Ref::some(((hi as u128) << 64) | (lo as u128))
+        });
+        self.instances.insert(
+            referent,
+            Instance {
+                referent,
+                children: Vec::new(),
+                parent: parent_ref,
+                name,
+                class,
+                properties: crate::PropMap::default(),
+            },
+        );
+        if parent_ref.is_some() {
+            self.instances
+                .get_mut(&parent_ref)
+                .unwrap_or_else(|| panic!("cannot insert into parent that does not exist"))
+                .children
+                .push(referent);
+        }
+        referent
+    }
+
     /// Destroy the instance with the given referent.
     ///
     /// ## Panics
@@ -1270,11 +1317,16 @@ mod test {
     }
 }
 
-/// rustudio: removes `referent` from a child list, searching from the end
-/// (the newest children are the ones most often moved again) and shifting
-/// only what follows it, instead of `retain`'s full pass.
+/// rustudio: removes `referent` from a child list matching Roblox's container
+/// behavior: when the parent has more than 20 children, swap-remove puts the
+/// last child into the removed slot; at 20 or fewer children, shift-remove
+/// preserves order (measured in Studio 0.747; adapted from roblox-engine-emulator).
 fn remove_child(children: &mut Vec<Ref>, referent: Ref) {
     if let Some(i) = children.iter().rposition(|&child| child == referent) {
-        children.remove(i);
+        if children.len() > 20 {
+            children.swap_remove(i);
+        } else {
+            children.remove(i);
+        }
     }
 }

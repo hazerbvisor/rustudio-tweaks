@@ -1380,7 +1380,8 @@ impl Editor {
                     self.attachment_button(ui, a);
                     self.constraint_button(ui, a);
                     let weld_on = self.action_state("weld").1 == Some(true);
-                    self.rb(ui, "link-plus", "Weld", "weld", weld_on, a);
+                    let r = self.rb(ui, "link-plus", "Weld", "weld", weld_on, a);
+                    self.ui_rects.insert("model.weld", r);
                     self.rb(ui, "eye", "Details", "constraint_details", self.show_constraint_details, a);
                     self.rb(ui, "link", "Welds", "show_welds", self.show_welds, a);
                     self.rb(ui, "stack-2", "On Top", "draw_constraints_on_top", self.draw_constraints_on_top, a);
@@ -1757,6 +1758,173 @@ impl Editor {
         resp
     }
 
+    /// Hover tooltip explaining why a ribbon button is currently disabled.
+    /// Only truly unimplemented actions say "not in rustudio yet"; implemented
+    /// buttons explain the actual reason (selection, Play mode, viewport focus,
+    /// or plugin availability).
+    pub(crate) fn disabled_ribbon_tooltip(&self, action: &str, label: &str) -> String {
+        use rustudio_core::rustudio_settings::BuiltinTool;
+        let playing = self.game.is_playing();
+        match action {
+            "union" => {
+                if playing {
+                    "Union: unavailable while playing".to_string()
+                } else {
+                    "Union: select 2 or more parts to combine".to_string()
+                }
+            }
+            "intersect" => {
+                if playing {
+                    "Intersect: unavailable while playing".to_string()
+                } else {
+                    "Intersect: select 2 or more parts to intersect".to_string()
+                }
+            }
+            "negate" => {
+                if playing {
+                    "Negate: unavailable while playing".to_string()
+                } else {
+                    "Negate: select 1 or more parts to negate".to_string()
+                }
+            }
+            "separate" => {
+                if playing {
+                    "Separate: unavailable while playing".to_string()
+                } else {
+                    "Separate: select a Union, Intersection, or NegativePart to separate".to_string()
+                }
+            }
+            "anchor" => "Anchor: select parts first".to_string(),
+            "attachment" => {
+                if self.builtin_tools.plugins_enabled
+                    && self
+                        .builtin_plugin_button("ConstraintTool", Some("Attachment"), Some("Place"))
+                        .is_some()
+                {
+                    if playing {
+                        "Attachment: unavailable while playing".to_string()
+                    } else if self.viewport_hidden() {
+                        "Attachment: switch to the 3D Viewport to use".to_string()
+                    } else {
+                        "Attachment: unavailable right now".to_string()
+                    }
+                } else {
+                    "Attachment: select parts first".to_string()
+                }
+            }
+            "weld" => {
+                if playing {
+                    "Weld: unavailable while playing".to_string()
+                } else if self.viewport_hidden() {
+                    "Weld: switch to the 3D Viewport to use".to_string()
+                } else {
+                    "Weld: unavailable right now".to_string()
+                }
+            }
+            "constraint" => {
+                if playing {
+                    "Constraint: unavailable while playing".to_string()
+                } else if self.builtin_tools.plugins_enabled {
+                    "Constraint: Roblox's ConstraintTool plugin is unavailable".to_string()
+                } else {
+                    "Constraint: unavailable right now".to_string()
+                }
+            }
+            "material" => {
+                if self.builtin_tools.use_roblox(BuiltinTool::MaterialPicker) {
+                    format!("{label}: Roblox's built-in plugin is unavailable")
+                } else if !self.native_tool_loaded(crate::plugin_host::builtin_suite::MATERIAL_PICKER_ID) {
+                    format!("{label}: disabled in Manage Plugins")
+                } else {
+                    "Material: select parts first".to_string()
+                }
+            }
+            "color" | "effect" => format!("{label}: select parts first"),
+            "tool_select" | "tool_move" | "tool_scale" | "tool_rotate" => {
+                if self.builtin_tools.use_roblox(BuiltinTool::Draggers) {
+                    format!("{label}: Roblox's built-in plugin is unavailable")
+                } else if !self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID) {
+                    format!("{label}: disabled in Manage Plugins")
+                } else {
+                    format!("{label}: unavailable right now")
+                }
+            }
+            "toolbox" => {
+                if self.builtin_tools.use_roblox(BuiltinTool::Toolbox) {
+                    format!("{label}: Roblox's built-in plugin is unavailable")
+                } else {
+                    format!("{label}: disabled in Manage Plugins")
+                }
+            }
+            "terrain_editor" => {
+                if self.builtin_tools.use_roblox(BuiltinTool::TerrainEditor) {
+                    format!("{label}: Roblox's built-in plugin is unavailable")
+                } else {
+                    format!("{label}: disabled in Manage Plugins")
+                }
+            }
+            "character" => {
+                if self.builtin_tools.use_roblox(BuiltinTool::RigBuilder) {
+                    format!("{label}: Roblox's built-in plugin is unavailable")
+                } else {
+                    format!("{label}: disabled in Manage Plugins")
+                }
+            }
+            "asset_manager" | "command_bar" => format!("{label}: disabled in Manage Plugins"),
+            "clip_editor" => {
+                if self.builtin_tools.use_roblox(BuiltinTool::AnimationEditor) {
+                    format!("{label}: Roblox's built-in plugin is unavailable")
+                } else if let Some(b) = self.bundled_capability_button(action) {
+                    if self.viewport_hidden() && !b.clickable_when_viewport_hidden {
+                        format!("{label}: switch to the 3D Viewport to use")
+                    } else {
+                        format!("{label}: unavailable right now")
+                    }
+                } else {
+                    format!("{label}: disabled in Manage Plugins")
+                }
+            }
+            "avatar_setup" => {
+                if self.builtin_tools.plugins_enabled {
+                    format!("{label}: Roblox's built-in plugin is unavailable")
+                } else {
+                    format!("{label}: enable Roblox built-in plugins in Settings")
+                }
+            }
+            "pivot" | "pivot_reset" | "align" | "style_editor" | "nine_slice_editor" | "path_editor"
+            | "texture_viewer" | "find_in_place" | "tag_editor" | "audio_discovery" | "material_manager"
+            | "collision_groups" | "wind_direction" | "localization_tools" | "object_browser"
+            | "player_emulator" | "event_emulator" | "force_visualization" => {
+                if let Some(b) = self.bundled_capability_button(action) {
+                    if self.viewport_hidden() && !b.clickable_when_viewport_hidden {
+                        format!("{label}: switch to the 3D Viewport to use")
+                    } else if matches!(action, "pivot" | "pivot_reset") {
+                        format!("{label}: select a Part or Model first")
+                    } else if !b.tooltip.is_empty() {
+                        format!("{label}: {}", b.tooltip)
+                    } else {
+                        format!("{label}: unavailable right now")
+                    }
+                } else if self.builtin_tools.plugins_enabled {
+                    format!("{label}: Roblox's built-in plugin is unavailable")
+                } else {
+                    format!("{label}: plugin is not loaded (check Manage Plugins)")
+                }
+            }
+            "import_model" | "import_3d" | "gui" | "script" | "transform" | "part"
+            | "panel_explorer" | "panel_properties" | "panel_output" | "panel_bytecode"
+            | "experience_settings" | "avatar_settings" | "constraint_details"
+            | "show_welds" | "draw_constraints_on_top" => {
+                if playing {
+                    format!("{label}: unavailable while playing")
+                } else {
+                    format!("{label}: unavailable right now")
+                }
+            }
+            _ => format!("{label}: not in rustudio yet"),
+        }
+    }
+
     /// A ribbon button for an action; disabled ones say so. Returns its rect.
     pub(crate) fn rb(&mut self, ui: &mut egui::Ui, icon: &str, label: &str, action: &str, active: bool, act: &mut Option<String>) -> Rect {
         let (enabled, _) = self.action_state(action);
@@ -1772,9 +1940,14 @@ impl Editor {
                 "intersect" => Some(("Keep only the overlapping volume of selected parts", "Ctrl+Shift+I")),
                 "negate" => Some(("Negate selected parts into cutters (or un-negate)", "Ctrl+Shift+N")),
                 "separate" => Some(("Split selected unions or negative parts back into source parts", "Ctrl+Shift+U")),
+                "weld" => Some(("Weld selected parts, or click two parts in the viewport to join them with a WeldConstraint", "")),
                 _ => None,
             } {
-                let sc = self.ui.shortcuts.menu_display_shortcut(action, desc.1);
+                let sc = if desc.1.is_empty() {
+                    String::new()
+                } else {
+                    self.ui.shortcuts.menu_display_shortcut(action, desc.1)
+                };
                 let tip = if sc.is_empty() {
                     format!("{label}: {}", desc.0)
                 } else {
@@ -1783,18 +1956,7 @@ impl Editor {
                 resp.on_hover_text(tip);
             }
         } else {
-            let tip = match action {
-                "union" => "Union: select 2 or more parts to combine".to_string(),
-                "intersect" => "Intersect: select 2 or more parts to intersect".to_string(),
-                "negate" => "Negate: select 1 or more parts to negate".to_string(),
-                "separate" => "Separate: select a Union, Intersection, or NegativePart to separate".to_string(),
-                "toolbox" | "terrain_editor" | "character" | "material" | "tool_select" | "tool_move" | "tool_scale" | "tool_rotate"
-                    if self.builtin_tools.plugins_enabled =>
-                {
-                    format!("{label}: Roblox's built-in plugin is unavailable")
-                }
-                _ => format!("{label}: not in rustudio yet"),
-            };
+            let tip = self.disabled_ribbon_tooltip(action, label);
             resp.on_hover_text(tip);
         }
         rect
@@ -1857,6 +2019,9 @@ impl Editor {
         if enabled && resp.clicked() && !ar.hovered() {
             *act = Some("attachment".into());
         }
+        if !enabled {
+            resp.on_hover_text(self.disabled_ribbon_tooltip("attachment", "Attachment"));
+        }
         let ctx = ui.ctx().clone();
         egui::Popup::menu(&ar).show(|ui| {
             for &(tb, label) in crate::plugin_host::builtin_lazy::ATTACHMENT_MENU_ITEMS {
@@ -1885,11 +2050,15 @@ impl Editor {
     /// between the selected parts); with them, their own Studio PNG icons.
     fn constraint_button(&mut self, ui: &mut egui::Ui, act: &mut Option<String>) {
         let (enabled, active) = self.action_state("constraint");
-        if !self.builtin_tools.plugins_enabled {
+        if !self.has_roblox_constraint_tool() {
             let resp = self.rb_icon_dropdown(ui, "link", Some("constraint"), None, "Constraint", active == Some(true), enabled);
             self.ui_rects.insert("model.constraint", resp.rect);
             let arrow = ribbon_dropdown_arrow_rect(resp.rect);
             rustudio_engine::ti::paint(ui.painter(), arrow, "chevron-down", theme::text_dim());
+            if !enabled {
+                resp.on_hover_text(self.disabled_ribbon_tooltip("constraint", "Constraint"));
+                return;
+            }
             egui::Popup::menu(&resp)
                 .id(egui::Id::new(CONSTRAINT_MENU_ID))
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -2728,5 +2897,75 @@ mod tests {
             scrolled_back < 1.0,
             "clicking left overflow chevron should animate scroll back to start, got {scrolled_back}"
         );
+    }
+
+    #[test]
+    fn disabled_ribbon_tooltips_never_mislabel_implemented_actions() {
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.builtin_tools.plugins_enabled = false;
+
+        let implemented = [
+            ("anchor", "Anchor"),
+            ("attachment", "Attachment"),
+            ("weld", "Weld"),
+            ("constraint", "Constraint"),
+            ("union", "Union"),
+            ("intersect", "Intersect"),
+            ("negate", "Negate"),
+            ("separate", "Separate"),
+            ("material", "Material"),
+            ("color", "Color"),
+            ("effect", "Effect"),
+            ("pivot", "Pivot"),
+            ("pivot_reset", "Reset"),
+            ("align", "Align"),
+            ("toolbox", "Toolbox"),
+            ("terrain_editor", "Terrain"),
+            ("asset_manager", "Assets"),
+            ("character", "Character"),
+            ("clip_editor", "Clip Editor"),
+            ("command_bar", "Command"),
+            ("style_editor", "Style Editor"),
+            ("nine_slice_editor", "9-Slice"),
+            ("path_editor", "Path2D"),
+            ("texture_viewer", "Textures"),
+            ("find_in_place", "Find"),
+            ("tool_select", "Select"),
+            ("tool_move", "Move"),
+            ("tool_scale", "Scale"),
+            ("tool_rotate", "Rotate"),
+            ("avatar_setup", "Setup"),
+        ];
+        for (action, label) in implemented {
+            let tip = ed.disabled_ribbon_tooltip(action, label);
+            assert!(
+                !tip.contains("not in rustudio yet"),
+                "implemented action {action:?} must not say 'not in rustudio yet', got: {tip:?}"
+            );
+        }
+
+        // Genuinely unimplemented buttons still report "not in rustudio yet".
+        for (action, label) in [
+            ("texture_tool", "Texture"),
+            ("accessory_editor", "Accessory"),
+            ("graph_editor", "Graph Editor"),
+            ("breakpoints", "Breakpoints"),
+        ] {
+            let tip = ed.disabled_ribbon_tooltip(action, label);
+            assert!(
+                tip.contains("not in rustudio yet"),
+                "unimplemented action {action:?} should say 'not in rustudio yet', got: {tip:?}"
+            );
+        }
     }
 }

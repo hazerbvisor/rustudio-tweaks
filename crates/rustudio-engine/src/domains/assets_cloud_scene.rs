@@ -387,5 +387,5 @@ pub fn install(lua:&Lua)->mlua::Result<()>{
     lua.globals().set("__ac_unparented",lua.create_function(|lua,()|unparented(lua))?)?;
     lua.globals().set("__ac_script_memory",lua.create_function(|lua,()|script_memory(lua))?)?;
     lua.globals().set("__ac_instance_composition",lua.create_function(|lua,()|composition(lua))?)?;
-    lua.load("__rs_lua_methods.GetInstanceCompositionAsync=function(self) task.wait(); return __ac_instance_composition() end; __rs_lua_methods.GetUnparentedInstancesAsync=function(self) task.wait(); return __ac_unparented() end; __rs_lua_methods.GetScriptMemoryAsync=function(self) task.wait(); return __ac_script_memory() end").set_name("=rustudio.assets_cloud.scene").exec()
+    lua.load("__rs_lua_methods.GetCollisionGeometryMemoryAsync=function(self) return { Name = 'CollisionGeometryMemory', Size = 0, Children = {} } end; __rs_lua_methods.GetInstanceCompositionAsync=function(self) return __ac_instance_composition() end; __rs_lua_methods.GetUnparentedInstancesAsync=function(self) return __ac_unparented() end; __rs_lua_methods.GetScriptMemoryAsync=function(self) task.wait(); return __ac_script_memory() end").set_name("=rustudio.assets_cloud.scene").exec()
 }

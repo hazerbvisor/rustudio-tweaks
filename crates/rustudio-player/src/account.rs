@@ -297,6 +297,38 @@ impl Account {
     /// `avatar`: wait for the avatar too (a character spawns at once);
     /// otherwise the session's identity is enough and the avatar reaches the
     /// running Play when it arrives (Editor::play_tick).
+    /// Non-blocking single-frame check of whether Play startup still needs to
+    /// wait for a session check or avatar load. Returns `(logs, ready)`.
+    pub fn poll_settle_for_play(
+        &mut self,
+        started: Instant,
+        max: std::time::Duration,
+        avatar: bool,
+    ) -> (Vec<(Level, String)>, bool) {
+        let logs = self.poll();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (started, max, avatar);
+            return (logs, true);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let refresh_ms = if cfg!(any(target_os = "android", target_os = "ios")) {
+                1500
+            } else {
+                3500
+            };
+            let refresh_cap = max.min(std::time::Duration::from_millis(refresh_ms));
+            let checking = matches!(self.state, SessionState::Checking(_)) && self.restored;
+            let first_avatar_pending =
+                avatar && self.signed_in() && self.avatar.is_none() && (self.avatar_loading || self.busy());
+            let refresh_avatar_pending =
+                avatar && self.signed_in() && self.avatar.is_some() && self.avatar_loading && started.elapsed() < refresh_cap;
+            let ready = !(checking || first_avatar_pending || refresh_avatar_pending) || started.elapsed() >= max;
+            (logs, ready)
+        }
+    }
+
     pub fn settle_for_play(&mut self, max: std::time::Duration, avatar: bool) -> Vec<(Level, String)> {
         #[cfg(target_arch = "wasm32")]
         {
@@ -307,18 +339,10 @@ impl Account {
         {
             let t0 = Instant::now();
             let mut logs = Vec::new();
-            // When an earlier cached avatar already exists, still let an
-            // in-flight refresh finish before Play spawns — capped to ~3.5s so
-            // slow mobile links never block Play for the full `max` budget.
-            let refresh_cap = max.min(std::time::Duration::from_millis(3500));
             loop {
-                logs.extend(self.poll());
-                let checking = matches!(self.state, SessionState::Checking(_)) && self.restored;
-                let first_avatar_pending =
-                    avatar && self.signed_in() && self.avatar.is_none() && (self.avatar_loading || self.busy());
-                let refresh_avatar_pending =
-                    avatar && self.signed_in() && self.avatar.is_some() && self.avatar_loading && t0.elapsed() < refresh_cap;
-                if !(checking || first_avatar_pending || refresh_avatar_pending) || t0.elapsed() >= max {
+                let (step_logs, ready) = self.poll_settle_for_play(t0, max, avatar);
+                logs.extend(step_logs);
+                if ready {
                     return logs;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));

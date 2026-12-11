@@ -55,13 +55,6 @@ local M=__rs_lua_methods
 -- Each gate below is wrapped at the end so other classes keep theirs.
 local before={}
 for k,v in pairs(M) do before[k]=v end
-if Instance then
-    local new=Instance.new
-    Instance.new=function(...)
-        if select('#',...) >= 1 and (...)=='RealtimeMedia' then error("The current thread cannot create 'RealtimeMedia' (lacking capability InternalTest)",0) end
-        return new(...)
-    end
-end
 local function disabled(message,yielding)
     return function(self,...)
         if yielding then task.wait() end
@@ -83,9 +76,9 @@ M.IsPostProcessReady=function() return false end
 M.GetSchema=disabled('FeatureMatchingTable:GetSchema is not yet enabled',false)
 M.SegmentMeshAsync=disabled('SegmentMeshAsync can only be called from Roblox Studio, not from a running experience.',true)
 M.LoadGeneratedMeshAsync=function(self,id)
+    if __ac_is_server() then error('loadGeneratedMeshAsync can currently only be called from the client',0) end
     if id==nil then error('Argument 1 missing or nil',2) end
     task.wait()
-    if __ac_is_server() then error('loadGeneratedMeshAsync can currently only be called from the client',0) end
     error('Unable to replicate mesh',0)
 end
 for _,name in {'GetVideoGenSessionAsync','GetVideoGenTriggersAsync','StartVideoGenSessionAsync','UpdateVideoGenSessionPromptAsync','UpdateVideoGenSessionTriggersAsync'} do

@@ -33,14 +33,12 @@ pub const NEVER_REPLICATED: &[&str] = &["Camera"];
 
 /// Containers directly under a `Player` that replicate ONLY to that owning
 /// player, never to other clients (Roblox replication model: each client sees
-/// other `Player` objects and their `leaderstats`/public children, plus their
-/// `Character` in `Workspace`, but never another player's `PlayerGui`,
-/// `PlayerScripts`, `StarterGear`, or `Backpack`).
+/// other `Player` objects, their `leaderstats`, `Backpack`, `StarterGear`, and
+/// `Character` in `Workspace`, but never another player's `PlayerGui` or
+/// `PlayerScripts`).
 pub const PLAYER_PRIVATE_CONTAINERS: &[&str] = &[
     "PlayerGui",
     "PlayerScripts",
-    "StarterGear",
-    "Backpack",
 ];
 
 /// Properties that never replicate: the client keeps its own value (a
@@ -48,9 +46,244 @@ pub const PLAYER_PRIVATE_CONTAINERS: &[&str] = &[
 /// Player.Team out from TeamColor and Neutral). [verified: API dump tags
 /// Workspace.CurrentCamera, ViewportFrame.CurrentCamera and Player.Team
 /// NotReplicated]
-const NOT_REPLICATED_PROPS: &[(&str, &str)] =
-    &[("Workspace", "CurrentCamera"), ("ViewportFrame", "CurrentCamera"), ("Player", "Team")];
+const NOT_REPLICATED_PROPS: &[(&str, &str)] = &[
+    ("Workspace", "CurrentCamera"),
+    ("ViewportFrame", "CurrentCamera"),
+    ("Player", "Team"),
+    ("BasePart", "LocalTransparencyModifier"),
+];
 
+/// Services whose children replicate from server to client (adapted from
+/// roblox-engine-emulator loopback/replicate.rs & probes/loopback/replicated_services.luau).
+/// `ReplicatedFirst` replicates only at initial join, not after.
+const REPLICATED_SERVICES: &[&str] = &[
+    "Workspace",
+    "ReplicatedStorage",
+    "ReplicatedFirst",
+    "Lighting",
+    "Players",
+    "StarterGui",
+    "StarterPack",
+    "StarterPlayer",
+    "Teams",
+    "SoundService",
+    "Chat",
+    "TextChatService",
+    "LocalizationService",
+    "MaterialService",
+    "TestService",
+    "InsertService",
+    "MarketplaceService",
+    "ProximityPromptService",
+    "PolicyService",
+    "RobloxReplicatedStorage",
+    // (legacy unions' `CSGK…` meshes) [verified: Studio 0.750, a Folder put
+    // in the server's CSGDictionaryService reached the client's]
+    "CSGDictionaryService",
+];
+
+fn is_not_replicated_prop(class: &str, prop: &str) -> bool {
+    NOT_REPLICATED_PROPS
+        .iter()
+        .any(|(base, p)| *p == prop && (*base == class || rustudio_core::doc::is_a(class, base)))
+}
+
+// ---------------------------------------------------------- CFrame wire encoding
+// Adapted from roblox-engine-emulator (project/received.rs & loopback/wire.rs):
+// CFrames crossing replication or remotes encode axis-aligned rotations via an
+// orientation id and all other rotations as a 15-bit smallest-three quaternion.
+
+type Rot = [[f32; 3]; 3];
+
+fn unit_axis(rows: &Rot, column: usize) -> Option<(usize, f32)> {
+    (0..3).find_map(|row| match rows[row][column] {
+        1.0 => Some((row, 1.0)),
+        -1.0 => Some((row, -1.0)),
+        _ => None,
+    })
+}
+
+fn from_axes(x: (usize, f32), y: (usize, f32)) -> Rot {
+    let axis = |(index, sign): (usize, f32)| {
+        let mut v = [0.0f32; 3];
+        v[index] = sign;
+        v
+    };
+    let (x, y) = (axis(x), axis(y));
+    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]]
+}
+
+fn quat_from_rot(r: &Rot) -> [f32; 4] {
+    let trace = (r[0][0] + r[1][1]) + r[2][2];
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt();
+        let k = 0.5 / s;
+        return [(r[2][1] - r[1][2]) * k, (r[0][2] - r[2][0]) * k, (r[1][0] - r[0][1]) * k, s * 0.5];
+    }
+    let i = if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+        0
+    } else if r[1][1] > r[2][2] {
+        1
+    } else {
+        2
+    };
+    let (j, k3) = ((i + 1) % 3, (i + 2) % 3);
+    let (first, second) = (j.min(k3), j.max(k3));
+    let s = (((1.0 + r[i][i]) - r[first][first]) - r[second][second]).sqrt();
+    let mut q = [0.0f32; 4];
+    q[i] = s * 0.5;
+    let k = 0.5 / s;
+    q[3] = (r[k3][j] - r[j][k3]) * k;
+    q[j] = (r[j][i] + r[i][j]) * k;
+    q[k3] = (r[k3][i] + r[i][k3]) * k;
+    q
+}
+
+fn rot_from_quat(q: [f32; 4]) -> Rot {
+    let dot = (q[0] * q[0] + q[1] * q[1]) + (q[2] * q[2] + q[3] * q[3]);
+    let k = 1.0 / dot.sqrt();
+    let [x, y, z, w] = q.map(|c| c * k);
+    let (x2, y2, z2) = (x + x, y + y, z + z);
+    let (xx, xy, xz) = (x * x2, x * y2, x * z2);
+    let (yy, yz, zz) = (y * y2, y * z2, z * z2);
+    let (wx, wy, wz) = (w * x2, w * y2, w * z2);
+    [[1.0 - (yy + zz), xy - wz, xz + wy], [xy + wz, 1.0 - (xx + zz), yz - wx], [xz - wy, yz + wx, 1.0 - (xx + yy)]]
+}
+
+fn replicated_rot(rows: Rot) -> Rot {
+    if let (Some(x), Some(y)) = (unit_axis(&rows, 0), unit_axis(&rows, 1)) {
+        return from_axes(x, y);
+    }
+    let q = quat_from_rot(&rows);
+    let dot = (q[0] * q[0] + q[1] * q[1]) + (q[2] * q[2] + q[3] * q[3]);
+    let k = 1.0 / dot.sqrt();
+    let mut q = q.map(|v| v * k);
+    let mut big = 0;
+    for i in 1..4 {
+        if q[i].abs() > q[big].abs() {
+            big = i;
+        }
+    }
+    if q[big] < 0.0 {
+        q = q.map(|v| -v);
+    }
+    const STEPS: f32 = 16383.0;
+    let scale = STEPS * std::f32::consts::SQRT_2;
+    let mut out = [0.0f32; 4];
+    let mut squares = 0.0f32;
+    let mut first = true;
+    for i in 0..4 {
+        if i == big {
+            continue;
+        }
+        let steps = (q[i] * scale + 0.5).floor();
+        let steps = if steps.is_nan() { 0.0 } else { steps };
+        out[i] = (steps / STEPS) * std::f32::consts::FRAC_1_SQRT_2;
+        squares = if first { out[i] * out[i] } else { squares + out[i] * out[i] };
+        first = false;
+    }
+    out[big] = (1.0 - squares).max(0.0).sqrt();
+    rot_from_quat(out)
+}
+
+fn attribute_replicated_rot(rows: Rot) -> Rot {
+    let axis = |column: usize| {
+        let at = unit_axis(&rows, column)?;
+        (0..3).all(|row| row == at.0 || rows[row][column] == 0.0).then_some(at)
+    };
+    match (axis(0), axis(1), axis(2)) {
+        (Some(x), Some(y), Some(z)) if x.0 != y.0 && x.0 != z.0 && y.0 != z.0 => from_axes(x, y),
+        _ => rows,
+    }
+}
+
+/// Encodes a `CFrame` as it crosses the Roblox network wire (adapted from
+/// `roblox-engine-emulator` `project/received.rs`).
+pub fn replicated_cframe(cf: &rbx_dom_weak::types::CFrame, attribute: bool) -> rbx_dom_weak::types::CFrame {
+    let o = &cf.orientation;
+    let rows = [[o.x.x, o.x.y, o.x.z], [o.y.x, o.y.y, o.y.z], [o.z.x, o.z.y, o.z.z]];
+    let out = if attribute { attribute_replicated_rot(rows) } else { replicated_rot(rows) };
+    let row = |r: [f32; 3]| rbx_dom_weak::types::Vector3::new(r[0], r[1], r[2]);
+    rbx_dom_weak::types::CFrame::new(cf.position, rbx_dom_weak::types::Matrix3::new(row(out[0]), row(out[1]), row(out[2])))
+}
+
+/// Applies wire encoding to a property `Variant` (CFrames and Attributes).
+fn wire_prop_variant(_class: &str, _prop: &str, v: Variant) -> Variant {
+    match v {
+        Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(&cf, false)),
+        Variant::OptionalCFrame(Some(cf)) => Variant::OptionalCFrame(Some(replicated_cframe(&cf, false))),
+        Variant::Attributes(mut attrs) => {
+            let mut updates: Vec<(String, Variant)> = Vec::new();
+            for (k, av) in attrs.iter() {
+                if let Variant::CFrame(cf) = av {
+                    updates.push((k.clone(), Variant::CFrame(replicated_cframe(cf, true))));
+                }
+            }
+            for (k, av) in updates {
+                attrs.insert(k, av);
+            }
+            Variant::Attributes(attrs)
+        }
+        other => other,
+    }
+}
+
+/// Flushes IEEE-754 subnormal floats to signed zero (matching Roblox wire encoding).
+#[inline]
+fn flush_sub_f64(x: f64) -> f64 {
+    if x != 0.0 && x.abs() < f64::MIN_POSITIVE { 0.0_f64.copysign(x) } else { x }
+}
+
+#[inline]
+fn flush_sub_f32(x: f32) -> f32 {
+    if x != 0.0 && x.abs() < f32::MIN_POSITIVE { 0.0_f32.copysign(x) } else { x }
+}
+
+/// Applies Roblox wire encoding to `Xfer` remote arguments in place (CFrames,
+/// subnormal floats, nested tables).
+pub fn wire_xfer(args: &mut [crate::runtime::Xfer]) {
+    for a in args.iter_mut() {
+        match a {
+            crate::runtime::Xfer::Num(n) => {
+                *n = flush_sub_f64(*n);
+            }
+            crate::runtime::Xfer::V3(v) => {
+                v.x = flush_sub_f32(v.x);
+                v.y = flush_sub_f32(v.y);
+                v.z = flush_sub_f32(v.z);
+            }
+            crate::runtime::Xfer::V2(v) => {
+                v.x = flush_sub_f32(v.x);
+                v.y = flush_sub_f32(v.y);
+            }
+            crate::runtime::Xfer::CF(xf) => {
+                xf.pos.x = flush_sub_f32(xf.pos.x);
+                xf.pos.y = flush_sub_f32(xf.pos.y);
+                xf.pos.z = flush_sub_f32(xf.pos.z);
+                let x = xf.rot.x_axis;
+                let y = xf.rot.y_axis;
+                let z = xf.rot.z_axis;
+                let rows = [[x.x, y.x, z.x], [x.y, y.y, z.y], [x.z, y.z, z.z]];
+                let out = replicated_rot(rows);
+                xf.rot = glam::Mat3::from_cols(
+                    glam::Vec3::new(out[0][0], out[1][0], out[2][0]),
+                    glam::Vec3::new(out[0][1], out[1][1], out[2][1]),
+                    glam::Vec3::new(out[0][2], out[1][2], out[2][2]),
+                );
+            }
+            crate::runtime::Xfer::Array(items) => {
+                wire_xfer(items);
+            }
+            crate::runtime::Xfer::Dict(entries) => {
+                for (_, v) in entries.iter_mut() {
+                    wire_xfer(std::slice::from_mut(v));
+                }
+            }
+            _ => {}
+        }
+    }
+}
 fn never_replicated(dom: &WeakDom, r: Ref) -> bool {
     dom.get_by_ref(r).is_some_and(|i| NEVER_REPLICATED.contains(&i.class.as_str()))
 }
@@ -91,6 +324,14 @@ pub struct RepMap {
     /// Used to filter other players' private containers (`PlayerGui`,
     /// `PlayerScripts`, `StarterGear`, `Backpack`).
     pub for_player: Option<Ref>,
+    /// True once this client's initial join snapshot has been delivered (after
+    /// which `ReplicatedFirst` children no longer replicate).
+    pub joined: bool,
+    /// Server ↔ client pairs for instances currently hidden from this client
+    /// (reparented to nil, ServerStorage, or another player's PlayerGui) so
+    /// returning them to a replicated parent reuses the same client Instance.
+    hidden: rustc_hash::FxHashMap<Ref, Ref>,
+    hidden_client: rustc_hash::FxHashMap<Ref, Ref>,
     streaming: Option<Streaming>,
     /// Server changes not yet applied to the client, oldest first.
     queue: VecDeque<Pending>,
@@ -501,6 +742,10 @@ pub fn replicated(server: &Document, r: Ref) -> bool {
 /// Whether a server instance is replicated to the client owning `for_player`
 /// (`None` means no player-specific filtering).
 pub fn replicated_for(server: &Document, r: Ref, for_player: Option<Ref>) -> bool {
+    replicated_for_opts(server, r, for_player, false)
+}
+
+fn replicated_for_opts(server: &Document, r: Ref, for_player: Option<Ref>, initial_join: bool) -> bool {
     let root = server.dom.root_ref();
     if r == root {
         return true;
@@ -521,7 +766,18 @@ pub fn replicated_for(server: &Document, r: Ref, for_player: Option<Ref>) -> boo
             return false;
         }
         if parent == root {
-            return !SERVER_ONLY.contains(&i.class.as_str());
+            let cls = i.class.as_str();
+            if SERVER_ONLY.contains(&cls) {
+                return false;
+            }
+            if cur == r {
+                // Top-level service itself.
+                return true;
+            }
+            if !initial_join && cls == "ReplicatedFirst" {
+                return false;
+            }
+            return REPLICATED_SERVICES.contains(&cls);
         }
         cur = parent;
     }
@@ -529,11 +785,28 @@ pub fn replicated_for(server: &Document, r: Ref, for_player: Option<Ref>) -> boo
 
 fn builder_of(dom: &WeakDom, r: Ref) -> Option<InstanceBuilder> {
     let i = dom.get_by_ref(r)?;
-    // (the map itself: the copy keeps sharing its class's common values;
-    // `empty`, not `new`: no class-name string made only to be replaced)
-    Some(InstanceBuilder::empty().with_class(i.class).with_name(i.name.clone()).with_prop_map(i.properties.clone()))
+    let class = i.class.as_str();
+    let mut props = i.properties.clone();
+    let mut strip: Vec<Ustr> = Vec::new();
+    let mut wire_updates: Vec<(Ustr, Variant)> = Vec::new();
+    for (k, v) in props.iter() {
+        let ks = k.as_str();
+        if is_not_replicated_prop(class, ks) {
+            strip.push(*k);
+            continue;
+        }
+        if matches!(v, Variant::CFrame(_) | Variant::OptionalCFrame(Some(_)) | Variant::Attributes(_)) {
+            wire_updates.push((*k, wire_prop_variant(class, ks, v.clone())));
+        }
+    }
+    for k in strip {
+        props.remove(&k);
+    }
+    for (k, v) in wire_updates {
+        props.insert(k, v);
+    }
+    Some(InstanceBuilder::empty().with_class(i.class).with_name(i.name.clone()).with_prop_map(props))
 }
-
 /// Copies a server subtree into the client DOM (parent `parent`, may be
 /// none), recording the pairs. Returns the client root of the copy.
 fn copy_subtree(
@@ -781,7 +1054,7 @@ pub fn initial_client_for(
             .get_by_ref(child)
             .map(|i| i.class.to_string())
             .unwrap_or_default();
-        if SERVER_ONLY.contains(&class.as_str()) {
+        if SERVER_ONLY.contains(&class.as_str()) || !REPLICATED_SERVICES.contains(&class.as_str()) {
             if let Some(b) = builder_of(&server.dom, child) {
                 let c = dom.insert(croot, b);
                 map.link(child, c);
@@ -1039,8 +1312,12 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
                             i.properties.get(&ustr("Anchored")),
                             Some(Variant::Bool(true))
                         );
-                        if !locally_anchored && i.properties.get(&cframe) != Some(value) {
-                            i.properties.insert(cframe, value.clone());
+                        let wire_val = match value {
+                            Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(cf, false)),
+                            other => other.clone(),
+                        };
+                        if !locally_anchored && i.properties.get(&cframe) != Some(&wire_val) {
+                            i.properties.insert(cframe, wire_val);
                             d.mark_prop(target, cframe);
                         }
                     }
@@ -1194,6 +1471,43 @@ fn arrive(
     if let Some(c) = own {
         map.link(r, c);
         map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        return true;
+    }
+    // Reconcile a replicated RightGrip Weld with any unmapped local RightGrip
+    // the client's tool_grip already created for the same handle, preventing
+    // duplicate welds on equipped tools.
+    let own_grip = server
+        .dom
+        .get_by_ref(r)
+        .filter(|i| i.name == "RightGrip" && rustudio_core::doc::is_a(&i.class, "Weld"))
+        .and_then(|si| {
+            let sp1 = match si.properties.get(&ustr("Part1")) {
+                Some(Variant::Ref(p1)) => map.s2c.get(p1).copied(),
+                _ => None,
+            };
+            let w = client.world_mut()?;
+            let d = w.d();
+            d.dom.get_by_ref(cp)?.children().iter().copied().find(|k| {
+                !map.c2s.contains_key(k)
+                    && d.dom.get_by_ref(*k).is_some_and(|ci| {
+                        ci.name == "RightGrip"
+                            && rustudio_core::doc::is_a(&ci.class, "Weld")
+                            && sp1.is_none_or(|cp1| {
+                                matches!(ci.properties.get(&ustr("Part1")), Some(Variant::Ref(p)) if *p == cp1)
+                            })
+                    })
+            })
+        });
+    if let Some(c) = own_grip {
+        map.link(r, c);
+        if let Some(si) = server.dom.get_by_ref(r) {
+            for k in ["C0", "C1", "Part0", "Part1"] {
+                if let Some(v) = si.properties.get(&ustr(k)) {
+                    let mapped = remap_value(server, c, k, v.clone(), map);
+                    client.apply_prop(c, k, mapped);
+                }
+            }
+        }
         return true;
     }
     let atomic = map.streaming.as_ref().is_some_and(|state| state.atomic(r));
@@ -1490,8 +1804,12 @@ fn apply_op(
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
-            if server.class_of(r).is_some_and(|k| NOT_REPLICATED_PROPS.contains(&(k.as_str(), name.as_str()))) {
-                if name == "CurrentCamera" && server.class_of(r).is_some_and(|k| k == "ViewportFrame") {
+            if !replicated_for_opts(server, r, map.for_player, !map.joined) {
+                return;
+            }
+            let class_str = server.class_of(r).unwrap_or_default();
+            if is_not_replicated_prop(&class_str, &name) {
+                if name == "CurrentCamera" && class_str == "ViewportFrame" {
                     send_camera_mirror(server, client, map, r);
                 }
                 return;
@@ -1503,6 +1821,7 @@ fn apply_op(
             else {
                 return;
             };
+            let v = wire_prop_variant(&class_str, &name, v);
             crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));
             // An Animator's track slot: stored without Changed (hidden,
             // NotScriptable), then the client's own tracks follow it.
@@ -1555,11 +1874,17 @@ fn apply_op(
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
+            if !replicated_for_opts(server, r, map.for_player, !map.joined) {
+                return;
+            }
             let Some(inst) = server.dom.get_by_ref(r) else {
                 return;
             };
             let val = match inst.properties.get(&ustr("Attributes")) {
-                Some(Variant::Attributes(a)) => a.get(name.as_str()).cloned(),
+                Some(Variant::Attributes(a)) => a.get(name.as_str()).cloned().map(|v| match v {
+                    Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(&cf, true)),
+                    other => other,
+                }),
                 _ => None,
             };
             let bytes = 6 + name.len() as u64 + val.as_ref().map_or(1, crate::runtime::domains::services::perf::value_bytes);
@@ -1573,6 +1898,9 @@ fn apply_op(
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
+            if !replicated_for_opts(server, r, map.for_player, !map.joined) {
+                return;
+            }
             let Some(inst) = server.dom.get_by_ref(r) else {
                 return;
             };
@@ -1587,6 +1915,9 @@ fn apply_op(
         }
         RepOp::Moved(_) => unreachable!("moves are applied in batches"),
         RepOp::Name(r) => {
+            if !replicated_for_opts(server, r, map.for_player, !map.joined) {
+                return;
+            }
             if let (Some(c), Some(i)) = (map.s2c.get(&r).copied(), server.dom.get_by_ref(r)) {
                 client.apply_name(c, &i.name);
                 crate::runtime::domains::services::perf::net(true, false, 6 + i.name.len() as u64 + 2);
@@ -1615,6 +1946,9 @@ fn apply_op(
             // A CollectionService removed handler that waits for a child of
             // a deleted model finds it (a game's vehicle handler waited
             // forever on `car:WaitForChild("Info")` for every car removed).
+            if let Some(hc) = map.hidden.remove(&r) {
+                map.hidden_client.remove(&hc);
+            }
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
@@ -1626,6 +1960,9 @@ fn apply_op(
             client.apply_parent(c, Ref::none());
             for d in subtree {
                 map.unlink_client(d);
+                if let Some(s) = map.hidden_client.remove(&d) {
+                    map.hidden.remove(&s);
+                }
             }
         }
         RepOp::Parent(r) => {
@@ -1640,7 +1977,8 @@ fn apply_op(
                 }
                 return;
             }
-            let visible = server.dom.get_by_ref(r).is_some() && replicated_for(server, r, map.for_player);
+            let visible = server.dom.get_by_ref(r).is_some()
+                && replicated_for_opts(server, r, map.for_player, !map.joined);
             let cp = map.s2c.get(&sp).copied();
             match (visible, map.s2c.get(&r).copied(), cp) {
                 (true, Some(c), Some(cp)) => {
@@ -1649,26 +1987,168 @@ fn apply_op(
                     client.apply_parent_replicated(c, cp)
                 }
                 (true, None, Some(cp)) => {
+                    // Top-level DataModel service lazily created on server: link to
+                    // existing client service of the same class if already present.
+                    if sp == server.dom.root_ref() {
+                        if let Some(cls) = server.class_of(r) {
+                            let existing = client.world_mut().and_then(|w| {
+                                let d = w.d();
+                                d.find_child(d.dom.root_ref(), &cls)
+                            });
+                            if let Some(existing_c) = existing {
+                                map.link(r, existing_c);
+                                if REPLICATED_SERVICES.contains(&cls.as_str()) && (!map.joined || cls != "ReplicatedFirst") {
+                                    map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    // Previously hidden instance returning to a replicated parent:
+                    // reuse the same client instance and reconcile its state.
+                    if restore_hidden(server, client, map, r, cp, seq, created) {
+                        return;
+                    }
                     // New to the client: copy it (unparented), then parent it
                     // so events fire. A big one streams over in pieces.
                     arrive(server, client, map, r, cp, !budgeted, seq, created);
                 }
                 (_, Some(c), _) => {
-                    // Left the replicated tree (unparented, moved server-side only).
+                    // Left the replicated tree (unparented, moved to ServerStorage,
+                    // or moved into another player's PlayerGui). Keep the hidden
+                    // mapping if the server instance still exists so returning it
+                    // reuses the same client instance.
+                    let alive = server.dom.get_by_ref(r).is_some();
                     client.apply_parent(c, Ref::none());
-                    // Forget the pairs for the client copy's whole subtree.
                     let subtree: Vec<Ref> = client
                         .world_mut()
                         .map(|mut w| w.dm().subtree(c))
                         .unwrap_or_default();
                     for d in subtree {
+                        let s_ref = map.c2s.get(&d).copied();
                         map.unlink_client(d);
+                        if alive {
+                            if let Some(sr) = s_ref {
+                                map.hidden.insert(sr, d);
+                                map.hidden_client.insert(d, sr);
+                            }
+                        }
                     }
                 }
                 _ => {}
             }
         }
     }
+}
+
+/// Restores a previously hidden server instance `r` back under client parent
+/// `cp`, reusing its existing client copy, reconciling any server-side changes
+/// made while hidden, and reparenting it into `cp`.
+fn restore_hidden(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    r: Ref,
+    cp: Ref,
+    seq: u64,
+    created: &mut Vec<Ref>,
+) -> bool {
+    let Some(c) = map.hidden.remove(&r) else {
+        return false;
+    };
+    map.hidden_client.remove(&c);
+    let exists = client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(c).is_some());
+    if !exists {
+        return false;
+    }
+    let mut pairs: Vec<(Ref, Ref)> = vec![(r, c)];
+    map.link(r, c);
+    let mut stack = vec![r];
+    while let Some(sr) = stack.pop() {
+        if let Some(si) = server.dom.get_by_ref(sr) {
+            for &child_s in si.children() {
+                if let Some(child_c) = map.hidden.remove(&child_s) {
+                    map.hidden_client.remove(&child_c);
+                    if client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(child_c).is_some()) {
+                        map.link(child_s, child_c);
+                        pairs.push((child_s, child_c));
+                        stack.push(child_s);
+                    }
+                }
+            }
+        }
+    }
+    let attrs_key = ustr("Attributes");
+    let tags_key = ustr("Tags");
+    if let Some(si) = server.dom.get_by_ref(r) {
+        if let Some(Variant::Attributes(sa)) = si.properties.get(&attrs_key) {
+            let mut enc = sa.clone();
+            let mut updates: Vec<(String, Variant)> = Vec::new();
+            for (k, v) in enc.iter() {
+                if let Variant::CFrame(cf) = v {
+                    updates.push((k.clone(), Variant::CFrame(replicated_cframe(cf, true))));
+                }
+            }
+            for (k, v) in updates {
+                enc.insert(k, v);
+            }
+            if let Some(mut w) = client.world_mut() {
+                if let Some(ci) = w.dm().dom.get_by_ref_mut(c) {
+                    ci.properties.insert(attrs_key, Variant::Attributes(enc));
+                }
+            }
+        }
+    }
+    client.apply_parent_replicated(c, cp);
+    for (sr, cr) in pairs {
+        let Some(si) = server.dom.get_by_ref(sr) else { continue };
+        let cls = si.class.as_str();
+        if client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(cr).is_some_and(|ci| ci.name != si.name)) {
+            client.apply_name(cr, &si.name);
+        }
+        let props: Vec<(Ustr, Variant)> = si
+            .properties
+            .iter()
+            .filter(|(k, _)| **k != attrs_key && **k != tags_key && !is_not_replicated_prop(cls, k.as_str()))
+            .map(|(k, v)| (*k, wire_prop_variant(cls, k.as_str(), v.clone())))
+            .collect();
+        for (k, v) in props {
+            let v = remap_value(server, cr, k.as_str(), v, map);
+            let same = client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(cr).and_then(|ci| ci.properties.get(&k)) == Some(&v));
+            if !same {
+                client.apply_prop(cr, k.as_str(), v);
+            }
+        }
+        if sr != r {
+            if let Some(Variant::Attributes(sa)) = si.properties.get(&attrs_key) {
+                for (k, v) in sa.iter() {
+                    let enc = match v {
+                        Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(cf, true)),
+                        other => other.clone(),
+                    };
+                    let same = client.world_mut().is_some_and(|w| {
+                        matches!(
+                            w.d().dom.get_by_ref(cr).and_then(|ci| ci.properties.get(&attrs_key)),
+                            Some(Variant::Attributes(ca)) if ca.get(k.as_str()) == Some(&enc)
+                        )
+                    });
+                    if !same {
+                        client.apply_attr(cr, k, Some(enc));
+                    }
+                }
+            }
+        }
+        let new_children: Vec<Ref> = si
+            .children()
+            .iter()
+            .copied()
+            .filter(|ch| !map.s2c.contains_key(ch) && replicated_for(server, *ch, map.for_player))
+            .collect();
+        for ch in new_children {
+            arrive(server, client, map, ch, cr, true, seq, created);
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -2835,14 +3315,14 @@ mod tests {
             "#).eval().unwrap()
         };
 
-        // Client 1 sees its own PlayerGui/Backpack/StarterGear, both Players, Player1's leaderstats,
-        // NOT Player2's PlayerGui/Backpack, and Sword is still in Backpack (not in Workspace.Player1).
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|false");
-        // Client 2 sees its own PlayerGui/Backpack, both Players, Player1's leaderstats,
-        // NOT Player1's PlayerGui/Backpack/StarterGear!
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|false");
+        // Client 1 sees its own PlayerGui, both Players and their Backpack/StarterGear/leaderstats,
+        // NOT Player2's PlayerGui, and Sword is still in Backpack (not in Workspace.Player1).
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|false");
+        // Client 2 sees its own PlayerGui, both Players and their Backpack/StarterGear/leaderstats,
+        // NOT Player1's PlayerGui!
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|false");
 
-        // Equip Sword (move from Player1.Backpack -> Workspace.Player1): now BOTH clients see it!
+        // Equip Sword (move from Player1.Backpack -> Workspace.Player1): now BOTH clients see it in Workspace.Player1!
         {
             let mut sw = s.world_mut().unwrap();
             sw.dm().dom.transfer_within(tool, char1);
@@ -2854,10 +3334,10 @@ mod tests {
             apply(sw.d(), &c1, &mut map1, ops.clone());
             apply(sw.d(), &c2, &mut map2, ops);
         }
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|true");
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|true");
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|true");
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|true");
 
-        // Unequip Sword (move back to Player1.Backpack): Client 2 loses it, Client 1 keeps it in Backpack!
+        // Unequip Sword (move back to Player1.Backpack): leaves Workspace.Player1 on both clients.
         {
             let mut sw = s.world_mut().unwrap();
             sw.dm().dom.transfer_within(tool, p1_bp);
@@ -2869,9 +3349,9 @@ mod tests {
             apply(sw.d(), &c1, &mut map1, ops.clone());
             apply(sw.d(), &c2, &mut map2, ops);
         }
-        assert_eq!(check(&c1), "true|true|true|true|true|true|false|false|false");
-        assert_eq!(check(&c2), "true|true|false|false|false|true|true|true|false");
-        assert!(!map2.s2c.contains_key(&tool));
+        assert_eq!(check(&c1), "true|true|true|true|true|true|false|true|false");
+        assert_eq!(check(&c2), "true|true|false|true|true|true|true|true|false");
+        assert!(map2.s2c.contains_key(&tool));
         assert!(map1.s2c.contains_key(&tool));
     }
 
@@ -2972,5 +3452,71 @@ mod tests {
         map.begin_frame(1.0 / 60.0);
         map.begin_frame(1.0 / 60.0);
         assert_eq!(map.gate_client_remotes(vec![]).len(), 1);
+    }
+
+    /// A legacy union whose MeshData is a `CSGK…` key finds its mesh on the
+    /// client: CSGDictionaryService's entries replicate [verified: Studio
+    /// 0.750, a Folder put in the server's CSGDictionaryService reached the
+    /// client's].
+    #[test]
+    fn a_legacy_union_resolves_its_csg_dictionary_mesh_on_the_client() {
+        const KEY: &str = "CSGK62b5db54ca4f52fce1ca958f91edfb5c";
+        // A 1-triangle SolidMesh (version 0), as in rustudio-core's
+        // union_mesh_ignores_orphan_csgk_key_and_resolves_csg_dictionary.
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"SolidMesh");
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&3u64.to_le_bytes());
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for x in p {
+                blob.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for n in [0u64, 0, 0, 3] {
+            blob.extend_from_slice(&n.to_le_bytes());
+        }
+        blob.extend_from_slice(&[0u8, 1, 1]);
+        for _ in 0..3 {
+            blob.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let mut sd = Document::new_place();
+        let root = sd.dom.root_ref();
+        let dict = sd
+            .find_child(root, "CSGDictionaryService")
+            .unwrap_or_else(|| sd.dom.insert(root, InstanceBuilder::new("CSGDictionaryService").with_name("CSGDictionaryService")));
+        sd.dom.insert(
+            dict,
+            InstanceBuilder::new("BinaryStringValue")
+                .with_name(KEY)
+                .with_property("Value", rbx_dom_weak::types::BinaryString::from(blob)),
+        );
+        let ws = sd.workspace().unwrap();
+        let u = sd.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("LegacyUnion")
+                .with_property("MeshData", rbx_dom_weak::types::BinaryString::from(KEY.as_bytes().to_vec())),
+        );
+        sd.mark_tree(dict);
+        sd.mark_tree(u);
+        assert!(rustudio_core::mesh::union_mesh(&sd, u).is_some(), "server");
+        let (cd, map) = initial_client(&sd, "c".into());
+        assert!(rustudio_core::mesh::union_mesh(&cd, map.s2c[&u]).is_some(), "client");
+    }
+
+    /// A replicated property change counts toward Stats.DataSendKbps (as
+    /// before #147): a 1 MB string sends its instance and property ids (6
+    /// bytes) and the string (1 000 000 + 2).
+    #[test]
+    fn a_replicated_property_change_counts_toward_data_send_kbps() {
+        use crate::runtime::domains::services::perf;
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"local v = Instance.new("StringValue") v.Name = "Big" v.Parent = workspace"#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        s.lua.load("workspace.Big.Value = string.rep('x', 1000000)").exec().unwrap();
+        let before = perf::thread_bytes(true, false);
+        sync(&s, &c, &mut map, false);
+        assert_eq!(c.lua.load("return #workspace.Big.Value").eval::<i64>().unwrap(), 1_000_000);
+        assert_eq!(perf::thread_bytes(true, false) - before, 1_000_008);
     }
 }

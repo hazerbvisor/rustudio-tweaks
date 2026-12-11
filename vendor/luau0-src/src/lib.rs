@@ -197,6 +197,11 @@ impl Build {
         // may throw too, as it does.
         if config.get_compiler().is_like_msvc() {
             config.flag("/EHs");
+        } else if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none() {
+            // Build Luau VM/Compiler at -O3 in release profiles (including
+            // Android ARM64) without fast-math/omit-frame-pointer so FP
+            // determinism and crash stack unwinding stay intact.
+            config.opt_level(3);
         }
 
         // Extra compiler flags and include directories for the vendored C++.
