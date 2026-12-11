@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "name": "Rustudio",
+  "bundleIdentifier": "io.github.rippelz.rustudio",
+  "deploymentTarget": "16.0",
+  "executableTarget": "Rustudio",
+  "shortVersion": "0.10.4",
+  "buildVersion": "1",
+  "targets": [
+    {
+      "name": "Rustudio",
+      "sources": [
+        "tools/ios/Sources/IosBridge.swift",
+        "tools/ios/Sources/main.m"
+      ],
+      "swiftFlags": [
+        "-swift-version",
+        "5"
+      ],
+      "parseAsLibrary": true
+    }
+  ],
+  "nativeArtifacts": [
+    {
+      "language": "rust",
+      "path": "target/aarch64-apple-ios/release/librustudio_ios.a"
+    }
+  ],
+  "resources": [
+    {
+      "path": "api-dump.json",
+      "destination": "api-dump.json"
+    },
+    {
+      "path": "plugins",
+      "destination": "plugins"
+    }
+  ],
+  "frameworks": [
+    "AVFoundation",
+    "AudioToolbox",
+    "CFNetwork",
+    "CoreAudio",
+    "CoreFoundation",
+    "CoreGraphics",
+    "CoreHaptics",
+    "CoreText",
+    "Foundation",
+    "GameController",
+    "IOSurface",
+    "Metal",
+    "QuartzCore",
+    "Security",
+    "SystemConfiguration",
+    "UIKit",
+    "UniformTypeIdentifiers"
+  ],
+  "libraries": [
+    "z"
+  ],
+  "xcodeInfoPlist": {
+    "deviceFamilies": [
+      1,
+      2
+    ],
+    "generateLaunchScreen": true
+  }
+}
