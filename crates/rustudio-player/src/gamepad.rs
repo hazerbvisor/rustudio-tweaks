@@ -3,6 +3,7 @@
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use gilrs::{Axis, Button, Gamepad, GamepadId, Gilrs};
 use glam::{Vec2, Vec3};
+use rustudio_engine::runtime::ext::GamepadDevice;
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 const BUTTONS: [(Button, &str); 16] = [
@@ -30,10 +31,17 @@ const STICKS: [(&str, Axis, Axis); 2] = [
 ];
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+struct Slot {
+    id: GamepadId,
+    state: State,
+    keys: Vec<&'static str>,
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub struct Gamepads {
     host: Option<Gilrs>,
-    slots: [Option<(GamepadId, State)>; 8],
+    slots: [Option<Slot>; 8],
     /// The slot a simulated device's own pad holds (Device Simulator):
     /// never handed to a host pad. Its GamepadConnected / Disconnected are
     /// fired by `fire_device_changes`, in Studio's order.
@@ -64,6 +72,7 @@ impl Gamepads {
         let mut frame = Frame::default();
         if let Some(slot) = self.reserved {
             frame.connected = 1 << slot;
+            frame.devices[slot] = Some(GamepadDevice::standard());
         }
         frame
     }
@@ -89,6 +98,7 @@ pub struct Input {
 #[derive(Default)]
 pub struct Frame {
     pub connected: u8,
+    pub devices: [Option<GamepadDevice>; 8],
     pub added: u8,
     pub removed: u8,
     /// A host pad left this slot for the simulated pad: its
@@ -139,6 +149,12 @@ impl Gamepads {
             }
         }
         frame.connected = self.connected();
+        frame.devices = std::array::from_fn(|i| {
+            self.slots[i]
+                .as_ref()
+                .map(|s| s.state.device(&s.keys))
+                .or_else(|| (self.reserved == Some(i)).then(GamepadDevice::standard))
+        });
         frame
     }
 
@@ -150,13 +166,13 @@ impl Gamepads {
 
     fn sample(
         host: &Gilrs,
-        slots: &mut [Option<(GamepadId, State)>; 8],
+        slots: &mut [Option<Slot>; 8],
         reserved: Option<usize>,
         active: bool,
         frame: &mut Frame,
     ) {
         for (slot, entry) in slots.iter_mut().enumerate() {
-            if let Some((id, state)) = entry {
+            if let Some(Slot { id, state, .. }) = entry {
                 let pad = host.gamepad(*id);
                 let next = if active && pad.is_connected() {
                     State::read(pad)
@@ -171,7 +187,7 @@ impl Gamepads {
             }
         }
         for (id, pad) in host.gamepads() {
-            if slots.iter().flatten().any(|(existing, _)| *existing == id) {
+            if slots.iter().flatten().any(|s| s.id == id) {
                 continue;
             }
             let Some(slot) = free_slot(slots, reserved) else {
@@ -181,10 +197,47 @@ impl Gamepads {
             if active {
                 state.update(State::read(pad), slot, &mut frame.inputs);
             }
-            slots[slot] = Some((id, state));
+            slots[slot] = Some(Slot {
+                id,
+                state,
+                keys: supported_keys(pad),
+            });
             frame.added |= 1 << slot;
         }
     }
+}
+
+/// The KeyCodes a controller has, from gilrs's mapping for it, in Studio's
+/// order (`STANDARD_GAMEPAD_KEYS`): a button is there when gilrs maps some
+/// element of the device to it (`button_code`), a thumbstick once for each
+/// of its mapped axes (X, then Y). A d-pad reported as a hat (two axes) is
+/// there too, since gilrs's default filters turn the hat into the four
+/// DPad buttons.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn supported_keys(pad: Gamepad<'_>) -> Vec<&'static str> {
+    let hat = |axis| pad.axis_code(axis).is_some();
+    let mut stick_axes = [0usize; 2];
+    rustudio_engine::runtime::ext::STANDARD_GAMEPAD_KEYS
+        .iter()
+        .copied()
+        .filter(|key| {
+            if let Some(i) = STICKS.iter().position(|(k, _, _)| k == key) {
+                let (_, x, y) = STICKS[i];
+                let axis = if stick_axes[i] == 0 { x } else { y };
+                stick_axes[i] += 1;
+                return pad.axis_code(axis).is_some();
+            }
+            BUTTONS.iter().any(|(button, k)| {
+                k == key
+                    && (pad.button_code(*button).is_some()
+                        || match button {
+                            Button::DPadUp | Button::DPadDown => hat(Axis::DPadY),
+                            Button::DPadLeft | Button::DPadRight => hat(Axis::DPadX),
+                            _ => false,
+                        })
+            })
+        })
+        .collect()
 }
 
 /// Moves whatever holds Gamepad1 to the first free slot; returns where it
@@ -205,6 +258,28 @@ fn free_slot<T>(slots: &[Option<T>; 8], reserved: Option<usize>) -> Option<usize
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl State {
+    /// The engine's view of a pad with `keys` in this state.
+    fn device(&self, keys: &[&'static str]) -> GamepadDevice {
+        let held = BUTTONS
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| self.buttons & (1 << index) != 0)
+            .map(|(_, (_, key))| key)
+            .filter(|key| keys.contains(key))
+            .collect();
+        let axes = STICKS
+            .into_iter()
+            .zip(self.sticks)
+            .filter(|((key, _, _), _)| keys.contains(key))
+            .map(|((key, _, _), v)| (key, [v.x, v.y]))
+            .collect();
+        GamepadDevice {
+            keys: keys.to_vec(),
+            held,
+            axes,
+        }
+    }
+
     fn read(pad: Gamepad<'_>) -> Self {
         let mut result = Self::default();
         for (index, (button, _)) in BUTTONS.into_iter().enumerate() {
@@ -266,6 +341,19 @@ mod tests {
         assert_eq!(vacate_first(&mut slots), Some(2));
         assert_eq!(slots[..3], [None, Some(8), Some(7)]);
         assert_eq!(vacate_first(&mut slots), None); // (already free)
+    }
+
+    #[test]
+    fn gamepad_device_follows_supported_keys() {
+        let state = State {
+            // ButtonA (bit 0) and ButtonY (bit 3) held.
+            buttons: 0b1001,
+            sticks: [Vec2::new(0.5, 0.0), Vec2::new(0.25, 0.25)],
+        };
+        let device = state.device(&["ButtonA", "ButtonB", "Thumbstick1"]);
+        assert_eq!(device.keys, vec!["ButtonA", "ButtonB", "Thumbstick1"]);
+        assert_eq!(device.held, vec!["ButtonA"]);
+        assert_eq!(device.axes, vec![("Thumbstick1", [0.5, 0.0])]);
     }
 
     #[test]

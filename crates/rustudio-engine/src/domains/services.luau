@@ -11,16 +11,102 @@ local function fail(msg) error(msg, 0) end
 local function svc(name) return game:GetService(name) end
 
 ------------------------------------------------------------ LogService / Logger
--- "hello {name}" with context {name = "bob"} → "hello bob"; unknown keys stay.
+-- Roblox LogService template rendering: `{{` -> `{`, `}}` -> `}`, `{key}` -> context[key].
+-- Unclosed `{` or nested `{a{b}}` stays literal.
 local function render(template, context)
-	if type(context) ~= "table" then return template end
-	return (string.gsub(template, "{([^{}]*)}", function(key)
-		local v = context[key]
-		if v == nil then return nil end
-		return tostring(v)
-	end))
+	local has_ctx = type(context) == "table"
+	local out = {}
+	local i = 1
+	local len = #template
+	while i <= len do
+		local c = string.sub(template, i, i)
+		if c == "{" then
+			if string.sub(template, i + 1, i + 1) == "{" then
+				table.insert(out, "{")
+				i += 2
+			else
+				local j = i + 1
+				local nested = false
+				while j <= len do
+					local cj = string.sub(template, j, j)
+					if cj == "{" then
+						nested = true
+					elseif cj == "}" then
+						break
+					end
+					j += 1
+				end
+				if j <= len and not nested then
+					local key = string.sub(template, i + 1, j - 1)
+					local v = if has_ctx then context[key] else nil
+					if v ~= nil then
+						table.insert(out, tostring(v))
+					else
+						table.insert(out, string.sub(template, i, j))
+					end
+					i = j + 1
+				elseif j <= len and nested then
+					-- e.g. "{a{b}}": consume matching closing brace(s) literally
+					local close = j
+					if string.sub(template, close + 1, close + 1) == "}" then
+						close += 1
+					end
+					table.insert(out, string.sub(template, i, close))
+					i = close + 1
+				else
+					table.insert(out, string.sub(template, i, len))
+					break
+				end
+			end
+		elseif c == "}" then
+			if string.sub(template, i + 1, i + 1) == "}" then
+				table.insert(out, "}")
+				i += 2
+			else
+				table.insert(out, "}")
+				i += 1
+			end
+		else
+			local next_b = string.find(template, "[{}]", i)
+			if next_b then
+				table.insert(out, string.sub(template, i, next_b - 1))
+				i = next_b
+			else
+				table.insert(out, string.sub(template, i, len))
+				break
+			end
+		end
+	end
+	return table.concat(out)
 end
 
+local function sanitize_ctx(context)
+	if type(context) ~= "table" then return {} end
+	local out = {}
+	for k, v in context do
+		local sk = tostring(k)
+		local ty = typeof(v)
+		if ty == "Instance" then
+			if v.Parent then
+				out[sk] = v:GetFullName()
+			else
+				out[sk] = v.Name
+			end
+		elseif ty == "table" then
+			local mt = getmetatable(v)
+			if mt and type(mt.__tostring) == "function" then
+				out[sk] = {}
+			else
+				out[sk] = tostring(v)
+			end
+		elseif ty == "function" or ty == "thread" or ty == "userdata" then
+			out[sk] = tostring(v)
+		else
+			out[sk] = v
+		end
+	end
+	return out
+end
 local MESSAGE_TYPES = {
 	[0] = "MessageOutput", [1] = "MessageInfo", [2] = "MessageWarning", [3] = "MessageError",
 }
@@ -36,7 +122,7 @@ local function message_type(v)
 	end
 	if type(v) == "string" then
 		local ok, item = pcall(function() return Enum.MessageType[v] end)
-		if not ok then fail(string.format('Unable to cast string "%s" to MessageType', v)) end
+		if not ok then fail("Unable to cast string to MessageType") end
 		return item
 	end
 	fail("Argument 1 missing or nil")
@@ -76,7 +162,7 @@ local logger_path = setmetatable({}, { __mode = "k" })
 
 local function emit(logger, mtype, message, context)
 	local text = render(message, context)
-	local ctx = if type(context) == "table" then context else {}
+	local ctx = sanitize_ctx(context)
 	-- A logger's MessageOut fires at once, on it and on every logger above it.
 	if logger then
 		local path = logger_path[logger]
@@ -86,12 +172,12 @@ local function emit(logger, mtype, message, context)
 			path = string.match(path, "^(.*)%.[^.]*$")
 		end
 	end
-	rs.output(LEVEL[mtype.Name], text)
+	rs.output(LEVEL[mtype.Name], text, ctx)
 	return text, ctx
 end
 
 local function get_logger(parent_path, name)
-	if type(name) ~= "string" then fail("Argument 1 missing or nil") end
+	if type(name) ~= "string" then fail("missing argument #2 to 'GetLogger' (string expected)") end
 	if name == "" then fail("Logger name cannot be empty") end
 	if string.find(name, ".", 1, true) then fail("Logger name cannot contain '.'") end
 	local path = if parent_path then parent_path .. "." .. name else name
@@ -112,9 +198,9 @@ local function log_call(self, kind, a, b, c)
 		return
 	end
 	local mtype = Enum.MessageType[({ Info = "MessageInfo", Warn = "MessageWarning", Output = "MessageOutput", Error = "MessageError" })[kind]]
-	local text, ctx = emit(logger, mtype, message_arg(a, 1), b)
-	if kind == "Error" then
-		-- Studio raises a table: {message, stack, template, context}, printed as its message.
+	local text, ctx = emit(logger, mtype, message_arg(a, if logger then 2 else 1), b)
+	if kind == "Error" and not logger then
+		-- Studio LogService:Error raises a table; Logger:Error logs without throwing.
 		local err = { message = text, stack = stack_text(3), template = a, context = ctx }
 		error(setmetatable(err, { __tostring = function(e) return e.message end }), 0)
 	end
@@ -158,6 +244,7 @@ function LM.GetCore(self, name)
 end
 function LM.GetLogHistoryAsync(self, user)
 	if user == nil then fail("Argument 1 missing or nil") end
+	if typeof(user) == "Instance" then fail("Unable to cast Instance to User") end
 	-- The User object belongs to the experience's own log upload backend,
 	-- which a Play test doesn't have: the session's own history.
 	task.wait()
@@ -193,7 +280,14 @@ local function prop_check(self, fname, prop)
 end
 
 function M.IsPropertyModified(self, prop)
-	prop_check(self, "IsPropertyModified", prop)
+	local ro = prop_check(self, "IsPropertyModified", prop)
+	if ro then
+		fail(string.format("Invalid argument to IsPropertyModified(): %s.%s is read-only", self.ClassName, prop))
+	end
+	local cap = rs.prop_cap(self.ClassName, prop, false)
+	if cap then
+		fail(string.format("The current thread cannot call IsPropertyModified() on %s.%s (lacking capability %s)", self.ClassName, prop, cap))
+	end
 	local d = default_instance(self.ClassName)
 	if not d then return false end
 	if prop == "Name" then return self.Name ~= d.Name end
@@ -205,11 +299,19 @@ function M.IsPropertyModified(self, prop)
 end
 
 function M.ResetPropertyToDefault(self, prop)
+	if self.ClassName == "Path" then
+		fail("ResetPropertyToDefault() cannot be used on Path instances")
+	end
 	local ro = prop_check(self, "ResetPropertyToDefault", prop)
+	local cap = rs.prop_cap(self.ClassName, prop, true)
+	if cap then
+		fail(string.format("The current thread cannot call ResetPropertyToDefault() on %s.%s (lacking capability %s)", self.ClassName, prop, cap))
+	end
 	if ro then
 		fail(string.format("Invalid argument to ResetPropertyToDefault(): %s.%s is read-only", self.ClassName, prop))
 	end
 	if prop == "Parent" then self.Parent = nil return end
+	if self.ClassName == "Player" and prop == "FrustumStreaming" then fail("Variant cast failed") end
 	local d = default_instance(self.ClassName)
 	if not d then return end
 	local ok, def = pcall(function() return d[prop] end)
@@ -222,6 +324,13 @@ end
 -- No StyleSheet applies to the instance: its styled value is its own.
 function M.GetStyled(self, prop, selector)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
+	local cap = rs.prop_cap(self.ClassName, prop, false)
+	if cap then
+		fail(string.format("The current thread cannot call GetStyled() on '%s' (lacking capability %s)", prop, cap))
+	end
+	if __rs_get_styled then
+		return __rs_get_styled(self, prop, selector)
+	end
 	if rs.member(self.ClassName, prop) ~= "Property" then
 		fail(string.format("GetStyled(): No such property named `%s`", prop))
 	end
@@ -229,329 +338,15 @@ function M.GetStyled(self, prop, selector)
 end
 function M.GetStyledPropertyChangedSignal(self, prop)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
+	if __rs_get_styled_signal then
+		return __rs_get_styled_signal(self, prop)
+	end
 	if rs.member(self.ClassName, prop) ~= "Property" then
 		fail(prop .. " is not a valid property name.")
 	end
 	return self:GetPropertyChangedSignal(prop)
 end
 
--- QueryDescendants: the query selector language, as Roblox reads it
--- [verified: matches Roblox, error texts included]:
---   list     := complex ("," complex)*                (whitespace around ",")
---   complex  := [">" | ">>"] compound ((">" | ">>") compound)*
---               the first step defaults to ">>"; whitespace alone is NOT a
---               combinator: "Model Part" is one compound (both classes)
---   compound := filter+ with optional whitespace between filters
---   filter   := Class | "." tag | "#" name | "[" prop op value "]"
---             | "[$" attr [op value] "]" | ":not(" list ")"
---             | ":has(" list ")" (may start with a combinator)
---             | ":in-radius(" number "," list ")"
---   op       := "=" | "<" | "<=" | ">" | ">="
---   value    := '"' printable ASCII but '"' and '\' '"' | [%w_%-%.]+
--- Identifiers are [%w_%-]+. "[ClassName = X]" matches the exact class (not
--- IsA). "*" isn't part of the grammar: it reads as a compound with no filter.
--- A complex selector has at most 100 steps [verified: matches Roblox's
--- default].
-local QUERY_DEPTH_LIMIT = 100
-
-local function q_parse(s)
-	local i, n = 1, #s
-	local function peek(k) return string.sub(s, i + (k or 0), i + (k or 0)) end
-	-- The parser walks a NUL-terminated C string: an embedded "\0" ends it.
-	local nul = string.find(s, "\0", 1, true)
-	if nul then n = nul - 1 end
-	local function at_end() return i > n end
-	local function ws() i = string.match(s, "^%s*()", i) end
-	local function ident(what)
-		local id, j = string.match(s, "^([%w_%-]+)()", i)
-		if not id or j - 1 > n then fail("Expected identifier for " .. what) end
-		i = j
-		return id
-	end
-	local function token(what)
-		local v, j = string.match(s, "^([%w_%-%.]+)()", i)
-		if not v or j - 1 > n then fail("Expected " .. what) end
-		i = j
-		return v
-	end
-	local function str()
-		-- after the opening quote: printable ASCII and DEL, but '"' and '\'
-		local j = i
-		while j <= n do
-			local b = string.byte(s, j)
-			if b < 32 or b > 127 or b == 34 or b == 92 then break end
-			j += 1
-		end
-		local v = string.sub(s, i, j - 1)
-		i = j
-		if at_end() then fail("Expected '\"' to complete a string literal") end
-		if peek() ~= '"' then fail("String literal encountered an unsupported character: '" .. peek() .. "'") end
-		i += 1
-		return v
-	end
-	local list
-	local function compound()
-		local c = {}
-		while not at_end() do
-			local ch = peek()
-			if ch == "." then
-				i += 1
-				table.insert(c, { k = "tag", v = ident("a tag name") })
-			elseif ch == "#" then
-				i += 1
-				table.insert(c, { k = "name", v = ident("a name") })
-			elseif ch == "@" then
-				i += 1
-				fail("StyleQuery filters are not allowed")
-			elseif ch == "[" then
-				i += 1; ws()
-				local attr = peek() == "$"
-				if attr then i += 1 end
-				local key = ident(if attr then "an attribute name" else "a property name")
-				ws()
-				local op
-				local o = peek()
-				if o == "<" or o == ">" then
-					if peek(1) == "=" then op = o .. "="; i += 2 else op = o; i += 1 end
-				elseif o == "=" then
-					op = "="; i += 1
-				elseif not attr then
-					fail("comparison operator expected after property name")
-				end
-				local val
-				if op then
-					ws()
-					if peek() == '"' then
-						i += 1
-						val = str()
-					else
-						val = token(if attr then "an attribute value" else "a property value")
-					end
-				end
-				ws()
-				if peek() ~= "]" then fail("Expected ']' to complete a property filter") end
-				i += 1
-				if attr then
-					table.insert(c, { k = if op then "attr" else "has_attr", key = key, op = op, v = val })
-				elseif key == "ClassName" and op == "=" then
-					table.insert(c, { k = "class_is", v = val })
-				else
-					table.insert(c, { k = "prop", key = key, op = op, v = val })
-				end
-			elseif ch == ":" and peek(1) ~= ":" then
-				i += 1
-				local name = ident("a pseudo-class name")
-				if name == "not" or name == "has" then
-					ws()
-					if peek() ~= "(" then fail("'(' expected after '" .. name .. "'") end
-					i += 1
-					local inner = list(name == "has")
-					ws()
-					if peek() ~= ")" then fail("Expected ')' to complete a '" .. name .. "' filter") end
-					i += 1
-					table.insert(c, { k = name, v = inner })
-				elseif name == "in-radius" then
-					ws()
-					if peek() ~= "(" then fail("'(' expected after 'in-radius'") end
-					i += 1; ws()
-					local rtext = token("a radius")
-					ws()
-					if peek() ~= "," then
-						fail("':in-radius' requires a comma after the radius, e.g. :in-radius(20, .SafeZone)")
-					end
-					i += 1
-					local inner = list(true)
-					local r = tonumber(rtext)
-					if r == nil then fail("Invalid number '" .. rtext .. "'") end
-					if r < 0 then fail("':in-radius' radius must be non-negative, got '" .. rtext .. "'") end
-					ws()
-					if peek() ~= ")" then fail("Expected ')' to complete an 'in-radius' filter") end
-					i += 1
-					table.insert(c, { k = "radius", r = r, v = inner })
-				else
-					fail("Pseudo-class '" .. name .. "' filter is not supported")
-				end
-			elseif string.match(ch, "^[%w_%-]$") then
-				table.insert(c, { k = "class", v = ident("a class name") })
-			else
-				break
-			end
-			ws()
-		end
-		if #c == 0 then fail("Expected at least one filter") end
-		return c
-	end
-	local function complex(lead)
-		ws()
-		if peek() == ">" and not lead and not at_end() then fail("Selector cannot start with a combinator here") end
-		local steps = {}
-		while not at_end() do
-			local comb
-			if peek() == ">" then
-				if peek(1) == ">" then comb = ">>"; i += 2 else comb = ">"; i += 1 end
-				ws()
-			elseif peek() == ":" and peek(1) == ":" then
-				fail("Pseudo-instance selectors are not allowed")
-			elseif #steps > 0 then
-				break
-			else
-				comb = ">>"
-			end
-			local c = compound()
-			c.comb = comb
-			table.insert(steps, c)
-			ws()
-		end
-		if #steps > QUERY_DEPTH_LIMIT then fail("Selector depth limit of " .. QUERY_DEPTH_LIMIT .. " reached") end
-		if #steps == 0 then fail("Expected at least one combinator or a filter") end
-		return steps
-	end
-	function list(lead)
-		local out = { complex(lead) }
-		ws()
-		while peek() == "," and not at_end() do
-			i += 1
-			table.insert(out, complex(lead))
-			ws()
-		end
-		return out
-	end
-	local top = list(true)
-	if not at_end() then fail("Unexpected trailing character: '" .. peek() .. "'") end
-	return top
-end
-
--- One value against a selector's text. Booleans compare with "true"/"false",
--- numbers numerically, strings and enum items (by Name) for equality only
--- [verified: matches Roblox; enum-by-Name is an estimate].
-local function q_compare(what, key, v, op, text)
-	local t = typeof(v)
-	if t == "number" then
-		local x = tonumber(text)
-		if x == nil then fail(`Cannot compare numerical {what} {key} to a value '{text}'`) end
-		if op == "=" then return v == x
-		elseif op == "<" then return v < x
-		elseif op == "<=" then return v <= x
-		elseif op == ">" then return v > x
-		else return v >= x end
-	end
-	local Kind = if what == "property" then "Property" else "Attribute"
-	local tname = if t == "boolean" then "bool" elseif t == "EnumItem" then "enum" else t
-	if t ~= "boolean" and t ~= "string" and not (t == "EnumItem" and what == "property") then
-		fail(`{Kind} {key} of type {t} is not supported for comparison`)
-	end
-	if op ~= "=" then fail(`{Kind} {key} of type {tname} does not support ordered comparison`) end
-	if t == "boolean" then return text == (if v then "true" else "false") end
-	if t == "EnumItem" then return v.Name == text end
-	return v == text
-end
-
-local function q_position(inst)
-	-- Where an instance is for :in-radius [estimate: parts by Position,
-	-- models by pivot, attachments by WorldPosition; others are nowhere].
-	if inst:IsA("BasePart") then return inst.Position end
-	if inst:IsA("Model") then return inst:GetPivot().Position end
-	if inst:IsA("Attachment") then return inst.WorldPosition end
-	return nil
-end
-
-local q_match_complex
-local function q_any(inst, sels, root, ctx)
-	for _, steps in sels do
-		if q_match_complex(inst, steps, root, ctx) then return true end
-	end
-	return false
-end
-
-local function q_filter(inst, f, root, ctx)
-	local k = f.k
-	if k == "class" then return inst:IsA(f.v)
-	elseif k == "class_is" then return inst.ClassName == f.v
-	elseif k == "tag" then return inst:HasTag(f.v)
-	elseif k == "name" then return inst.Name == f.v
-	elseif k == "has_attr" then return inst:GetAttribute(f.key) ~= nil
-	elseif k == "attr" then
-		local v = inst:GetAttribute(f.key)
-		if v == nil then return false end
-		return q_compare("attribute", f.key, v, f.op, f.v)
-	elseif k == "prop" then
-		if rs.member(inst.ClassName, f.key) ~= "Property" then return false end
-		local ok, v = pcall(function() return inst[f.key] end)
-		if not ok then return false end
-		return q_compare("property", f.key, v, f.op, f.v)
-	elseif k == "not" then return not q_any(inst, f.v, root, ctx)
-	elseif k == "has" then
-		for _, d in inst:GetDescendants() do
-			if q_any(d, f.v, inst, ctx) then return true end
-		end
-		return false
-	elseif k == "radius" then
-		local p = q_position(inst)
-		if not p then return false end
-		-- The inner list is evaluated once per query, over the whole query.
-		local near = ctx[f]
-		if not near then
-			near = {}
-			for _, d in ctx.root:GetDescendants() do
-				if q_any(d, f.v, ctx.root, ctx) then
-					local dp = q_position(d)
-					if dp then table.insert(near, dp) end
-				end
-			end
-			ctx[f] = near
-		end
-		for _, q in near do
-			if (q - p).Magnitude <= f.r then return true end
-		end
-		return false
-	end
-	return false
-end
-
-local function q_compound(inst, c, root, ctx)
-	-- (the array part only: `c.comb` is the step's combinator)
-	for _, f in ipairs(c) do
-		if not q_filter(inst, f, root, ctx) then return false end
-	end
-	return true
-end
-
--- Does `inst` (a descendant of `root`) match `steps`, last step first?
-local function q_steps(inst, steps, k, root, ctx)
-	local c = steps[k]
-	if not q_compound(inst, c, root, ctx) then return false end
-	local p = inst.Parent
-	if k == 1 then
-		return c.comb == ">>" or p == root
-	end
-	if c.comb == ">" then
-		return p ~= nil and p ~= root and q_steps(p, steps, k - 1, root, ctx)
-	end
-	while p and p ~= root do
-		if q_steps(p, steps, k - 1, root, ctx) then return true end
-		p = p.Parent
-	end
-	return false
-end
-q_match_complex = function(inst, steps, root, ctx)
-	return q_steps(inst, steps, #steps, root, ctx)
-end
-
-function M.QueryDescendants(self, selector)
-	if type(selector) ~= "string" then fail("Argument 1 missing or nil") end
-	local ok, sels = pcall(q_parse, selector)
-	if not ok then
-		-- The selector isn't in the error (Roblox's text has none); log it.
-		rs.diag(`QueryDescendants({string.format("%q", selector)}): {sels}`)
-		fail(sels)
-	end
-	local ctx = { root = self }
-	local out = {}
-	for _, d in self:GetDescendants() do
-		if q_any(d, sels, self, ctx) then table.insert(out, d) end
-	end
-	return out
-end
 
 ---------------------------------------------------------------- RunService binds
 -- BindToSimulation / BindToAnimation.
@@ -795,7 +590,14 @@ local function v2(v) return { v.X, v.Y, 0 } end
 function M.SmoothDamp(self, cur, target, vel, smooth, max_speed, dt)
 	local ty = typeof(cur)
 	if not SMOOTH_TYPES[ty] then smooth_unsupported(cur) end
-	cast(target, ty); cast(vel, ty)
+	cast(target, ty)
+	-- Roblox's CFrame SmoothDamp also accepts a Vector3 velocity (used by
+	-- Roblox's official FPS / Laser Tag AimAdjuster template, which initializes
+	-- `subjectVelocity = Vector3.zero`), treating it as linear velocity with
+	-- zero initial angular velocity.
+	if not (ty == "CFrame" and typeof(vel) == "Vector3") then
+		cast(vel, ty)
+	end
 	if type(smooth) ~= "number" then fail("Argument 4 missing or nil") end
 	max_speed = if max_speed == nil then math.huge else (tonumber(max_speed) or fail("Unable to cast to float"))
 	dt = if dt == nil then rs.frame_dt() else (tonumber(dt) or fail("Unable to cast to float"))
@@ -818,9 +620,14 @@ function M.SmoothDamp(self, cur, target, vel, smooth, max_speed, dt)
 	-- rotation vector of cur·conj(target) toward zero, the result being
 	-- exp(v)·target; its angular velocity is kept in the velocity CFrame's
 	-- first matrix row (R00, R01, R02), the rest of that matrix passed
-	-- through untouched (so an identity velocity starts at (1, 0, 0), as in
-	-- Studio).
-	local vc = { vel:GetComponents() }
+	-- through untouched (so an identity CFrame velocity starts at (1, 0, 0),
+	-- while a Vector3 velocity supplies linear velocity with (0, 0, 0) angular).
+	local vc
+	if typeof(vel) == "Vector3" then
+		vc = { vel.X, vel.Y, vel.Z, 0, 0, 0, 0, 1, 0, 0, 0, 1 }
+	else
+		vc = { vel:GetComponents() }
+	end
 	local tq = quat_of(target)
 	local rel = qmul(quat_of(cur), { -tq[1], -tq[2], -tq[3], tq[4] })
 	local rv, av = damp_vec(qlog(rel), { 0, 0, 0 }, { vc[4], vc[5], vc[6] }, smooth, max_speed, dt)
@@ -886,6 +693,210 @@ function M.tag_check(added, removed)
 	-- Studio keeps a tag once it has been used: removing it from its last
 	-- instance doesn't fire TagRemoved (checked in a Run test).
 	local _ = removed
+end
+
+-- CollectionService:CreateCollection / GetCollections / CollectionHandle
+-- (adapted from `roblox-engine-emulator` `src/lua/services.luau`).
+local col_handles = setmetatable({}, { __mode = "k" })
+local col_list = {}
+local col_next_id = 0
+local col_callbacks = { OnAdded = true, OnRemoved = true, OnChanged = true, OnItemAdded = true, OnItemRemoved = true }
+
+local function col_compute(entry)
+	local members = {}
+	local order = {}
+	local root = entry.root
+	local ctx = { root = root }
+	for _, d in root:GetDescendants() do
+		if q_any(d, entry.sels, root, ctx) then
+			members[d] = true
+			table.insert(order, d)
+		end
+	end
+	return members, order
+end
+
+local function col_refresh_one(entry)
+	if entry.dead then return end
+	if rs.is_destroyed(entry.root) then
+		entry.dead = true
+		entry.members = {}
+		entry.count = 0
+		return
+	end
+	local next_m, next_order = col_compute(entry)
+	local prev_m = entry.members
+	local added, removed = {}, {}
+	for _, inst in next_order do
+		if not prev_m[inst] then table.insert(added, inst) end
+	end
+	for inst in prev_m do
+		if not next_m[inst] then table.insert(removed, inst) end
+	end
+	entry.members = next_m
+	entry.count = #next_order
+	if #added > 0 or #removed > 0 then
+		local cbs = entry.cbs
+		if cbs.OnAdded then
+			for _, inst in added do task.spawn(cbs.OnAdded, inst) end
+		end
+		if cbs.OnItemAdded then
+			for _, inst in added do task.spawn(cbs.OnItemAdded, inst) end
+		end
+		if cbs.OnRemoved then
+			for _, inst in removed do task.spawn(cbs.OnRemoved, inst) end
+		end
+		if cbs.OnItemRemoved then
+			for _, inst in removed do task.spawn(cbs.OnItemRemoved, inst) end
+		end
+		if cbs.OnChanged then
+			task.spawn(cbs.OnChanged)
+		end
+	end
+end
+
+function M.collections_step()
+	local alive = 0
+	for id, entry in col_list do
+		if entry.dead then
+			col_list[id] = nil
+		else
+			col_refresh_one(entry)
+			if entry.dead then
+				col_list[id] = nil
+			else
+				alive += 1
+			end
+		end
+	end
+	if alive == 0 then
+		rs.mark_collections(false)
+	end
+end
+
+local function col_self(name, ...)
+	local h = (...)
+	local entry = col_handles[h]
+	if entry then return entry end
+	if select("#", ...) == 0 then
+		error("missing argument #1 to '" .. name .. "' (CollectionHandle expected)", 3)
+	end
+	error("invalid argument #1 to '" .. name .. "' (CollectionHandle expected, got " .. typeof(h) .. ")", 3)
+end
+
+local col_methods = {
+	GetCount = function(...)
+		local entry = col_self("GetCount", ...)
+		if entry.dead then fail("Collection does not exist") end
+		return entry.count
+	end,
+	Destroy = function(...)
+		local entry = col_self("Destroy", ...)
+		if entry.dead then fail("Collection does not exist") end
+		entry.dead = true
+		entry.members = {}
+		entry.count = 0
+		col_list[entry.id] = nil
+	end,
+}
+
+function M.CreateCollection(self, ...)
+	local nargs = select("#", ...)
+	local query, root = ...
+	if root == nil then
+		root = workspace
+	elseif typeof(root) ~= "Instance" then
+		fail("Unable to cast value to Object")
+	end
+	if nargs < 1 or query == nil then
+		fail("Argument 1 missing or nil")
+	end
+	local qstr
+	if type(query) == "string" then
+		qstr = query
+	elseif type(query) == "number" then
+		qstr = tostring(query)
+	elseif type(query) == "table" then
+		qstr = "*"
+	else
+		qstr = tostring(query)
+	end
+	local ok, sels = pcall(q_parse, qstr)
+	if not ok then
+		fail(sels)
+	end
+	col_next_id += 1
+	local id = col_next_id
+	local entry = {
+		id = id,
+		query = qstr,
+		root = root,
+		sels = sels,
+		members = {},
+		count = 0,
+		dead = false,
+		cbs = {},
+		handle = nil,
+	}
+	local members, order = col_compute(entry)
+	entry.members = members
+	entry.count = #order
+	local handle = newproxy(true)
+	local mt = getmetatable(handle)
+	mt.__type = "CollectionHandle"
+	mt.__tostring = function() return "Collection" end
+	mt.__metatable = "The metatable is locked"
+	mt.__index = function(_, key)
+		if type(key) ~= "string" then
+			error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
+		end
+		if key == "Query" then
+			if entry.dead then fail("Collection does not exist") end
+			return entry.query
+		elseif key == "Root" then
+			if entry.dead then fail("Collection does not exist") end
+			return entry.root
+		end
+		local m = col_methods[key]
+		if m == nil then
+			fail(key .. " is not a valid member of CollectionHandle")
+		end
+		return m
+	end
+	mt.__newindex = function(_, key, val)
+		if key == "Query" or key == "Root" then
+			fail("Collection." .. key .. " is read-only and cannot be written to")
+		elseif type(val) ~= "function" then
+			fail("Expected function, got " .. typeof(val))
+		elseif type(key) ~= "string" or string.sub(key, 1, 2) ~= "On" then
+			fail(tostring(key) .. " is not a valid signal name, must start with 'On'")
+		elseif not col_callbacks[key] then
+			fail(key .. " cannot be assigned to")
+		elseif entry.cbs[key] then
+			fail("Callback " .. key .. " already assigned")
+		end
+		if entry.dead then fail("Collection does not exist") end
+		entry.cbs[key] = val
+	end
+	entry.handle = handle
+	col_handles[handle] = entry
+	col_list[id] = entry
+	rs.mark_collections(true)
+	return handle
+end
+
+function M.GetCollections(self, ...)
+	if select("#", ...) < 1 then fail("Argument 1 missing or nil") end
+	local inst = ...
+	if inst == nil then return {} end
+	if typeof(inst) ~= "Instance" then fail("Unable to cast value to Object") end
+	local out = {}
+	for _, entry in col_list do
+		if not entry.dead and entry.members[inst] then
+			table.insert(out, entry.handle)
+		end
+	end
+	return out
 end
 
 ------------------------------------------------------------ yielding misc

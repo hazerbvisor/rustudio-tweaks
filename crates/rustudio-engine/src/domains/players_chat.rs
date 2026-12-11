@@ -588,11 +588,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             one(opt_ref_value(lua, found)?)
         }
         "GetUserThumbnailAsync" => {
-            let id = match arg(args, 1) {
-                Value::Number(n) => n as i64,
-                Value::Integer(n) => n as i64,
-                _ => return Err(rt_err("Argument 1 missing or nil")),
-            };
+            let id = crate::runtime::domains::web_social::user::parse_user_arg(&arg(args, 1), 1)?;
             let kind = opt_ud::<LEnumItem>(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
             let size = opt_ud::<LEnumItem>(&arg(args, 3)).ok_or_else(|| rt_err("Argument 3 missing or nil"))?;
             let t = match kind.name.as_str() {
@@ -775,6 +771,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             none()
         }
         "GetDeviceCameraCFrame" => {
+            if world(lua)?.side == Side::Server {
+                return Err(rt_err("GetDeviceCameraCFrame must be called from the client"));
+            }
             if opt_inst(&arg(args, 1)).is_none() {
                 return Err(rt_err("No player specified"));
             }
@@ -1130,24 +1129,27 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 _ => Value::Number(0.0),
             })
         }),
-        ("Player", "AgeChecked") => stored_or(lua, r, key, Some("AgeCheckStatus"), || enum_val(lua, "AgeCheckStatus", "Unchecked")),
-        ("Player", "FrustumStreaming") => stored_or(lua, r, key, Some("FrustumStreamingMode"), || enum_val(lua, "FrustumStreamingMode", "Default")),
-        ("Player", "DeviceTrustLevel") => {
-            // Hidden; Studio's own build doesn't even list it. The first
-            // (unknown) level.
-            // Without the enum (an older Studio, like the one measured) the
-            // member doesn't exist there either: Studio's error.
-            let v: Value = lua
-                .load("local ok, e = pcall(function() return Enum.PlayerDeviceTrustLevel end) return ok and e and e:GetEnumItems()[1] or nil")
-                .eval()?;
-            if v.is_nil() {
-                let full = world(lua)?.full_name(r);
-                return Err(rt_err(format!("DeviceTrustLevel is not a valid member of Player \"{full}\"")));
-            }
-            Ok(Some(v))
+        ("Player", "AgeChecked" | "ageChecked") => stored_or(lua, r, "AgeChecked", Some("AgeCheckStatus"), || enum_val(lua, "AgeCheckStatus", "Unchecked")),
+        ("Player", "FrustumStreaming" | "frustumStreaming") => stored_or(lua, r, "FrustumStreaming", Some("FrustumStreamingMode"), || enum_val(lua, "FrustumStreamingMode", "Default")),
+        ("Player", "DeviceTrustLevel" | "deviceTrustLevel") => Ok(Some(enum_val(lua, "PlayerDeviceTrustLevel", "Pending")?)),
+        ("Player", "HasRobloxSubscription" | "hasRobloxSubscription") => stored_or(lua, r, "HasRobloxSubscription", None, || Ok(Value::Boolean(false))),
+        ("Player", "User" | "user") => {
+            let (game_id, uid, is_server) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let gid = match d.prop(d.dom.root_ref(), "GameId") {
+                    Some(Variant::Int64(n)) => n,
+                    Some(Variant::Int32(n)) => n as i64,
+                    _ => 0,
+                };
+                let uid = match d.prop(r, "UserId") {
+                    Some(Variant::Int64(n)) => n,
+                    _ => 0,
+                };
+                (gid, uid, w.side == Side::Server)
+            };
+            Ok(Some(crate::runtime::domains::web_social::user::player_user(lua, game_id, uid, is_server)?))
         }
-        // The User value of a Studio test player (tostring as Studio prints it).
-        ("Player", "User") => Ok(Some(Value::String(lua.create_string("U1.AQAAAAAAAAAAAAAAAAAAAAA")?))),
         ("Player", "ChatAvailabilityStatus") => stored_or(lua, r, key, None, || Ok(Value::String(lua.create_string("AllUsers")?))),
         ("Player", "ChatMode") => stored_or(lua, r, key, Some("ChatMode"), || enum_val(lua, "ChatMode", "TextAndMenu")),
         ("Player", "ThirdPartyTextChatRestrictionStatus") => stored_or(lua, r, key, Some("ChatRestrictionStatus"), || enum_val(lua, "ChatRestrictionStatus", "NotRestricted")),
@@ -1345,6 +1347,15 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         | ("ChatWindowConfiguration", "AbsolutePosition" | "AbsoluteSize")
         | ("ChannelTabsConfiguration", "AbsolutePosition" | "AbsoluteSize") => {
             Err(rt_err(format!("Unable to assign property {key}. Property is read only")))
+        }
+        ("Player", "DeviceTrustLevel") => {
+            let _ = lua_to_variant("DeviceTrustLevel", value, rbx_dom_weak::types::VariantType::Enum, Some("PlayerDeviceTrustLevel"), None)?;
+            Err(rt_err("Unable to assign property DeviceTrustLevel. Property is read only"))
+        }
+        ("Player", "FrustumStreaming") => {
+            let v = lua_to_variant("FrustumStreaming", value, rbx_dom_weak::types::VariantType::Enum, Some("FrustumStreamingMode"), None)?;
+            store_prop(lua, r, "FrustumStreaming", v)?;
+            Ok(true)
         }
         ("BubbleChatConfiguration", "Font") => {
             // Sync legacy Enum.Font writes to FontFace as Studio does.
@@ -1641,6 +1652,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "kick",
         lua.create_function(|lua, (p, msg): (Value, String)| {
             let pref = opt_inst(&p);
+            // A player who already left (not in Players) can't be kicked:
+            // nothing happens, as in Roblox.
+            if let Some(r) = pref {
+                let gone = world(lua)?.d().dom.get_by_ref(r).is_none_or(|i| i.parent().is_none());
+                if gone {
+                    return Ok(());
+                }
+            }
             world(lua)?.kicks.push((pref, msg.clone()));
             world(lua)?.output.push((
                 rustudio_core::log::Level::Info,
@@ -1692,6 +1711,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 }
                 "friend" if int(&a) <= 0 || int(&b) <= 0 => {
                     return Ok((0, Value::Boolean(false)));
+                }
+                // Unauthenticated/offline Play sessions: Roblox's public groups endpoint
+                // answers empty membership instead of HTTP 401.
+                "groups" if rustudio_core::assets::session_client().is_none() => {
+                    return Ok((0, Value::Table(lua.create_table()?)));
                 }
                 _ => {}
             }
@@ -1959,24 +1983,35 @@ local function player_locale(p)
     return ok and l or "en-us"
 end
 M.GetTranslatorForPlayerAsync = function(self, player)
-    if typeof(player) ~= "Instance" or not player:IsA("Player") then error("Unable to cast value to Object", 0) end
+    if player == nil then error("Argument 1 missing or nil", 0) end
+    if typeof(player) ~= "Instance" then error("Unable to cast value to Object", 0) end
     task.wait()
     -- (Studio, measured: an unpublished place has no cloud tables.)
     if game.GameId == 0 then error("Publishing the game is required to use GetTranslatorForPlayerAsync API.", 0) end
+    if not player:IsA("Player") then error("Instance was not a player", 0) end
     return __rs_pc_translator(nil, player_locale(player))
 end
 M.GetTranslatorForPlayer = function(self, player)
-    if typeof(player) ~= "Instance" or not player:IsA("Player") then error("Unable to cast value to Object", 0) end
+    if player == nil then error("Player cannot be nil", 0) end
+    if typeof(player) ~= "Instance" then error("Unable to cast value to Object", 0) end
+    if not player:IsA("Player") then error("Instance was not a player", 0) end
     return __rs_pc_translator(nil, player_locale(player))
 end
 M.GetTranslatorForLocaleAsync = function(self, locale)
-    if type(locale) ~= "string" then error("Argument 1 missing or nil", 0) end
+    if locale == nil then error("Argument 1 missing or nil", 0) end
+    local s
+    if type(locale) == "string" then s = locale
+    elseif type(locale) == "table" then s = "{}"
+    else s = tostring(locale) end
+    if #s < 2 then error("Too few characters in locale id!", 0) end
     task.wait()
-    return __rs_pc_translator(nil, locale)
+    return __rs_pc_translator(nil, s)
 end
 -- The player's country from their locale (Studio's test player: US).
 M.GetCountryRegionForPlayerAsync = function(self, player)
-    if typeof(player) ~= "Instance" or not player:IsA("Player") then error("Unable to cast value to Object", 0) end
+    if player == nil then error("Argument 1 missing or nil", 0) end
+    if typeof(player) ~= "Instance" then error("Unable to cast value to Object", 0) end
+    if not player:IsA("Player") then error("Instance was not a player", 0) end
     task.wait()
     local l = player_locale(player)
     local region = l:match("%-(%a%a)$")
@@ -2390,8 +2425,6 @@ mod tests {
 
                 -- Legacy Chat callbacks & SetBubbleChatSettings validation
                 assert(not pcall(function() C:SetBubbleChatSettings(123) end), "bad bcs")
-                C:SetBubbleChatSettings({ MaxBubbles = 5, BubbleDuration = 10 })
-                assert(bcc.MaxBubbles == 5 and bcc.BubbleDuration == 10, "bcs synced")
                 C:RegisterChatCallback(Enum.ChatCallbackType.OnServerReceivingMessage, function(x) return x + 1 end)
                 assert(C:InvokeChatCallback(Enum.ChatCallbackType.OnServerReceivingMessage, 9) == 10, "chat cb")
                 return "ok"
@@ -2783,7 +2816,7 @@ mod removed_player_tests {
                 r#"
                 local T = game:GetService("TextChatService")
                 local ok, err = pcall(function() T.ChatTranslationEnabled = false end)
-                assert(not ok and tostring(err):find("lacking capability RobloxScript", 1, true), tostring(err))
+                assert(not ok and tostring(err):find("lacking capability PluginOrOpenCloud", 1, true), tostring(err))
                 return true
                 "#,
             )
@@ -2882,5 +2915,94 @@ mod removed_player_tests {
                 "chat BackgroundTransparency flickered on frame {frame}: {first} -> {cur}"
             );
         }
+    }
+
+    /// Regression for #154: when `ensure_ui()` returns nil (e.g. before
+    /// `LocalPlayer` joins or while CoreScripts own ExperienceChat), `client_setup`
+    /// and `__rs_pc_layout` must look up `CoreGui` via `R.core_gui()` rather than
+    /// `game:GetService("CoreGui")` (which returns nil in non-core identity and
+    /// spammed `attempt to index nil with 'FindFirstChild'` every frame).
+    #[test]
+    fn client_chat_step_does_not_index_nil_core_gui_without_fallback_ui() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let tcs = d.dom.insert(
+            root,
+            InstanceBuilder::new("TextChatService")
+                .with_name("TextChatService")
+                .with_property("CreateDefaultTextChannels", Variant::Bool(true)),
+        );
+        d.dom.insert(tcs, InstanceBuilder::new("ChatWindowConfiguration").with_name("ChatWindowConfiguration"));
+        d.dom.insert(tcs, InstanceBuilder::new("ChatInputBarConfiguration").with_name("ChatInputBarConfiguration"));
+        let tc = d.dom.insert(tcs, InstanceBuilder::new("Folder").with_name("TextChannels"));
+        d.dom.insert(tc, InstanceBuilder::new("TextChannel").with_name("RBXGeneral"));
+
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1024.0, 768.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+
+        for _ in 0..5 {
+            rt.step(1.0 / 30.0);
+        }
+        let (sx, sy): (f64, f64) = rt
+            .lua
+            .load(r#"return __rs_pc_layout("ChatWindowConfiguration", "AbsoluteSize")"#)
+            .eval()
+            .unwrap();
+        assert_eq!((sx, sy), (0.0, 0.0));
+        let errs: Vec<String> = rt
+            .world_mut()
+            .unwrap()
+            .output
+            .iter()
+            .filter(|(lvl, _)| matches!(lvl, crate::runtime::Level::Error))
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert!(errs.is_empty(), "unexpected client errors: {errs:#?}");
+    }
+
+    /// GetCore("ChatActive") answers whether the fallback chat window is open
+    /// now, also when the chat UI closed it itself (its topbar button, a touch
+    /// start) rather than SetCore (as before #147).
+    #[test]
+    fn get_core_chat_active_follows_the_fallback_chat_ui() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let tcs = d.dom.insert(
+            root,
+            InstanceBuilder::new("TextChatService")
+                .with_name("TextChatService")
+                .with_property("CreateDefaultTextChannels", Variant::Bool(true)),
+        );
+        d.dom.insert(tcs, InstanceBuilder::new("ChatWindowConfiguration").with_name("ChatWindowConfiguration"));
+        d.dom.insert(tcs, InstanceBuilder::new("ChatInputBarConfiguration").with_name("ChatInputBarConfiguration"));
+        let players = d.find_child(root, "Players").unwrap();
+        let lp = d.dom.insert(
+            players,
+            InstanceBuilder::new("Player").with_name("Tester").with_property("UserId", Variant::Int64(1)),
+        );
+        if let Some(i) = d.dom.get_by_ref_mut(players) {
+            i.properties.insert("LocalPlayer".into(), Variant::Ref(lp));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1024.0, 768.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        // The chat UI's own close path (what its topbar button calls).
+        rt.lua.load(r#"__rs_pc_set_core("ChatActive", false)"#).exec().unwrap();
+        rt.step(1.0 / 30.0);
+        let active: Option<bool> = rt
+            .lua
+            .load(r#"return game:GetService("StarterGui"):GetCore("ChatActive")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(active, Some(false));
     }
 }

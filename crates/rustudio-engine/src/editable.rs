@@ -248,17 +248,56 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     t.set(
         "fromAssetId",
-        lua.create_function(|_, id: Value| {
-            let n = num(&id).ok_or_else(|| rt_err("Content.fromAssetId: number expected"))?;
-            Ok(LContent(Content::from(format!("rbxassetid://{}", n as u64))))
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if args.is_empty() {
+                return Err(rt_err("Invalid number of arguments."));
+            }
+            let v = &args[0];
+            let n = match v {
+                Value::Number(n) => Some(*n),
+                Value::Integer(n) => Some(*n as f64),
+                Value::String(_) => lua.coerce_number(v.clone())?,
+                _ => None,
+            };
+            let Some(n) = n else {
+                return Err(crate::cmeta::located(format!(
+                    "invalid argument #1 to 'fromAssetId' (number expected, got {})",
+                    crate::cmeta::type_name(v)
+                )));
+            };
+            if !n.is_finite() {
+                return Err(rt_err("Invalid id. Expected a finite value."));
+            }
+            const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+            let rounded = n.round();
+            let id = if rounded > LIMIT || rounded < -LIMIT {
+                0
+            } else if rounded == LIMIT {
+                i64::MIN
+            } else {
+                rounded as i64
+            };
+            Ok(LContent(Content::from(format!("rbxassetid://{id}"))))
         })?,
     )?;
     t.set(
         "fromObject",
-        lua.create_function(|_, obj: Value| {
-            let r = opt_inst(&obj).filter(|r| is_editable_image(*r) || is_editable_mesh(*r)).ok_or_else(|| {
-                rt_err("Content.fromObject: EditableImage or EditableMesh expected")
-            })?;
+        lua.create_function(|_, args: mlua::Variadic<Value>| {
+            if args.is_empty() {
+                return Err(rt_err("Invalid number of arguments."));
+            }
+            let obj = &args[0];
+            if obj.is_nil() {
+                return Err(rt_err("Expected Object, got nil."));
+            }
+            let r = opt_inst(obj)
+                .filter(|r| is_editable_image(*r) || is_editable_mesh(*r))
+                .ok_or_else(|| {
+                    crate::cmeta::located(format!(
+                        "invalid argument #1 to 'fromObject' (Object expected, got {})",
+                        crate::cmeta::type_name(obj)
+                    ))
+                })?;
             Ok(LContent(Content::from_referent(r)))
         })?,
     )?;
@@ -534,32 +573,84 @@ fn add_mesh(lua: &Lua, m: Mesh) -> mlua::Result<Value> {
     inst_value(lua, r)
 }
 
-fn content_arg(args: &MultiValue, i: usize, what: &str) -> mlua::Result<Content> {
-    content_of(&arg(args, i)).ok_or_else(|| rt_err(format!("{what}: Content expected")))
+fn cast_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "bool",
+        Value::Integer(_) | Value::Number(_) => "double",
+        Value::String(_) => "string",
+        Value::Table(t) => {
+            if t.raw_len() > 0 || t.clone().pairs::<Value, Value>().next().is_none() {
+                "Array"
+            } else {
+                "Dictionary"
+            }
+        }
+        Value::UserData(u) => {
+            if u.borrow::<LInst>().is_ok() {
+                "Instance"
+            } else if u.borrow::<LContent>().is_ok() {
+                "Content"
+            } else if u.borrow::<LVector2>().is_ok() {
+                "Vector2"
+            } else if u.borrow::<LVector3>().is_ok() {
+                "Vector3"
+            } else {
+                "value"
+            }
+        }
+        _ => "value",
+    }
+}
+
+fn content_arg(args: &MultiValue, i: usize, _what: &str) -> mlua::Result<Content> {
+    let v = arg(args, i);
+    if v.is_nil() {
+        return Err(rt_err(format!("Argument {i} missing or nil")));
+    }
+    content_of(&v).ok_or_else(|| rt_err(format!("Unable to cast {} to Content", cast_type_name(&v))))
 }
 
 fn asset_call(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
         "CreateEditableMesh" => {
-            let fixed = field(&arg(args, 1), "FixedSize") == Value::Boolean(true);
-            one(add_mesh(lua, { let mut m = Mesh::default(); m.fixed = fixed; m })?)
+            let opt = arg(args, 1);
+            if !opt.is_nil() && !matches!(opt, Value::Table(_)) {
+                return Err(rt_err(format!("Unable to cast {} to Dictionary", cast_type_name(&opt))));
+            }
+            // CreateEditableMesh always creates a resizable (FixedSize=false) mesh in Roblox.
+            one(add_mesh(lua, Mesh::default())?)
         }
         "CreateEditableImage" => {
-            let size = v2(&field(&arg(args, 1), "Size")).unwrap_or(Vec2::splat(512.0));
-            if !(size.x >= 1.0 && size.y >= 1.0 && size.x <= 1024.0 && size.y <= 1024.0) {
-                return Err(rt_err("CreateEditableImage: Size must be between 1 and 1024"));
+            let opt = arg(args, 1);
+            if !opt.is_nil() && !matches!(opt, Value::Table(_)) {
+                return Err(rt_err(format!("Unable to cast {} to Dictionary", cast_type_name(&opt))));
             }
-            let (w, h) = (size.x as u32, size.y as u32);
+            let raw_size = v2(&field(&opt, "Size")).unwrap_or(Vec2::splat(512.0));
+            let sx = raw_size.x.floor();
+            let sy = raw_size.y.floor();
+            if sx < 1.0 || sy < 1.0 {
+                return Err(rt_err("AssetService:CreateEditableImage expects size.X and size.Y to be positive"));
+            }
+            if sx > 1024.0 || sy > 1024.0 {
+                return Err(rt_err("AssetService:CreateEditableImage expects size.X and size.Y to be less than 1024"));
+            }
+            let (w, h) = (sx as u32, sy as u32);
             one(add_image(lua, new_image(w, h, vec![0; (w * h * 4) as usize]))?)
         }
         "CreateEditableMeshAsync" => {
             let c = content_arg(args, 1, name)?;
-            let fixed = field(&arg(args, 2), "FixedSize") == Value::Boolean(true);
+            let opt = arg(args, 2);
+            if !opt.is_nil() && !matches!(opt, Value::Table(_)) {
+                return Err(rt_err(format!("Unable to cast {} to Dictionary", cast_type_name(&opt))));
+            }
+            let fixed = field(&opt, "FixedSize") != Value::Boolean(false);
             let mut m = match c.value() {
                 ContentType::Object(r) => with(|s| s.meshes.get(r).map(|m| lock(m).clone()))
                     .ok_or_else(|| rt_err("CreateEditableMeshAsync: the object is not an EditableMesh"))?,
-                ContentType::Uri(u) => mesh_from_uri(u)?,
-                _ => return Err(rt_err("CreateEditableMeshAsync: empty Content")),
+                ContentType::Uri(u) if u.is_empty() => return Err(rt_err("Failed to load mesh ")),
+                ContentType::Uri(u) => mesh_from_uri(u).map_err(|_| rt_err(format!("Failed to load mesh {u}")))?,
+                _ => return Err(rt_err("Failed to load mesh ")),
             };
             m.fixed = fixed;
             one(add_mesh(lua, m)?)
@@ -594,40 +685,82 @@ fn asset_call(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<MultiVal
 
 // ------------------------------------------------------------------ images
 
+/// Channel / opacity quantization matching Roblox's EditableImage draw methods
+/// (adapted from `roblox-engine-emulator` `src/lua/services.luau`).
+fn draw_channel(val: f64) -> f32 {
+    let scaled = val * 256.0;
+    let trunc = if scaled < 0.0 { scaled.ceil() } else { scaled.floor() } as i64;
+    let clamped = trunc.min(255).rem_euclid(256) as u8;
+    f32::from(clamped) / 255.0
+}
+
 fn rgba_of(color: &Value, transparency: &Value) -> [f32; 4] {
     let c = opt_ud::<LColor3>(color).map(|c| c.0).unwrap_or([1.0; 3]);
-    let a = 1.0 - num(transparency).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-    [c[0], c[1], c[2], a]
+    let tr = num(transparency).unwrap_or(0.0);
+    [
+        draw_channel(f64::from(c[0])),
+        draw_channel(f64::from(c[1])),
+        draw_channel(f64::from(c[2])),
+        draw_channel(1.0 - tr),
+    ]
 }
 
 /// ImageCombineType: BlendSourceOver 1 (default), Overwrite 2, Add 3,
 /// Multiply 4, AlphaBlend 5, Subtract 7.
+/// Adapted from `roblox-engine-emulator` `src/images.rs::combine`.
 fn blend(dst: &mut [u8], src: [f32; 4], mode: u32) {
-    let d = [dst[0] as f32 / 255.0, dst[1] as f32 / 255.0, dst[2] as f32 / 255.0, dst[3] as f32 / 255.0];
-    let a = src[3];
-    let out = match mode {
-        2 => src,
-        3 => [d[0] + src[0] * a, d[1] + src[1] * a, d[2] + src[2] * a, d[3]],
-        4 => [
-            d[0] * (1.0 - a + src[0] * a),
-            d[1] * (1.0 - a + src[1] * a),
-            d[2] * (1.0 - a + src[2] * a),
-            d[3],
-        ],
-        7 => [d[0] - src[0] * a, d[1] - src[1] * a, d[2] - src[2] * a, d[3]],
+    blend_ex(dst, src, mode, false, 1.0);
+}
+
+fn blend_ex(dst: &mut [u8], src: [f32; 4], mode: u32, solid: bool, coverage: f32) {
+    let byte = |x: f32| (x * 255.0).clamp(0.0, 255.0) as u8;
+    let unit = |b: u8| f32::from(b) / 255.0;
+    if coverage < 1.0 {
+        if mode == 2 {
+            let out = [0, 1, 2, 3].map(|i| byte(unit(dst[i]) + (src[i] - unit(dst[i])) * coverage));
+            dst[0..4].copy_from_slice(&out);
+            return;
+        }
+        blend_ex(dst, [src[0], src[1], src[2], src[3] * coverage], mode, solid, 1.0);
+        return;
+    }
+    let d = [unit(dst[0]), unit(dst[1]), unit(dst[2]), unit(dst[3])];
+    let (sa, da) = (src[3], d[3]);
+    let src_bytes = || [
+        (src[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (src[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (src[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (src[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+    ];
+    let out: [u8; 4] = match mode {
+        2 => src_bytes(), // Overwrite
+        5 => {
+            let inv = 1.0 - sa;
+            [0, 1, 2, 3].map(|i| byte(d[i].mul_add(inv, src[i] * sa)))
+        }
+        3 | 7 => {
+            let s = src_bytes();
+            let sign: i32 = if mode == 3 { 1 } else { -1 };
+            let c = |i: usize| (i32::from(dst[i]) + sign * (i32::from(s[i]) * i32::from(s[3]) / 255)).clamp(0, 255) as u8;
+            [c(0), c(1), c(2), (i32::from(dst[3]) + sign * i32::from(s[3])).clamp(0, 255) as u8]
+        }
+        4 => {
+            let s = src_bytes();
+            [0, 1, 2, 3].map(|i| ((u32::from(s[i]) * u32::from(dst[i]) + 254) / 255) as u8)
+        }
         _ => {
-            let oa = a + d[3] * (1.0 - a);
-            if oa <= 1e-6 {
-                [0.0; 4]
+            let inv = 1.0 - sa;
+            let oa = da.mul_add(inv, sa);
+            if oa <= 0.0 {
+                let kept = if solid { src_bytes() } else { [dst[0], dst[1], dst[2], dst[3]] };
+                [kept[0], kept[1], kept[2], 0]
             } else {
-                let f = |s: f32, t: f32| (s * a + t * d[3] * (1.0 - a)) / oa;
-                [f(src[0], d[0]), f(src[1], d[1]), f(src[2], d[2]), oa]
+                let c = |i: usize| byte((d[i] * da).mul_add(inv, src[i] * sa) / oa);
+                [c(0), c(1), c(2), byte(oa)]
             }
         }
     };
-    for k in 0..4 {
-        dst[k] = (out[k].clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
+    dst[0..4].copy_from_slice(&out);
 }
 
 fn edit_pixels<R>(r: Ref, f: impl FnOnce(u32, u32, &mut Vec<u8>) -> R) -> mlua::Result<R> {
@@ -639,27 +772,89 @@ fn edit_pixels<R>(r: Ref, f: impl FnOnce(u32, u32, &mut Vec<u8>) -> R) -> mlua::
 }
 
 fn combine_arg(v: &Value) -> u32 {
-    enum_val(v).unwrap_or(1)
+    if let Some(val) = enum_val(v) {
+        return val;
+    }
+    if let Value::String(s) = v {
+        if let Ok(name) = s.to_str() {
+            if let Some(e) = LEnumItem::from_name("ImageCombineType", &name) {
+                return e.value;
+            }
+        }
+    }
+    if let Some(n) = num(v) {
+        return n as u32;
+    }
+    1
 }
 
+fn enum_item_name(enum_type: &str, v: &Value) -> Option<String> {
+    if let Some(e) = opt_ud::<LEnumItem>(v) {
+        if e.enum_type == enum_type {
+            return Some(e.name.clone());
+        }
+    } else if let Value::String(s) = v {
+        if let Ok(st) = s.to_str() {
+            return Some(st.to_string());
+        }
+    } else if let Some(n) = num(v) {
+        if let Some(e) = LEnumItem::from_value(enum_type, n as u32) {
+            return Some(e.name);
+        }
+    }
+    None
+}
+
+fn check_blend(method: &str, combine_v: &Value, alpha_v: &Value) -> mlua::Result<()> {
+    if let Some(c) = enum_item_name("ImageCombineType", combine_v) {
+        if matches!(c.as_str(), "Darken" | "Lighten" | "Screen" | "Overlay" | "SoftLight" | "HardLight" | "Difference") {
+            return Err(rt_err(format!("EditableImage:{method}: the requested Enum.ImageCombineType is not yet supported")));
+        }
+    }
+    if let Some(a) = enum_item_name("ImageAlphaType", alpha_v) {
+        if matches!(a.as_str(), "LockCanvasAlpha" | "LockCanvasColor") {
+            return Err(rt_err(format!("EditableImage:{method}: Enum.ImageAlphaType other than Default is not yet supported")));
+        }
+    }
+    Ok(())
+}
+
+fn is_aa_soft(v: &Value) -> bool {
+    !matches!(enum_item_name("AntiAliasing", v).as_deref(), Some("Disabled"))
+}
 fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
         "Destroy" => {
+            // Destroyed EditableImage shrinks to 1x1 transparent pixel in Roblox.
             with(|s| {
-                if let Some(i) = s.images.remove(&this) {
-                    s.image_by_n.remove(&i.n);
+                if let Some(i) = s.images.get_mut(&this) {
+                    i.w = 1;
+                    i.h = 1;
+                    i.px = Arc::new(vec![0, 0, 0, 0]);
+                    i.users.clear();
+                    i.gen += 1;
                 }
             });
             none()
         }
         "ReadPixelsBuffer" => {
-            let pos = v2(&arg(args, 1)).ok_or_else(|| rt_err("ReadPixelsBuffer: Vector2 position expected"))?;
-            let size = v2(&arg(args, 2)).ok_or_else(|| rt_err("ReadPixelsBuffer: Vector2 size expected"))?;
+            if args.len() != 3 {
+                return Err(rt_err("EditableImage:ReadPixelsBuffer expects 2 arguments"));
+            }
+            let ty_of = |v: &Value| match v { Value::Integer(_) => "number", _ => v.type_name() };
+            let a1 = arg(args, 1);
+            let pos = v2(&a1).ok_or_else(|| {
+                rt_err(format!("invalid argument #2 to 'ReadPixelsBuffer' (Vector2 expected, got {})", ty_of(&a1)))
+            })?;
+            let a2 = arg(args, 2);
+            let size = v2(&a2).ok_or_else(|| {
+                rt_err(format!("invalid argument #3 to 'ReadPixelsBuffer' (Vector2 expected, got {})", ty_of(&a2)))
+            })?;
             let out = with(|s| {
                 let img = s.images.get(&this).ok_or_else(|| rt_err("the EditableImage was destroyed"))?;
-                let (x0, y0, w, h) = (pos.x as i64, pos.y as i64, size.x as i64, size.y as i64);
-                if w < 1 || h < 1 || x0 < 0 || y0 < 0 || x0 + w > img.w as i64 || y0 + h > img.h as i64 {
-                    return Err(rt_err("ReadPixelsBuffer: the region is outside the image"));
+                let (x0, y0, w, h) = (pos.x.floor() as i64, pos.y.floor() as i64, size.x.floor() as i64, size.y.floor() as i64);
+                if pos.x < 0.0 || pos.y < 0.0 || pos.x + size.x > img.w as f32 || pos.y + size.y > img.h as f32 || w < 0 || h < 0 {
+                    return Err(rt_err("EditableImage:ReadPixelsBuffer expects position + size to be within EditableImage bounds"));
                 }
                 let mut out = Vec::with_capacity((w * h * 4) as usize);
                 for y in y0..y0 + h {
@@ -671,19 +866,33 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             one(Value::Buffer(lua.create_buffer(out)?))
         }
         "WritePixelsBuffer" => {
-            let pos = v2(&arg(args, 1)).ok_or_else(|| rt_err("WritePixelsBuffer: Vector2 position expected"))?;
-            let size = v2(&arg(args, 2)).ok_or_else(|| rt_err("WritePixelsBuffer: Vector2 size expected"))?;
-            let Value::Buffer(b) = arg(args, 3) else {
-                return Err(rt_err("WritePixelsBuffer: buffer expected"));
+            if args.len() != 4 {
+                return Err(rt_err("EditableImage:WritePixelsBuffer expects 3 arguments"));
+            }
+            let ty_of = |v: &Value| match v { Value::Integer(_) => "number", _ => v.type_name() };
+            let a1 = arg(args, 1);
+            let pos = v2(&a1).ok_or_else(|| {
+                rt_err(format!("invalid argument #2 to 'WritePixelsBuffer' (Vector2 expected, got {})", ty_of(&a1)))
+            })?;
+            let a2 = arg(args, 2);
+            let size = v2(&a2).ok_or_else(|| {
+                rt_err(format!("invalid argument #3 to 'WritePixelsBuffer' (Vector2 expected, got {})", ty_of(&a2)))
+            })?;
+            let a3 = arg(args, 3);
+            let Value::Buffer(b) = a3 else {
+                return Err(rt_err(format!(
+                    "invalid argument #4 to 'WritePixelsBuffer' (buffer expected, got {})",
+                    ty_of(&a3)
+                )));
             };
             let data = b.to_vec();
             edit_pixels(this, |iw, ih, px| {
-                let (x0, y0, w, h) = (pos.x as i64, pos.y as i64, size.x as i64, size.y as i64);
-                if w < 1 || h < 1 || x0 < 0 || y0 < 0 || x0 + w > iw as i64 || y0 + h > ih as i64 {
-                    return Err(rt_err("WritePixelsBuffer: the region is outside the image"));
+                let (x0, y0, w, h) = (pos.x.floor() as i64, pos.y.floor() as i64, size.x.floor() as i64, size.y.floor() as i64);
+                if data.len() != (w.max(0) * h.max(0) * 4) as usize {
+                    return Err(rt_err("EditableImage:WritePixelsBuffer expects buffer length to equal size.X * size.Y * 4 bytes"));
                 }
-                if data.len() < (w * h * 4) as usize {
-                    return Err(rt_err("WritePixelsBuffer: the buffer is smaller than the region"));
+                if pos.x < 0.0 || pos.y < 0.0 || pos.x + size.x > iw as f32 || pos.y + size.y > ih as f32 || w < 0 || h < 0 {
+                    return Err(rt_err("EditableImage:WritePixelsBuffer expects position + size to be within EditableImage bounds"));
                 }
                 for y in 0..h {
                     let o = (((y0 + y) * iw as i64 + x0) * 4) as usize;
@@ -696,19 +905,28 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             none()
         }
         "DrawRectangle" => {
-            let pos = v2(&arg(args, 1)).unwrap_or(Vec2::ZERO);
-            let size = v2(&arg(args, 2)).unwrap_or(Vec2::ZERO);
+            let pos = v2(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let size = v2(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
+            let a5 = arg(args, 5);
+            if a5.is_nil() {
+                return Err(rt_err("Argument 5 missing or nil"));
+            }
+            check_blend("DrawRectangle", &a5, &arg(args, 6))?;
             let src = rgba_of(&arg(args, 3), &arg(args, 4));
-            let mode = combine_arg(&arg(args, 5));
+            let mode = combine_arg(&a5);
             edit_pixels(this, |w, h, px| {
-                let x0 = (pos.x.round() as i64).clamp(0, w as i64);
-                let y0 = (pos.y.round() as i64).clamp(0, h as i64);
-                let x1 = ((pos.x + size.x).round() as i64).clamp(0, w as i64);
-                let y1 = ((pos.y + size.y).round() as i64).clamp(0, h as i64);
+                let rx = pos.x.floor() as i64;
+                let ry = pos.y.floor() as i64;
+                let rw = size.x.floor() as i64;
+                let rh = size.y.floor() as i64;
+                let x0 = rx.max(0);
+                let y0 = ry.max(0);
+                let x1 = (rx + rw).min(w as i64);
+                let y1 = (ry + rh).min(h as i64);
                 for y in y0..y1 {
                     for x in x0..x1 {
                         let o = ((y * w as i64 + x) * 4) as usize;
-                        blend(&mut px[o..o + 4], src, mode);
+                        blend_ex(&mut px[o..o + 4], src, mode, true, 1.0);
                     }
                 }
             })?;
@@ -716,21 +934,48 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             none()
         }
         "DrawCircle" => {
-            let c = v2(&arg(args, 1)).unwrap_or(Vec2::ZERO);
-            let rad = num(&arg(args, 2)).unwrap_or(0.0) as f32;
+            // Adapted from `roblox-engine-emulator` `src/lua/services.luau` DrawCircle.
+            let c = v2(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let rad_f = num(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
+            let a5 = arg(args, 5);
+            if a5.is_nil() {
+                return Err(rt_err("Argument 5 missing or nil"));
+            }
+            let radius = (rad_f + 0.5).floor() as i64;
+            if radius <= 0 {
+                return Err(rt_err("EditableImage:DrawCircle expects radius must be > 0"));
+            }
+            check_blend("DrawCircle", &a5, &arg(args, 7))?;
             let src = rgba_of(&arg(args, 3), &arg(args, 4));
-            let mode = combine_arg(&arg(args, 5));
+            let mode = combine_arg(&a5);
+            let soft = is_aa_soft(&arg(args, 6));
             edit_pixels(this, |w, h, px| {
-                let x0 = ((c.x - rad).floor() as i64).max(0);
-                let y0 = ((c.y - rad).floor() as i64).max(0);
-                let x1 = ((c.x + rad).ceil() as i64).min(w as i64 - 1);
-                let y1 = ((c.y + rad).ceil() as i64).min(h as i64 - 1);
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        let d = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - c;
-                        if d.length_squared() <= rad * rad {
+                let cx = c.x.floor() as i64;
+                let cy = c.y.floor() as i64;
+                let r2 = (radius * radius) as f64;
+                let rf = radius as f64;
+                for y in (cy - radius)..=(cy + radius) {
+                    if y < 0 || y >= h as i64 {
+                        continue;
+                    }
+                    for x in (cx - radius)..=(cx + radius) {
+                        if x < 0 || x >= w as i64 {
+                            continue;
+                        }
+                        let dx = (x - cx) as f64;
+                        let dy = (y - cy) as f64;
+                        let d2 = dx * dx + dy * dy;
+                        let cov = if soft {
+                            let t = (rf - d2.sqrt()).clamp(0.0, 1.0);
+                            (t * t * (3.0 - 2.0 * t)) as f32
+                        } else if d2 <= r2 {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        if cov > 0.0 {
                             let o = ((y * w as i64 + x) * 4) as usize;
-                            blend(&mut px[o..o + 4], src, mode);
+                            blend_ex(&mut px[o..o + 4], src, mode, true, cov);
                         }
                     }
                 }
@@ -739,22 +984,65 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             none()
         }
         "DrawLine" => {
-            let p0 = v2(&arg(args, 1)).unwrap_or(Vec2::ZERO);
-            let p1 = v2(&arg(args, 2)).unwrap_or(Vec2::ZERO);
+            // Adapted from `roblox-engine-emulator` `src/lua/services.luau` DrawLine (Xiaolin Wu in f32).
+            let p1 = v2(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let p2 = v2(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
+            let a5 = arg(args, 5);
+            if a5.is_nil() {
+                return Err(rt_err("Argument 5 missing or nil"));
+            }
+            check_blend("DrawLine", &a5, &arg(args, 7))?;
+            if p1.x < 0.0 || p1.y < 0.0 {
+                return Err(rt_err("EditableImage:DrawLine expects p1 to be greater than or equal to 0, 0"));
+            }
+            if p2.x < 0.0 || p2.y < 0.0 {
+                return Err(rt_err("EditableImage:DrawLine expects p2 to be greater than or equal to 0, 0"));
+            }
             let src = rgba_of(&arg(args, 3), &arg(args, 4));
-            let mode = combine_arg(&arg(args, 5));
+            let mode = combine_arg(&a5);
+            let soft = is_aa_soft(&arg(args, 6));
             edit_pixels(this, |w, h, px| {
-                let steps = (p1 - p0).abs().max_element().ceil().max(1.0) as i64;
-                let mut last = (-1i64, -1i64);
-                for i in 0..=steps {
-                    let p = p0 + (p1 - p0) * (i as f32 / steps as f32);
-                    let (x, y) = (p.x.floor() as i64, p.y.floor() as i64);
-                    if (x, y) == last || x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-                        continue;
+                let mut x0 = p1.x.floor() as i64;
+                let mut y0 = p1.y.floor() as i64;
+                let mut x1 = p2.x.floor() as i64;
+                let mut y1 = p2.y.floor() as i64;
+                let steep = (y1 - y0).abs() > (x1 - x0).abs();
+                if steep {
+                    std::mem::swap(&mut x0, &mut y0);
+                    std::mem::swap(&mut x1, &mut y1);
+                }
+                if x0 > x1 {
+                    std::mem::swap(&mut x0, &mut x1);
+                    std::mem::swap(&mut y0, &mut y1);
+                }
+                let grad: f32 = if x1 == x0 {
+                    1.0
+                } else {
+                    (y1 - y0) as f32 / (x1 - x0) as f32
+                };
+                let mut put = |x: i64, y: i64, cov: f32| {
+                    let (px_x, px_y) = if steep { (y, x) } else { (x, y) };
+                    if cov > 0.0 && px_x >= 0 && px_y >= 0 && px_x < w as i64 && px_y < h as i64 {
+                        let o = ((px_y * w as i64 + px_x) * 4) as usize;
+                        blend_ex(&mut px[o..o + 4], src, mode, true, cov);
                     }
-                    last = (x, y);
-                    let o = ((y * w as i64 + x) * 4) as usize;
-                    blend(&mut px[o..o + 4], src, mode);
+                };
+                if !soft {
+                    for x in x0..=x1 {
+                        let y = (y0 as f32 + grad * (x - x0) as f32 + 0.5).floor() as i64;
+                        put(x, y, 1.0);
+                    }
+                } else {
+                    put(x0, y0, 0.5);
+                    put(x1, y1, 0.5);
+                    let mut y: f32 = y0 as f32 + grad;
+                    for x in (x0 + 1)..x1 {
+                        let row = y.floor() as i64;
+                        let frac = y - row as f32;
+                        put(x, row, 1.0 - frac);
+                        put(x, row + 1, frac);
+                        y += grad;
+                    }
                 }
             })?;
             touched(lua, this)?;
@@ -791,66 +1079,151 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         "DrawImageProjected" => project::draw_projected(lua, this, args),
         "SampleImageProjected" => project::sample_projected(lua, this, args),
         "DrawImage" | "DrawImageTransformed" => {
-            // DrawImage(position, image, combineType);
+            // DrawImage(position, image, combineType, alphaBlendType);
             // DrawImageTransformed(position, scale, rotation, image, options).
-            let (pos, scale, rot, img_v, mode, pivot) = if name == "DrawImage" {
-                (v2(&arg(args, 1)).unwrap_or(Vec2::ZERO), Vec2::ONE, 0.0f32, arg(args, 2), combine_arg(&arg(args, 3)), None)
+            let (pos, scale, rot, img_v, mode, pivot, pixelated) = if name == "DrawImage" {
+                let a3 = arg(args, 3);
+                if a3.is_nil() {
+                    return Err(rt_err("Argument 3 missing or nil"));
+                }
+                let img_arg = arg(args, 2);
+                if opt_inst(&img_arg).is_none() {
+                    return Err(rt_err("EditableImage:DrawImage expects non nil srcImage"));
+                }
+                check_blend("DrawImage", &a3, &arg(args, 4))?;
+                (
+                    v2(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?,
+                    Vec2::ONE,
+                    0.0f32,
+                    img_arg,
+                    combine_arg(&a3),
+                    None,
+                    true,
+                )
             } else {
                 let opts = arg(args, 5);
+                let combine_v = field(&opts, "CombineType");
+                let alpha_v = field(&opts, "AlphaBlendType");
+                let img_arg = arg(args, 4);
+                if opt_inst(&img_arg).is_none() {
+                    return Err(rt_err("EditableImage:DrawImageTransformed expects non-nil srcImage"));
+                }
+                check_blend("DrawImageTransformed", &combine_v, &alpha_v)?;
+                let mode = if combine_v.is_nil() {
+                    5 // Enum.ImageCombineType.AlphaBlend
+                } else {
+                    combine_arg(&combine_v)
+                };
+                let samp_v = field(&opts, "SamplingMode");
+                let pixelated = opt_ud::<LEnumItem>(&samp_v)
+                    .is_some_and(|e| e.enum_type == "ResamplerMode" && e.name == "Pixelated");
                 (
-                    v2(&arg(args, 1)).unwrap_or(Vec2::ZERO),
-                    v2(&arg(args, 2)).unwrap_or(Vec2::ONE),
+                    v2(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?,
+                    v2(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?,
                     num(&arg(args, 3)).unwrap_or(0.0) as f32,
-                    arg(args, 4),
-                    combine_arg(&field(&opts, "CombineType")),
+                    img_arg,
+                    mode,
                     Some(v2(&field(&opts, "PivotPoint"))),
+                    pixelated,
                 )
             };
-            let src_r = opt_inst(&img_v).ok_or_else(|| rt_err(format!("{name}: EditableImage expected")))?;
+            let src_r = opt_inst(&img_v).ok_or_else(|| {
+                rt_err(if name == "DrawImageTransformed" {
+                    "EditableImage:DrawImageTransformed expects non-nil srcImage"
+                } else {
+                    "EditableImage:DrawImage expects non nil srcImage"
+                })
+            })?;
             let (sw, sh, spx) = with(|s| s.images.get(&src_r).map(|i| (i.w, i.h, i.px.clone())))
-                .ok_or_else(|| rt_err(format!("{name}: EditableImage expected")))?;
+                .ok_or_else(|| {
+                    rt_err(if name == "DrawImageTransformed" {
+                        "EditableImage:DrawImageTransformed expects non-nil srcImage"
+                    } else {
+                        "EditableImage:DrawImage expects non nil srcImage"
+                    })
+                })?;
             edit_pixels(this, |w, h, px| {
                 let src_px = |x: i64, y: i64| -> [f32; 4] {
-                    let o = ((y * sw as i64 + x) * 4) as usize;
-                    [spx[o] as f32 / 255.0, spx[o + 1] as f32 / 255.0, spx[o + 2] as f32 / 255.0, spx[o + 3] as f32 / 255.0]
+                    let cx = x.clamp(0, sw as i64 - 1);
+                    let cy = y.clamp(0, sh as i64 - 1);
+                    let o = ((cy * sw as i64 + cx) * 4) as usize;
+                    [
+                        spx[o] as f32 / 255.0,
+                        spx[o + 1] as f32 / 255.0,
+                        spx[o + 2] as f32 / 255.0,
+                        spx[o + 3] as f32 / 255.0,
+                    ]
                 };
                 match pivot {
                     None => {
+                        let (px0, py0) = (pos.x.floor() as i64, pos.y.floor() as i64);
                         for y in 0..sh as i64 {
                             for x in 0..sw as i64 {
-                                let (dx, dy) = (pos.x as i64 + x, pos.y as i64 + y);
+                                let (dx, dy) = (px0 + x, py0 + y);
                                 if dx < 0 || dy < 0 || dx >= w as i64 || dy >= h as i64 {
                                     continue;
                                 }
                                 let o = ((dy * w as i64 + dx) * 4) as usize;
-                                blend(&mut px[o..o + 4], src_px(x, y), mode);
+                                blend_ex(&mut px[o..o + 4], src_px(x, y), mode, false, 1.0);
                             }
                         }
                     }
                     Some(pv) => {
                         // `pos` is where the source's pivot lands (centre by default).
                         let pv = pv.unwrap_or(Vec2::new(sw as f32, sh as f32) * 0.5);
-                        let (sn, cs) = rot.to_radians().sin_cos();
-                        let fwd = |p: Vec2| {
-                            let q = (p - pv) * scale;
-                            pos + Vec2::new(q.x * cs - q.y * sn, q.x * sn + q.y * cs)
-                        };
-                        let corners = [fwd(Vec2::ZERO), fwd(Vec2::new(sw as f32, 0.0)), fwd(Vec2::new(0.0, sh as f32)), fwd(Vec2::new(sw as f32, sh as f32))];
-                        let lo = corners.iter().fold(Vec2::splat(f32::MAX), |a, c| a.min(*c)).floor().max(Vec2::ZERO);
-                        let hi = corners.iter().fold(Vec2::splat(f32::MIN), |a, c| a.max(*c)).ceil().min(Vec2::new(w as f32, h as f32));
-                        if scale.x.abs() < 1e-6 || scale.y.abs() < 1e-6 {
+                        let (sn, cs) = (rot as f64).to_radians().sin_cos();
+                        let (sx, sy) = (scale.x as f64, scale.y as f64);
+                        if sx.abs() < 1e-12 || sy.abs() < 1e-12 {
                             return;
                         }
-                        for y in lo.y as i64..hi.y as i64 {
-                            for x in lo.x as i64..hi.x as i64 {
-                                let d = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - pos;
-                                let q = Vec2::new(d.x * cs + d.y * sn, -d.x * sn + d.y * cs) / scale + pv;
-                                let (sx, sy) = (q.x.floor() as i64, q.y.floor() as i64);
-                                if sx < 0 || sy < 0 || sx >= sw as i64 || sy >= sh as i64 {
+                        let fwd = |p: (f64, f64)| -> (f64, f64) {
+                            let lx = (p.0 - pv.x as f64) * sx;
+                            let ly = (p.1 - pv.y as f64) * sy;
+                            (pos.x as f64 + lx * cs - ly * sn, pos.y as f64 + lx * sn + ly * cs)
+                        };
+                        let corners = [
+                            fwd((0.0, 0.0)),
+                            fwd((sw as f64, 0.0)),
+                            fwd((0.0, sh as f64)),
+                            fwd((sw as f64, sh as f64)),
+                        ];
+                        let min_x = corners.iter().fold(f64::INFINITY, |a, c| a.min(c.0)).floor().max(0.0) as i64;
+                        let min_y = corners.iter().fold(f64::INFINITY, |a, c| a.min(c.1)).floor().max(0.0) as i64;
+                        // (clamped before the cast: an infinite or huge
+                        // position or scale overflowed `as i64 + 1`)
+                        let max_x = (corners.iter().fold(f64::NEG_INFINITY, |a, c| a.max(c.0)).ceil() + 1.0).min(w as f64) as i64;
+                        let max_y = (corners.iter().fold(f64::NEG_INFINITY, |a, c| a.max(c.1)).ceil() + 1.0).min(h as f64) as i64;
+                        for y in min_y..max_y {
+                            for x in min_x..max_x {
+                                let dx = x as f64 + 0.5 - pos.x as f64;
+                                let dy = y as f64 + 0.5 - pos.y as f64;
+                                let u = (dx * cs + dy * sn) / sx + pv.x as f64;
+                                let v = (-dx * sn + dy * cs) / sy + pv.y as f64;
+                                if u < 0.0 || v < 0.0 || u >= sw as f64 || v >= sh as f64 {
                                     continue;
                                 }
+                                let sample = if pixelated {
+                                    src_px(u.floor() as i64, v.floor() as i64)
+                                } else {
+                                    let fu = u - 0.5;
+                                    let fv = v - 0.5;
+                                    let iu = fu.floor() as i64;
+                                    let iv = fv.floor() as i64;
+                                    let tu = fu - iu as f64;
+                                    let tv = fv - iv as f64;
+                                    let c1 = src_px(iu, iv);
+                                    let c2 = src_px(iu + 1, iv);
+                                    let c3 = src_px(iu, iv + 1);
+                                    let c4 = src_px(iu + 1, iv + 1);
+                                    let mix = |i: usize| -> f32 {
+                                        let top = c1[i] as f64 * (1.0 - tu) + c2[i] as f64 * tu;
+                                        let bot = c3[i] as f64 * (1.0 - tu) + c4[i] as f64 * tu;
+                                        ((top * (1.0 - tv) + bot * tv) * 255.0 + 0.5).floor() as f32 / 255.0
+                                    };
+                                    [mix(0), mix(1), mix(2), mix(3)]
+                                };
                                 let o = ((y * w as i64 + x) * 4) as usize;
-                                blend(&mut px[o..o + 4], src_px(sx, sy), mode);
+                                blend(&mut px[o..o + 4], sample, mode);
                             }
                         }
                     }

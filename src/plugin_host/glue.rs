@@ -598,7 +598,9 @@ impl Editor {
             return (en, ck);
         }
         if let Some((stem, tb, btn)) = roblox_capability_target(cap, self.builtin_tools) {
-            return self.builtin_button_state(stem, tb, btn);
+            if self.builtin_plugin_button(stem, tb, btn).is_some() {
+                return self.builtin_button_state(stem, tb, btn);
+            }
         }
         if let Some(hosted) = self.plugins.native().find_by_capability(cap) {
             return (true, Some(hosted.plugin.is_capability_active(hosted.widget_open)));
@@ -613,7 +615,9 @@ impl Editor {
             return true;
         }
         if let Some((stem, tb, btn)) = roblox_capability_target(cap, self.builtin_tools) {
-            return self.trigger_builtin_plugin_button(stem, tb, btn);
+            if self.trigger_builtin_plugin_button(stem, tb, btn) {
+                return true;
+            }
         }
         let target = self
             .plugins

@@ -780,7 +780,12 @@ impl Dialog {
 
     fn matches_opt(&self, o: &rustudio_core::rustudio_settings::Opt) -> bool {
         let q = self.search.trim().to_lowercase();
-        q.is_empty() || (o.key == "resolution" && "quality preset".contains(&q)) || o.cat.to_lowercase().contains(&q) || o.label.to_lowercase().contains(&q) || RUSTUDIO_PAGE_NAME.contains(&q)
+        q.is_empty()
+            || (o.key == "resolution" && "quality preset".contains(&q))
+            || (o.key == "rotation_lock" && "screen orientation".contains(&q))
+            || o.cat.to_lowercase().contains(&q)
+            || o.label.to_lowercase().contains(&q)
+            || RUSTUDIO_PAGE_NAME.contains(&q)
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) {
@@ -1508,6 +1513,10 @@ impl Dialog {
                         });
                     if let Some(n) = picked {
                         rs::set_choice(o.key, items[n].0, items[0].0);
+                        if o.key == "rotation_lock" {
+                            crate::android_bridge::set_orientation(rs::rotation_lock_mode());
+                            rs::flush();
+                        }
                     }
                 }
                 (OptKind::UiTheme, Shown::Text(current_id)) => {

@@ -142,14 +142,70 @@ function DataStore:GetSortedAsync(ascending, page_size)
     end
     return __rs_pages_list("DataStorePages", pages)
 end
-local function get_store(name, scope)
+for _, mname in { "GetAsync", "SetAsync", "OnUpdate", "BatchGetAsync", "UpdateAsync", "IncrementAsync", "RemoveAsync", "GetSortedAsync" } do
+    local prior = M[mname]
+    local impl = DataStore[mname]
+    M[mname] = function(self, ...)
+        local st = stores[self]
+        if st then return impl(st, ...) end
+        if prior then return prior(self, ...) end
+        error("Unsupported " .. mname .. " receiver", 0)
+    end
+end
+local function coerce_store_str(v)
+    local t = typeof(v)
+    if t == "string" then return v end
+    if t == "number" or t == "boolean" then return tostring(v) end
+    if t == "table" then return "{}" end
+    if t == "Instance" then return "Instance" end
+    if t == "EnumItem" then return v.Name end
+    return tostring(v)
+end
+local function get_store(self, name, scope, ordered, options, is_global)
+    if not is_global then
+        if name == nil then error("Argument 1 missing or nil", 0) end
+        name = coerce_store_str(name)
+        if #name == 0 then error("DataStore name can't be empty string", 0) end
+        if #name > 50 then error("DataStore name is too long", 0) end
+        if scope == nil then
+            scope = "global"
+        else
+            scope = coerce_store_str(scope)
+            if #scope == 0 then error("DataStore scope can't be empty string", 0) end
+            if #scope > 50 then error("DataStore scope is too long", 0) end
+        end
+        if options ~= nil then
+            if typeof(options) ~= "Instance" then error("Unable to cast value to Object", 0) end
+            if not options:IsA("DataStoreOptions") then error("510: Options instance not of type DataStoreOptions", 0) end
+        end
+    else
+        name = ""
+        scope = "global"
+    end
+    local ok_rs, rs = pcall(function() return game:GetService("RunService") end)
+    if ok_rs and rs and not rs:IsServer() then
+        error("DataStore can't be accessed from client", 0)
+    end
     if not warned_store then
         warned_store = true
         warn("DataStores in rustudio keep data in memory for this play session only")
     end
-    local key = tostring(name) .. "/" .. tostring(scope or "global")
-    stores[key] = stores[key] or setmetatable({ name = name, data = {} }, DataStore)
-    return stores[key]
+    local all = (options and options.AllScopes) == true
+    local key = (ordered and "ordered:" or "standard:") .. (is_global and "__global" or name) .. "\0" .. scope .. "\0" .. tostring(all)
+    if stores[key] then return stores[key] end
+    if create then
+        local obj = create(ordered and "OrderedDataStore" or "DataStore")
+        obj.Name = name
+        if typeof(self) == "Instance" then
+            pcall(function() obj.Parent = self end)
+        end
+        stores[key] = obj
+        stores[obj] = setmetatable({ name = (ordered and "ordered:" or "") .. name, scope = scope, ordered = ordered, data = {} }, DataStore)
+        return obj
+    end
+    local tbl = setmetatable({ name = name, data = {} }, DataStore)
+    stores[key] = tbl
+    return tbl
 end
 -- Like Studio: an unpublished place (PlaceId 0) can't use DataStores.
 -- The message has no position, as an engine error (Studio: "DataStore
@@ -161,8 +217,7 @@ local function published()
     end
     error("rustudio: session DataStore backend is not implemented", 0)
 end
-function M.GetDataStore(self, name, scope) published() return get_store(name, scope) end
-function M.GetGlobalDataStore(self) published() return get_store("__global") end
-function M.GetOrderedDataStore(self, name, scope) published() return get_store("ordered:" .. tostring(name), scope) end
-
+function M.GetDataStore(self, name, scope, options) published() return get_store(self, name, scope, false, options, false) end
+function M.GetGlobalDataStore(self) published() return get_store(self, nil, nil, false, nil, true) end
+function M.GetOrderedDataStore(self, name, scope) published() return get_store(self, name, scope, true, nil, false) end
 "###;

@@ -115,6 +115,14 @@ pub struct Opt {
 
 pub const SOLVERS: &[(&str, &str)] = &[("studio", "Studio solver (default)"), ("rapier", "Legacy (rapier)")];
 
+/// Screen orientation / rotation lock choices for mobile devices.
+pub const ROTATION_LOCK_MODES: &[(&str, &str)] = &[
+    ("auto", "Off (Auto)"),
+    ("locked", "Locked (Current)"),
+    ("landscape", "Landscape"),
+    ("portrait", "Portrait"),
+];
+
 /// Implementation choice for a tool that exists both natively in rustudio and
 /// as a Roblox Studio built-in plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -351,6 +359,14 @@ pub const OPTS: &[Opt] = &[
         desc: "Inverts vertical mouse look when right-dragging or Alt-dragging in the editor viewport.",
         env: "RUSTUDIO_CAMERA_INVERT_Y",
         kind: OptKind::Bool,
+    },
+    Opt {
+        key: "rotation_lock",
+        cat: "Interface",
+        label: "Rotation lock",
+        desc: "Controls screen orientation on mobile devices. Off (Auto) rotates freely; Locked (Current) freezes the current rotation; Landscape and Portrait lock to that orientation.",
+        env: "RUSTUDIO_ROTATION_LOCK",
+        kind: OptKind::Choice(ROTATION_LOCK_MODES),
     },
     Opt {
         key: "virtual_mouse",
@@ -893,15 +909,8 @@ pub fn camera_invert_y() -> bool {
     )
 }
 
-/// Opt-in verbose debug logging (`RUSTUDIO_DEBUG_LOGGING`, then saved, then `false`;
-/// defaults to `true` on Android early releases for detailed diagnostics).
+/// Opt-in verbose debug logging (`RUSTUDIO_DEBUG_LOGGING`, then saved, then `false`).
 pub fn debug_logging() -> bool {
-    if cfg!(target_os = "android") {
-        return resolve_bool_on_default(
-            env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
-            saved("debug_logging").as_ref(),
-        );
-    }
     resolve_bool_off_default(
         env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
         saved("debug_logging").as_ref(),
@@ -1294,6 +1303,7 @@ pub fn weak_gpu() -> bool {
 /// A Performance/Interface Choice row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
     match key {
+        "rotation_lock" => return Some("auto"),
         "virtual_mouse_sensitivity" | "virtual_mouse_scroll_speed" => return Some("1.0x"),
         _ => {}
     }
@@ -1314,7 +1324,7 @@ fn choice_default(key: &str) -> Option<&'static str> {
             "ssao" => Some("off"),
             "shadows" => Some("reduced"),
             "grass" => Some("reduced"),
-            "present" => Some("fifo"),
+            "present" => Some("mailbox"),
             _ => None,
         };
     }
@@ -1344,6 +1354,7 @@ pub fn shown(o: &Opt) -> Shown {
         "camera_sensitivity" => Shown::Float(camera_sensitivity()),
         "play_mouse_sensitivity" => Shown::Float(play_mouse_sensitivity()),
         "camera_invert_y" => Shown::Bool(camera_invert_y()),
+        "rotation_lock" => Shown::Choice(performance_choice("rotation_lock")),
         "virtual_mouse" => Shown::Bool(virtual_mouse_enabled()),
         "virtual_mouse_sensitivity" => Shown::Choice(performance_choice("virtual_mouse_sensitivity")),
         "virtual_mouse_auto_hide" => Shown::Bool(virtual_mouse_auto_hide()),
@@ -1476,6 +1487,48 @@ pub fn virtual_mouse_enabled() -> bool {
 
 pub fn set_virtual_mouse_enabled(on: bool) {
     set_virtual_mouse_enabled_for(mobile_ui(), on);
+}
+
+/// Maps a rotation lock setting id (`"auto"`, `"landscape"`, `"portrait"`, `"locked"`)
+/// to the numeric orientation mode used by the Android/iOS bridges (`0..=3`).
+pub fn rotation_lock_id_to_mode(id: &str) -> u8 {
+    match id {
+        "landscape" => 1,
+        "portrait" => 2,
+        "locked" => 3,
+        _ => 0,
+    }
+}
+
+/// Maps a numeric bridge orientation mode (`0..=3`) to its setting id.
+pub fn rotation_lock_mode_to_id(mode: u8) -> &'static str {
+    match mode {
+        1 => "landscape",
+        2 => "portrait",
+        3 => "locked",
+        _ => "auto",
+    }
+}
+
+/// Active rotation lock setting id (`RUSTUDIO_ROTATION_LOCK` > saved > `"auto"`).
+pub fn rotation_lock_id() -> &'static str {
+    performance_value("rotation_lock")
+}
+
+/// Active orientation / rotation lock mode (`0` = Auto, `1` = Landscape, `2` = Portrait, `3` = Locked).
+pub fn rotation_lock_mode() -> u8 {
+    rotation_lock_id_to_mode(rotation_lock_id())
+}
+
+/// Whether the user has an explicit saved `"rotation_lock"` setting (or env override).
+pub fn has_saved_rotation_lock() -> bool {
+    env("RUSTUDIO_ROTATION_LOCK").is_some() || saved("rotation_lock").is_some()
+}
+
+/// Persists the orientation / rotation lock mode (`0..=3`) and flushes to disk.
+pub fn set_rotation_lock_mode(mode: u8) {
+    set_choice("rotation_lock", rotation_lock_mode_to_id(mode), "auto");
+    flush();
 }
 
 pub fn virtual_mouse_sensitivity_id() -> &'static str {
@@ -2745,5 +2798,35 @@ mod tests {
         // Restore default.
         set_virtual_mouse_enabled_for(false, false);
         set_virtual_mouse_enabled_for(true, false);
+    }
+
+    #[test]
+    fn rotation_lock_setting_round_trip() {
+        set_rotation_lock_mode(0);
+        assert_eq!(rotation_lock_id(), "auto");
+        assert_eq!(rotation_lock_mode(), 0);
+        assert_eq!(saved("rotation_lock"), None);
+        assert!(matches!(shown(opt("rotation_lock")), Shown::Choice(0)));
+
+        set_rotation_lock_mode(3);
+        assert_eq!(rotation_lock_id(), "locked");
+        assert_eq!(rotation_lock_mode(), 3);
+        assert!(has_saved_rotation_lock());
+        assert!(matches!(shown(opt("rotation_lock")), Shown::Choice(1)));
+
+        set_rotation_lock_mode(1);
+        assert_eq!(rotation_lock_id(), "landscape");
+        assert_eq!(rotation_lock_mode(), 1);
+        assert!(matches!(shown(opt("rotation_lock")), Shown::Choice(2)));
+
+        set_rotation_lock_mode(2);
+        assert_eq!(rotation_lock_id(), "portrait");
+        assert_eq!(rotation_lock_mode(), 2);
+        assert!(matches!(shown(opt("rotation_lock")), Shown::Choice(3)));
+
+        // Reset back to default removes the saved key.
+        set_rotation_lock_mode(0);
+        assert_eq!(rotation_lock_mode(), 0);
+        assert_eq!(saved("rotation_lock"), None);
     }
 }

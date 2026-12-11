@@ -44,7 +44,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("CreateAssetAsync","AssetService"),("CreateAssetVersionAsync","AssetService"),("PromptImportAnimationClipFromVideoAsync","AssetService"),
     ("CreateSessionAsync","MLService"),("LoadPostProcessModelAsync","MLService"),
     ("SetPostProcessEnabled","MLService"),("IsPostProcessReady","MLService"),("ForwardAsync","MLSession"),
-    ("GetInstanceCompositionAsync","SceneAnalysisService"),("GetScriptMemoryAsync","SceneAnalysisService"),("GetUnparentedInstancesAsync","SceneAnalysisService"),
+    ("GetCollisionGeometryMemoryAsync","SceneAnalysisService"),("GetInstanceCompositionAsync","SceneAnalysisService"),("GetScriptMemoryAsync","SceneAnalysisService"),("GetUnparentedInstancesAsync","SceneAnalysisService"),
     ("GetSchema","FeatureMatchingTable"),
     ("SegmentMeshAsync","GenerationService"),("LoadGeneratedMeshAsync","GenerationService"),
     ("GetVideoGenSessionAsync","GenerationService"),("GetVideoGenTriggersAsync","GenerationService"),
@@ -109,10 +109,11 @@ pub const METHODS: &[(&str, &str)] = &[
     ("UnregisterDefaultEncryptionKey", "ContentProvider"),
     ("UnregisterEncryptedAsset", "ContentProvider"),
     ("GetAssetFetchStatusChangedSignal", "ContentProvider"),
+    ("GetLatestVersionUriAsync", "AssetService"),
 ];
 pub const EVENTS: &[(&str, &str)] = &[("AssetFetchFailed", "ContentProvider")];
 fn status(lua: &Lua, id: &str) -> mlua::Result<Value> {
-    let n=rustudio_core::assets::content_fetch_status(id);
+    let n = if id.is_empty() { 0 } else { rustudio_core::assets::content_fetch_status(id) };
     let s=match n {1=>"Loading",2=>"Success",3=>"Failure",_=>"None"};
     Ok(Value::UserData(lua.create_userdata(
         LEnumItem::from_name("AssetFetchStatus", s).unwrap(),
@@ -129,37 +130,106 @@ pub fn call(
     }
     Some((|| {
         let one = |v| Ok(MultiValue::from_vec(vec![v]));
+        if name == "GetLatestVersionUriAsync" {
+            let yieldable = lua
+                .globals()
+                .get::<Table>("coroutine")
+                .and_then(|c| c.get::<Function>("isyieldable"))
+                .and_then(|f| f.call::<bool>(()))
+                .unwrap_or(true);
+            if !yieldable {
+                return Err(rt_err("thread is not yieldable"));
+            }
+            let v = args.get(1).cloned().unwrap_or(Value::Nil);
+            if matches!(v, Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            if crate::cmeta::type_name(&v) != "Content" {
+                return Err(rt_err(format!(
+                    "Unable to cast {} to Content",
+                    crate::runtime::ext::cast_type_name(&v)
+                )));
+            }
+            return one(Value::Nil);
+        }
         if matches!(name,"ApproveAssetId"|"ApproveAssetVersionId") {
-            if !matches!(args.get(1),Some(Value::Number(_)|Value::Integer(_))) {return Err(rt_err("Argument 1 missing or nil"));}
+            let v = args.get(1).cloned().unwrap_or(Value::Nil);
+            if matches!(v, Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            if !matches!(v, Value::Number(_) | Value::Integer(_) | Value::Boolean(_)) {
+                return Err(rt_err(format!(
+                    "Unable to cast {} to int64",
+                    crate::runtime::ext::cast_type_name(&v)
+                )));
+            }
             // Native descriptors point at the empty _guard_check_icall thunk.
             return Ok(MultiValue::new());
         }
         if name=="Insert" {
-            let r=args.get(1).and_then(opt_inst).ok_or_else(||rt_err("instance must be non-nil"))?;
+            let v = args.get(1).cloned().unwrap_or(Value::Nil);
+            if matches!(v, Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let r = opt_inst(&v).ok_or_else(|| rt_err("Unable to cast value to Object"))?;
             let ws={let w=world(lua)?;w.d().workspace().ok_or_else(||rt_err("Workspace not available"))?};
             set_parent(lua,r,ws)?;
             return Ok(MultiValue::new());
         }
 
+        let status_signal_name = |raw: &str| -> Result<String, String> {
+            let t = raw.trim();
+            if t.starts_with("http://") || t.starts_with("https://") {
+                if !t.contains("roblox.com/") {
+                    return Err(format!("ContentProvider:GetAssetFetchStatusChangedSignal: {raw} is not a valid content id"));
+                }
+            }
+            let norm = if let Some(rest) = t.strip_prefix("rbxassetid://") {
+                rest.to_string()
+            } else if t.starts_with("rbxthumb://") {
+                format!("{t}&filters=")
+            } else {
+                t.to_string()
+            };
+            Ok(format!("{norm}AssetFetchStatusChanged"))
+        };
         if name.starts_with("GetAssetFetchStatus") {
-            let id = match args.get(1) {
-                Some(Value::String(s)) => s.to_str()?.to_string(),
-                _ => return Err(rt_err("ContentId expected")),
+            let v = args.get(1).cloned().unwrap_or(Value::Nil);
+            let id = match &v {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                Value::String(s) => s.to_str()?.to_string(),
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to ContentId",
+                        crate::runtime::ext::cast_type_name(other)
+                    )))
+                }
             };
             return one(if name.ends_with("Signal") {
+                let sig_name = status_signal_name(&id).map_err(rt_err)?;
                 let current=rustudio_core::assets::content_fetch_status(&id);
                 {
                     let mut s=lua.app_data_mut::<State>().unwrap();
                     s.watched.entry(id.clone()).or_insert((this,current));
                     s.status_gen=0;
                 }
-                signal(lua, this, &format!("AssetFetchStatus:{id}"))?
+                signal(lua, this, &sig_name)?
             } else {
                 status(lua, &id)?
             });
         }
         if name=="Preload" {
-            let id=match args.get(1) {Some(Value::String(s))=>s.to_string_lossy(),_=>return Err(rt_err("ContentId expected"))};
+            let v = args.get(1).cloned().unwrap_or(Value::Nil);
+            let id = match &v {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                Value::String(s) => s.to_string_lossy(),
+                other => {
+                    return Err(rt_err(format!(
+                        "Unable to cast {} to ContentId",
+                        crate::runtime::ext::cast_type_name(other)
+                    )))
+                }
+            };
             let begin:mlua::Function=lua.globals().get("__rs_asset_begin")?;
             begin.call::<()>((inst_value(lua,this)?,lua.create_sequence_from([id])?))?;
             return Ok(MultiValue::new());
@@ -169,20 +239,41 @@ pub fn call(
         if name=="ListEncryptedAssets" {return one(Value::Table(lua.create_table()?));}
         if name.starts_with("Register") || name.starts_with("Unregister") {
             let count=match name {"UnregisterDefaultEncryptionKey"=>0,"RegisterEncryptedAsset"|"RegisterSessionEncryptedAsset"=>2,_=>1};
-            for n in 1..=count {if !matches!(args.get(n),Some(Value::String(_))) {return Err(rt_err(format!("Argument {n} missing or nil")));}}
+            for n in 1..=count {
+                match args.get(n) {
+                    Some(Value::String(_)) => {}
+                    None | Some(Value::Nil) => return Err(rt_err(format!("Argument {n} missing or nil"))),
+                    Some(other) => {
+                        let target = if n == 1 && name.contains("Asset") { "ContentId" } else { "string" };
+                        return Err(rt_err(format!(
+                            "Unable to cast {} to {target}",
+                            crate::runtime::ext::cast_type_name(other)
+                        )));
+                    }
+                }
+            }
             return Ok(MultiValue::new());
         }
-        let material = args
-            .get(1)
-            .and_then(|v| {
-                opt_ud::<LEnumItem>(v).or_else(|| match v {
-                    Value::String(s) => LEnumItem::from_name("Material", &s.to_string_lossy()),
-                    _ => None,
-                })
-            })
-            .filter(|e| e.enum_type == "Material")
-            .ok_or_else(|| rt_err("Unable to cast token to token"))?;
-        if name != "GetMaterialVariant" && matches!(material.name.as_str(), "Air" | "Water") {
+        let a1 = args.get(1).cloned().unwrap_or(Value::Nil);
+        if a1.is_nil() {
+            return Err(rt_err("Argument 1 missing or nil"));
+        }
+        let material = match &a1 {
+            Value::UserData(_) => opt_ud::<LEnumItem>(&a1).filter(|e| e.enum_type == "Material"),
+            Value::String(s) => LEnumItem::from_name("Material", &s.to_string_lossy()),
+            Value::Integer(n) => LEnumItem::from_value("Material", *n as u32),
+            Value::Number(f) if *f >= 0.0 && f.fract() == 0.0 => LEnumItem::from_value("Material", *f as u32),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            rt_err(format!("Unable to cast {} to Material", crate::runtime::ext::cast_type_name(&a1)))
+        })?;
+        if name != "GetMaterialVariant"
+            && matches!(
+                material.name.as_str(),
+                "Air" | "Water" | "Neon" | "Glass" | "ForceField"
+            )
+        {
             return Err(rt_err(format!(
                 "{name} failed: Material '{}' is not supported.",
                 material.name
@@ -302,7 +393,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 let v = Value::UserData(lua.create_userdata(
                     LEnumItem::from_name("AssetFetchStatus", "Loading").unwrap(),
                 )?);
-                world(lua)?.fire(r, &format!("AssetFetchStatus:{id}"), vec![v]);
+                let sig = format!("{}AssetFetchStatusChanged", id.strip_prefix("rbxassetid://").unwrap_or(&id));
+                world(lua)?.fire(r, &sig, vec![v]);
                 // Queued behind what the scene and the scripts need now, a
                 // few at a time (core assets.rs `Priority::Preload`): a
                 // thread per id put a place's 2000-asset preload lists on
@@ -514,7 +606,8 @@ pub fn step(lua: &Lua, _: f64) -> mlua::Result<()> {
         };
         let v = status(lua, &id)?;
         let mut w = world(lua)?;
-        w.fire(provider, &format!("AssetFetchStatus:{id}"), vec![v]);
+        let sig = format!("{}AssetFetchStatusChanged", id.strip_prefix("rbxassetid://").unwrap_or(&id));
+        w.fire(provider, &sig, vec![v]);
     }
     // Only when some content's status changed (or a new id is watched):
     // asking for every watched id's status each frame was 0.85 ms a frame
@@ -537,7 +630,8 @@ pub fn step(lua: &Lua, _: f64) -> mlua::Result<()> {
     for (id,r,current) in changes {
         lua.app_data_mut::<State>().unwrap().watched.insert(id.clone(),(r,current));
         let value=status(lua,&id)?;
-        world(lua)?.fire(r,&format!("AssetFetchStatus:{id}"),vec![value]);
+        let sig = format!("{}AssetFetchStatusChanged", id.strip_prefix("rbxassetid://").unwrap_or(&id));
+        world(lua)?.fire(r, &sig, vec![value]);
     }
     let cursor=lua.app_data_ref::<State>().unwrap().failure_seq;
     let (next,failures)=rustudio_core::assets::content_failures_since(cursor);
@@ -656,10 +750,10 @@ local ins=game:GetService('InsertService')
 ins:ApproveAssetId(1); ins:ApproveAssetVersionId(1)
 local model=Instance.new('Model'); ins:Insert(model); assert(model.Parent==workspace)
 local insertOk,insertErr=pcall(function() ins:Insert(nil) end)
-assert(not insertOk and string.find(insertErr,'instance must be non-nil',1,true))
+assert(not insertOk and string.find(insertErr,'Argument 1 missing or nil',1,true))
 local c = game:GetService('ContentProvider')
 assert(c.BaseUrl == 'https://www.roblox.com/')
-assert(c:GetAssetFetchStatus('') == Enum.AssetFetchStatus.Failure)
+assert(c:GetAssetFetchStatus('') == Enum.AssetFetchStatus.None)
 local id = 'rbxtemp://rustudio/parity-preload'
 local changes = 0
 c:GetAssetFetchStatusChangedSignal(id):Connect(function() changes += 1 end)

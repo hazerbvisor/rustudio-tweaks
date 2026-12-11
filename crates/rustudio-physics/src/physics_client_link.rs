@@ -294,7 +294,7 @@ impl Physics {
             asms.sort_unstable_by_key(|a| a.body.into_raw_parts());
             for a in asms {
                 let Some(b) = cp.world.bodies.get(a.body) else { continue };
-                if !b.is_dynamic() || a.parts.iter().any(|r| cp.external.contains(r) || c2s.contains_key(r)) {
+                if !b.is_dynamic() || a.parts.iter().any(|r| cp.external.contains(r) || c2s.contains_key(r) || self.hums.of_part.contains_key(r)) {
                     continue;
                 }
                 let mut bb: Option<rp::Aabb> = None;
@@ -401,7 +401,7 @@ impl Physics {
             return;
         }
         // The client's own part, anchored, in its Workspace (cp builds only those).
-        let own_static = |r: &Ref, pb: &PartBody| pb.asm.is_none() && !cp.external.contains(r) && !c2s.contains_key(r);
+        let own_static = |r: &Ref, pb: &PartBody, hum_parts: &HashMap<Ref, Ref>| pb.asm.is_none() && !cp.external.contains(r) && !c2s.contains_key(r) && !hum_parts.contains_key(r);
         // (Rescanned at once after a jump of half the margin: a teleport into an island
         // the client cloned, a test place's graveyard island, otherwise dropped the character through
         // its ground for the frames until the next scan; with the realm's scripts
@@ -418,7 +418,7 @@ impl Physics {
             for (ch, _) in cp.world.query_pipeline().intersect_aabb_conservative(area) {
                 let Some(r) = cp.by_collider.get(&ch) else { continue };
                 let Some(pb) = cp.parts.get(r) else { continue };
-                if pb.collider == ch && own_static(r, pb) {
+                if pb.collider == ch && own_static(r, pb, &self.hums.of_part) {
                     found.push((*r, ch));
                 }
             }
@@ -438,7 +438,7 @@ impl Physics {
         let mut stale: Vec<Ref> = Vec::new();
         for (r, sc) in &self.link.statics {
             match cp.parts.get(r) {
-                Some(pb) if pb.collider == sc.client && own_static(r, pb) => {
+                Some(pb) if pb.collider == sc.client && own_static(r, pb, &self.hums.of_part) => {
                     let (Some(c), Some(m)) = (cp.world.colliders.get(pb.collider), self.world.colliders.get(sc.mirror)) else {
                         stale.push(*r);
                         continue;
@@ -457,7 +457,7 @@ impl Physics {
             let set: HashSet<Ref> = stale.iter().copied().collect();
             self.drop_statics_of(&set);
             for r in stale {
-                if let Some(pb) = cp.parts.get(&r).filter(|pb| own_static(&r, pb)) {
+                if let Some(pb) = cp.parts.get(&r).filter(|pb| own_static(&r, pb, &self.hums.of_part)) {
                     self.make_static(cp, r, pb.collider, frame);
                 }
             }
