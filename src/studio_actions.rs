@@ -336,6 +336,7 @@ impl Editor {
                 }
             }
             "show_grid" => (true, Some(self.show_grid)),
+            "wireframe" => (true, Some(self.show_wireframe)),
             "mobile_ui" => (true, Some(rustudio_core::rustudio_settings::mobile_ui())),
             "virtual_keyboard" => (true, Some(self.mobile_ui.virtual_keyboard.enabled)),
             "fly_pad" => (true, Some(rustudio_core::rustudio_settings::desktop_fly_pad())),
@@ -911,6 +912,9 @@ impl Editor {
             "show_grid" => {
                 self.show_grid = !self.show_grid;
                 self.ui.layout_dirty = true;
+            }
+            "wireframe" => {
+                self.show_wireframe = !self.show_wireframe;
             }
             "mobile_ui" => {
                 let on = !rustudio_core::rustudio_settings::mobile_ui();
@@ -2222,5 +2226,49 @@ mod weld_tool_tests {
             ed.game.doc.class_of(ed.game.doc.selection[0]).as_deref(),
             Some("HingeConstraint")
         );
+    }
+
+    #[test]
+    fn wireframe_action_is_enabled_and_toggles() {
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        assert_eq!(ed.action_state("wireframe"), (true, Some(false)));
+        ed.ui_action(&ctx, "wireframe");
+        assert_eq!(ed.action_state("wireframe"), (true, Some(true)));
+        assert!(ed.show_wireframe);
+        ed.ui_action(&ctx, "wireframe");
+        assert_eq!(ed.action_state("wireframe"), (true, Some(false)));
+        assert!(!ed.show_wireframe);
+    }
+
+    #[test]
+    fn focus_selection_switches_camera_to_orbit_mode() {
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let p = add_part(ed, ws, "Target", [12.0, 5.0, -8.0]);
+        ed.game.doc.selection = vec![p];
+        assert_eq!(ed.game.cam.mode, rustudio_render::camera::CameraMode::Fly);
+        ed.focus_selection();
+        assert_eq!(ed.game.cam.mode, rustudio_render::camera::CameraMode::Orbit);
+        assert!((ed.game.cam.focus - glam::Vec3::new(12.0, 5.0, -8.0)).length() < 1e-3);
     }
 }
