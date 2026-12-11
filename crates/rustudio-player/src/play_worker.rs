@@ -649,6 +649,9 @@ struct SnapshotSources {
     /// Keyed by stable monotonic `client_id` so disconnecting one client never
     /// shifts another surviving client's delta snapshot base.
     clients: rustc_hash::FxHashMap<u64, SnapshotSource>,
+    /// Previous `(Side, viewed_client)` captured on `main`, so `Replace`
+    /// snapshots attach the exact `old_ref -> new_ref` rekey map.
+    last_main: Option<(Side, usize)>,
 }
 
 struct Presentation {
@@ -702,6 +705,7 @@ pub(crate) struct ThreadedPlay {
     source: Option<SnapshotSources>,
     receiver: SnapshotReceiver,
     follow_local_input: bool,
+    worker_overrunning: bool,
     deferred_dt: f32,
     queued_edits: Option<EditorEdits>,
 }
@@ -1305,7 +1309,41 @@ impl Publication {
                 let server_id = (s.showing == Side::Client).then(|| s.other_doc_id()).flatten();
                 let map = |r| s.map.s2c.get(&r).copied();
                 let server = server_id.map(|id| (id, &map as &dyn Fn(Ref) -> Option<Ref>));
-                let snapshot = sources.main.capture_with_server(&mut game.doc, &game.cam, server);
+                let mut snapshot = sources.main.capture_with_server(&mut game.doc, &game.cam, server);
+                if snapshot.replaces_document() {
+                    let rekey = match (sources.last_main, s.showing) {
+                        (None, Side::Server) => {
+                            if s.server_is_edit_identity {
+                                Some(crate::play::workspace_identity_rekey(&game.doc))
+                            } else {
+                                s.edit_to_server.clone()
+                            }
+                        }
+                        (None, Side::Client) => {
+                            if s.server_is_edit_identity {
+                                Some(s.map.s2c.clone())
+                            } else {
+                                s.edit_to_server.as_ref().map(|e2s| {
+                                    e2s.iter()
+                                        .filter_map(|(&er, &sr)| s.map.s2c.get(&sr).map(|&cr| (er, cr)))
+                                        .collect()
+                                })
+                            }
+                        }
+                        (Some((Side::Server, _)), Side::Client) => Some(s.map.s2c.clone()),
+                        (Some((Side::Client, _)), Side::Server) => Some(s.map.c2s.clone()),
+                        (Some((prev_side, prev_cli)), side)
+                            if prev_side == side && prev_cli == s.viewed_client =>
+                        {
+                            Some(crate::play::workspace_identity_rekey(&game.doc))
+                        }
+                        _ => None,
+                    };
+                    if let Some(rekey) = rekey {
+                        snapshot = snapshot.with_rekey(rekey);
+                    }
+                }
+                sources.last_main = Some((s.showing, s.viewed_client));
                 (
                     s.showing,
                     s.client_count,
@@ -1432,6 +1470,16 @@ impl Publication {
     }
 
     fn apply(self, game: &mut Game, receiver: &mut SnapshotReceiver, host: &mut dyn GameHost) {
+        let _ = self.apply_with_keep_old(game, receiver, host, false);
+    }
+
+    fn apply_with_keep_old(
+        self,
+        game: &mut Game,
+        receiver: &mut SnapshotReceiver,
+        host: &mut dyn GameHost,
+        keep_old: bool,
+    ) -> Option<Document> {
         game.append_play_output(self.log);
         game.terrain_lod_meshes.extend(self.terrain_lod);
         for (name, amount, calls) in self.scopes {
@@ -1439,19 +1487,20 @@ impl Publication {
         }
         let frame = match self.frame {
             PublishedFrame::Updated(frame) => frame,
-            PublishedFrame::Reuse => return,
+            PublishedFrame::Reuse => return None,
             PublishedFrame::Stopped => {
                 game.stop_play(host);
                 if let Some(value) = self.end_test {
                     host.end_test(value, &game.log);
                 }
-                return;
+                return None;
             }
         };
-        let replaced = frame.snapshot.replaces_document();
         let src_doc_id = frame.snapshot.source_document_id();
         let editor_camera = (frame.showing == Side::Server).then(|| game.cam.clone());
-        frame.snapshot.apply(receiver, &mut game.doc, &mut game.cam)
+        let replaced_doc = frame
+            .snapshot
+            .apply(receiver, &mut game.doc, &mut game.cam)
             .expect("Play publications arrive in order");
         rustudio_engine::gui::alias_styled_doc(game.doc.id, src_doc_id);
         if let Some(camera) = editor_camera {
@@ -1495,7 +1544,9 @@ impl Publication {
                     win.name = cf.name;
                     if let Some(snap) = cf.snapshot {
                         let src_doc_id = snap.source_document_id();
-                        let _ = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam);
+                        if let Ok(Some((old_win_doc, _))) = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam) {
+                            egui_wgpu::prewarm::drop_later(old_win_doc);
+                        }
                         let _ = win.doc.marks_for(Reader::RenderSnapshot);
                         rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
                     }
@@ -1535,6 +1586,40 @@ impl Publication {
             s.game.core_scripts_active = frame.core_scripts_active;
             s.game.flashes = frame.flashes;
             s.presentation = Some(frame.view);
+            // Track the inverse mapping back to `saved_doc` so Stop Play can
+            // seamlessly rekey back to Edit mode too.
+            if let Some((_, ref rekey_map)) = replaced_doc {
+                match rekey_map {
+                    Some(map) => {
+                        let is_id = map.iter().all(|(a, b)| a == b);
+                        if s.current_is_edit_identity {
+                            if !is_id {
+                                s.current_to_edit = Some(map.iter().map(|(&old, &new)| (new, old)).collect());
+                                s.current_is_edit_identity = false;
+                            }
+                        } else if let Some(prev_to_edit) = s.current_to_edit.take() {
+                            if is_id {
+                                s.current_to_edit = Some(prev_to_edit);
+                            } else {
+                                let mut next = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                                    map.len(),
+                                    Default::default(),
+                                );
+                                for (&old, &new) in map {
+                                    if let Some(&edit) = prev_to_edit.get(&old) {
+                                        next.insert(new, edit);
+                                    }
+                                }
+                                s.current_to_edit = Some(next);
+                            }
+                        }
+                    }
+                    None => {
+                        s.current_is_edit_identity = false;
+                        s.current_to_edit = None;
+                    }
+                }
+            }
         }
         if !dropped_wins.is_empty() {
             if let (Some(r), Some(rs)) = (game.renderer.as_mut(), game.render_state.as_ref()) {
@@ -1544,9 +1629,10 @@ impl Publication {
                 }
             }
         }
-        if replaced {
-            game.scene = Default::default();
-            host.document_changed(&game.doc);
+        if let Some((old_doc, rekey_map)) = replaced_doc {
+            game.apply_rekeyed_document(old_doc, rekey_map, keep_old, host)
+        } else {
+            None
         }
     }
 }
@@ -1864,8 +1950,17 @@ impl Game {
         }
         self.play_here = None;
         let saved_sel = self.doc.selection.clone();
+        // Keep `self.doc` installed during `startup.apply_with_keep_old` so
+        // `Scene::rekey_and_diff` diffs directly from the live Edit Document to
+        // the Play mirror without rebuilding 70k GPU parts or the lightgrid.
+        let mut session = PlaySession::new(mode, Document::placeholder(), self.cam.clone(), saved_sel);
+        session.current_is_edit_identity = true;
+        self.play = Some(session);
+        let mut receiver = SnapshotReceiver::default();
         #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(unused_mut))]
-        let mut saved_doc = std::mem::replace(&mut self.doc, Document::placeholder());
+        let mut saved_doc = startup
+            .apply_with_keep_old(self, &mut receiver, host, true)
+            .unwrap_or_else(|| std::mem::replace(&mut self.doc, Document::placeholder()));
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let spilled_saved_blobs = if saved_doc.dom.len() > 2000 {
             static SPILL_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -1895,11 +1990,10 @@ impl Game {
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let spilled_saved_blobs: Option<rustudio_core::doc::SpilledBlobs> = None;
 
-        let mut session = PlaySession::new(mode, saved_doc, self.cam.clone(), saved_sel);
-        session.spilled_saved_blobs = spilled_saved_blobs;
-        self.play = Some(session);
-        let mut receiver = SnapshotReceiver::default();
-        startup.apply(self, &mut receiver, host);
+        if let Some(s) = self.play.as_mut() {
+            s.saved_doc = Some(saved_doc);
+            s.spilled_saved_blobs = spilled_saved_blobs;
+        }
         if default_hq {
             if let Some(s) = self.play.as_mut() {
                 s.default_full_quality = true;
@@ -1915,6 +2009,7 @@ impl Game {
             source: Some(source),
             receiver,
             follow_local_input: false,
+            worker_overrunning: false,
             deferred_dt: 0.0,
             queued_edits: None,
         });
@@ -1974,14 +2069,19 @@ impl Game {
                             .any(|event| matches!(event, GuiEvent::TextBoxUpdate { .. }))
                     }))
         });
-        // A fixed-step replay also joins every preceding step. Otherwise the
-        // display waits for the step in flight, as a Roblox frame draws what
-        // its DataModel step left. Polling showed the last state again whenever
-        // a step ran past a refresh (a 144 Hz display's 6.9 ms), and the
-        // deferred step then simulated two frames at once, which made the next
-        // step slower still. A step past the budget shows the last frame.
-        let budget = std::time::Duration::from_secs_f32(rustudio_core::mech::PLAY_STEP_WAIT_MS / 1000.0);
-        let join = if textbox_edit || has_editor_edits || self.fixed_dt.is_some() { Join::Block } else { Join::Upto(budget) };
+        // A fixed-step replay also joins every preceding step. Otherwise wait
+        // up to 33 ms for a normal step so 60-240 Hz gameplay never triggers
+        // false frame-reuse/double-dt judder on 16-25 ms frames; if a heavy
+        // startup/join step overruns 33 ms, switch to non-blocking polling
+        // (0 ms wait) until that job delivers so the viewport and UI stay smooth.
+        let budget = std::time::Duration::from_millis(33);
+        let join = if textbox_edit || has_editor_edits || self.fixed_dt.is_some() {
+            Join::Block
+        } else if threaded.worker_overrunning {
+            Join::Poll
+        } else {
+            Join::Upto(budget)
+        };
         match threaded.receive(self, host, join) {
             Receive::Available => {}
             Receive::Pending => {
@@ -1993,7 +2093,10 @@ impl Game {
             Receive::Stopped => return,
         }
         let dt = (dt + std::mem::take(&mut threaded.deferred_dt)).min(rustudio_core::mech::MAX_FRAME_DT);
-        let wait_for_publication = std::mem::take(&mut threaded.follow_local_input) || textbox_edit || has_editor_edits;
+        let wait_for_publication =
+            (!threaded.worker_overrunning && std::mem::take(&mut threaded.follow_local_input))
+                || textbox_edit
+                || has_editor_edits;
         let edits = threaded.queued_edits.take().expect("edits scanned at this boundary");
         let input = Input::take(self, keyboard, edits);
         let mut source = threaded.source.take().expect("last snapshot was applied");
@@ -2085,6 +2188,7 @@ impl Game {
 enum Join {
     Block,
     Upto(std::time::Duration),
+    Poll,
 }
 
 enum Receive {
@@ -2109,9 +2213,18 @@ impl ThreadedPlay {
             let _join = rustudio_core::bench::scope("gameplay_publish_wait");
             let result = match wait {
                 Join::Block => pending.recv().ok(),
+                Join::Poll => match pending.try_recv() {
+                    Ok(frame) => Some(frame),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        rustudio_core::bench::add("gameplay_wait_timeouts", 0.0, 1);
+                        return Receive::Pending;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => None,
+                },
                 Join::Upto(budget) => match pending.recv_timeout(budget) {
                     Ok(frame) => Some(frame),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.worker_overrunning = true;
                         rustudio_core::bench::add("gameplay_wait_timeouts", 0.0, 1);
                         return Receive::Pending;
                     }
@@ -2119,6 +2232,7 @@ impl ThreadedPlay {
                 },
             };
             drop(_join);
+            self.worker_overrunning = false;
             self.pending = None;
             let Some((frame, source)) = result else {
                 main.error("Play worker stopped before publishing its frame");

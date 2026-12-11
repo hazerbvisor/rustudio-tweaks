@@ -3917,6 +3917,108 @@ impl LightingState {
         self.indoor_tried = indoor_tried;
         self.indoor_irr = indoor_irr;
     }
+
+    /// Updates document-id keys and remaps per-part lightgrid fidelity entries
+    /// across a seamless Edit ↔ Server ↔ Client rekey without triggering a full
+    /// from-scratch lightgrid/lightocc rebuild.
+    pub(crate) fn rekey_doc(
+        &mut self,
+        new_doc_id: u64,
+        surviving: &rustc_hash::FxHashMap<Ref, Ref>,
+        scene_dirty: bool,
+        scene_moved: bool,
+    ) {
+        if let Some((_, doc_id)) = self.lightgrid_key.as_mut() {
+            *doc_id = new_doc_id;
+        }
+        if let Some((_, _, doc_id)) = self.lightocc_origin.as_mut() {
+            *doc_id = new_doc_id;
+        }
+        if !self.lightgrid_fids.is_empty() {
+            let old = std::mem::take(&mut self.lightgrid_fids);
+            self.lightgrid_fids.reserve(old.len());
+            for (k, v) in old {
+                if let Some(&nk) = surviving.get(&k) {
+                    self.lightgrid_fids.insert(nk, v);
+                }
+            }
+        }
+        if scene_dirty {
+            self.lightgrid_dirty = true;
+            self.lightocc_dirty = true;
+        } else if scene_moved {
+            self.lightgrid_moves = true;
+            self.lightocc_dirty = true;
+        }
+    }
+}
+
+impl Game {
+    /// Seamlessly transitions the viewport's `Scene`, `Renderer`, `DrawCache`,
+    /// `LightCache`, `Effects`, lightgrid, and terrain from `old_doc` to the
+    /// already-installed `self.doc` using `rekey_map` (`old_ref -> new_ref`).
+    ///
+    /// When `keep_old` is false, `old_doc` is dropped asynchronously off the
+    /// main thread via `egui_wgpu::prewarm::drop_later`. When `keep_old` is
+    /// true, `old_doc` is returned so the caller can retain it (e.g. as
+    /// `PlaySession::saved_doc`).
+    pub(crate) fn apply_rekeyed_document(
+        &mut self,
+        old_doc: rustudio_core::doc::Document,
+        rekey_map: Option<rustc_hash::FxHashMap<Ref, Ref>>,
+        keep_old: bool,
+        host: &mut dyn crate::game::GameHost,
+    ) -> Option<rustudio_core::doc::Document> {
+        let _p = rustudio_core::bench::scope("scene_rekey");
+        let rekeyed = if let Some(map) = rekey_map.as_ref() {
+            if let Some(res) = self.scene.rekey_and_diff(&old_doc, &mut self.doc, map) {
+                self.draw_cache.rekey(&res.surviving, map, self.renderer.as_deref_mut());
+                rustudio_render::skin::rekey_parts(map);
+                if let Some(rend) = self.renderer.as_mut() {
+                    rend.rekey_items(&res.surviving);
+                }
+                self.lighting.lights.rekey(&mut self.doc, map, res.lights);
+                self.effects.rekey(&mut self.doc, map, res.effects);
+                let scene_dirty = res.removed_any || res.changed_any;
+                let scene_moved = res.moved_any;
+                self.lighting.rekey_doc(self.doc.id, &res.surviving, scene_dirty, scene_moved);
+                // Keep resident GPU terrain chunks when Terrain survived unchanged.
+                if let Some((doc_id, terrain_ref, _)) = self.terrain_drawn.as_mut() {
+                    if *doc_id == old_doc.id {
+                        if let Some(&new_t) = map.get(terrain_ref) {
+                            let same_grid = old_doc
+                                .dom
+                                .get_by_ref(*terrain_ref)
+                                .zip(self.doc.dom.get_by_ref(new_t))
+                                .is_some_and(|(a, b)| a.properties.ptr_eq(&b.properties));
+                            *doc_id = self.doc.id;
+                            *terrain_ref = new_t;
+                            if !same_grid {
+                                self.scene.terrain_dirty = true;
+                            }
+                        } else {
+                            self.scene.terrain_dirty = true;
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !rekeyed {
+            self.scene = Default::default();
+        }
+        host.document_changed(&self.doc);
+        if keep_old {
+            Some(old_doc)
+        } else {
+            egui_wgpu::prewarm::drop_later(old_doc);
+            None
+        }
+    }
 }
 
 impl Game {
@@ -4900,6 +5002,93 @@ impl DrawCache {
         self.deferred_set.insert(r);
         self.deferred.push((pos, r));
         r
+    }
+
+    /// Remaps all cached part entries from `old_ref` to `new_ref` using
+    /// `surviving`, dropping non-surviving entries and freeing any GPU skin
+    /// slots owned by removed parts.
+    pub fn rekey(
+        &mut self,
+        surviving: &rustc_hash::FxHashMap<Ref, Ref>,
+        old_to_new: &rustc_hash::FxHashMap<Ref, Ref>,
+        mut renderer: Option<&mut rustudio_render::render::Renderer>,
+    ) {
+        fn remap_map<V>(
+            m: &mut std::collections::HashMap<Ref, V>,
+            surviving: &rustc_hash::FxHashMap<Ref, Ref>,
+        ) {
+            let old = std::mem::take(m);
+            m.reserve(old.len());
+            for (k, v) in old {
+                if let Some(&nk) = surviving.get(&k) {
+                    m.insert(nk, v);
+                }
+            }
+        }
+        remap_map(&mut self.xf, surviving);
+        remap_map(&mut self.style, surviving);
+        remap_map(&mut self.wait_ids, surviving);
+
+        let old_waiting = std::mem::take(&mut self.waiting);
+        self.waiting.reserve(old_waiting.len());
+        for k in old_waiting {
+            if let Some(&nk) = surviving.get(&k) {
+                self.waiting.insert(nk);
+            }
+        }
+
+        let old_def_set = std::mem::take(&mut self.deferred_set);
+        self.deferred_set.reserve(old_def_set.len());
+        for k in old_def_set {
+            if let Some(&nk) = surviving.get(&k) {
+                self.deferred_set.insert(nk);
+            }
+        }
+        let old_def = std::mem::take(&mut self.deferred);
+        self.deferred.reserve(old_def.len());
+        for (pos, k) in old_def {
+            if let Some(&nk) = surviving.get(&k) {
+                self.deferred.push((pos, nk));
+            }
+        }
+
+        let old_flags = std::mem::take(&mut self.flags);
+        self.flags.reserve(old_flags.len());
+        self.totals = [0; 4];
+        for (k, f) in old_flags {
+            if let Some(&nk) = surviving.get(&k) {
+                for j in 0..4 {
+                    self.totals[j] += f[j] as usize;
+                }
+                self.flags.insert(nk, f);
+            }
+        }
+
+        let old_skin = std::mem::take(&mut self.skin);
+        for (old_r, mut recipe) in old_skin {
+            let survived = surviving.get(&old_r).copied().filter(|_| {
+                recipe.jobs.iter().all(|j| old_to_new.contains_key(&j.slot.0))
+            });
+            if let Some(new_r) = survived {
+                for job in &mut recipe.jobs {
+                    if let Some(&ns) = old_to_new.get(&job.slot.0) {
+                        job.slot.0 = ns;
+                    }
+                }
+                self.skin.insert(new_r, recipe);
+            } else if let Some(rend) = renderer.as_deref_mut() {
+                for slot in rustudio_render::skin::forget_part(old_r) {
+                    rend.free_skin_slot(slot);
+                }
+                for job in &recipe.jobs {
+                    if job.slot.0 != old_r {
+                        for slot in rustudio_render::skin::forget_part(job.slot.0) {
+                            rend.free_skin_slot(slot);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

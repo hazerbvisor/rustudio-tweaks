@@ -239,7 +239,8 @@ fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, Stri
     let len = meta.len();
     let hit = cache.as_ref().is_some_and(|c| c.path == path && c.mtime == mtime && c.len == len);
     if !hit {
-        let patch = read(path)?;
+        let mut patch = read(path)?;
+        patch.dom.share_properties();
         *cache = Some(CachedPatch { path: path.to_path_buf(), mtime, len, patch });
     }
     Ok(hit)
@@ -519,6 +520,7 @@ fn install_cloned(doc: &mut Document, patch: &Patch) -> Result<Installed, String
         modules: HashMap::with_capacity(patch.bytecode.len()),
         scripts: HashMap::new(),
     };
+    doc.dom.reserve(patch.dom.len());
     let mut touched = vec![core_gui];
     if let Some(inst_node) = patch.dom.get_by_ref(instances) {
         for &top in inst_node.children() {
@@ -560,10 +562,9 @@ fn clone_subtree(
     out_modules: &mut HashMap<Ref, Bytecode>,
 ) {
     let Some(i) = src_dom.get_by_ref(src) else { return };
-    let mut b = InstanceBuilder::new(i.class).with_name(i.name.as_str());
-    for (k, v) in &i.properties {
-        b = b.with_property(*k, v.clone());
-    }
+    let b = InstanceBuilder::new(i.class)
+        .with_name(i.name.as_str())
+        .with_prop_map(i.properties.clone());
     let new_r = doc.dom.insert(dst_parent, b);
     if let Some(bc) = src_bc.get(&src) {
         out_modules.insert(new_r, bc.clone());

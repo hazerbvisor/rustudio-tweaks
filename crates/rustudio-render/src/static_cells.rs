@@ -247,6 +247,30 @@ impl StaticLayout {
         }
     }
 
+    /// Bulk-remaps cell member `Ref`s in place across an Edit ↔ Play document
+    /// switch without invalidating already-built GPU static batches or buffers.
+    /// Any cell currently being built on the background worker has its `gen`
+    /// bumped so the stale in-flight build (which references old `Ref`s) is
+    /// discarded and re-dispatched with the new `Ref`s.
+    pub(super) fn rekey_members(&mut self, map: &rustc_hash::FxHashMap<Ref, Ref>) {
+        for cell in &mut self.cells.list {
+            if cell.members.is_empty() {
+                continue;
+            }
+            let old = std::mem::take(&mut cell.members);
+            cell.members.reserve(old.len());
+            for r in old {
+                if let Some(&nr) = map.get(&r) {
+                    cell.members.insert(nr);
+                }
+            }
+            if cell.building {
+                cell.gen += 1;
+                cell.dirty_at.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
     /// A free region of at least `n` slots: (start, capacity).
     fn alloc(&mut self, n: u32) -> (u32, u32) {
         let cap = n.max(MIN_REGION).next_power_of_two();

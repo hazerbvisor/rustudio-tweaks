@@ -2223,6 +2223,11 @@ pub struct Identity {
     pub premium: bool,
 }
 
+/// Starts fetching `uid`'s account identity in the background without blocking.
+pub fn prefetch_account_identity(uid: i64) {
+    let _ = web::poll(&format!("identity:{uid}"), web::identity(uid));
+}
+
 /// Fetches `uid`'s identity through the login session (waits up to `max`;
 /// kept for the process). None when signed out or unreachable.
 pub fn account_identity(uid: i64, max: std::time::Duration) -> Option<Identity> {

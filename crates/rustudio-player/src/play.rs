@@ -235,6 +235,20 @@ impl std::ops::DerefMut for PlayPhysics {
     }
 }
 
+/// Builds an identity `Ref -> Ref` map for `Workspace` and all its descendants,
+/// used for seamless scene rekeying when Server reused Edit's refs in place.
+pub(crate) fn workspace_identity_rekey(doc: &Document) -> rustc_hash::FxHashMap<Ref, Ref> {
+    let mut map = rustc_hash::FxHashMap::default();
+    if let Some(ws) = doc.workspace() {
+        map.insert(ws, ws);
+        for inst in doc.dom.descendants_of(ws) {
+            let r = inst.referent();
+            map.insert(r, r);
+        }
+    }
+    map
+}
+
 impl PlaySession {
     /// Character/tool exclusions used by the mouse query during presentation.
     pub(super) fn physics_skip(&self) -> &rustc_hash::FxHashSet<Ref> {
@@ -774,8 +788,17 @@ pub struct PlaySession {
     /// Place content loads only Roblox content while this session lives
     /// (assets::place_content_allowed).
     _scripts_running: Option<rustudio_core::assets::ScriptsRunning>,
-    saved_doc: Option<Document>,
+    pub(super) saved_doc: Option<Document>,
     pub(super) spilled_saved_blobs: Option<rustudio_core::doc::SpilledBlobs>,
+    /// `edit_ref -> server_ref` map when `server_doc` was cloned via `clone_for_play_mapped`.
+    pub(crate) edit_to_server: Option<rustc_hash::FxHashMap<Ref, Ref>>,
+    /// True when `server_doc` reused Edit's refs in place (PlayWorker zero-copy startup).
+    pub(crate) server_is_edit_identity: bool,
+    /// `displayed_ref -> edit_ref` map maintained on the main thread so Stop Play
+    /// rekeys seamlessly back to `saved_doc`.
+    pub(crate) current_to_edit: Option<rustc_hash::FxHashMap<Ref, Ref>>,
+    /// True while the currently displayed Play mirror uses identical refs to `saved_doc`.
+    pub(crate) current_is_edit_identity: bool,
     saved_cam: Camera,
     saved_sel: Vec<Ref>,
     server: Option<SideState>,
@@ -981,6 +1004,10 @@ impl PlaySession {
             _scripts_running: None,
             saved_doc: Some(saved_doc),
             spilled_saved_blobs: None,
+            edit_to_server: None,
+            server_is_edit_identity: false,
+            current_to_edit: None,
+            current_is_edit_identity: false,
             saved_cam,
             saved_sel,
             server: None,
@@ -2121,13 +2148,35 @@ impl Game {
             }
         }
         rustudio_core::load_trace::mark("play: runtimes made");
+        // Start account identity fetch early so create_player never blocks on HTTP.
+        if !multi_client {
+            if let Some(uid) = self.account.user_id() {
+                rustudio_engine::runtime::domains::players_chat::prefetch_account_identity(uid as i64);
+            }
+        }
         // (the destination stands in for the edit document until the
         // session's copy is made; the edit document is what Stop brings back)
         let mut edit_doc = teleport.map(|t| std::mem::replace(&mut self.doc, t.doc));
+        let is_teleport = edit_doc.is_some();
+        let base_title = self.doc.title.clone();
         let label = if two { "Play" } else { "Run" };
-        let mut server_doc = self
-            .doc
-            .clone_for_play(format!("{} ({label}: Server)", self.doc.title));
+        let (mut server_doc, edit_to_server, server_is_edit_identity) = if self.is_play_worker_game {
+            // The PlayWorker already received an independent COW copy of the
+            // edit document and discards its own `saved_doc` right after
+            // startup, so reuse it in place: avoids cloning 200k+ instances a
+            // second time and preserves exact Ref identity for Edit → Server.
+            let taken = std::mem::replace(&mut self.doc, Document::placeholder());
+            (
+                taken.into_play_doc(format!("{base_title} ({label}: Server)")),
+                None,
+                !is_teleport,
+            )
+        } else {
+            let (doc, map) = self
+                .doc
+                .clone_for_play_mapped(format!("{base_title} ({label}: Server)"));
+            (doc, (!is_teleport).then_some(map), false)
+        };
         // On iOS/Android, spill the paused edit document's property payloads to
         // app-private persistent storage (`paths::state()`, never `paths::cache()`
         // which Android's OS cache cleaner can sweep mid-Play) before client_doc,
@@ -2288,7 +2337,7 @@ impl Game {
             };
             let (mut cdoc, mut map) = replicate::initial_client(
                 &server_doc,
-                format!("{} ({label}: {tag})", self.doc.title),
+                format!("{base_title} ({label}: {tag})"),
             );
             let (s2c_lag, c2s_lag) = configured_network_lag();
             if s2c_lag > 0.0 || c2s_lag > 0.0 {
@@ -2416,6 +2465,8 @@ impl Game {
         self.play = Some(PlaySession {
             _scripts_running: Some(scripts_running),
             spilled_saved_blobs,
+            edit_to_server,
+            server_is_edit_identity,
             server: Some(server),
             client: first_client,
             other_doc: first_doc,
@@ -2462,8 +2513,27 @@ impl Game {
                 defaults.join(", ")
             ));
         }
-        self.scene = rustudio_render::scene::Scene::default();
-        host.document_changed(&self.doc);
+        if !self.is_play_worker_game {
+            let rekey = self.play.as_ref().and_then(|s| s.edit_to_server.clone());
+            if let Some(saved) = self.play.as_mut().and_then(|s| s.saved_doc.take()) {
+                if let Some(map) = rekey.as_ref() {
+                    if let Some(s) = self.play.as_mut() {
+                        s.current_to_edit = Some(map.iter().map(|(&e, &sv)| (sv, e)).collect());
+                        s.current_is_edit_identity = false;
+                    }
+                }
+                let saved = self.apply_rekeyed_document(saved, rekey, true, host);
+                if let Some(s) = self.play.as_mut() {
+                    s.saved_doc = saved;
+                }
+            } else {
+                self.scene = rustudio_render::scene::Scene::default();
+                host.document_changed(&self.doc);
+            }
+        } else {
+            self.scene = rustudio_render::scene::Scene::default();
+            host.document_changed(&self.doc);
+        }
         let msg = if multi_client {
             format!(
                 "▶ Server & Clients: 1 server and {client_count} {} running; switch views in the top bar, Shift+F5 to stop",
@@ -3492,6 +3562,15 @@ impl Game {
         let saved_cam = s.saved_cam.clone();
         let had_presentation = s.presentation.is_some();
         let play_time = s.time;
+        let rekey_to_edit = if !teleporting && !self.is_play_worker_game {
+            if s.current_is_edit_identity {
+                Some(workspace_identity_rekey(&self.doc))
+            } else {
+                s.current_to_edit.take()
+            }
+        } else {
+            None
+        };
         // Drop Play's Server/Client DataModels, Luau VMs, and Physics FIRST so
         // RAM is freed before restoring spilled edit blobs on iOS.
         drop(s);
@@ -3503,19 +3582,25 @@ impl Game {
             rustudio_engine::gui::clear_measured_cache();
             rustudio_core::heap::trim();
         }
-        if let Some(mut d) = saved_doc {
+        let old_play_doc = if let Some(mut d) = saved_doc {
             if let Some(spill) = spilled_saved_blobs {
                 d.restore_heavy_blobs(spill);
             }
-            self.doc = d;
-        }
+            Some(std::mem::replace(&mut self.doc, d))
+        } else {
+            None
+        };
         rustudio_core::platform::log_memory("play: after stop_play restore");
         self.edit_audio.stop_playback();
         self.doc.discard_marks_for(doc::Reader::EditAudio);
         self.doc.selection = saved_sel;
         self.cam = saved_cam;
-        self.scene = rustudio_render::scene::Scene::default();
-        host.document_changed(&self.doc);
+        if let Some(old_doc) = old_play_doc {
+            self.apply_rekeyed_document(old_doc, rekey_to_edit, false, host);
+        } else {
+            self.scene = rustudio_render::scene::Scene::default();
+            host.document_changed(&self.doc);
+        }
         if !teleporting {
             rustudio_engine::play_teleport::clear_request();
             rustudio_engine::play_teleport::set_in_flight(false);
@@ -3628,7 +3713,7 @@ impl Game {
         // as a signed-in Studio's Play gives its local player (players_chat).
         if !multi {
             if let Some(uid) = self.account.user_id() {
-                let id = rustudio_engine::runtime::domains::players_chat::account_identity(uid as i64, std::time::Duration::from_secs(5));
+                let id = rustudio_engine::runtime::domains::players_chat::account_identity(uid as i64, std::time::Duration::ZERO);
                 if let (Some(id), Some(inst)) = (id, self.doc.dom.get_by_ref_mut(player)) {
                     inst.properties.insert(ustr("AccountAge"), Variant::Int32(id.account_age));
                     inst.properties.insert(ustr("HasVerifiedBadge"), Variant::Bool(id.verified));
@@ -7971,6 +8056,82 @@ impl Game {
                 let _ = rustudio_engine::runtime::ext::fire_device_changes(&rt.lua);
                 let _ = rustudio_engine::runtime::ext::fire_layout_changes(&rt.lua);
             }
+            // Physics / simulation events precede PostSimulation and Heartbeat.
+            phase.fire_touches(rt, Some(&map_s2c));
+            for (a, b, started) in &client_touches {
+                let (ev, twin) = if *started { ("Touched", "LocalSimulationTouched") } else { ("TouchEnded", "StoppedTouching") };
+                rt.fire(*a, ev, vec![rt.inst(*b)]);
+                rt.fire(*b, ev, vec![rt.inst(*a)]);
+                if *started {
+                    rustudio_engine::rig::fire_humanoid_touched(rt, *a, *b);
+                }
+                rt.fire(*a, twin, vec![rt.inst(*b)]);
+                rt.fire(*b, twin, vec![rt.inst(*a)]);
+            }
+            let cseat = seat_server.and_then(|s| map_s2c.get(&s).copied());
+            if let (Some(sc), Some(chum)) = (my_hum_ev.and_then(|e| e.seat_change.as_ref()), humanoid_client) {
+                let cam_update = rt.world_mut().and_then(|w| {
+                    let d = w.d();
+                    let ws = d.workspace()?;
+                    let cam = match d.prop(ws, "CurrentCamera") {
+                        Some(Variant::Ref(c)) if d.exists(c) => c,
+                        _ => return None,
+                    };
+                    let cur = match d.prop(cam, "CameraSubject") {
+                        Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                        _ => None,
+                    };
+                    if sc.active {
+                        let s = cseat?;
+                        if d.class_of(s).as_deref() == Some("VehicleSeat") && cur == Some(chum) {
+                            Some((cam, s))
+                        } else {
+                            None
+                        }
+                    } else if cur.is_some()
+                        && (cur == cseat
+                            || cur.is_some_and(|r| {
+                                !d.exists(r) || d.class_of(r).as_deref() == Some("VehicleSeat")
+                            }))
+                    {
+                        Some((cam, chum))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((cam, subj)) = cam_update {
+                    rt.set(cam, "CameraSubject", rt.inst(subj));
+                }
+            }
+            phase.fire_humanoid_all(rt, Some(&map_s2c), true);
+            phase.fire_npcs(rt, Some(&map_s2c));
+
+            // Finish the simulation half of the frame: PostSimulation -> task step -> Heartbeat.
+            let d_val = || Value::Number(dt as f64);
+            if let Some(rs) = crs {
+                if let Some(sim_dt) = post_simulation_dt(phase.sim_frames, dt) {
+                    rt.fire(rs, "PostSimulation", vec![Value::Number(sim_dt)]);
+                }
+                if let Some(mut w) = rt.world_mut() {
+                    w.realtime = realtime;
+                }
+                rt.step(dt as f64);
+                rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![d_val()]);
+                if studio_path() {
+                    if let Some(mut w) = rt.world_mut() {
+                        hum_glue::scriptable_camera_focus(w.dm());
+                    }
+                }
+            } else {
+                if let Some(mut w) = rt.world_mut() {
+                    w.realtime = realtime;
+                }
+                let _s = rustudio_core::bench::scope("p6b_rt_step");
+                rt.step(dt as f64);
+            }
+
+            // UserInputService / GUI input runs after Heartbeat and right before
+            // BindToRenderStep -> RenderStepped -> PreRender (Studio frame order).
             if let Some(gs) = gui_service {
                 for open in &menu_events {
                     rt.fire(gs, if *open { "MenuOpened" } else { "MenuClosed" }, vec![]);
@@ -8128,54 +8289,6 @@ impl Game {
                 }
             }
             mouse_buttons(false);
-            phase.fire_touches(rt, Some(&map_s2c));
-            for (a, b, started) in &client_touches {
-                let (ev, twin) = if *started { ("Touched", "LocalSimulationTouched") } else { ("TouchEnded", "StoppedTouching") };
-                rt.fire(*a, ev, vec![rt.inst(*b)]);
-                rt.fire(*b, ev, vec![rt.inst(*a)]);
-                if *started {
-                    rustudio_engine::rig::fire_humanoid_touched(rt, *a, *b);
-                }
-                rt.fire(*a, twin, vec![rt.inst(*b)]);
-                rt.fire(*b, twin, vec![rt.inst(*a)]);
-            }
-            let cseat = seat_server.and_then(|s| map_s2c.get(&s).copied());
-            if let (Some(sc), Some(chum)) = (my_hum_ev.and_then(|e| e.seat_change.as_ref()), humanoid_client) {
-                let cam_update = rt.world_mut().and_then(|w| {
-                    let d = w.d();
-                    let ws = d.workspace()?;
-                    let cam = match d.prop(ws, "CurrentCamera") {
-                        Some(Variant::Ref(c)) if d.exists(c) => c,
-                        _ => return None,
-                    };
-                    let cur = match d.prop(cam, "CameraSubject") {
-                        Some(Variant::Ref(r)) if r.is_some() => Some(r),
-                        _ => None,
-                    };
-                    if sc.active {
-                        let s = cseat?;
-                        if d.class_of(s).as_deref() == Some("VehicleSeat") && cur == Some(chum) {
-                            Some((cam, s))
-                        } else {
-                            None
-                        }
-                    } else if cur.is_some()
-                        && (cur == cseat
-                            || cur.is_some_and(|r| {
-                                !d.exists(r) || d.class_of(r).as_deref() == Some("VehicleSeat")
-                            }))
-                    {
-                        Some((cam, chum))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((cam, subj)) = cam_update {
-                    rt.set(cam, "CameraSubject", rt.inst(subj));
-                }
-            }
-            phase.fire_humanoid_all(rt, Some(&map_s2c), true);
-            phase.fire_npcs(rt, Some(&map_s2c));
             if let Some(uis) = cuis {
                 let pad = |i: usize| {
                     LEnumItem::from_name("UserInputType", &format!("Gamepad{}", i + 1))
@@ -8225,49 +8338,33 @@ impl Game {
                     ev(state, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), *processed);
                 }
             }
+            rt.dispatch();
+
+            // Render step: BindToRenderStep -> RenderStepped -> [dispatch] -> PreRender -> [dispatch].
             if let Some(rs) = crs {
-                let d = || Value::Number(dt as f64);
-                {
-                    if let Some(sim_dt) = post_simulation_dt(phase.sim_frames, dt) {
-                        rt.fire(rs, "PostSimulation", vec![Value::Number(sim_dt)]);
-                    }
-                    if let Some(mut w) = rt.world_mut() {
-                        w.realtime = realtime;
-                    }
-                    rt.step(dt as f64);
-                    rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![d()]);
-                    if studio_path() {
-                        if let Some(mut w) = rt.world_mut() {
-                            hum_glue::scriptable_camera_focus(w.dm());
-                        }
-                    }
-                    // RenderStepped runs after Heartbeat within the frame; a
-                    // whole-frame delay started here is due one frame later.
-                    let saved_time = rt.world_mut().map(|mut w| {
-                        let t = w.time;
-                        w.time = t + 0.001;
-                        t
-                    });
-                    if let Ok(run_bound) = rt.lua.globals().get::<mlua::Function>("__rs_run_render_steps") {
-                        let _ = run_bound.call::<()>(d());
-                    }
-                    rustudio_engine::runtime::domains::gui_input::restyle_dt(&rt.lua, dt as f64);
-                    rt.dispatch();
-                    rt.fire(rs, "RenderStepped", vec![d()]);
-                    rt.fire(rs, "PreRender", vec![d()]);
-                    rustudio_engine::runtime::domains::gui_input::flush_style_signals(&rt.lua);
-                    rt.dispatch();
-                    if let (Some(t), Some(mut w)) = (saved_time, rt.world_mut()) {
-                        w.time = t;
-                    }
+                // RenderStepped runs after Heartbeat within the frame; a
+                // whole-frame delay started here is due one frame later.
+                let saved_time = rt.world_mut().map(|mut w| {
+                    let t = w.time;
+                    w.time = t + 0.001;
+                    t
+                });
+                if let Ok(run_bound) = rt.lua.globals().get::<mlua::Function>("__rs_run_render_steps") {
+                    let _ = run_bound.call::<()>(d_val());
+                }
+                rustudio_engine::runtime::domains::gui_input::restyle_dt(&rt.lua, dt as f64);
+                rt.dispatch();
+                rt.fire(rs, "RenderStepped", vec![d_val()]);
+                rt.dispatch();
+                rt.fire(rs, "PreRender", vec![d_val()]);
+                rustudio_engine::runtime::domains::gui_input::flush_style_signals(&rt.lua);
+                rt.dispatch();
+                if let (Some(t), Some(mut w)) = (saved_time, rt.world_mut()) {
+                    w.time = t;
                 }
             }
             if let Some(mut w) = rt.world_mut() {
                 w.realtime = realtime;
-            }
-            let _s = rustudio_core::bench::scope("p6b_rt_step");
-            if crs.is_none() {
-                rt.step(dt as f64);
             }
         });
         drop(lua_sc);
@@ -12747,6 +12844,73 @@ mod autoplay_sound_tests {
             game.run_luau(Side::Server, r#"
                 assert(_G.fx_done, "async spawn effect test did not finish")
                 assert(_G.fx_err == nil, "async spawn effect test failed: " .. tostring(_G.fx_err))
+            "#),
+            None
+        );
+    }
+
+    #[test]
+    fn client_run_service_step_order_matches_studio() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local rs = game:GetService("RunService")
+                local uis = game:GetService("UserInputService")
+                _G.log = {}
+                local function push(tag) table.insert(_G.log, tag) end
+                rs:BindToRenderStep("OrderCheck", Enum.RenderPriority.Camera.Value, function() push("BindToRenderStep") end)
+                rs.RenderStepped:Connect(function()
+                    push("RenderStepped")
+                    task.defer(function() push("RenderSteppedDefer") end)
+                end)
+                rs.PreRender:Connect(function() push("PreRender") end)
+                rs.PreAnimation:Connect(function() push("PreAnimation") end)
+                rs.Stepped:Connect(function() push("Stepped") end)
+                rs.PreSimulation:Connect(function() push("PreSimulation") end)
+                rs.PostSimulation:Connect(function() push("PostSimulation") end)
+                rs.Heartbeat:Connect(function() push("Heartbeat") end)
+                uis.InputBegan:Connect(function(inp)
+                    if inp.KeyCode == Enum.KeyCode.Space then
+                        push("InputBegan")
+                    end
+                end)
+            "#),
+            None
+        );
+        // Press Space during the tick: InputBegan must fire AFTER Heartbeat and BEFORE BindToRenderStep.
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: Some(egui::Key::Space),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(raw);
+        game.game_keys(&ctx, true);
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        ctx.end_pass().textures_delta.clear();
+        // One more quiet tick so we verify the full cyclic ring across frames.
+        ctx.begin_pass(egui::RawInput { focused: true, ..Default::default() });
+        game.game_keys(&ctx, true);
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        ctx.end_pass().textures_delta.clear();
+
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local seq = table.concat(_G.log, ",")
+                local expected = table.concat({
+                    "PreAnimation", "Stepped", "PreSimulation", "PostSimulation", "Heartbeat",
+                    "InputBegan", "BindToRenderStep", "RenderStepped", "RenderSteppedDefer", "PreRender",
+                    "PreAnimation", "Stepped", "PreSimulation", "PostSimulation", "Heartbeat",
+                    "BindToRenderStep", "RenderStepped", "RenderSteppedDefer", "PreRender",
+                }, ",")
+                assert(seq == expected, "unexpected client step order:\n got: " .. seq .. "\nwant: " .. expected)
             "#),
             None
         );

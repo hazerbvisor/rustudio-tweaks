@@ -338,18 +338,20 @@ fn head_mesh_mass(d: &Document, r: Ref, class: &str, s: Vec3, rho: f32) -> Optio
         _ => return None,
     };
     let fid = enum_u32(d.prop(r, "CollisionFidelity")).unwrap_or(crate::collision::FIDELITY_DEFAULT);
-    thread_local! {
-        static CACHE: std::cell::RefCell<HashMap<(String, [u32; 3], u32), (f32, Vec3, Vec3)>> = Default::default();
-    }
+    static MESH_MASS_CACHE: std::sync::OnceLock<std::sync::RwLock<HashMap<(String, [u32; 3], u32), (f32, Vec3, Vec3)>>> =
+        std::sync::OnceLock::new();
+    let cache = MESH_MASS_CACHE.get_or_init(Default::default);
     let key = (id.clone(), s.to_array().map(f32::to_bits), fid);
-    let unit = CACHE.with(|c| c.borrow().get(&key).copied()).or_else(|| {
+    let unit = cache.read().ok().and_then(|c| c.get(&key).copied()).or_else(|| {
         let crate::collision::Lookup::Ready(h) = crate::collision::hulls(&id, fid) else { return None };
         let shape = crate::collision::shape_from_hulls(&h, s)?;
         let mp = shape.mass_properties(1.0);
         let pi = mp.principal_inertia();
         let com = mp.local_com;
         let v = (mp.mass(), Vec3::new(com.x, com.y, com.z), Vec3::new(pi.x, pi.y, pi.z));
-        CACHE.with(|c| c.borrow_mut().insert(key, v));
+        if let Ok(mut c) = cache.write() {
+            c.insert(key, v);
+        }
         Some(v)
     })?;
     Some(PMass { mass: unit.0 * rho, com: unit.1, inertia: unit.2 * rho })
@@ -693,15 +695,18 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
 }
 
 type MeshShapeKey = (String, u32, [u32; 3], bool);
-thread_local! {
-    static MESH_SHAPES: std::cell::RefCell<HashMap<MeshShapeKey, (rp::SharedShape, bool)>> = Default::default();
-}
+static MESH_SHAPES: std::sync::OnceLock<std::sync::RwLock<HashMap<MeshShapeKey, (rp::SharedShape, bool)>>> =
+    std::sync::OnceLock::new();
 
 /// Drops cached Rapier mesh shapes, collision decompositions, and `PhysicalConfigData`
 /// collider caches on the current thread + global stores (used under iOS memory pressure
 /// and on Play stop).
 pub fn clear_caches() {
-    MESH_SHAPES.with(|m| m.borrow_mut().clear());
+    if let Some(m) = MESH_SHAPES.get() {
+        if let Ok(mut g) = m.write() {
+            g.clear();
+        }
+    }
     crate::collision::clear_cache();
     crate::physics_mesh::clear_shape_caches();
 }
@@ -709,7 +714,11 @@ pub fn clear_caches() {
 /// Drops all physics/collision caches including decoded `PhysicalConfigData` pieces
 /// once no live `Physics` world exists (on Play stop).
 pub fn clear_all_caches() {
-    MESH_SHAPES.with(|m| m.borrow_mut().clear());
+    if let Some(m) = MESH_SHAPES.get() {
+        if let Ok(mut g) = m.write() {
+            g.clear();
+        }
+    }
     crate::collision::clear_cache();
     crate::physics_mesh::clear_all_caches();
 }
@@ -729,22 +738,22 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     // of one asset share their collider shape (SharedShape is an Arc).
     // Building each one (convex hulls / a trimesh BVH) was ~2.7 s when the live place's
     // Giant map (48k parts) was cloned in.
+    let cache = MESH_SHAPES.get_or_init(Default::default);
     let key: MeshShapeKey = (id.to_string(), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
-    if let Some((s, pending)) = MESH_SHAPES.with(|m| m.borrow().get(&key).cloned()) {
+    if let Some((s, pending)) = cache.read().ok().and_then(|m| m.get(&key).cloned()) {
         if !pending || col::is_pending(id, sig.fidelity) {
             return Some((s, pending));
         }
     }
     let built = mesh_shape_uncached(sig, id);
     if let Some(b) = &built {
-        MESH_SHAPES.with(|m| {
-            let mut m = m.borrow_mut();
+        if let Ok(mut m) = cache.write() {
             let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 50_000 };
             if m.len() > cap {
                 m.clear();
             }
             m.insert(key, b.clone());
-        });
+        }
     }
     built
 }
@@ -1788,7 +1797,7 @@ pub struct Physics {
     terrain_tris: usize,
     /// The terrain's voxels, kept for water (buoyancy & Humanoid swimming) and
     /// on-demand per-chunk solid collider construction.
-    voxels: Option<terrain::Voxels>,
+    voxels: Option<std::sync::Arc<terrain::Voxels>>,
     /// Coarse world-space bounds of `voxels` for fast buoyancy broadphase rejection.
     terrain_bounds: Option<(Vec3, Vec3)>,
     /// PhysicsService collision groups (shared with the session's runtimes)
@@ -2017,6 +2026,31 @@ fn new_world(gravity: f32) -> rp::PhysicsWorld {
     world
 }
 
+struct GroupSnapshot {
+    inner: rustudio_core::collision_groups::CollisionGroups,
+    default: rp::InteractionGroups,
+}
+
+impl GroupSnapshot {
+    #[inline]
+    fn of_part(&self, doc: &Document, r: Ref) -> rp::InteractionGroups {
+        let props = doc.dom.get_by_ref(r).map(|i| &i.properties);
+        let name = match props.and_then(|p| p.get(&rustudio_core::ukey!("CollisionGroup"))) {
+            Some(Variant::String(s)) if !s.is_empty() => s.as_str(),
+            _ => return self.default,
+        };
+        if name == rustudio_core::collision_groups::DEFAULT {
+            return self.default;
+        }
+        let (m, f) = self.inner.bits(name);
+        rp::InteractionGroups::new(
+            rp::Group::from_bits_truncate(m),
+            rp::Group::from_bits_truncate(f),
+            rp::InteractionTestMode::And,
+        )
+    }
+}
+
 impl Physics {
     pub fn new(doc: &mut Document) -> Self {
         Self::new_skipping(doc, HashSet::default())
@@ -2025,6 +2059,17 @@ impl Physics {
     /// A world that leaves `skip` out from the start (the client's: its
     /// replicated parts come in only near its own bodies, physics_client.rs).
     pub fn new_skipping(doc: &mut Document, skip: HashSet<Ref>) -> Self {
+        Self::new_skipping_with_terrain(doc, skip, None)
+    }
+
+    /// Like [`Self::new_skipping`], optionally pre-seeding decoded terrain
+    /// voxels from another [`Physics`] world (the server's) so the client sim
+    /// avoids re-decoding identical `SmoothGrid` bytes.
+    pub(super) fn new_skipping_with_terrain(
+        doc: &mut Document,
+        skip: HashSet<Ref>,
+        seed_from: Option<&Physics>,
+    ) -> Self {
         let gravity = doc
             .workspace()
             .and_then(|w| f32_of(doc.prop(w, "Gravity")))
@@ -2150,6 +2195,17 @@ impl Physics {
             sensor_results: Default::default(),
         };
         p.skip = skip;
+        if let Some(src) = seed_from {
+            if let (Some(sv), Some(sig)) = (src.voxels.as_ref(), src.terrain_grid_sig) {
+                if let Some(t) = p.root_of(doc).and_then(|ws| doc.find_child(ws, "Terrain")) {
+                    p.terrain = Some(t);
+                    p.terrain_grid_sig = Some(sig);
+                    p.terrain_shared = src.terrain_shared.clone();
+                    p.voxels = Some(sv.clone());
+                    p.terrain_bounds = src.terrain_bounds;
+                }
+            }
+        }
         // Start reading the journal from here.
         let _ = p.journal.take_main(doc);
         p.reconcile(doc);
@@ -2843,6 +2899,9 @@ impl Physics {
         let b3 = rustudio_core::bench::scope("pb_sig");
         // 3. Group the parts that should exist into assemblies.
         let mut info: HashMap<Ref, (Xform, Sig)> = HashMap::default();
+        if all.len() >= 128 {
+            info.reserve(all.len());
+        }
         for r in &all {
             if self.wanted(doc, ws, *r) {
                 if let Some(mut v) = part_sig(doc, *r) {
@@ -2864,16 +2923,72 @@ impl Physics {
         }
         drop(b3);
         let _b4 = rustudio_core::bench::scope("pb_asm");
+        // Pre-build unique mesh/union collider shapes in parallel across CPU cores
+        // so the deterministic sequential insertion loop below hits warm caches.
+        if info.len() >= 64 {
+            if let Some(pool) = par_pool() {
+                type WarmKey = (u32, [u32; 3], Option<std::sync::Arc<str>>, u32, [u32; 3], bool, bool);
+                let mut seen: HashSet<WarmKey> = HashSet::default();
+                let mut unique_sigs: Vec<&Sig> = Vec::new();
+                for (_, sig) in info.values() {
+                    if sig.mesh.is_none() || sig.fidelity == crate::collision::FIDELITY_BOX {
+                        continue;
+                    }
+                    if cfg!(any(target_os = "ios", target_os = "android")) && !sig.collide {
+                        continue;
+                    }
+                    let key: WarmKey = (
+                        sig.pieces,
+                        sig.piece_scale.to_array().map(f32::to_bits),
+                        sig.mesh.clone(),
+                        sig.fidelity,
+                        sig.size.to_array().map(f32::to_bits),
+                        sig.anchored,
+                        sig.collide,
+                    );
+                    if seen.insert(key) {
+                        unique_sigs.push(sig);
+                    }
+                }
+                if unique_sigs.len() >= 4 {
+                    use rapier3d::rayon::prelude::*;
+                    pool.install(|| {
+                        unique_sigs.par_iter().for_each(|sig| {
+                            let _ = collider(sig);
+                        });
+                    });
+                }
+            }
+        }
+        let groups_snap = self.snapshot_groups();
+        if info.len() >= 128 {
+            self.parts.reserve(info.len());
+            self.by_collider.reserve(info.len());
+        }
         let mut done: HashSet<Ref> = HashSet::default();
+        if info.len() >= 128 {
+            done.reserve(info.len());
+        }
         let mut keys: Vec<Ref> = info.keys().copied().collect();
         keys.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        let mut group = Vec::new();
+        let mut stack = Vec::new();
         for start in keys {
             if done.contains(&start) {
                 continue;
             }
-            let mut group = Vec::new();
+            // Fast path: isolated part with no rigid joints (the common case for
+            // tens of thousands of anchored scenery parts).
+            if self.adj.get(&start).is_none_or(|v| v.is_empty()) && !support.contains(&start) {
+                done.insert(start);
+                self.add_assembly(doc, &[start], &info, &prev_vel, false, &groups_snap);
+                self.rebuilt += 1;
+                continue;
+            }
+            group.clear();
+            stack.clear();
             let mut held = false;
-            let mut stack = vec![start];
+            stack.push(start);
             while let Some(r) = stack.pop() {
                 if support.contains(&r) {
                     held = true;
@@ -2892,7 +3007,7 @@ impl Physics {
                 || group
                     .iter()
                     .any(|&r| self.neighbours(r).any(|n| !info.contains_key(&n) && Self::is_terrain(doc, ws, n)));
-            self.add_assembly(doc, &group, &info, &prev_vel, held);
+            self.add_assembly(doc, &group, &info, &prev_vel, held, &groups_snap);
             self.rebuilt += 1;
         }
     }
@@ -2904,6 +3019,7 @@ impl Physics {
         info: &HashMap<Ref, (Xform, Sig)>,
         prev_vel: &HashMap<Ref, (Vec3, Vec3)>,
         held: bool,
+        groups: &GroupSnapshot,
     ) {
         let filtered_out = self
             .step_filter
@@ -2918,7 +3034,7 @@ impl Physics {
                 if let (true, Some(m)) = (pending, sig.mesh.clone()) {
                     self.mesh_pending.insert(*r, (m, sig.fidelity));
                 }
-                let b = b.collision_groups(self.part_groups(doc, *r));
+                let b = b.collision_groups(groups.of_part(doc, *r));
                 // Where the client has it (follow_client): only the
                 // character's queries see it.
                 let b = if self.client_over.contains_key(r) {
@@ -3083,7 +3199,7 @@ impl Physics {
                 };
                 (mp, buoy)
             };
-            let b = b.mass_properties(mp).collision_groups(self.part_groups(doc, *r));
+            let b = b.mass_properties(mp).collision_groups(groups.of_part(doc, *r));
             let c = self
                 .world
                 .insert_collider(b.position(local * offset), Some(body));
@@ -3826,7 +3942,7 @@ impl Physics {
         let followed = match (&shared, self.terrain_shared.as_mut(), self.voxels.as_mut()) {
             (Some(shared), Some((held, synced)), Some(voxels)) if terrain == self.terrain && held.id() == shared.id() => {
                 let _s = rustudio_core::bench::scope("pt_chunks");
-                Some(shared.update(voxels, synced))
+                Some(shared.update(std::sync::Arc::make_mut(voxels), synced))
             }
             _ => None,
         };
@@ -3870,7 +3986,7 @@ impl Physics {
         // Incremental path when editing the same Terrain instance: diff only the
         // changed solid chunks so edits never discard or remesh the whole map.
         if terrain == self.terrain {
-            if let (Some(old), Some(new)) = (self.voxels.as_ref(), voxels.as_ref()) {
+            if let (Some(old), Some(new)) = (self.voxels.as_deref(), voxels.as_ref()) {
                 if new.count() > 0 {
                     let dirty_solid = terrain::dirty_solid_chunks(old, new);
                     let new_bounds = new
@@ -3881,13 +3997,13 @@ impl Physics {
                         if let (Some((lo, hi)), Some(sv)) = (self.terrain_bounds, self.studio.as_mut()) {
                             sv.region_changed(lo, hi);
                         }
-                        self.voxels = voxels;
+                        self.voxels = voxels.map(std::sync::Arc::new);
                         self.terrain_grid_sig = grid_sig;
                         self.sync_terrain_colliders();
                         return;
                     }
                     self.drop_terrain_chunks(&dirty_solid);
-                    self.voxels = voxels;
+                    self.voxels = voxels.map(std::sync::Arc::new);
                     self.terrain_grid_sig = grid_sig;
                     self.terrain_bounds = new_bounds;
                     self.sync_terrain_colliders();
@@ -3917,7 +4033,7 @@ impl Physics {
         self.terrain_bounds = voxels
             .chunk_world_bounds()
             .map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
-        self.voxels = Some(voxels);
+        self.voxels = Some(std::sync::Arc::new(voxels));
         self.sync_terrain_colliders();
     }
 
@@ -6079,6 +6195,17 @@ impl Physics {
         self.studio.as_ref().map(|s| s.stats)
     }
 
+    fn snapshot_groups(&self) -> GroupSnapshot {
+        let inner = self.groups.lock().map(|g| g.clone()).unwrap_or_default();
+        let (m, f) = inner.bits(rustudio_core::collision_groups::DEFAULT);
+        let default = rp::InteractionGroups::new(
+            rp::Group::from_bits_truncate(m),
+            rp::Group::from_bits_truncate(f),
+            rp::InteractionTestMode::And,
+        );
+        GroupSnapshot { inner, default }
+    }
+
     /// A part's interaction groups from its CollisionGroup.
     fn part_groups(&self, doc: &Document, r: Ref) -> rp::InteractionGroups {
         // (read in place: a copy of the name for every collider made was a
@@ -7870,7 +7997,7 @@ mod tests {
                 }
             }
         }
-        p.voxels = Some(v);
+        p.voxels = Some(std::sync::Arc::new(v));
         assert!(p.water_at(Vec3::new(6.0, 6.0, 6.0)) > 0.99);
         assert_eq!(p.water_at(Vec3::new(6.0, 13.0, 6.0)), 0.0);
         assert_eq!(p.water_at(Vec3::new(-1.0, 6.0, 6.0)), 0.0);
@@ -10353,7 +10480,7 @@ mod tests {
             }
         }
         p.terrain_bounds = v.world_bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
-        p.voxels = Some(v);
+        p.voxels = Some(std::sync::Arc::new(v));
 
         for _ in 0..240 {
             p.sync(&mut doc);
@@ -10419,7 +10546,7 @@ mod tests {
             }
         }
         p.terrain_bounds = v.world_bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
-        p.voxels = Some(v);
+        p.voxels = Some(std::sync::Arc::new(v));
 
         for _ in 0..300 {
             p.sync(&mut doc);
@@ -10537,7 +10664,7 @@ mod tests {
                 v.set([x, 5, z], terrain::WATER, 0.5);
             }
         }
-        p.voxels = Some(v);
+        p.voxels = Some(std::sync::Arc::new(v));
         p.terrain_bounds = Some((Vec3::ZERO, Vec3::new(32.0, 24.0, 32.0)));
 
         // Water top is at y = 22.0.
@@ -10609,7 +10736,7 @@ mod tests {
                 }
             }
         }
-        p.voxels = Some(v);
+        p.voxels = Some(std::sync::Arc::new(v));
         p.terrain_bounds = Some((Vec3::ZERO, Vec3::new(64.0, 24.0, 64.0)));
         p.add_humanoid(&doc, model, root, &parts_list);
 
@@ -10760,7 +10887,7 @@ mod tests {
                 }
             }
         }
-        p.voxels = Some(v);
+        p.voxels = Some(std::sync::Arc::new(v));
         p.terrain_bounds = Some((Vec3::ZERO, Vec3::new(64.0, 24.0, 64.0)));
         p.add_humanoid(&doc, model, root, &parts_list);
 

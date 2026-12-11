@@ -896,9 +896,10 @@ pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     replenish_camera(lua)?;
-    // Sync spatial query cache on each physics/render step so newly parented parts
-    // enter GetLargestCutoffDistance on the next frame.
-    crate::runtime::ext::warm_queries(lua);
+    // Admit newly parented parts into QueryCache on tree changes so they enter
+    // GetLargestCutoffDistance on the next frame without updating the spatial
+    // grid for CFrame-only frames when no spatial query is running.
+    crate::runtime::ext::warm_cutoff_queries(lua);
     let cur_cam = {
         let w = match world(lua) {
             Ok(w) => w,

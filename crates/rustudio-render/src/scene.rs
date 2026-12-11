@@ -355,11 +355,81 @@ fn r15_look(doc: &Document, inst: &Instance) -> Option<rustudio_core::assets::R1
     Some(rustudio_core::assets::R15Look { cell_colors, shirt_color: cloth("Shirt"), pants_color: cloth("Pants") })
 }
 
-fn material_variant(doc: &Document, part: Ref, material: u32) -> Option<(String, f32)> {
-    let v = material_variant_ref(doc, part, material)?;
+/// Precomputed snapshot of `MaterialService` for a scene rebuild / diff pass,
+/// avoiding O(parts) `find_child("MaterialService")`, `enum_item_name`,
+/// `format!("{mat}Name")` allocations, and `descendants_of(ms)` scans.
+struct MaterialServiceCache {
+    use_2022: bool,
+    /// `Material` enum id -> default `MaterialVariant` name on `MaterialService`.
+    overrides: rustc_hash::FxHashMap<u32, String>,
+    /// `(BaseMaterial enum id, MaterialVariant.Name)` -> `MaterialVariant` `Ref`.
+    variants: rustc_hash::FxHashMap<(u32, String), Ref>,
+}
+
+impl MaterialServiceCache {
+    fn build(doc: &Document) -> Self {
+        let use_2022 = use_2022_materials(doc);
+        let mut overrides = rustc_hash::FxHashMap::default();
+        let mut variants = rustc_hash::FxHashMap::default();
+        let Some(ms) = doc.find_child(doc.dom.root_ref(), "MaterialService") else {
+            return Self { use_2022, overrides, variants };
+        };
+        // Collect all MaterialVariant descendants once.
+        for inst in doc.dom.descendants_of(ms) {
+            if inst.class == "MaterialVariant" {
+                let base = enum_u32(doc.prop(inst.referent(), "BaseMaterial")).unwrap_or(256);
+                variants.entry((base, inst.name.clone())).or_insert(inst.referent());
+            }
+        }
+        // Only look up `{Mat}Name` overrides if MaterialService actually has variants.
+        if !variants.is_empty() {
+            if let Some(ms_inst) = doc.dom.get_by_ref(ms) {
+                for &(base, _) in variants.keys() {
+                    if overrides.contains_key(&base) {
+                        continue;
+                    }
+                    if let Some(mat_name) = rustudio_core::doc::enum_item_name("Material", base) {
+                        let key = rbx_dom_weak::ustr(&format!("{mat_name}Name"));
+                        if let Some(Variant::String(s)) = ms_inst.properties.get(&key) {
+                            if !s.is_empty() {
+                                overrides.insert(base, s.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self { use_2022, overrides, variants }
+    }
+
+    #[inline]
+    fn variant_ref(&self, part_inst: &Instance, material: u32) -> Option<Ref> {
+        if self.variants.is_empty() {
+            return None;
+        }
+        static MV_KEY: std::sync::OnceLock<Ustr> = std::sync::OnceLock::new();
+        let key = *MV_KEY.get_or_init(|| rbx_dom_weak::ustr("MaterialVariant"));
+        let name: &str = match part_inst.properties.get(&key) {
+            Some(Variant::String(s)) if !s.is_empty() => s.as_str(),
+            _ => self.overrides.get(&material)?.as_str(),
+        };
+        // Lookup without allocating a String when checking the common override case.
+        self.variants
+            .iter()
+            .find(|((m, n), _)| *m == material && n == name)
+            .map(|(_, &r)| r)
+    }
+}
+
+fn material_variant_from_ref(doc: &Document, v: Ref) -> Option<(String, f32)> {
     let map = content_string(doc.prop(v, "ColorMap"))
         .or_else(|| content_string(doc.prop(v, "ColorMapContent")))?;
     Some((map, variant_studs(doc, v)))
+}
+
+fn material_variant(doc: &Document, part: Ref, material: u32) -> Option<(String, f32)> {
+    let v = material_variant_ref(doc, part, material)?;
+    material_variant_from_ref(doc, v)
 }
 
 fn variant_studs(doc: &Document, v: Ref) -> f32 {
@@ -368,8 +438,7 @@ fn variant_studs(doc: &Document, v: Ref) -> f32 {
 
 /// The part's MaterialVariant as a material pack (its four maps), registered
 /// with matpack like terrain variants, and its StudsPerTile.
-fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u64, f32)> {
-    let v = material_variant_ref(doc, part, material)?;
+fn material_variant_pack_from_ref(doc: &Document, v: Ref) -> Option<(u64, f32)> {
     let id = |key: &str| {
         let uri = content_string(doc.prop(v, key))
             .or_else(|| content_string(doc.prop(v, &format!("{key}Content"))))?;
@@ -384,6 +453,11 @@ fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u6
         ..Default::default()
     };
     Some((rustudio_core::texture_pack::register_terrain_variant(pack), variant_studs(doc, v)))
+}
+
+fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u64, f32)> {
+    let v = material_variant_ref(doc, part, material)?;
+    material_variant_pack_from_ref(doc, v)
 }
 
 fn material_variant_ref(doc: &Document, part: Ref, material: u32) -> Option<Ref> {
@@ -1017,19 +1091,378 @@ impl Scene {
             ..Default::default()
         };
         self.terrain_dirty = self.vf_roots.is_none();
-        let roots: Vec<Ref> = match &self.vf_roots {
-            Some(v) => v.iter().copied().filter(|r| doc.exists(*r)).collect(),
-            None => Self::root(doc).into_iter().collect(),
+        let ms_cache = MaterialServiceCache::build(doc);
+        let is_vf_scene = self.vf_roots.is_some();
+        let roots: Vec<(Ref, Option<Ref>)> = match &self.vf_roots {
+            Some(v) => v.iter().copied().filter(|r| doc.exists(*r)).map(|r| (r, Some(r))).collect(),
+            None => Self::root(doc).into_iter().map(|r| (r, None)).collect(),
         };
-        for root in roots {
-            let refs: Vec<Ref> = doc.dom.descendants_of(root).map(|i| i.referent()).collect();
-            for r in refs {
-                self.add(doc, r);
+        // Single top-down DFS: prunes ViewportFrame subtrees (for the world scene)
+        // and computes `parent_has_humanoid` once per container instead of
+        // scanning sibling lists per part (O(N^2) on large folders).
+        let mut stack: Vec<(Ref, Option<Ref>, bool)> = Vec::with_capacity(256);
+        for (root, layer) in roots {
+            let root_has_hum = doc.dom.get_by_ref(root).is_some_and(|i| {
+                i.children()
+                    .iter()
+                    .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"))
+            });
+            if let Some(inst) = doc.dom.get_by_ref(root) {
+                for &child in inst.children().iter().rev() {
+                    stack.push((child, layer, root_has_hum));
+                }
+            }
+            while let Some((r, cur_layer, parent_has_hum)) = stack.pop() {
+                let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+                if inst.class == "ViewportFrame" {
+                    if !is_vf_scene {
+                        continue;
+                    }
+                    // Nested ViewportFrames belong to their own layer if tracked.
+                    if cur_layer != Some(r) {
+                        continue;
+                    }
+                }
+                if self.is_part_class(inst.class) {
+                    if let Some(mut p) = part_draw_with_ctx(doc, inst, Some(parent_has_hum), Some(&ms_cache)) {
+                        p.layer = cur_layer;
+                        self.insert_rebuild(p);
+                    }
+                }
+                let kids = inst.children();
+                if !kids.is_empty() {
+                    let has_hum = kids
+                        .iter()
+                        .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"));
+                    for &c in kids.iter().rev() {
+                        stack.push((c, cur_layer, has_hum));
+                    }
+                }
             }
         }
         // (a rebuild hands over everything as `full`)
         self.changes.changed.clear();
     }
+
+    /// Fast-path insertion during `rebuild` (no duplicate checks needed in `index`
+    /// and skips per-part `invalidate_bvh` since `rebuild` invalidates once).
+    fn insert_rebuild(&mut self, p: ScenePart) {
+        for (deps, owners) in [(&p.deps, &mut self.owners), (&p.motion_deps, &mut self.motion_owners)] {
+            for d in deps {
+                let o = owners.entry(*d).or_default();
+                if !o.contains(&p.r) {
+                    o.push(p.r);
+                }
+            }
+        }
+        let b = bound_of(&p);
+        let idx = self.parts.len();
+        self.index.insert(p.r, idx);
+        self.parts.push(p);
+        self.bounds.push(b);
+    }
+}
+
+/// Output of [`Scene::rekey_and_diff`]: surviving `old_ref -> new_ref` map for
+/// `Renderer::rekey_items` / `DrawCache::rekey`, plus live world lights and
+/// effects collected in the same single DFS pass.
+pub struct RekeyResult {
+    pub surviving: rustc_hash::FxHashMap<Ref, Ref>,
+    pub lights: Vec<Ref>,
+    pub effects: Vec<Ref>,
+    pub removed_any: bool,
+    pub changed_any: bool,
+    pub moved_any: bool,
+}
+
+impl Scene {
+    /// Seamlessly transitions this world `Scene` from `old_doc` to `new_doc`
+    /// using `old_to_new` (`old_ref -> new_ref`), preserving unchanged
+    /// `ScenePart`s in place and emitting only incremental `SceneChanges`
+    /// (`changed` / `moved`) for parts that were added or actually modified.
+    ///
+    /// Returns `Some(RekeyResult)` on success, or `None` if the caller should
+    /// fall back to a normal full rebuild.
+    pub fn rekey_and_diff(
+        &mut self,
+        old_doc: &Document,
+        new_doc: &mut Document,
+        old_to_new: &rustc_hash::FxHashMap<Ref, Ref>,
+    ) -> Option<RekeyResult> {
+        if self.vf_roots.is_some() || self.parts.is_empty() || old_to_new.is_empty() {
+            return None;
+        }
+        let old_root = Self::root(old_doc)?;
+        let new_root = Self::root(new_doc)?;
+        // If MaterialService changed between old_doc and new_doc, fall back to full rebuild.
+        let old_ms = old_doc.find_child(old_doc.dom.root_ref(), "MaterialService");
+        let new_ms = new_doc.find_child(new_doc.dom.root_ref(), "MaterialService");
+        let ms_unchanged = match (old_ms, new_ms) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                old_doc.dom.get_by_ref(a).zip(new_doc.dom.get_by_ref(b)).is_some_and(|(ia, ib)| {
+                    ia.properties.ptr_eq(&ib.properties) && ia.children().len() == ib.children().len()
+                })
+            }
+            _ => false,
+        };
+        if !ms_unchanged && use_2022_materials(old_doc) != use_2022_materials(new_doc) {
+            return None;
+        }
+
+        let _ = new_doc.marks_for(doc::Reader::Scene);
+        self.doc_id = new_doc.id;
+        crate::skin::rig_changed();
+
+        // Check whether Terrain changed; avoid re-hashing SmoothGrid if untouched.
+        let old_terrain = old_doc.find_child(old_root, "Terrain");
+        let new_terrain = new_doc.find_child(new_root, "Terrain");
+        self.terrain_dirty = match (old_terrain, new_terrain) {
+            (None, None) => false,
+            (Some(a), Some(b)) => !old_doc
+                .dom
+                .get_by_ref(a)
+                .zip(new_doc.dom.get_by_ref(b))
+                .is_some_and(|(ia, ib)| ia.properties.ptr_eq(&ib.properties)),
+            _ => true,
+        };
+
+        // 1. Single top-down DFS of `new_root` to collect all live world parts,
+        //    lights, and effects (skipping ViewportFrames).
+        let mut new_parts_info: rustc_hash::FxHashMap<Ref, bool> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(self.parts.len() + 64, Default::default());
+        let mut new_order: Vec<(Ref, bool)> = Vec::with_capacity(self.parts.len() + 64);
+        let mut live_lights: Vec<Ref> = Vec::new();
+        let mut live_effects: Vec<Ref> = Vec::new();
+        {
+            let mut stack: Vec<(Ref, bool)> = Vec::with_capacity(256);
+            let root_has_hum = new_doc.dom.get_by_ref(new_root).is_some_and(|i| {
+                i.children()
+                    .iter()
+                    .any(|c| new_doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"))
+            });
+            if let Some(inst) = new_doc.dom.get_by_ref(new_root) {
+                for &c in inst.children().iter().rev() {
+                    stack.push((c, root_has_hum));
+                }
+            }
+            while let Some((r, parent_has_hum)) = stack.pop() {
+                let Some(inst) = new_doc.dom.get_by_ref(r) else { continue };
+                let cls = inst.class.as_str();
+                if cls == "ViewportFrame" {
+                    continue;
+                }
+                if self.is_part_class(inst.class) {
+                    new_parts_info.insert(r, parent_has_hum);
+                    new_order.push((r, parent_has_hum));
+                } else if matches!(cls, "PointLight" | "SpotLight" | "SurfaceLight") {
+                    live_lights.push(r);
+                } else if crate::effects::is_effect_class(cls) {
+                    live_effects.push(r);
+                }
+                let kids = inst.children();
+                if !kids.is_empty() {
+                    let has_hum = kids
+                        .iter()
+                        .any(|c| new_doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"));
+                    for &c in kids.iter().rev() {
+                        stack.push((c, has_hum));
+                    }
+                }
+            }
+        }
+
+        let ms_cache = MaterialServiceCache::build(new_doc);
+        let old_parts = std::mem::take(&mut self.parts);
+        let old_bounds = std::mem::take(&mut self.bounds);
+        self.index.clear();
+        self.owners.clear();
+        self.motion_owners.clear();
+        self.changes = SceneChanges::default();
+        self.parts.reserve(new_parts_info.len());
+        self.bounds.reserve(new_parts_info.len());
+        self.index.reserve(new_parts_info.len());
+
+        let old_part_count = old_parts.len();
+        let mut surviving: rustc_hash::FxHashMap<Ref, Ref> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(old_part_count, Default::default());
+        let mut seen_new: rustc_hash::FxHashSet<Ref> =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(new_parts_info.len(), Default::default());
+
+        let children_unchanged = |oi: &Instance, ni: &Instance| -> bool {
+            let oc = oi.children();
+            let nc = ni.children();
+            if oc.len() != nc.len() {
+                return false;
+            }
+            for (&a, &b) in oc.iter().zip(nc.iter()) {
+                if old_to_new.get(&a) != Some(&b) {
+                    return false;
+                }
+                let Some(ia) = old_doc.dom.get_by_ref(a) else { return false };
+                if Self::affects_parent_draw(ia.class.as_str()) {
+                    let Some(ib) = new_doc.dom.get_by_ref(b) else { return false };
+                    if ia.class != ib.class || !ia.properties.ptr_eq(&ib.properties) {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+
+        let deps_unchanged = |deps: &[Ref]| -> bool {
+            for &d in deps {
+                let Some(&nd) = old_to_new.get(&d) else { return false };
+                let (Some(ia), Some(ib)) = (old_doc.dom.get_by_ref(d), new_doc.dom.get_by_ref(nd)) else {
+                    return false;
+                };
+                if ia.class != ib.class || !ia.properties.ptr_eq(&ib.properties) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let cframe_key = rustudio_core::ukey!("CFrame");
+        for (mut sp, old_bound) in old_parts.into_iter().zip(old_bounds) {
+            let old_r = sp.r;
+            let Some(&new_r) = old_to_new.get(&old_r) else {
+                continue;
+            };
+            let Some(&parent_has_hum) = new_parts_info.get(&new_r) else {
+                continue;
+            };
+            let (Some(oi), Some(ni)) = (old_doc.dom.get_by_ref(old_r), new_doc.dom.get_by_ref(new_r)) else {
+                continue;
+            };
+
+            let same_identity = oi.class == ni.class
+                && oi.name == ni.name
+                && children_unchanged(oi, ni)
+                && deps_unchanged(&sp.deps);
+            let fast_identical = same_identity
+                && (oi.properties.ptr_eq(&ni.properties)
+                    || (oi.properties.same_except_key(&ni.properties, cframe_key)
+                        && match ni.properties.get(&cframe_key) {
+                            Some(Variant::CFrame(cf)) => {
+                                let new_xf = Xform::from_cframe(cf).orthonormalized();
+                                sp.xf.pos.abs_diff_eq(new_xf.pos, 1e-3)
+                                    && sp.xf.rot.abs_diff_eq(new_xf.rot, 1e-3)
+                            }
+                            _ => false,
+                        }));
+
+            if fast_identical {
+                if !sp.motion_deps.is_empty() && !deps_unchanged(&sp.motion_deps) {
+                    self.changes.reposed.push(new_r);
+                }
+                sp.r = new_r;
+                for d in &mut sp.deps {
+                    if let Some(&nd) = old_to_new.get(d) {
+                        *d = nd;
+                    }
+                }
+                for d in &mut sp.motion_deps {
+                    if let Some(&nd) = old_to_new.get(d) {
+                        *d = nd;
+                    }
+                }
+                surviving.insert(old_r, new_r);
+                seen_new.insert(new_r);
+                let idx = self.parts.len();
+                self.index.insert(new_r, idx);
+                self.parts.push(sp);
+                self.bounds.push(old_bound);
+                continue;
+            }
+
+            // Re-read the part from `new_doc` and check if it is visually identical
+            // (e.g. rotated part with wire CFrame quantization or non-visual prop diff).
+            let Some(mut fresh) = part_draw_with_ctx(new_doc, ni, Some(parent_has_hum), Some(&ms_cache)) else {
+                continue;
+            };
+            fresh.layer = None;
+            let same_look = scene_part_same_visual(&sp, &fresh);
+            surviving.insert(old_r, new_r);
+            seen_new.insert(new_r);
+            if same_look {
+                let pos_same = sp.xf.pos.abs_diff_eq(fresh.xf.pos, 1e-3);
+                let rot_same = sp.xf.rot.abs_diff_eq(fresh.xf.rot, 1e-3);
+                if !pos_same || !rot_same {
+                    self.changes.moved.push(new_r);
+                }
+            } else {
+                self.changes.changed.push(new_r);
+            }
+            let b = bound_of(&fresh);
+            let idx = self.parts.len();
+            self.index.insert(new_r, idx);
+            self.parts.push(fresh);
+            self.bounds.push(b);
+        }
+
+        // 2. Add any brand-new parts in `new_doc` that weren't in `old_doc`.
+        for (nr, parent_has_hum) in new_order {
+            if seen_new.contains(&nr) {
+                continue;
+            }
+            let Some(ni) = new_doc.dom.get_by_ref(nr) else { continue };
+            if let Some(mut p) = part_draw_with_ctx(new_doc, ni, Some(parent_has_hum), Some(&ms_cache)) {
+                p.layer = None;
+                self.changes.changed.push(nr);
+                let b = bound_of(&p);
+                let idx = self.parts.len();
+                self.index.insert(nr, idx);
+                self.parts.push(p);
+                self.bounds.push(b);
+            }
+        }
+
+        // 3. Rebuild dependency reverse-maps (98%+ of parts have empty deps).
+        for p in &self.parts {
+            for d in &p.deps {
+                let o = self.owners.entry(*d).or_default();
+                if !o.contains(&p.r) {
+                    o.push(p.r);
+                }
+            }
+            for d in &p.motion_deps {
+                let o = self.motion_owners.entry(*d).or_default();
+                if !o.contains(&p.r) {
+                    o.push(p.r);
+                }
+            }
+        }
+        self.glass_generation = self.glass_generation.wrapping_add(1);
+        self.invalidate_bvh();
+        let removed_any = surviving.len() < old_part_count;
+        let changed_any = !self.changes.changed.is_empty()
+            || !self.changes.removed.is_empty()
+            || !self.changes.reposed.is_empty();
+        let moved_any = !self.changes.moved.is_empty();
+        if std::env::var_os("RUSTUDIO_ITEMS_DIAG").is_some() {
+            eprintln!(
+                "REKEY old={} new={} surviving={} changed={} moved={} reposed={}",
+                old_part_count,
+                self.parts.len(),
+                surviving.len(),
+                self.changes.changed.len(),
+                self.changes.moved.len(),
+                self.changes.reposed.len(),
+            );
+        }
+        Some(RekeyResult {
+            surviving,
+            lights: live_lights,
+            effects: live_effects,
+            removed_any,
+            changed_any,
+            moved_any,
+        })
+    }
+}
+
+impl Scene {
 
     fn insert(&mut self, p: ScenePart) {
         for (deps, owners) in [(&p.deps, &mut self.owners), (&p.motion_deps, &mut self.motion_owners)] {
@@ -1535,25 +1968,36 @@ fn bound_of(p: &ScenePart) -> Vec4 {
 
 /// The six SurfaceTypes packed 3 bits per face (Enum.NormalId order) as
 /// bands of the studs atlas: Studs 1, Weld and Glue 2, Inlet 3, Universal 4.
-fn surfaces_of(doc: &Document, r: Ref) -> u32 {
+fn surfaces_of(inst: &Instance) -> u32 {
+    static KEYS: std::sync::OnceLock<[Ustr; 6]> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(|| {
+        [
+            rbx_dom_weak::ustr("RightSurface"),
+            rbx_dom_weak::ustr("TopSurface"),
+            rbx_dom_weak::ustr("BackSurface"),
+            rbx_dom_weak::ustr("LeftSurface"),
+            rbx_dom_weak::ustr("BottomSurface"),
+            rbx_dom_weak::ustr("FrontSurface"),
+        ]
+    });
     let mut out = 0;
-    for (i, face) in [
-        "RightSurface",
-        "TopSurface",
-        "BackSurface",
-        "LeftSurface",
-        "BottomSurface",
-        "FrontSurface",
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (i, key) in keys.iter().enumerate() {
         // Enum.SurfaceType: Smooth 0, Glue 1, Weld 2, Studs 3, Inlet 4, Universal 5.
-        let band = match enum_u32(doc.prop(r, face)) {
-            Some(3) => 1,
-            Some(1) | Some(2) => 2,
-            Some(4) => 3,
-            Some(5) => 4,
+        let band = match inst.properties.get(key) {
+            Some(Variant::Enum(e)) => match e.to_u32() {
+                3 => 1,
+                1 | 2 => 2,
+                4 => 3,
+                5 => 4,
+                _ => 0,
+            },
+            Some(Variant::Int32(n)) => match *n {
+                3 => 1,
+                1 | 2 => 2,
+                4 => 3,
+                5 => 4,
+                _ => 0,
+            },
             _ => 0,
         };
         out |= band << (3 * i);
@@ -1561,30 +2005,157 @@ fn surfaces_of(doc: &Document, r: Ref) -> u32 {
     out
 }
 
+/// Checks whether two `ScenePart`s produce the exact same visual draws (ignoring
+/// `r`, `xf`, `deps`, `motion_deps`, `locked`, `light`), so rekeyed parts whose
+/// `PropMap` differed only in non-visual properties or wire-quantized `CFrame`
+/// do not trigger unnecessary GPU static-cell or draw rebuilds.
+fn scene_part_same_visual(a: &ScenePart, b: &ScenePart) -> bool {
+    let ma = a.mesh_asset.as_ref().map(|m| (&m.id, m.fit_to_part, m.scale.to_array().map(f32::to_bits), m.offset.to_array().map(f32::to_bits), m.vertex_colors, m.origin));
+    let mb = b.mesh_asset.as_ref().map(|m| (&m.id, m.fit_to_part, m.scale.to_array().map(f32::to_bits), m.offset.to_array().map(f32::to_bits), m.vertex_colors, m.origin));
+    if a.size != b.size
+        || ma != mb
+        || a.texture_id != b.texture_id
+        || a.tex_kind != b.tex_kind
+        || a.emissive != b.emissive
+        || a.clothing != b.clothing
+        || a.variant != b.variant
+        || a.variant_pack != b.variant_pack
+        || a.decal_size != b.decal_size
+        || a.decal_offset != b.decal_offset
+        || a.skinned != b.skinned
+        || a.draw_offset != b.draw_offset
+        || a.draw_rot != b.draw_rot
+        || a.decals.len() != b.decals.len()
+        || a.draw.size != b.draw.size
+        || a.draw.color != b.draw.color
+        || a.draw.alpha != b.draw.alpha
+        || a.draw.mesh != b.draw.mesh
+        || a.draw.material != b.draw.material
+        || a.draw.placeholder != b.draw.placeholder
+        || a.draw.reflectance != b.draw.reflectance
+        || a.draw.surfaces != b.draw.surfaces
+        || a.draw.material_id != b.draw.material_id
+        || a.draw.surface_tint != b.draw.surface_tint
+        || a.draw.cast_shadow != b.draw.cast_shadow
+    {
+        return false;
+    }
+    if a.r15_look.is_some() != b.r15_look.is_some() {
+        return false;
+    }
+    if let (Some(la), Some(lb)) = (&a.r15_look, &b.r15_look) {
+        if la.cell_colors != lb.cell_colors
+            || la.shirt_color != lb.shirt_color
+            || la.pants_color != lb.pants_color
+        {
+            return false;
+        }
+    }
+    a.decals.iter().zip(&b.decals).all(|(da, db)| {
+        da.face == db.face
+            && da.id == db.id
+            && da.color == db.color
+            && da.transparency == db.transparency
+            && da.base_surface == db.base_surface
+            && da.tiling == db.tiling
+    })
+}
+
+#[inline]
+fn f32_ref(v: Option<&Variant>) -> Option<f32> {
+    match v? {
+        Variant::Float32(f) => Some(*f),
+        Variant::Float64(f) => Some(*f as f32),
+        Variant::Int32(n) => Some(*n as f32),
+        Variant::Int64(n) => Some(*n as f32),
+        _ => None,
+    }
+}
+
+#[inline]
+fn enum_u32_ref(v: Option<&Variant>) -> Option<u32> {
+    match v? {
+        Variant::Enum(e) => Some(e.to_u32()),
+        Variant::Int32(n) if *n >= 0 => Some(*n as u32),
+        Variant::Int64(n) if *n >= 0 => Some(*n as u32),
+        _ => None,
+    }
+}
+
+#[inline]
+fn color_of_ref(v: Option<&Variant>) -> Option<[u8; 3]> {
+    match v? {
+        Variant::Color3uint8(c) => Some([c.r, c.g, c.b]),
+        Variant::Color3(c) => {
+            let c: rbx_dom_weak::types::Color3uint8 = (*c).into();
+            Some([c.r, c.g, c.b])
+        }
+        Variant::BrickColor(b) => {
+            let c = b.to_color3uint8();
+            Some([c.r, c.g, c.b])
+        }
+        _ => None,
+    }
+}
+
 pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
+    part_draw_with_ctx(doc, inst, None, None)
+}
+
+fn part_draw_with_ctx(
+    doc: &Document,
+    inst: &Instance,
+    parent_has_humanoid: Option<bool>,
+    ms_cache: Option<&MaterialServiceCache>,
+) -> Option<ScenePart> {
+    struct PartKeys {
+        size: Ustr,
+        color: Ustr,
+        brick_color: Ustr,
+        local_transparency: Ustr,
+        transparency: Ustr,
+        reflectance: Ustr,
+        material: Ustr,
+        shape: Ustr,
+        cast_shadow: Ustr,
+        locked: Ustr,
+    }
+    static KEYS: std::sync::OnceLock<PartKeys> = std::sync::OnceLock::new();
+    let k = KEYS.get_or_init(|| PartKeys {
+        size: rbx_dom_weak::ustr("Size"),
+        color: rbx_dom_weak::ustr("Color"),
+        brick_color: rbx_dom_weak::ustr("BrickColor"),
+        local_transparency: rbx_dom_weak::ustr("LocalTransparencyModifier"),
+        transparency: rbx_dom_weak::ustr("Transparency"),
+        reflectance: rbx_dom_weak::ustr("Reflectance"),
+        material: rbx_dom_weak::ustr("Material"),
+        shape: rbx_dom_weak::ustr("Shape"),
+        cast_shadow: rbx_dom_weak::ustr("CastShadow"),
+        locked: rbx_dom_weak::ustr("Locked"),
+    });
     let r = inst.referent();
     let xf = xform_of(doc, r)?;
-    let size = vec3_of(doc.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
-    let mut rgb = color_of(doc.prop(r, "Color"))
-        .or_else(|| color_of(doc.prop(r, "BrickColor")))
+    let props = &inst.properties;
+    let size = match props.get(&k.size) {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+        _ => Vec3::new(4.0, 1.0, 2.0),
+    };
+    let mut rgb = color_of_ref(props.get(&k.color))
+        .or_else(|| color_of_ref(props.get(&k.brick_color)))
         .unwrap_or(mech::NEW_PART_COLOR);
     // LocalTransparencyModifier (client-side) fades the part further:
     // shown transparency = 1 - (1 - Transparency) × (1 - modifier).
-    let modifier = f32_of(doc.prop(r, "LocalTransparencyModifier"))
+    let modifier = f32_ref(props.get(&k.local_transparency))
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
-    let transparency = 1.0
-        - (1.0
-            - f32_of(doc.prop(r, "Transparency"))
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0))
-            * (1.0 - modifier);
+    let raw_transparency = f32_ref(props.get(&k.transparency)).unwrap_or(0.0);
+    let transparency = 1.0 - (1.0 - raw_transparency.clamp(0.0, 1.0)) * (1.0 - modifier);
     let mut alpha = 1.0 - transparency;
     // The light grid takes Transparency itself (the physics primitive's).
-    let light_transparency = f32_of(doc.prop(r, "Transparency")).unwrap_or(0.0);
+    let light_transparency = raw_transparency;
     // Reflectance mixes in the sky's reflection (fs_part, round 26).
-    let reflectance = f32_of(doc.prop(r, "Reflectance")).unwrap_or(0.0).clamp(0.0, 1.0);
-    let raw_material_id = enum_u32(doc.prop(r, "Material")).unwrap_or(256);
+    let reflectance = f32_ref(props.get(&k.reflectance)).unwrap_or(0.0).clamp(0.0, 1.0);
+    let raw_material_id = enum_u32_ref(props.get(&k.material)).unwrap_or(256);
     let class = inst.class.as_str();
     // When a Part has a SpecialMesh with MeshType == FileMesh (5) and empty
     // TextureId, or MeshType == Head (0), force SmoothPlastic (272) and skip
@@ -1614,18 +2185,29 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     // transparent texels show the body Color (skin). Humanoid character body
     // parts with default Plastic (256) also render smooth (SmoothPlastic 272)
     // in Roblox rather than showing the 2022 Plastic stipple normal map.
-    let in_humanoid = doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
-        m.children()
+    //
+    // Guard the parent sibling scan behind character-part name/FaceControls
+    // checks (and reuse `parent_has_humanoid` from `Scene::rebuild` when
+    // available) so plain Parts in large 10k-part Folders never go O(N^2).
+    let has_clothing_role = rustudio_core::assets::clothing_role(&inst.name).is_some();
+    let is_head_name = inst.name == "Head";
+    let has_face_controls = class == "MeshPart"
+        && inst
+            .children()
             .iter()
-            .any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
-    });
-    let character_part = rustudio_core::assets::clothing_role(&inst.name).is_some()
-        || (inst.name == "Head" && in_humanoid)
-        || (class == "MeshPart"
-            && inst
-                .children()
-                .iter()
-                .any(|c| doc.class_of(*c).is_some_and(|k| k == "FaceControls")));
+            .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "FaceControls"));
+    let in_humanoid = if has_clothing_role || is_head_name || has_face_controls {
+        parent_has_humanoid.unwrap_or_else(|| {
+            doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
+                m.children()
+                    .iter()
+                    .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"))
+            })
+        })
+    } else {
+        false
+    };
+    let character_part = has_clothing_role || (is_head_name && in_humanoid) || has_face_controls;
     let material_id =
         if (special_mesh_smooth_plastic && !matches!(raw_material_id, 288 | 1568 | 1584))
             || (character_part && in_humanoid && raw_material_id == 256)
@@ -1634,11 +2216,12 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         } else {
             raw_material_id
         };
+    let part_class = doc::is_a(class, "Part");
     let mut mesh = match class {
         "WedgePart" => MeshKind::Wedge,
         "CornerWedgePart" => MeshKind::CornerWedge,
         // Part.Shape (Part and its subclasses such as SpawnLocation, Seat).
-        _ if doc::is_a(class, "Part") => match enum_u32(doc.prop(r, "Shape")) {
+        _ if part_class => match enum_u32_ref(props.get(&k.shape)) {
             Some(0) => MeshKind::Ball,
             Some(2) => MeshKind::Cylinder,
             Some(3) => MeshKind::Wedge,
@@ -1651,7 +2234,6 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         class,
         "MeshPart" | "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"
     );
-    let part_class = doc::is_a(class, "Part");
     let mut draw_size = size;
     // Extra rotation of the drawn shape (vertical cylinders) and mesh Offset.
     let mut draw_rot = Mat3::IDENTITY;
@@ -1672,10 +2254,11 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     // has an active SurfaceAppearance, overriding Material (Neon / Glass /
     // ForceField) and using the part's raw Color in VARYING2 without the
     // untextured material table's fallback_albedo darkening.
+    let use_2022 = ms_cache.map_or_else(|| use_2022_materials(doc), |c| c.use_2022);
     let albedo = if has_active_sa {
         [1.0; 3]
     } else {
-        crate::matpack::fallback_albedo(material_id, use_2022_materials(doc))
+        crate::matpack::fallback_albedo(material_id, use_2022)
     };
     let material = if has_active_sa {
         0.0
@@ -1708,10 +2291,14 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     }
     // A MaterialVariant's ColorMap covers every face, tiled every StudsPerTile,
     // except when a SurfaceAppearance or MeshPart TextureID owns the surface.
+    let mv_ref = match ms_cache {
+        Some(c) => c.variant_ref(inst, material_id),
+        None => material_variant_ref(doc, r, material_id),
+    };
     let variant = if has_active_sa || texture_id.is_some() || special_mesh_smooth_plastic {
         None
     } else {
-        material_variant(doc, r, material_id)
+        mv_ref.and_then(|v| material_variant_from_ref(doc, v))
     };
     let has_variant = variant.is_some();
     if let Some((map, studs)) = variant {
@@ -2024,7 +2611,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     if placeholder {
         mesh = MeshKind::Block;
     }
-    let cast_shadow = !matches!(doc.prop(r, "CastShadow"), Some(Variant::Bool(false)));
+    let cast_shadow = !matches!(props.get(&k.cast_shadow), Some(Variant::Bool(false)));
     // MeshParts and unions: Studio fills a blob per convex piece of their
     // physics (record type 9); the viewport supplies cached convex-piece
     // bounds, with the part box as a fallback (lightgrid.rs Kind::Mesh).
@@ -2037,7 +2624,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             let shape = match class {
                 "WedgePart" => MeshKind::Wedge,
                 "CornerWedgePart" => MeshKind::CornerWedge,
-                _ if part_class => match enum_u32(doc.prop(r, "Shape")) {
+                _ if part_class => match enum_u32_ref(props.get(&k.shape)) {
                     Some(0) => MeshKind::Ball,
                     Some(2) => MeshKind::Cylinder,
                     Some(3) => MeshKind::Wedge,
@@ -2054,19 +2641,19 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             let t = if class == "TrussPart" { light_transparency * 0.25 + 0.75 } else { light_transparency };
             crate::lightgrid::Prim::new(kind, size, &xf, t)
         });
-    let locked = matches!(doc.prop(r, "Locked"), Some(Variant::Bool(true)));
+    let locked = matches!(props.get(&k.locked), Some(Variant::Bool(true)));
     // Only the Plastic shader samples StudsMapTexture. SmoothPlastic and
     // textured material shaders do not (DefaultUnifiedPlasticFS vs Flat/Detiled).
     // This applies to both built-in material tables.
     let surfaces = if part_class
         && mesh == MeshKind::Block
         && material_id == 256
-        && material_variant(doc, r, material_id).is_none()
+        && mv_ref.and_then(|v| material_variant_from_ref(doc, v)).is_none()
         && !placeholder
         && mesh_asset.is_none()
         && draw_size == size
     {
-        surfaces_of(doc, r)
+        surfaces_of(inst)
     } else {
         0
     };
@@ -2103,7 +2690,11 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         r15_look,
         locked,
         variant: has_variant,
-        variant_pack: if has_variant { material_variant_pack(doc, r, material_id) } else { None },
+        variant_pack: if has_variant {
+            mv_ref.and_then(|v| material_variant_pack_from_ref(doc, v))
+        } else {
+            None
+        },
         decal_size: if head_mesh || legacy_shape { draw_size } else { size },
         decal_offset: if legacy_shape { draw_offset } else { Vec3::ZERO },
         // A skinned MeshPart redraws when a Bone or its FaceControls changes (skin.rs).

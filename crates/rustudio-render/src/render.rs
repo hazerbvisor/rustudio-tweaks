@@ -11723,6 +11723,56 @@ impl Renderer {
         true
     }
 
+    /// Bulk-remaps surviving world items from old document `Ref`s to new
+    /// document `Ref`s (`surviving: old_ref -> new_ref`) in place, preserving
+    /// all GPU static spatial cells, instance buffers, occluders, and shadow
+    /// caches. World items not present in `surviving` are cleanly removed.
+    pub fn rekey_items(&mut self, surviving: &rustc_hash::FxHashMap<Ref, Ref>) {
+        self.items_generation = self.items_generation.wrapping_add(1);
+        let layered = &self.vf.layer_of;
+        let to_remove: Vec<Ref> = self
+            .items
+            .keys()
+            .copied()
+            .filter(|r| !layered.contains_key(r) && !surviving.contains_key(r))
+            .collect();
+        for r in to_remove {
+            self.remove_item(r);
+            for slot in crate::skin::forget_part(r) {
+                self.free_skin_slot(slot);
+            }
+        }
+        // Check if identity mapping (no keys need renaming).
+        let any_renamed = surviving.iter().any(|(o, n)| o != n);
+        if !any_renamed {
+            return;
+        }
+        let old_items = std::mem::take(&mut self.items);
+        self.items.reserve(old_items.len());
+        for (r, item) in old_items {
+            if self.vf.layer_of.contains_key(&r) {
+                self.items.insert(r, item);
+            } else if let Some(&nr) = surviving.get(&r) {
+                self.items.insert(nr, item);
+            }
+        }
+        let old_pf = std::mem::take(&mut self.per_frame);
+        self.per_frame.reserve(old_pf.len());
+        for r in old_pf {
+            if let Some(&nr) = surviving.get(&r) {
+                self.per_frame.insert(nr);
+            }
+        }
+        let old_occ = std::mem::take(&mut self.dyn_occluders);
+        self.dyn_occluders.reserve(old_occ.len());
+        for r in old_occ {
+            if let Some(&nr) = surviving.get(&r) {
+                self.dyn_occluders.insert(nr);
+            }
+        }
+        self.st.rekey_members(surviving);
+    }
+
     pub fn clear_items(&mut self) {
         self.items_generation = self.items_generation.wrapping_add(1);
         let layered = &self.vf.layer_of;

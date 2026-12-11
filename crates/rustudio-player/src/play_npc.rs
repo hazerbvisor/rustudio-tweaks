@@ -41,6 +41,8 @@ pub(crate) struct Npc {
     /// Whether a Neck joint connecting Torso/UpperTorso and Head was present
     /// while `RequiresNeck` was true (for neck-removal death parity).
     had_neck: bool,
+    /// Cached `(torso, head, joint)` for O(1) per-frame `RequiresNeck` check.
+    neck_joint: Option<(Ref, Ref, Ref)>,
     parts: Vec<Ref>,
     /// was read from changed (`Npcs::journal`).
     view: Option<NpcView>,
@@ -292,6 +294,7 @@ impl Game {
                 floor_material: mech::MATERIAL_AIR,
                 jump: false,
                 had_neck: false,
+                neck_joint: None,
                 parts: parts.clone(),
                 view: None,
                 rest: None,
@@ -388,8 +391,9 @@ impl Game {
                 self.npc_remove(model);
                 continue;
             }
+            let h_props = self.doc.dom.get_by_ref(humanoid).map(|i| &i.properties);
             let eval_sm = !matches!(
-                self.doc.prop_key(humanoid, rustudio_core::ukey!("EvaluateStateMachine")),
+                h_props.and_then(|p| p.get(&rustudio_core::ukey!("EvaluateStateMachine"))),
                 Some(Variant::Bool(false))
             );
             if !eval_sm {
@@ -398,9 +402,9 @@ impl Game {
                 }
                 continue;
             }
-            let health = match self.doc.prop_key(humanoid, rustudio_core::ukey!("Health")) {
-                Some(Variant::Float32(v)) => v,
-                Some(Variant::Float64(v)) => v as f32,
+            let health = match h_props.and_then(|p| p.get(&rustudio_core::ukey!("Health"))) {
+                Some(Variant::Float32(v)) => *v,
+                Some(Variant::Float64(v)) => *v as f32,
                 _ => 100.0,
             };
             let dead_disabled = self
@@ -408,58 +412,23 @@ impl Game {
                 .as_ref()
                 .is_some_and(|s| s.npcs.states_off.get(&humanoid).is_some_and(|o| o.contains("Dead")));
             let requires_neck = !matches!(
-                self.doc.prop_key(humanoid, rustudio_core::ukey!("RequiresNeck")),
+                h_props.and_then(|p| p.get(&rustudio_core::ukey!("RequiresNeck"))),
                 Some(Variant::Bool(false))
             );
-            let has_neck = if requires_neck {
-                let r15 = rustudio_render::scene::enum_u32(self.doc.prop(humanoid, "RigType")) == Some(1);
-                let torso_name = if r15 { "UpperTorso" } else { "Torso" };
-                let find_part = |nm: &str| {
-                    self.doc.dom.get_by_ref(model).and_then(|p| {
-                        p.children().iter().copied().find(|&c| {
-                            self.doc
-                                .dom
-                                .get_by_ref(c)
-                                .is_some_and(|i| i.name == nm && doc::is_a(i.class.as_str(), "BasePart"))
-                        })
-                    })
-                };
-                match (find_part(torso_name), find_part("Head")) {
-                    (Some(torso), Some(head)) => self.doc.dom.descendants_of(model).any(|desc| {
-                        if desc.class == "NoCollisionConstraint" {
-                            return false;
-                        }
-                        let (p0, p1) = if doc::is_a(desc.class.as_str(), "JointInstance")
-                            || desc.class == "WeldConstraint"
-                        {
-                            let p0 = match self.doc.prop(desc.referent(), "Part0") {
-                                Some(Variant::Ref(r)) if r.is_some() => Some(r),
-                                _ => None,
-                            };
-                            let p1 = match self.doc.prop(desc.referent(), "Part1") {
-                                Some(Variant::Ref(r)) if r.is_some() => Some(r),
-                                _ => None,
-                            };
-                            (p0, p1)
-                        } else if doc::is_a(desc.class.as_str(), "Constraint") {
-                            let ap = |k: &str| match self.doc.prop(desc.referent(), k) {
-                                Some(Variant::Ref(a)) if a.is_some() => rustudio_core::body::attachment_part(&self.doc, a),
-                                _ => None,
-                            };
-                            (ap("Attachment0"), ap("Attachment1"))
-                        } else {
-                            (None, None)
-                        };
-                        (p0 == Some(torso) && p1 == Some(head)) || (p0 == Some(head) && p1 == Some(torso))
-                    }),
-                    _ => false,
-                }
+            let cached_neck = self.play.as_ref().and_then(|s| s.npcs.by_model.get(&model)?.neck_joint);
+            let found_neck = if requires_neck {
+                let r15 = rustudio_render::scene::enum_u32(
+                    h_props.and_then(|p| p.get(&rustudio_core::ukey!("RigType"))).cloned(),
+                ) == Some(1);
+                rustudio_engine::runtime::domains::anim::find_neck_joint(&self.doc, model, r15, cached_neck)
             } else {
-                false
+                None
             };
+            let has_neck = found_neck.is_some();
             let lost_neck = if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
                 let lost = requires_neck && n.had_neck && !has_neck;
                 n.had_neck = has_neck;
+                n.neck_joint = found_neck;
                 lost
             } else {
                 false
@@ -468,7 +437,10 @@ impl Game {
                 self.kill_npc(humanoid);
                 continue;
             }
-            if matches!(self.doc.prop_key(root, rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))) {
+            if matches!(
+                self.doc.dom.get_by_ref(root).and_then(|i| i.properties.get(&rustudio_core::ukey!("Anchored"))),
+                Some(Variant::Bool(true))
+            ) {
                 self.npc_remove(model);
                 continue;
             }
@@ -593,27 +565,15 @@ impl Game {
         let mut jump_spent: Vec<Ref> = Vec::new();
         let mut sit_spent: Vec<Ref> = Vec::new();
         for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
-            let h_inst = self.doc.dom.get_by_ref(humanoid);
-            let f = |name: rbx_dom_weak::Ustr, d: f32| {
-                let v = h_inst
-                    .and_then(|i| i.properties.get(&name))
-                    .cloned()
-                    .or_else(|| self.doc.prop_key(humanoid, name));
-                match v {
-                    Some(Variant::Float32(v)) => v,
-                    Some(Variant::Float64(v)) => v as f32,
-                    _ => d,
-                }
+            let h_props = self.doc.dom.get_by_ref(humanoid).map(|i| &i.properties);
+            let f = |name: rbx_dom_weak::Ustr, d: f32| match h_props.and_then(|p| p.get(&name)) {
+                Some(Variant::Float32(v)) => *v,
+                Some(Variant::Float64(v)) => *v as f32,
+                _ => d,
             };
-            let b = |name: rbx_dom_weak::Ustr, d: bool| {
-                let v = h_inst
-                    .and_then(|i| i.properties.get(&name))
-                    .cloned()
-                    .or_else(|| self.doc.prop_key(humanoid, name));
-                match v {
-                    Some(Variant::Bool(v)) => v,
-                    _ => d,
-                }
+            let b = |name: rbx_dom_weak::Ustr, d: bool| match h_props.and_then(|p| p.get(&name)) {
+                Some(Variant::Bool(v)) => *v,
+                _ => d,
             };
             // The Humanoid's values (the server's).
             let speed = f(rustudio_core::ukey!("WalkSpeed"), mech::WALK_SPEED);
@@ -634,11 +594,7 @@ impl Game {
                 }
                 continue;
             }
-            let move_dir = match h_inst
-                .and_then(|i| i.properties.get(&rustudio_core::ukey!("MoveDirection")))
-                .cloned()
-                .or_else(|| self.doc.prop_key(humanoid, rustudio_core::ukey!("MoveDirection")))
-            {
+            let move_dir = match h_props.and_then(|p| p.get(&rustudio_core::ukey!("MoveDirection"))) {
                 Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
                 _ => Vec3::ZERO,
             };
@@ -880,11 +836,19 @@ impl Game {
                         .map(|n| ustr(n))
                         .collect();
                     }
-                    let name_key = ustr("Name");
+                    let name_key = rustudio_core::ukey!("Name");
+                    let cf_key = rustudio_core::ukey!("CFrame");
+                    let tr_key = rustudio_core::ukey!("Transform");
+                    let alv_key = rustudio_core::ukey!("AssemblyLinearVelocity");
+                    let aav_key = rustudio_core::ukey!("AssemblyAngularVelocity");
                     MOTION.with(|motion| {
                         for m in list {
                             match m {
                                 doc::Mark::Prop(r, name) => {
+                                    // 98%+ of per-frame marks are pose/velocity writes; skip before hashing member_of.
+                                    if name == cf_key || name == tr_key || name == alv_key || name == aav_key {
+                                        continue;
+                                    }
                                     if let Some(&(model, part)) = npcs.member_of.get(&r) {
                                         let relevant = if part { !motion.contains(&name) } else { name == name_key };
                                         if relevant {
@@ -1072,7 +1036,10 @@ impl Game {
             let humanoid = n.humanoid;
             let floor = match n.floor_part.filter(|_| senses_floor(state) && n.had_floor) {
                 None => mech::MATERIAL_AIR,
-                Some(p) => rustudio_render::scene::enum_u32(self.doc.prop_key(p, mat_key)).unwrap_or(256),
+                Some(p) => rustudio_render::scene::enum_u32(
+                    self.doc.dom.get_by_ref(p).and_then(|i| i.properties.get(&mat_key)).cloned(),
+                )
+                .unwrap_or(256),
             };
             let floor_changed = (floor != n.floor_material).then(|| {
                 n.floor_material = floor;

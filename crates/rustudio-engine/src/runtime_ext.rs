@@ -1802,6 +1802,12 @@ struct QueryCache {
     /// nor its Instances alive), its address, its length then and its
     /// Instances.
     params_list: Option<(Table, usize, usize, FilterRefs)>,
+    /// Tree revision and journal tail at the last cutoff-admission sync, plus
+    /// newly parented Workspace parts admitted for `Camera:GetLargestCutoffDistance`
+    /// without running a full spatial-grid CFrame update when no spatial query runs.
+    admitted_tree_rev: u64,
+    admitted_journal: u64,
+    cutoff_extra: rustc_hash::FxHashSet<Ref>,
 }
 
 impl QueryCache {
@@ -2363,6 +2369,63 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
 pub fn warm_queries(lua: &Lua) {
     let _ = query_parts(lua);
 }
+
+/// Lightweight per-step admission for `Camera:GetLargestCutoffDistance`:
+/// returns in O(1) when `d.tree_revision` is unchanged (avoiding per-frame
+/// CFrame spatial-grid updates on runtimes that perform no spatial queries),
+/// and incrementally admits newly parented Workspace parts on tree changes.
+pub fn warm_cutoff_queries(lua: &Lua) {
+    let need_full = {
+        let Ok(w) = world(lua) else { return };
+        let d = w.d();
+        let Some(mut c) = lua.app_data_mut::<QueryCache>() else {
+            return {
+                drop(w);
+                let _ = query_parts(lua);
+            };
+        };
+        if c.doc_id != d.id {
+            true
+        } else if c.admitted_tree_rev == d.tree_revision {
+            c.admitted_journal = d.journal_end();
+            false
+        } else if let Some(marks) = d.marks_since(c.admitted_journal) {
+            let ws = d.workspace();
+            let mut tree_roots: Vec<Ref> = Vec::new();
+            for mark in marks {
+                if let doc::Mark::Tree(r) = *mark {
+                    tree_roots.push(r);
+                }
+            }
+            c.admitted_tree_rev = d.tree_revision;
+            c.admitted_journal = d.journal_end();
+            if let Some(ws) = ws {
+                for r in tree_roots {
+                    if !d.exists(r) || query_root(d, r) != Some(ws) {
+                        continue;
+                    }
+                    let mut stack = vec![r];
+                    while let Some(cur) = stack.pop() {
+                        let Some(inst) = d.dom.get_by_ref(cur) else { continue };
+                        if inst.class == "WorldModel" || inst.class == "Terrain" {
+                            continue;
+                        }
+                        if cur != ws && c.is_part(d, cur) && !c.index.contains_key(&cur) {
+                            c.cutoff_extra.insert(cur);
+                        }
+                        stack.extend(inst.children().iter().copied());
+                    }
+                }
+            }
+            false
+        } else {
+            true
+        }
+    };
+    if need_full {
+        let _ = query_parts(lua);
+    }
+}
 /// Roblox cast error type name (adapted from roblox-engine-emulator
 /// services/mod.rs cast_name & world/camera.rs cast_name).
 pub(crate) fn cast_type_name(v: &Value) -> String {
@@ -2447,6 +2510,30 @@ pub(crate) fn camera_cutoff_ray(
         false
     };
     let mut best: Option<f32> = None;
+    let mut test_part = |r: Ref| {
+        if matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false))) {
+            return;
+        }
+        let transp = match d.prop(r, "Transparency") {
+            Some(Variant::Float32(t)) => t,
+            Some(Variant::Float64(t)) => t as f32,
+            _ => 0.0,
+        };
+        if transp > 0.95 {
+            return;
+        }
+        let Some(xf) = rustudio_render::scene::xform_of(d, r) else { return };
+        let size = rustudio_render::scene::vec3_of(d.prop(r, "Size"))
+            .unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+        let Some(t) = ray.enter_obb(&xf, size) else { return };
+        if t < 0.0 || t > len || best.is_some_and(|bt| t >= bt) {
+            return;
+        }
+        if is_ignored(r) {
+            return;
+        }
+        best = Some(t);
+    };
     for p in cache.parts.iter() {
         if !cache.index.contains_key(&p.r) {
             continue;
@@ -2454,28 +2541,13 @@ pub(crate) fn camera_cutoff_ray(
         if query_root(d, p.r) != Some(ws) {
             continue;
         }
-        if matches!(d.prop(p.r, "CanCollide"), Some(Variant::Bool(false))) {
+        test_part(p.r);
+    }
+    for &r in cache.cutoff_extra.iter() {
+        if cache.index.contains_key(&r) || query_root(d, r) != Some(ws) {
             continue;
         }
-        let transp = match d.prop(p.r, "Transparency") {
-            Some(Variant::Float32(t)) => t,
-            Some(Variant::Float64(t)) => t as f32,
-            _ => 0.0,
-        };
-        if transp > 0.95 {
-            continue;
-        }
-        let Some(xf) = rustudio_render::scene::xform_of(d, p.r) else { continue };
-        let size = rustudio_render::scene::vec3_of(d.prop(p.r, "Size"))
-            .unwrap_or(Vec3::new(4.0, 1.0, 2.0));
-        let Some(t) = ray.enter_obb(&xf, size) else { continue };
-        if t < 0.0 || t > len || best.is_some_and(|bt| t >= bt) {
-            continue;
-        }
-        if is_ignored(p.r) {
-            continue;
-        }
-        best = Some(t);
+        test_part(r);
     }
     Ok(best.map(|t| origin + dir * (t / len)))
 }
@@ -2740,6 +2812,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         m.shrink_to(16_384);
     }
     c.scratch_marks = m;
+    c.admitted_tree_rev = d.tree_revision;
+    c.admitted_journal = d.journal_end();
+    c.cutoff_extra.clear();
     Ok(c.parts.clone())
 }
 

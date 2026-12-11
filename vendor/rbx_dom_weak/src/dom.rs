@@ -1,11 +1,18 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::{Arc, OnceLock};
 
 use ahash::{AHashMap, AHashSet};
 use rbx_types::{Ref, UniqueId, Variant};
-use ustr::ustr;
+use ustr::{ustr, Ustr};
 
 use crate::instance::{Instance, InstanceBuilder};
+
+#[inline]
+fn unique_id_key() -> Ustr {
+    static KEY: OnceLock<Ustr> = OnceLock::new();
+    *KEY.get_or_init(|| ustr("UniqueId"))
+}
 
 /// Fast non-cryptographic hasher tuned for 128-bit `rbx_types::Ref` keys.
 /// On `wasm32` (no hardware AES-NI), `ahash` falls back to slower multi-round
@@ -55,6 +62,16 @@ impl Hasher for RefHasher {
 
 type RefMap<V> = HashMap<Ref, V, BuildHasherDefault<RefHasher>>;
 
+#[derive(Debug, Clone)]
+struct WeakDomInner {
+    instances: RefMap<Instance>,
+    root_ref: Ref,
+    unique_ids: AHashSet<UniqueId>,
+    /// True if any instance was inserted or mutably accessed since the last
+    /// `share_properties()` pass.
+    props_shared_dirty: bool,
+}
+
 /// Represents a DOM containing one or more Roblox instances.
 ///
 /// Instances are described by [`Instance`] objects and have a referent, a class
@@ -62,20 +79,103 @@ type RefMap<V> = HashMap<Ref, V, BuildHasherDefault<RefHasher>>;
 ///
 /// When constructing instances, you'll want to create [`InstanceBuilder`]
 /// objects and insert them into the tree.
+///
+/// Backing storage is reference-counted copy-on-write (`Arc`), so cloning a
+/// DOM (e.g. handing an edit snapshot to the Play worker on the UI thread) is
+/// O(1) and defers any deep copy to the first mutation on the worker thread.
 #[derive(Debug, Clone)]
 pub struct WeakDom {
-    instances: RefMap<Instance>,
-    root_ref: Ref,
-    unique_ids: AHashSet<UniqueId>,
+    inner: Arc<WeakDomInner>,
 }
 
 impl WeakDom {
+    #[inline]
+    fn inner_mut(&mut self) -> &mut WeakDomInner {
+        Arc::make_mut(&mut self.inner)
+    }
+
+    /// O(1) pointer identity check for copy-on-write DOM clones.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Clones this DOM while omitting all descendants of top-level services
+    /// whose class is in `skip_children_of_classes` (keeping the service node
+    /// itself with an empty child list). Avoids allocating and immediately
+    /// dropping tens of thousands of non-rendered nodes (e.g. `CorePackages`).
+    pub fn clone_skipping_children_of(&self, skip_children_of_classes: &[&str]) -> WeakDom {
+        let src = &self.inner;
+        let root_ref = src.root_ref;
+        let Some(root) = src.instances.get(&root_ref) else {
+            return self.clone();
+        };
+        let has_skip = root.children.iter().any(|c| {
+            src.instances.get(c).is_some_and(|i| {
+                !i.children.is_empty() && skip_children_of_classes.contains(&i.class.as_str())
+            })
+        });
+        if !has_skip {
+            return self.clone();
+        }
+
+        // Fast BFS/DFS copy from root, skipping children of matched root services.
+        let mut instances = RefMap::with_capacity_and_hasher(src.instances.len() / 2, Default::default());
+        let mut unique_ids = AHashSet::new();
+        let uid_key = unique_id_key();
+        let mut stack: Vec<Ref> = Vec::with_capacity(1024);
+
+        let root_copy = root.clone();
+        let root_kids = root_copy.children.clone();
+        if let Some(Variant::UniqueId(id)) = root_copy.properties.get(&uid_key) {
+            unique_ids.insert(*id);
+        }
+        instances.insert(root_ref, root_copy);
+
+        for &svc_ref in &root_kids {
+            let Some(svc) = src.instances.get(&svc_ref) else {
+                continue;
+            };
+            let mut svc_copy = svc.clone();
+            if let Some(Variant::UniqueId(id)) = svc_copy.properties.get(&uid_key) {
+                unique_ids.insert(*id);
+            }
+            if skip_children_of_classes.contains(&svc.class.as_str()) {
+                svc_copy.children.clear();
+            } else {
+                stack.extend_from_slice(&svc.children);
+            }
+            instances.insert(svc_ref, svc_copy);
+        }
+
+        while let Some(r) = stack.pop() {
+            let Some(inst) = src.instances.get(&r) else {
+                continue;
+            };
+            if let Some(Variant::UniqueId(id)) = inst.properties.get(&uid_key) {
+                unique_ids.insert(*id);
+            }
+            stack.extend_from_slice(&inst.children);
+            instances.insert(r, inst.clone());
+        }
+
+        WeakDom {
+            inner: Arc::new(WeakDomInner {
+                instances,
+                root_ref,
+                unique_ids,
+                props_shared_dirty: src.props_shared_dirty,
+            }),
+        }
+    }
+
     /// Applies records from a later revision of a clone of this DOM. Each
     /// supplied instance carries its final ordered children. A moved or new
     /// instance's destination parent must also be supplied. Explicitly
     /// deleted roots remove their old descendants, except supplied survivors.
     /// Returns the referents of the instances that were removed.
     pub fn apply_snapshot_tree(&mut self, records: AHashMap<Ref, Instance>, deleted: &[Ref]) -> Vec<Ref> {
+        let uid_key = unique_id_key();
         let mut removed = AHashSet::new();
         let mut removed_refs = Vec::new();
         let mut pending = deleted.to_vec();
@@ -83,7 +183,7 @@ impl WeakDom {
             if records.contains_key(&r) || !removed.insert(r) {
                 continue;
             }
-            if let Some(i) = self.instances.get(&r) {
+            if let Some(i) = self.inner.instances.get(&r) {
                 removed_refs.push(r);
                 pending.extend_from_slice(&i.children);
             }
@@ -94,7 +194,7 @@ impl WeakDom {
         let mut departing = AHashSet::new();
         let mut old_parents = AHashSet::new();
         for r in removed.iter().chain(records.keys()) {
-            let Some(old) = self.instances.get(r) else { continue };
+            let Some(old) = self.inner.instances.get(r) else { continue };
             if old.parent.is_some()
                 && !records.contains_key(&old.parent)
                 && !removed.contains(&old.parent)
@@ -104,21 +204,26 @@ impl WeakDom {
                 old_parents.insert(old.parent);
             }
         }
+        let inner = self.inner_mut();
+        inner.props_shared_dirty = true;
         for parent in old_parents {
-            if let Some(i) = self.instances.get_mut(&parent) {
+            if let Some(i) = inner.instances.get_mut(&parent) {
                 i.children.retain(|r| !departing.contains(r));
             }
         }
         for &r in removed.iter().chain(records.keys()) {
-            if self.instances.contains_key(&r) {
-                self.inner_remove(r);
+            if inner.instances.contains_key(&r) {
+                let instance = inner.instances.remove(&r).unwrap();
+                if let Some(Variant::UniqueId(unique_id)) = instance.properties.get(&uid_key) {
+                    inner.unique_ids.remove(unique_id);
+                }
             }
         }
         for (r, i) in records {
-            if let Some(Variant::UniqueId(id)) = i.properties.get(&ustr("UniqueId")) {
-                self.unique_ids.insert(*id);
+            if let Some(Variant::UniqueId(id)) = i.properties.get(&uid_key) {
+                inner.unique_ids.insert(*id);
             }
-            self.instances.insert(r, i);
+            inner.instances.insert(r, i);
         }
         removed_refs
     }
@@ -126,9 +231,12 @@ impl WeakDom {
     /// Construct a new `WeakDom` described by the given [`InstanceBuilder`].
     pub fn new(builder: InstanceBuilder) -> WeakDom {
         let mut dom = WeakDom {
-            instances: RefMap::default(),
-            root_ref: builder.referent,
-            unique_ids: AHashSet::new(),
+            inner: Arc::new(WeakDomInner {
+                instances: RefMap::default(),
+                root_ref: builder.referent,
+                unique_ids: AHashSet::new(),
+                props_shared_dirty: true,
+            }),
         };
 
         dom.insert(Ref::none(), builder);
@@ -142,8 +250,12 @@ impl WeakDom {
     /// again (after a load, for a copy made for Play) is cheap. Returns how
     /// many instances started sharing.
     pub fn share_properties(&mut self) -> usize {
+        if !self.inner.props_shared_dirty {
+            return 0;
+        }
+        let inner = self.inner_mut();
         let mut by_class: ustr::UstrMap<Vec<&mut crate::props::PropMap>> = Default::default();
-        for inst in self.instances.values_mut() {
+        for inst in inner.instances.values_mut() {
             if !inst.properties.is_shared() {
                 by_class.entry(inst.class).or_default().push(&mut inst.properties);
             }
@@ -155,6 +267,7 @@ impl WeakDom {
                 shared += maps.iter().filter(|m| m.is_shared()).count();
             }
         }
+        inner.props_shared_dirty = false;
         shared
     }
 
@@ -177,10 +290,11 @@ impl WeakDom {
             instances.contains_key(&root_ref),
             "the provided `instances` map does not contain the `root_ref`"
         );
+        let uid_key = unique_id_key();
         let mut unique_ids = AHashSet::with_capacity(instances.len());
         for inst in instances.values() {
             // This `if` cannot be collapsed into the match with an if guard.
-            match inst.properties.get(&ustr("UniqueId")) {
+            match inst.properties.get(&uid_key) {
                 Some(Variant::UniqueId(id)) => {
                     if !unique_ids.insert(*id) {
                         panic!(
@@ -200,70 +314,79 @@ impl WeakDom {
         let instances: RefMap<Instance> = instances.into_iter().collect();
 
         WeakDom {
-            instances,
-            root_ref,
-            unique_ids,
+            inner: Arc::new(WeakDomInner {
+                instances,
+                root_ref,
+                unique_ids,
+                props_shared_dirty: true,
+            }),
         }
     }
 
     /// Reserve at least enough space for `additional` number of instances in
     /// the WeakDom.
     pub fn reserve(&mut self, additional: usize) {
-        self.instances.reserve(additional);
+        self.inner_mut().instances.reserve(additional);
     }
 
     /// Returns the total number of instances currently stored in the `WeakDom`
     /// (including the root instance).
     pub fn len(&self) -> usize {
-        self.instances.len()
+        self.inner.instances.len()
     }
 
     /// Returns `true` if the `WeakDom` contains no instances.
     pub fn is_empty(&self) -> bool {
-        self.instances.is_empty()
+        self.inner.instances.is_empty()
     }
 
     /// Consumes the WeakDom, returning its underlying root ref and backing
     /// storage. This method is useful when tree-preserving operations are too
     /// slow.
     pub fn into_raw(self) -> (Ref, AHashMap<Ref, Instance>) {
-        (self.root_ref, self.instances.into_iter().collect())
+        let inner = Arc::unwrap_or_clone(self.inner);
+        (inner.root_ref, inner.instances.into_iter().collect())
     }
 
     /// Returns the referent of the root instance of the `WeakDom`.
     pub fn root_ref(&self) -> Ref {
-        self.root_ref
+        self.inner.root_ref
     }
 
     /// Returns a reference to the root instance of the `WeakDom`.
     pub fn root(&self) -> &Instance {
-        self.instances.get(&self.root_ref).unwrap()
+        self.inner.instances.get(&self.inner.root_ref).unwrap()
     }
 
     /// Returns a _mutable_ reference to the root instance of the `WeakDom`.
     pub fn root_mut(&mut self) -> &mut Instance {
-        self.instances.get_mut(&self.root_ref).unwrap()
+        let inner = self.inner_mut();
+        inner.props_shared_dirty = true;
+        let root_ref = inner.root_ref;
+        inner.instances.get_mut(&root_ref).unwrap()
     }
 
     /// Returns a reference to an instance by referent, or `None` if it is not
     /// found.
     #[inline]
     pub fn get_by_ref(&self, referent: Ref) -> Option<&Instance> {
-        self.instances.get(&referent)
+        self.inner.instances.get(&referent)
     }
 
     /// Returns a _mutable_ reference to an instance by referent, or `None` if
     /// it is not found.
     #[inline]
     pub fn get_by_ref_mut(&mut self, referent: Ref) -> Option<&mut Instance> {
-        self.instances.get_mut(&referent)
+        let inner = self.inner_mut();
+        inner.props_shared_dirty = true;
+        inner.instances.get_mut(&referent)
     }
 
     /// Returns the [`UniqueId`] for the Instance with the provided referent, if it
     /// exists.
     pub fn get_unique_id(&self, referent: Ref) -> Option<UniqueId> {
-        let inst = self.instances.get(&referent)?;
-        match inst.properties.get(&ustr("UniqueId")) {
+        let inst = self.inner.instances.get(&referent)?;
+        match inst.properties.get(&unique_id_key()) {
             Some(Variant::UniqueId(id)) => Some(*id),
             _ => None,
         }
@@ -276,7 +399,7 @@ impl WeakDom {
     /// after their parents.
     #[inline]
     pub fn descendants(&self) -> WeakDomDescendants<'_> {
-        self.descendants_of(self.root_ref)
+        self.descendants_of(self.inner.root_ref)
     }
 
     /// Returns an iterator that goes through the descendants of a particular
@@ -287,7 +410,7 @@ impl WeakDom {
     /// Panics if `referent` is not a member of this DOM.
     #[inline]
     pub fn descendants_of(&self, referent: Ref) -> WeakDomDescendants<'_> {
-        if !self.instances.contains_key(&referent) {
+        if !self.inner.instances.contains_key(&referent) {
             panic!("the referent provided to `descendants_of` must be a part of the DOM")
         }
         WeakDomDescendants {
@@ -362,7 +485,8 @@ impl WeakDom {
             );
 
             if parent.is_some() {
-                dom.instances
+                dom.inner_mut()
+                    .instances
                     .get_mut(&parent)
                     .unwrap_or_else(|| panic!("cannot insert into parent that does not exist"))
                     .children
@@ -424,7 +548,9 @@ impl WeakDom {
             c.set((hi, lo));
             Ref::some(((hi as u128) << 64) | (lo as u128))
         });
-        self.instances.insert(
+        let inner = self.inner_mut();
+        inner.props_shared_dirty = true;
+        inner.instances.insert(
             referent,
             Instance {
                 referent,
@@ -436,7 +562,8 @@ impl WeakDom {
             },
         );
         if parent_ref.is_some() {
-            self.instances
+            inner
+                .instances
                 .get_mut(&parent_ref)
                 .unwrap_or_else(|| panic!("cannot insert into parent that does not exist"))
                 .children
@@ -453,26 +580,35 @@ impl WeakDom {
     /// Will also panic if `referent` refers to the root instance in this
     /// `WeakDom`.
     pub fn destroy(&mut self, referent: Ref) {
-        if referent == self.root_ref {
+        if referent == self.inner.root_ref {
             panic!("cannot destroy the root instance of a WeakDom");
         }
 
-        let instance = self
+        let parent_ref = self
+            .inner
             .instances
             .get(&referent)
-            .unwrap_or_else(|| panic!("cannot destroy an instance that does not exist"));
+            .unwrap_or_else(|| panic!("cannot destroy an instance that does not exist"))
+            .parent;
 
-        let parent_ref = instance.parent;
+        let inner = self.inner_mut();
         if parent_ref.is_some() {
-            let parent = self.instances.get_mut(&parent_ref).unwrap();
+            let parent = inner.instances.get_mut(&parent_ref).unwrap();
             remove_child(&mut parent.children, referent);
         }
 
+        let uid_key = unique_id_key();
         let mut to_remove = VecDeque::new();
         to_remove.push_back(referent);
 
         while let Some(referent) = to_remove.pop_front() {
-            let instance = self.inner_remove(referent);
+            let instance = inner
+                .instances
+                .remove(&referent)
+                .unwrap_or_else(|| panic!("cannot remove an instance that does not exist"));
+            if let Some(Variant::UniqueId(unique_id)) = instance.properties.get(&uid_key) {
+                inner.unique_ids.remove(unique_id);
+            }
             to_remove.extend(instance.children);
         }
     }
@@ -488,13 +624,14 @@ impl WeakDom {
     /// rustudio: detaches up to `count` leading children, preserving the
     /// order of the remaining children.
     pub fn detach_children_prefix(&mut self, referent: Ref, count: usize) -> Vec<Ref> {
-        let children = match self.instances.get_mut(&referent) {
+        let inner = self.inner_mut();
+        let children = match inner.instances.get_mut(&referent) {
             Some(instance) if count >= instance.children.len() => std::mem::take(&mut instance.children),
             Some(instance) => instance.children.drain(..count).collect(),
             None => return Vec::new(),
         };
         for child in &children {
-            if let Some(instance) = self.instances.get_mut(child) {
+            if let Some(instance) = inner.instances.get_mut(child) {
                 instance.parent = Ref::none();
             }
         }
@@ -503,7 +640,8 @@ impl WeakDom {
 
     /// Detaches matching direct children in one pass, preserving sibling order.
     pub fn detach_matching_children(&mut self, parent: Ref, mut matches: impl FnMut(Ref) -> bool) {
-        let Some(instance) = self.instances.get_mut(&parent) else {
+        let inner = self.inner_mut();
+        let Some(instance) = inner.instances.get_mut(&parent) else {
             return;
         };
         let mut detached = Vec::new();
@@ -515,7 +653,7 @@ impl WeakDom {
             !remove
         });
         for child in detached {
-            self.instances.get_mut(&child).unwrap().parent = Ref::none();
+            inner.instances.get_mut(&child).unwrap().parent = Ref::none();
         }
     }
 
@@ -552,7 +690,7 @@ impl WeakDom {
     /// Will also panic if `referent` refers to the root instance in this
     /// `WeakDom`.
     pub fn transfer(&mut self, referent: Ref, dest: &mut WeakDom, dest_parent_ref: Ref) {
-        if referent == self.root_ref {
+        if referent == self.inner.root_ref {
             panic!("cannot transfer the root instance of WeakDom");
         }
 
@@ -563,7 +701,7 @@ impl WeakDom {
         // important to ensure this link is the one severed first.
         let parent_ref = instance.parent;
         if parent_ref.is_some() {
-            let parent = self.instances.get_mut(&parent_ref).unwrap();
+            let parent = self.inner_mut().instances.get_mut(&parent_ref).unwrap();
             remove_child(&mut parent.children, referent);
         }
 
@@ -588,7 +726,7 @@ impl WeakDom {
 
         // Finally, notify the new parent instance that their adoption is
         // complete. Enjoy!
-        let dest_parent = dest.instances.get_mut(&dest_parent_ref).unwrap_or_else(|| {
+        let dest_parent = dest.inner_mut().instances.get_mut(&dest_parent_ref).unwrap_or_else(|| {
             panic!("cannot move an instance into an instance that does not exist")
         });
         dest_parent.children.push(referent);
@@ -608,11 +746,12 @@ impl WeakDom {
     /// Will also panic if `referent` refers to the root instance in this
     /// `WeakDom`.
     pub fn transfer_within(&mut self, referent: Ref, dest_parent_ref: Ref) {
-        if referent == self.root_ref {
+        if referent == self.inner.root_ref {
             panic!("cannot transfer the root instance of WeakDom");
         }
 
-        let instance = self
+        let inner = self.inner_mut();
+        let instance = inner
             .instances
             .get_mut(&referent)
             .unwrap_or_else(|| panic!("cannot move an instance that does not exist"));
@@ -623,13 +762,13 @@ impl WeakDom {
 
         // Remove the instance's referent from its parent's list of children.
         if parent_ref.is_some() {
-            let parent = self.instances.get_mut(&parent_ref).unwrap();
+            let parent = inner.instances.get_mut(&parent_ref).unwrap();
             remove_child(&mut parent.children, referent);
         }
 
         // Add the instance's referent to its new parent's list of children.
         if dest_parent_ref.is_some() {
-            let dest_parent = self
+            let dest_parent = inner
                 .instances
                 .get_mut(&dest_parent_ref)
                 .unwrap_or_else(|| panic!("cannot move into an instance that does not exist"));
@@ -687,6 +826,16 @@ impl WeakDom {
     /// Similar to `clone_into_external`, but clones multiple subtrees all at once. This
     /// method will preserve Ref properties that point across the cloned subtrees.
     pub fn clone_multiple_into_external(&self, referents: &[Ref], dest: &mut WeakDom) -> Vec<Ref> {
+        self.clone_multiple_into_external_mapped(referents, dest).0
+    }
+
+    /// Like [`WeakDom::clone_multiple_into_external`], also returning the
+    /// `old_ref -> new_ref` mapping for every cloned instance.
+    pub fn clone_multiple_into_external_mapped(
+        &self,
+        referents: &[Ref],
+        dest: &mut WeakDom,
+    ) -> (Vec<Ref>, AHashMap<Ref, Ref>) {
         let mut ctx = CloneContext::default();
         let mut root_refs = Vec::with_capacity(referents.len());
 
@@ -700,12 +849,15 @@ impl WeakDom {
             dest.insert(cloned_parent, builder);
         }
 
-        ctx.rewrite_refs(dest);
-        root_refs
+        let map = ctx.rewrite_refs_returning_map(dest);
+        (root_refs, map)
     }
 
     fn inner_insert(&mut self, referent: Ref, instance: Instance) {
-        self.instances.insert(referent, instance);
+        let uid_key = unique_id_key();
+        let inner = self.inner_mut();
+        inner.props_shared_dirty = true;
+        inner.instances.insert(referent, instance);
 
         // We need to ensure that the value of the Instance.UniqueId property does
         // not collide with another instance. If it does, we must regenerate
@@ -714,9 +866,9 @@ impl WeakDom {
         // dom, violating the invariant that every UniqueId is unique.
 
         // Unwrap is safe because we just inserted this referent into the instance map
-        let instance = self.instances.get_mut(&referent).unwrap();
-        if let Some(Variant::UniqueId(unique_id)) = instance.properties.get(&ustr("UniqueId")) {
-            if self.unique_ids.contains(unique_id) {
+        let instance = inner.instances.get_mut(&referent).unwrap();
+        if let Some(Variant::UniqueId(unique_id)) = instance.properties.get(&uid_key) {
+            if inner.unique_ids.contains(unique_id) {
                 // We found a collision! We need to replace the UniqueId property with
                 // a new value.
 
@@ -729,30 +881,32 @@ impl WeakDom {
                     loop {
                         let idx = COUNTER.fetch_add(1, Ordering::Relaxed);
                         let cand = UniqueId::new(idx, 1, 0x5253_5455_4449_4f00i64 ^ (idx as i64));
-                        if !self.unique_ids.contains(&cand) {
+                        if !inner.unique_ids.contains(&cand) {
                             break cand;
                         }
                     }
                 };
 
-                self.unique_ids.insert(new_unique_id);
+                inner.unique_ids.insert(new_unique_id);
                 instance
                     .properties
-                    .insert(ustr("UniqueId"), Variant::UniqueId(new_unique_id));
+                    .insert(uid_key, Variant::UniqueId(new_unique_id));
             } else {
-                self.unique_ids.insert(*unique_id);
+                inner.unique_ids.insert(*unique_id);
             };
         }
     }
 
     fn inner_remove(&mut self, referent: Ref) -> Instance {
-        let instance = self
+        let uid_key = unique_id_key();
+        let inner = self.inner_mut();
+        let instance = inner
             .instances
             .remove(&referent)
             .unwrap_or_else(|| panic!("cannot remove an instance that does not exist"));
 
-        if let Some(Variant::UniqueId(unique_id)) = instance.properties.get(&ustr("UniqueId")) {
-            self.unique_ids.remove(unique_id);
+        if let Some(Variant::UniqueId(unique_id)) = instance.properties.get(&uid_key) {
+            inner.unique_ids.remove(unique_id);
         }
 
         instance
@@ -785,9 +939,12 @@ impl<'a> Iterator for WeakDomDescendants<'a> {
 impl Default for WeakDom {
     fn default() -> WeakDom {
         WeakDom {
-            instances: RefMap::default(),
-            root_ref: Ref::none(),
-            unique_ids: AHashSet::new(),
+            inner: Arc::new(WeakDomInner {
+                instances: RefMap::default(),
+                root_ref: Ref::none(),
+                unique_ids: AHashSet::new(),
+                props_shared_dirty: false,
+            }),
         }
     }
 }
@@ -796,31 +953,44 @@ impl Default for WeakDom {
 struct CloneContext {
     queue: VecDeque<(Ref, Ref)>,
     ref_rewrites: AHashMap<Ref, Ref>,
+    /// Subset of cloned `new_ref`s whose properties contain at least one
+    /// non-null `Variant::Ref`, so `rewrite_refs` skips the ~95% of instances
+    /// that hold no `Ref` properties.
+    ref_holders: Vec<Ref>,
 }
 
 impl CloneContext {
     /// On any instances cloned during the operation, rewrite any Ref properties that
     /// point to instances that were also cloned.
     fn rewrite_refs(self, dest: &mut WeakDom) {
+        let _ = self.rewrite_refs_returning_map(dest);
+    }
+
+    fn rewrite_refs_returning_map(self, dest: &mut WeakDom) -> AHashMap<Ref, Ref> {
+        if self.ref_holders.is_empty() {
+            return self.ref_rewrites;
+        }
         let mut existing_dest_refs = AHashSet::new();
 
-        for (_, new_ref) in self.ref_rewrites.iter() {
+        for &new_ref in &self.ref_holders {
             let instance = dest
-                .get_by_ref(*new_ref)
+                .get_by_ref(new_ref)
                 .expect("Cannot rewrite refs on an instance that does not exist");
 
             for prop_value in instance.properties.values() {
                 if let Variant::Ref(value) = prop_value {
-                    if dest.instances.contains_key(value) {
+                    if value.is_some() && dest.inner.instances.contains_key(value) {
                         existing_dest_refs.insert(*value);
                     }
                 }
             }
         }
 
-        for (_, new_ref) in self.ref_rewrites.iter() {
-            let instance = dest
-                .get_by_ref_mut(*new_ref)
+        let inner = dest.inner_mut();
+        for &new_ref in &self.ref_holders {
+            let instance = inner
+                .instances
+                .get_mut(&new_ref)
                 .expect("Cannot rewrite refs on an instance that does not exist");
 
             // (collected, then set one by one: walking the values mutably
@@ -843,6 +1013,7 @@ impl CloneContext {
                 instance.properties.insert(name, Variant::Ref(value));
             }
         }
+        self.ref_rewrites
     }
 
     /// Clone the instance with the given `referent` and `source` WeakDom into a new
@@ -856,11 +1027,15 @@ impl CloneContext {
             .get_by_ref(original_ref)
             .expect("Cannot clone an instance that does not exist");
 
+        let has_ref = instance.properties.has_non_none_ref();
         let builder = InstanceBuilder::new(instance.class)
             .with_name(instance.name.to_string())
             .with_prop_map(instance.properties.clone());
 
         let new_ref = builder.referent;
+        if has_ref {
+            self.ref_holders.push(new_ref);
+        }
 
         for uncloned_child in instance.children.iter() {
             self.queue.push_back((new_ref, *uncloned_child))
@@ -957,7 +1132,8 @@ mod test {
             "parent of cloned subtree root should be none directly after a clone"
         );
 
-        dom.transfer_within(cloned_child1_ref, dom.root_ref);
+        let root = dom.root_ref();
+        dom.transfer_within(cloned_child1_ref, root);
 
         // This snapshot should have a clone of the Child1 subtree under the
         // root Folder, with Child2's ref property pointing to the cloned
@@ -985,14 +1161,15 @@ mod test {
         };
 
         let mut other_dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let cloned_root = dom.clone_into_external(dom.root_ref, &mut other_dom);
+        let cloned_root = dom.clone_into_external(dom.root_ref(), &mut other_dom);
 
         assert!(
             other_dom.get_by_ref(cloned_root).unwrap().parent.is_none(),
             "parent of cloned subtree root should be none directly after a clone"
         );
 
-        other_dom.transfer_within(cloned_root, other_dom.root_ref);
+        let other_root = other_dom.root_ref();
+        other_dom.transfer_within(cloned_root, other_root);
 
         let mut viewer = DomViewer::new();
 
@@ -1036,8 +1213,9 @@ mod test {
             "parent of cloned subtree root should be none directly after a clone"
         );
 
-        other_dom.transfer_within(cloned[0], other_dom.root_ref);
-        other_dom.transfer_within(cloned[1], other_dom.root_ref);
+        let other_root = other_dom.root_ref();
+        other_dom.transfer_within(cloned[0], other_root);
+        other_dom.transfer_within(cloned[1], other_root);
 
         let mut viewer = DomViewer::new();
 
@@ -1211,7 +1389,7 @@ mod test {
     fn from_raw() {
         let mut dom = WeakDom::new(InstanceBuilder::new("ROOT"));
 
-        let parent = dom.insert(dom.root_ref, InstanceBuilder::new("Folder"));
+        let parent = dom.insert(dom.root_ref(), InstanceBuilder::new("Folder"));
         let child_1 = dom.insert(
             parent,
             InstanceBuilder::new("ObjectValue").with_property("Value", parent),

@@ -245,7 +245,7 @@ impl ClientSim {
                 }
             }
             }
-            let mut p = Physics::new_skipping(cd, skip);
+            let mut p = Physics::new_skipping_with_terrain(cd, skip, Some(server));
             p.groups = server.groups.clone();
             p.fresh = Some(Vec::new());
             p.anchored_marks = Some(Vec::new());

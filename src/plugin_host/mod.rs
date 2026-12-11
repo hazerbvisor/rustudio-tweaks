@@ -258,6 +258,24 @@ impl PluginHost {
         !self.cmds.is_empty() || !self.pending_triggers.is_empty() || self.specs.iter().any(|s| s.running)
     }
 
+    /// True when the user, MCP, or a plugin-driven playtest has queued
+    /// Edit-mode commands or triggers that must run even while Play is active.
+    /// Background `Cmd::Load` entries queued during initial startup are
+    /// excluded so Edit plugins do not load mid-Play.
+    pub fn has_pending_commands(&self) -> bool {
+        !self.pending_triggers.is_empty()
+            || self.playtest.is_some()
+            || self.cmds.iter().any(|c| !matches!(c, Cmd::Load(_)))
+    }
+
+    /// Re-anchors Edit-mode plugin `task.wait`/`task.delay` wall clocks when
+    /// returning from Play so paused Edit plugins do not burst-fire timers.
+    pub fn reset_edit_timer_walls(&self) {
+        if let Some(edit) = self.edit.as_ref() {
+            edit.rt.reset_timer_walls();
+        }
+    }
+
     pub fn deferred_rev(&self) -> u64 {
         self.deferred_rev
     }

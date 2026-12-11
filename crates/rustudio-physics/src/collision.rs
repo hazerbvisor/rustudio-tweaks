@@ -138,7 +138,21 @@ pub fn clear_cache() {
     if let Ok(mut st) = s.states.lock() {
         st.clear();
     }
-    TOUCH_HULL_DONE.with(|m| m.borrow_mut().clear());
+    if let Some(m) = UNIT_PIECES_DONE.get() {
+        if let Ok(mut g) = m.write() {
+            g.clear();
+        }
+    }
+    if let Some(m) = TOUCH_HULL_DONE.get() {
+        if let Ok(mut g) = m.write() {
+            g.clear();
+        }
+    }
+    if let Some(m) = TRIMESH_UNIT.get() {
+        if let Ok(mut g) = m.write() {
+            g.clear();
+        }
+    }
 }
 
 fn cache_file(id: &str, fidelity: u32) -> PathBuf {
@@ -506,13 +520,15 @@ pub fn shape_from_hulls(hulls: &Hulls, size: Vec3) -> Option<rp::SharedShape> {
 /// kept per hull set. The set is held with its entry, so its address isn't
 /// reused while listed.
 type UnitPieces = Arc<Vec<rapier3d::parry::shape::ConvexPolyhedron>>;
+static UNIT_PIECES_DONE: OnceLock<std::sync::RwLock<HashMap<usize, (Hulls, UnitPieces)>>> = OnceLock::new();
+
 fn unit_pieces(hulls: &Hulls) -> UnitPieces {
-    thread_local! {
-        static DONE: std::cell::RefCell<HashMap<usize, (Hulls, UnitPieces)>> = Default::default();
-    }
+    let cache = UNIT_PIECES_DONE.get_or_init(Default::default);
     let key = Arc::as_ptr(hulls) as usize;
-    if let Some(out) = DONE.with(|m| m.borrow().get(&key).map(|(_, out)| out.clone())) {
-        return out;
+    if let Ok(g) = cache.read() {
+        if let Some((_, out)) = g.get(&key) {
+            return out.clone();
+        }
     }
     let out: UnitPieces = Arc::new(
         hulls
@@ -523,13 +539,12 @@ fn unit_pieces(hulls: &Hulls) -> UnitPieces {
             })
             .collect(),
     );
-    DONE.with(|m| {
-        let mut m = m.borrow_mut();
+    if let Ok(mut m) = cache.write() {
         if m.len() >= 4096 {
             m.clear();
         }
         m.insert(key, (hulls.clone(), out.clone()));
-    });
+    }
     out
 }
 
@@ -544,24 +559,24 @@ fn unit_pieces(hulls: &Hulls) -> UnitPieces {
 /// (measured: ~2 % of a large game's gameplay thread). The input is held
 /// with its entry, so its address isn't reused while listed.
 type TouchHullDone = HashMap<usize, (rp::SharedShape, rp::SharedShape)>;
-thread_local! {
-    static TOUCH_HULL_DONE: std::cell::RefCell<TouchHullDone> = Default::default();
-}
+static TOUCH_HULL_DONE: OnceLock<std::sync::RwLock<TouchHullDone>> = OnceLock::new();
 
 pub fn touch_hull(s: &rp::SharedShape) -> rp::SharedShape {
+    let cache = TOUCH_HULL_DONE.get_or_init(Default::default);
     let key = Arc::as_ptr(&s.0) as *const () as usize;
-    if let Some(out) = TOUCH_HULL_DONE.with(|m| m.borrow().get(&key).map(|(_, out)| out.clone())) {
-        return out;
+    if let Ok(g) = cache.read() {
+        if let Some((_, out)) = g.get(&key) {
+            return out.clone();
+        }
     }
     let out = touch_hull_uncached(s);
-    TOUCH_HULL_DONE.with(|m| {
-        let mut m = m.borrow_mut();
+    if let Ok(mut m) = cache.write() {
         let cap = if cfg!(any(target_os = "ios", target_os = "android")) { 256 } else { 4096 };
         if m.len() >= cap {
             m.clear();
         }
         m.insert(key, (s.clone(), out.clone()));
-    });
+    }
     out
 }
 
@@ -606,24 +621,23 @@ fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
 /// and its tree built once at unit size; each size stretches a copy (a
 /// tree stretched per axis still bounds its triangles), where welding and
 /// building it again for every part size cost ~15-25 ms a streamed batch.
+static TRIMESH_UNIT: OnceLock<std::sync::RwLock<HashMap<String, rapier3d::parry::shape::TriMesh>>> = OnceLock::new();
+
 pub fn trimesh(id: &str, size: Vec3) -> Option<rp::SharedShape> {
     use rapier3d::parry::shape::TriMesh;
-    thread_local! {
-        static UNIT: std::cell::RefCell<HashMap<String, TriMesh>> = Default::default();
-    }
-    let unit = match UNIT.with(|m| m.borrow().get(id).cloned()) {
+    let cache = TRIMESH_UNIT.get_or_init(Default::default);
+    let unit = match cache.read().ok().and_then(|g| g.get(id).cloned()) {
         Some(u) => u,
         None => {
             // (no entry while the bytes aren't here: asked again next time)
             let (verts, faces) = mesh_geometry(id)?;
             let u = TriMesh::new(verts, faces).ok()?;
-            UNIT.with(|m| {
-                let mut m = m.borrow_mut();
+            if let Ok(mut m) = cache.write() {
                 if m.len() >= 1024 {
                     m.clear();
                 }
                 m.insert(id.to_string(), u.clone());
-            });
+            }
             u
         }
     };

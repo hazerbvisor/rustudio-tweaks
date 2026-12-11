@@ -623,36 +623,30 @@ impl Gui {
                 self.surface_specs.clear();
                 self.root_props.clear();
                 self.surface_geo.clear();
-                self.world_roots = match ws {
-                    Some(ws) => d
-                        .dom
-                        .descendants_of(ws)
-                        .filter(|i| i.class == "SurfaceGui" || i.class == "BillboardGui")
-                        .map(|i| i.referent())
-                        .collect(),
-                    None => Vec::new(),
-                };
+                self.world_roots.clear();
+                self.humanoid_roots.clear();
+                self.adorn_roots.clear();
+                if let Some(ws) = ws {
+                    for i in d.dom.descendants_of(ws) {
+                        let cls = i.class.as_str();
+                        if cls == "SurfaceGui" || cls == "BillboardGui" {
+                            self.world_roots.push(i.referent());
+                        } else if cls == "Humanoid" {
+                            self.humanoid_roots.push(i.referent());
+                        } else if super::adorn::is_adornment(cls) {
+                            self.adorn_roots.insert(i.referent());
+                        }
+                    }
+                }
+                if let Some(cg) = cg {
+                    for i in d.dom.descendants_of(cg) {
+                        if super::adorn::is_adornment(&i.class) {
+                            self.adorn_roots.insert(i.referent());
+                        }
+                    }
+                }
                 self.world_roots_set = self.world_roots.iter().copied().collect();
-                self.humanoid_roots = match ws {
-                    Some(ws) => d
-                        .dom
-                        .descendants_of(ws)
-                        .filter(|i| i.class == "Humanoid")
-                        .map(|i| i.referent())
-                        .collect(),
-                    None => Vec::new(),
-                };
                 self.humanoid_roots_set = self.humanoid_roots.iter().copied().collect();
-                self.adorn_roots = ws
-                    .into_iter()
-                    .chain(cg)
-                    .flat_map(|top| {
-                        d.dom
-                            .descendants_of(top)
-                            .filter(|i| super::adorn::is_adornment(&i.class))
-                            .map(|i| i.referent())
-                    })
-                    .collect();
                 self.root_boxes.clear();
                 self.layout.clear();
                 self.layout_from.clear();

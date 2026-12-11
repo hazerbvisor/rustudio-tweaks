@@ -3337,16 +3337,27 @@ impl Gui {
         self.faces_preloaded = Some(d.id);
         let _p = rustudio_core::bench::scope("gui_preload_faces");
         let mut seen = HashSet::new();
-        let texts: Vec<Ref> = d
-            .dom
-            .descendants()
-            .filter(|i| matches!(i.class.as_str(), "TextLabel" | "TextButton" | "TextBox"))
-            .map(|i| i.referent())
-            .collect();
-        for r in texts {
-            let font = font_of(d, r);
-            if seen.insert(font.clone()) {
-                self.family(ctx, store, &font);
+        for &top in d.dom.root().children() {
+            let Some(svc) = d.dom.get_by_ref(top) else { continue };
+            if !matches!(
+                svc.class.as_str(),
+                "Workspace"
+                    | "StarterGui"
+                    | "CoreGui"
+                    | "Players"
+                    | "ReplicatedFirst"
+                    | "ReplicatedStorage"
+                    | "PluginGuiService"
+            ) {
+                continue;
+            }
+            for inst in d.dom.descendants_of(top) {
+                if matches!(inst.class.as_str(), "TextLabel" | "TextButton" | "TextBox") {
+                    let font = font_of(d, inst.referent());
+                    if seen.insert(font.clone()) {
+                        self.family(ctx, store, &font);
+                    }
+                }
             }
         }
         self.no_cache = None;

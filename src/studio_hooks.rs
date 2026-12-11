@@ -276,6 +276,7 @@ impl Editor {
         self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
+        self.plugins.reset_edit_timer_walls();
         self.finish_stopped_plugin_playtest();
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {

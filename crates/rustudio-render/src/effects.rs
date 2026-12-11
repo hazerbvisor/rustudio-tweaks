@@ -47,6 +47,11 @@ const CLASSES: [&str; 12] = [
     "TorsionSpringConstraint",
 ];
 
+#[inline]
+pub(crate) fn is_effect_class(class: &str) -> bool {
+    CLASSES.contains(&class)
+}
+
 // ------------------------------------------------------------ script calls
 
 #[derive(Clone, Copy)]
@@ -3146,6 +3151,46 @@ impl Effects {
         }
         poses.insert(r, pose);
         pose
+    }
+
+    /// Remaps tracked effects across an Edit ↔ Play document switch using the
+    /// live world effect list collected during `Scene::rekey_and_diff`,
+    /// preserving running particle/beam/trail states while picking up any
+    /// newly created effects with zero extra Workspace scan.
+    pub fn rekey(&mut self, d: &mut Document, old_to_new: &rustc_hash::FxHashMap<Ref, Ref>, live_effects: Vec<Ref>) {
+        if self.doc_id == 0 || old_to_new.is_empty() {
+            return;
+        }
+        let _ = d.marks_for(doc::Reader::Effects);
+        self.doc_id = d.id;
+        self.list = live_effects;
+        self.set = self.list.iter().copied().collect();
+        fn remap_map<V>(
+            m: &mut FxHashMap<Ref, V>,
+            old_to_new: &FxHashMap<Ref, Ref>,
+            set: &FxHashSet<Ref>,
+        ) {
+            let old = std::mem::take(m);
+            for (k, v) in old {
+                if let Some(&nk) = old_to_new.get(&k) {
+                    if set.contains(&nk) {
+                        m.insert(nk, v);
+                    }
+                }
+            }
+        }
+        let set = &self.set;
+        remap_map(&mut self.emitters, old_to_new, set);
+        remap_map(&mut self.sparkles_extra, old_to_new, set);
+        remap_map(&mut self.forcefield_states, old_to_new, set);
+        remap_map(&mut self.trails, old_to_new, set);
+        remap_map(&mut self.beam_phase, old_to_new, set);
+        self.cfg.clear();
+        self.poses.clear();
+        self.pose_deps.clear();
+        self.kept.clear();
+        self.fired_explosions.clear();
+        self.explosion_bursts.clear();
     }
 
     fn refresh(&mut self, d: &mut Document) {

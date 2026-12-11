@@ -5595,7 +5595,18 @@ impl RustudioApp {
         Some(self.last_hidden_tick + interval)
     }
 
+    fn edit_plugins_paused_for_play(ed: &Editor) -> bool {
+        (ed.game.play.is_some() || ed.game.is_play_starting())
+            && ed.game.fixed_dt.is_none()
+            && ed.harness.plugins_started
+            && ed.harness.selftest.is_none()
+            && !ed.plugins.has_pending_commands()
+    }
+
     pub fn tick_plugins_between_frames(&mut self, now: Instant) -> Option<Instant> {
+        if Self::edit_plugins_paused_for_play(&self.ed) {
+            return None;
+        }
         let active_audio = self.ed.game.play.is_none() && self.ed.game.edit_audio.has_active();
         if self.ed.place_loading() || (!self.ed.plugins.needs_idle_tick() && !active_audio) {
             return None;
@@ -5630,7 +5641,7 @@ impl RustudioApp {
     }
 
     fn schedule_plugin_repaint(ed: &Editor, ctx: &egui::Context) {
-        if !ed.place_loading() && ed.plugins.needs_idle_tick() {
+        if !ed.place_loading() && !Self::edit_plugins_paused_for_play(ed) && ed.plugins.needs_idle_tick() {
             // Frame-driven work (RunService, timers, and yielding services
             // such as HTTP) still needs a tick. Cap the idle gap at 100 ms
             // without keeping the renderer at its normal refresh rate.
@@ -5878,14 +5889,13 @@ impl RustudioApp {
         }
         self.watchdog.stage("Play tick", "plugins");
         if ctx.input(|i| i.viewport().visible() != Some(false)) {
-            // While interactive Play runs, Edit-mode plugins operate on the
-            // hidden edit DataModel without RenderStepped; throttle them to
-            // PLUGIN_IDLE_INTERVAL so they do not stall every Play frame.
-            let play_throttled = ed.game.play.is_some()
-                && ed.game.fixed_dt.is_none()
-                && ed.harness.plugins_started
-                && now < self.last_plugin_tick + PLUGIN_IDLE_INTERVAL;
-            if !std::mem::take(&mut self.plugins_ticked_between_frames) && !play_throttled {
+            // While interactive Play starts or runs, pause periodic Edit-mode
+            // plugin ticking on the hidden saved edit DataModel so heavy
+            // user plugins (Eclipse Animator, Moon Animator, etc.) never stall
+            // Play frames on the UI thread; Edit plugins resume immediately on
+            // Stop or whenever an Edit plugin command/trigger is pending.
+            let play_paused = Self::edit_plugins_paused_for_play(ed);
+            if !std::mem::take(&mut self.plugins_ticked_between_frames) && !play_paused {
                 Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                 ed.edit_audio_tick();
             }

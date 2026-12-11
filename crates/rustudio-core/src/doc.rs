@@ -1882,23 +1882,45 @@ impl Document {
     /// A deep copy of the whole DataModel for a play session (new refs; Ref
     /// properties inside the copy point at the copied instances).
     pub fn clone_for_play(&self, title: String) -> Self {
+        self.clone_for_play_mapped(title).0
+    }
+
+    /// Like [`Document::clone_for_play`], also returning the `old_ref -> new_ref`
+    /// map for every cloned instance (including the root).
+    pub fn clone_for_play_mapped(&self, title: String) -> (Self, rustc_hash::FxHashMap<Ref, Ref>) {
         let root = self.dom.root();
-        // (Play's DataModels are "Game" whatever the edit one is called:
-        // .)
-        let mut builder = InstanceBuilder::new(root.class).with_name("Game");
-        for (k, v) in &root.properties {
-            builder.add_property(*k, v.clone());
-        }
+        // (Play's DataModels are "Game" whatever the edit one is called.)
+        let builder = InstanceBuilder::new(root.class)
+            .with_name("Game")
+            .with_prop_map(root.properties.clone());
         let mut dom = WeakDom::new(builder);
         dom.reserve(self.dom.len());
         let kids = root.children().to_vec();
-        let copies = self.dom.clone_multiple_into_external(&kids, &mut dom);
+        let (copies, raw_map) = self.dom.clone_multiple_into_external_mapped(&kids, &mut dom);
         let new_root = dom.root_ref();
         for c in copies {
             dom.transfer_within(c, new_root);
         }
+        let mut map = rustc_hash::FxHashMap::with_capacity_and_hasher(raw_map.len() + 1, Default::default());
+        map.insert(root.referent(), new_root);
+        map.extend(raw_map);
         let mut doc = Self::from_dom(dom, DocKind::Place, self.path.clone(), title);
         doc.cloud = self.cloud.clone();
+        (doc, map)
+    }
+
+    /// Converts a dedicated edit copy into a Play server `Document` in place
+    /// (preserving every `Ref` so Edit → Server rekeying is identity and
+    /// skipping the redundant 200k-instance `clone_for_play` pass).
+    pub fn into_play_doc(mut self, title: String) -> Self {
+        let root_ref = self.dom.root_ref();
+        if let Some(root) = self.dom.get_by_ref_mut(root_ref) {
+            root.name = "Game".to_string();
+        }
+        let path = self.path.take();
+        let cloud = self.cloud.take();
+        let mut doc = Self::from_dom(self.dom, DocKind::Place, path, title);
+        doc.cloud = cloud;
         doc
     }
 

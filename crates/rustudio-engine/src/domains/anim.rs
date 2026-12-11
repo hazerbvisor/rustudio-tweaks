@@ -240,6 +240,8 @@ pub const EVENTS: &[(&str, &str)] = &[
 #[derive(Default)]
 struct AnimState {
     frame: u64,
+    doc_id: u64,
+    tree_rev: u64,
     dirty: bool,
     scanned: bool,
     motors: Vec<Ref>,
@@ -325,6 +327,10 @@ struct HumKept {
     asked: Option<&'static str>,
     lived: bool,
     neck: bool,
+    /// Cached `(torso, head, joint)` connecting Torso/UpperTorso to Head so
+    /// `step_humanoids` verifies neck integrity in O(1) instead of walking all
+    /// descendants of every character model each frame.
+    neck_joint: Option<(Ref, Ref, Ref)>,
     unevaluated: Option<&'static str>,
     was_in_ws: bool,
     state: Option<&'static str>,
@@ -335,6 +341,159 @@ struct HumStore {
     doc_id: u64,
     kept: HashMap<Ref, HumKept>,
     physics_hums: std::collections::HashSet<Ref>,
+    /// Cached `Humanoid` descendants under `Workspace` (outside `WorldModel`),
+    /// incrementally refreshed from the document journal only when `tree_revision`
+    /// changes instead of scanning all Workspace instances twice per frame.
+    ws_ref: Option<Ref>,
+    ws_tree_rev: u64,
+    ws_journal: u64,
+    ws_hums: Vec<Ref>,
+    ws_hums_ready: bool,
+}
+
+impl HumStore {
+    fn update_ws_hums(&mut self, d: &rustudio_core::doc::Document) {
+        let ws = d.workspace();
+        let same_ws = self.ws_hums_ready && self.ws_ref == ws;
+        if same_ws && self.ws_tree_rev == d.tree_revision {
+            // No Mark::Tree was emitted since ws_journal; keep the cursor at
+            // the journal tail so high-frequency CFrame marks cannot evict it.
+            self.ws_journal = d.journal_end();
+            return;
+        }
+        let marks = if same_ws { d.marks_since(self.ws_journal) } else { None };
+        self.ws_journal = d.journal_end();
+        self.ws_ref = ws;
+        self.ws_tree_rev = d.tree_revision;
+        self.ws_hums_ready = true;
+        let Some(ws) = ws else {
+            self.ws_hums.clear();
+            return;
+        };
+        if let Some(marks) = marks {
+            self.ws_hums.retain(|&h| {
+                d.dom.get_by_ref(h).is_some_and(|i| i.class == "Humanoid") && hum_in_workspace(d, h)
+            });
+            let mut seen: std::collections::HashSet<Ref> = self.ws_hums.iter().copied().collect();
+            for mark in marks {
+                if let rustudio_core::doc::Mark::Tree(r) = *mark {
+                    if !d.exists(r) || !d.is_ancestor(ws, r) {
+                        continue;
+                    }
+                    // Walk newly attached subtree, skipping WorldModel branches.
+                    let mut stack = vec![r];
+                    while let Some(cur) = stack.pop() {
+                        let Some(inst) = d.dom.get_by_ref(cur) else { continue };
+                        if inst.class == "WorldModel" {
+                            continue;
+                        }
+                        if inst.class == "Humanoid" && hum_in_workspace(d, cur) && seen.insert(cur) {
+                            self.ws_hums.push(cur);
+                        }
+                        stack.extend(inst.children().iter().rev().copied());
+                    }
+                }
+            }
+            return;
+        }
+        self.ws_hums.clear();
+        let mut stack = vec![ws];
+        while let Some(cur) = stack.pop() {
+            let Some(inst) = d.dom.get_by_ref(cur) else { continue };
+            if inst.class == "WorldModel" {
+                continue;
+            }
+            if inst.class == "Humanoid" && cur != ws {
+                self.ws_hums.push(cur);
+            }
+            stack.extend(inst.children().iter().rev().copied());
+        }
+    }
+}
+
+/// Checks if `joint` connects `torso` and `head` inside `model` using direct
+/// property lookups (zero reflection overhead).
+#[inline]
+fn joint_connects_neck(d: &rustudio_core::doc::Document, joint: Ref, torso: Ref, head: Ref) -> bool {
+    let Some(desc) = d.dom.get_by_ref(joint) else { return false };
+    let cls = desc.class.as_str();
+    if cls == "NoCollisionConstraint" {
+        return false;
+    }
+    let (p0, p1) = if rustudio_core::doc::is_a(cls, "JointInstance") || cls == "WeldConstraint" {
+        let p0 = match desc.properties.get(&rustudio_core::ukey!("Part0")) {
+            Some(Variant::Ref(r)) if r.is_some() => Some(*r),
+            _ => None,
+        };
+        let p1 = match desc.properties.get(&rustudio_core::ukey!("Part1")) {
+            Some(Variant::Ref(r)) if r.is_some() => Some(*r),
+            _ => None,
+        };
+        (p0, p1)
+    } else if rustudio_core::doc::is_a(cls, "Constraint") {
+        let ap = |k: rbx_dom_weak::Ustr| match desc.properties.get(&k) {
+            Some(Variant::Ref(a)) if a.is_some() => rustudio_core::body::attachment_part(d, *a),
+            _ => None,
+        };
+        (ap(rustudio_core::ukey!("Attachment0")), ap(rustudio_core::ukey!("Attachment1")))
+    } else {
+        (None, None)
+    };
+    (p0 == Some(torso) && p1 == Some(head)) || (p0 == Some(head) && p1 == Some(torso))
+}
+
+/// Finds a neck joint connecting `torso` and `head` under `model`, verifying
+/// `cached` in O(1) first, then checking `torso`/`head`/`model` direct children
+/// before falling back to a full descendant walk.
+pub fn find_neck_joint(
+    d: &rustudio_core::doc::Document,
+    model: Ref,
+    r15: bool,
+    cached: Option<(Ref, Ref, Ref)>,
+) -> Option<(Ref, Ref, Ref)> {
+    let torso_name = if r15 { "UpperTorso" } else { "Torso" };
+    if let Some((ct, ch, cj)) = cached {
+        let ok = d.dom.get_by_ref(ct).is_some_and(|i| i.parent() == model && i.name == torso_name)
+            && d.dom.get_by_ref(ch).is_some_and(|i| i.parent() == model && i.name == "Head")
+            && d.exists(cj)
+            && d.is_ancestor(model, cj)
+            && joint_connects_neck(d, cj, ct, ch);
+        if ok {
+            return Some((ct, ch, cj));
+        }
+    }
+    let pinst = d.dom.get_by_ref(model)?;
+    let mut torso = None;
+    let mut head = None;
+    for &c in pinst.children() {
+        let Some(ci) = d.dom.get_by_ref(c) else { continue };
+        if torso.is_none() && ci.name == torso_name && rustudio_core::doc::is_a(ci.class.as_str(), "BasePart") {
+            torso = Some(c);
+        } else if head.is_none() && ci.name == "Head" && rustudio_core::doc::is_a(ci.class.as_str(), "BasePart") {
+            head = Some(c);
+        }
+        if torso.is_some() && head.is_some() {
+            break;
+        }
+    }
+    let (torso, head) = (torso?, head?);
+    // Common case: Neck Motor6D is a direct child of Torso, Head, or the Model.
+    for container in [torso, head, model] {
+        if let Some(ci) = d.dom.get_by_ref(container) {
+            for &c in ci.children() {
+                if joint_connects_neck(d, c, torso, head) {
+                    return Some((torso, head, c));
+                }
+            }
+        }
+    }
+    for desc in d.dom.descendants_of(model) {
+        let r = desc.referent();
+        if joint_connects_neck(d, r, torso, head) {
+            return Some((torso, head, r));
+        }
+    }
+    None
 }
 
 /// Registers Humanoids currently simulated by the 3D physics controller
@@ -407,32 +566,43 @@ fn hum_root(d: &rustudio_core::doc::Document, hum: Ref) -> Option<Ref> {
 }
 
 fn hum_root_free(d: &rustudio_core::doc::Document, root: Ref) -> bool {
-    if matches!(d.prop(root, "Anchored"), Some(Variant::Bool(true))) {
+    let Some(rinst) = d.dom.get_by_ref(root) else { return true };
+    if matches!(rinst.properties.get(&rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))) {
         return false;
     }
-    let Some(parent) = d.dom.get_by_ref(root).map(|i| i.parent()) else { return true };
-    let Some(pinst) = d.dom.get_by_ref(parent) else { return true };
+    let parent = rinst.parent();
+    if parent.is_none() || Some(parent) == d.workspace() {
+        return true;
+    }
+    if d.dom.get_by_ref(parent).is_none() {
+        return true;
+    }
+    let p0_key = rustudio_core::ukey!("Part0");
+    let p1_key = rustudio_core::ukey!("Part1");
+    let anch_key = rustudio_core::ukey!("Anchored");
     // Check connected parts in the character model via joints.
     for desc in d.dom.descendants_of(parent) {
         if rustudio_core::doc::is_a(desc.class.as_str(), "JointInstance") {
-            let p0 = match d.prop(desc.referent(), "Part0") {
-                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+            let p0 = match desc.properties.get(&p0_key) {
+                Some(Variant::Ref(r)) if r.is_some() => Some(*r),
                 _ => None,
             };
-            let p1 = match d.prop(desc.referent(), "Part1") {
-                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+            let p1 = match desc.properties.get(&p1_key) {
+                Some(Variant::Ref(r)) if r.is_some() => Some(*r),
                 _ => None,
             };
             if p0 == Some(root) || p1 == Some(root) {
                 for pr in [p0, p1].into_iter().flatten() {
-                    if matches!(d.prop(pr, "Anchored"), Some(Variant::Bool(true))) {
+                    if d.dom
+                        .get_by_ref(pr)
+                        .is_some_and(|pi| matches!(pi.properties.get(&anch_key), Some(Variant::Bool(true))))
+                    {
                         return false;
                     }
                 }
             }
         }
     }
-    let _ = pinst;
     true
 }
 
@@ -645,90 +815,68 @@ fn fire_hum_state_events(lua: &Lua, hum: Ref, from: &'static str, to: &'static s
 }
 
 fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
+    if lua.app_data_ref::<HumStore>().is_none() {
+        lua.set_app_data(HumStore::default());
+    }
     let hums: Vec<Ref> = {
         let w = match world(lua) {
             Ok(w) => w,
             Err(_) => return Ok(()),
         };
         let d = w.d();
-        let Some(ws) = d.workspace() else { return Ok(()) };
-        d.dom
-            .descendants_of(ws)
-            .filter(|i| i.class == "Humanoid" && hum_in_workspace(d, i.referent()))
-            .map(|i| i.referent())
-            .collect()
-    };
-    let mut hums = hums;
-    let _ = with_hums(lua, |st| {
-        if !st.physics_hums.is_empty() {
-            hums.retain(|h| !st.physics_hums.contains(h));
+        let doc_id = d.id;
+        let mut st = lua.app_data_mut::<HumStore>().expect("HumStore");
+        if st.doc_id != doc_id {
+            *st = HumStore { doc_id, ..Default::default() };
         }
-    });
+        st.update_ws_hums(d);
+        if st.ws_hums.is_empty() {
+            return Ok(());
+        }
+        if st.physics_hums.is_empty() {
+            st.ws_hums.clone()
+        } else {
+            st.ws_hums
+                .iter()
+                .copied()
+                .filter(|h| !st.physics_hums.contains(h))
+                .collect()
+        }
+    };
+    if hums.is_empty() {
+        return Ok(());
+    }
     for h in hums {
-        let (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, requires_neck, has_neck, jump_ok, side, cur_state, dead_disabled, fall_disabled, jump_disabled, sit_disabled, ps_disabled) = {
+        let cached_neck = with_hums(lua, |st| st.kept.get(&h).and_then(|k| k.neck_joint))?;
+        let (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, requires_neck, found_neck, jump_ok, side, cur_state, dead_disabled, fall_disabled, jump_disabled, sit_disabled, ps_disabled) = {
             let w = world(lua)?;
             let d = w.d();
             let eval_on = hum_eval_on(d, h);
+            if !eval_on {
+                continue;
+            }
             let root = hum_root(d, h);
             let health = hum_health(d, h);
-            let jump_set = matches!(d.prop(h, "Jump"), Some(Variant::Bool(true)));
-            let sit_set = matches!(d.prop(h, "Sit"), Some(Variant::Bool(true)));
-            let ps_set = matches!(d.prop(h, "PlatformStand"), Some(Variant::Bool(true)));
-            let break_joints = !matches!(d.prop(h, "BreakJointsOnDeath"), Some(Variant::Bool(false)));
-            let requires_neck = !matches!(d.prop(h, "RequiresNeck"), Some(Variant::Bool(false)));
-            let has_neck = if requires_neck && root.is_some() {
+            let props = d.dom.get_by_ref(h).map(|i| &i.properties);
+            let jump_set = matches!(props.and_then(|p| p.get(&rustudio_core::ukey!("Jump"))), Some(Variant::Bool(true)));
+            let sit_set = matches!(props.and_then(|p| p.get(&rustudio_core::ukey!("Sit"))), Some(Variant::Bool(true)));
+            let ps_set = matches!(props.and_then(|p| p.get(&rustudio_core::ukey!("PlatformStand"))), Some(Variant::Bool(true)));
+            let break_joints = !matches!(props.and_then(|p| p.get(&rustudio_core::ukey!("BreakJointsOnDeath"))), Some(Variant::Bool(false)));
+            let requires_neck = !matches!(props.and_then(|p| p.get(&rustudio_core::ukey!("RequiresNeck"))), Some(Variant::Bool(false)));
+            let found_neck = if requires_neck && root.is_some() {
                 let parent = d.dom.get_by_ref(h).map(|i| i.parent()).unwrap_or(Ref::none());
-                let r15 = rustudio_render::scene::enum_u32(d.prop(h, "RigType")) == Some(1);
-                let torso_name = if r15 { "UpperTorso" } else { "Torso" };
-                let find_part = |name: &str| {
-                    d.dom.get_by_ref(parent).and_then(|pi| {
-                        pi.children().iter().copied().find(|&c| {
-                            d.dom.get_by_ref(c).is_some_and(|ci| {
-                                ci.name == name && rustudio_core::doc::is_a(ci.class.as_str(), "BasePart")
-                            })
-                        })
-                    })
-                };
-                match (find_part(torso_name), find_part("Head")) {
-                    (Some(torso), Some(head)) => d.dom.descendants_of(parent).any(|desc| {
-                        if desc.class == "NoCollisionConstraint" {
-                            return false;
-                        }
-                        let (p0, p1) = if rustudio_core::doc::is_a(desc.class.as_str(), "JointInstance")
-                            || desc.class == "WeldConstraint"
-                        {
-                            let p0 = match d.prop(desc.referent(), "Part0") {
-                                Some(Variant::Ref(r)) if r.is_some() => Some(r),
-                                _ => None,
-                            };
-                            let p1 = match d.prop(desc.referent(), "Part1") {
-                                Some(Variant::Ref(r)) if r.is_some() => Some(r),
-                                _ => None,
-                            };
-                            (p0, p1)
-                        } else if rustudio_core::doc::is_a(desc.class.as_str(), "Constraint") {
-                            let ap = |k: &str| match d.prop(desc.referent(), k) {
-                                Some(Variant::Ref(a)) if a.is_some() => rustudio_core::body::attachment_part(d, a),
-                                _ => None,
-                            };
-                            (ap("Attachment0"), ap("Attachment1"))
-                        } else {
-                            (None, None)
-                        };
-                        (p0 == Some(torso) && p1 == Some(head)) || (p0 == Some(head) && p1 == Some(torso))
-                    }),
-                    _ => false,
-                }
+                let r15 = rustudio_render::scene::enum_u32(props.and_then(|p| p.get(&rustudio_core::ukey!("RigType"))).cloned()) == Some(1);
+                find_neck_joint(d, parent, r15, cached_neck)
             } else {
-                false
+                None
             };
-            let use_jp = !matches!(d.prop(h, "UseJumpPower"), Some(Variant::Bool(false)));
-            let jp = match d.prop(h, "JumpPower") {
-                Some(Variant::Float32(v)) => v,
+            let use_jp = !matches!(props.and_then(|p| p.get(&rustudio_core::ukey!("UseJumpPower"))), Some(Variant::Bool(false)));
+            let jp = match props.and_then(|p| p.get(&rustudio_core::ukey!("JumpPower"))) {
+                Some(Variant::Float32(v)) => *v,
                 _ => 50.0,
             };
-            let jh = match d.prop(h, "JumpHeight") {
-                Some(Variant::Float32(v)) => v,
+            let jh = match props.and_then(|p| p.get(&rustudio_core::ukey!("JumpHeight"))) {
+                Some(Variant::Float32(v)) => *v,
                 _ => 7.2,
             };
             let jump_ok = if use_jp { jp > 0.0 } else { jh > 0.0 };
@@ -739,11 +887,10 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             let jump_dis = dis.is_some_and(|s| s.contains("Jumping"));
             let sit_dis = dis.is_some_and(|s| s.contains("Seated"));
             let ps_dis = dis.is_some_and(|s| s.contains("PlatformStanding"));
-            (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, requires_neck, has_neck, jump_ok, w.side, cur, dead_dis, fall_dis, jump_dis, sit_dis, ps_dis)
+            (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, requires_neck, found_neck, jump_ok, w.side, cur, dead_dis, fall_dis, jump_dis, sit_dis, ps_dis)
         };
-        if !eval_on {
-            continue;
-        }
+        let _ = eval_on;
+        let has_neck = found_neck.is_some();
         let free_now = match root {
             Some(r) => {
                 let w = world(lua)?;
@@ -764,12 +911,14 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
                 k.state = Some("Running");
                 k.owned = false;
                 k.neck = false;
+                k.neck_joint = None;
             }
             if free_now {
                 k.owned = true;
             }
             let lost_neck = k.neck && !has_neck && requires_neck;
             k.neck = has_neck;
+            k.neck_joint = found_neck;
             if root.is_some() && health > 0.0 {
                 k.lived = true;
             }
@@ -1510,9 +1659,11 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
         .index
         .take()
         .unwrap_or_else(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Anim));
-    let (motors, iks) = {
+    let (doc_id, tree_rev, motors, iks) = {
         let mut w = world(lua)?;
         let d = w.dm();
+        let doc_id = d.id;
+        let tree_rev = d.tree_revision;
         index.update(d, |c| matches!(c, "Motor" | "Motor6D" | "IKControl"));
         let mut motors = Vec::new();
         let mut iks = Vec::new();
@@ -1524,10 +1675,12 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
             }
         }
         let iks = anim_ik::by_priority(d, &iks);
-        (motors, iks)
+        (doc_id, tree_rev, motors, iks)
     };
     let mut s = state(lua);
     s.index = Some(index);
+    s.doc_id = doc_id;
+    s.tree_rev = tree_rev;
     s.motors = motors;
     s.ik.retain(|k, _| iks.contains(k));
     s.iks = iks;
@@ -1537,13 +1690,21 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    if world(lua)?.mode == RunMode::Edit {
-        return Ok(());
+    if lua.app_data_ref::<AnimState>().is_none() {
+        lua.set_app_data(AnimState::default());
     }
+    let (doc_id, tree_rev) = {
+        let w = world(lua)?;
+        if w.mode == RunMode::Edit {
+            return Ok(());
+        }
+        let d = w.d();
+        (d.id, d.tree_revision)
+    };
     let need = {
         let mut s = state(lua);
         s.frame += 1;
-        !s.scanned || s.dirty || s.frame % 30 == 0
+        !s.scanned || s.dirty || s.doc_id != doc_id || s.tree_rev != tree_rev
     };
     if need {
         rescan(lua)?;
@@ -1557,10 +1718,6 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
 /// `Part0 · C0 · Rz(CurrentAngle) · C1⁻¹`. For `Motor6D`, a non-identity
 /// `Transform` overrides `CurrentAngle` (P6 6c).
 fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
-    let motors = state(lua).motors.clone();
-    if motors.is_empty() {
-        return Ok(());
-    }
     let mut writes: Vec<(Ref, f32, Option<(Ref, rustudio_core::math::Xform)>)> = Vec::new();
     {
         let w = world(lua)?;
@@ -1569,54 +1726,78 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
         if w.side != Side::Server && w.has_peer {
             return Ok(());
         }
+        let Some(st) = lua.app_data_ref::<AnimState>() else { return Ok(()) };
+        if st.motors.is_empty() {
+            return Ok(());
+        }
         let d = w.d();
         let Some(ws) = d.workspace() else { return Ok(()) };
-        let f = |r: Ref, k: &str| rustudio_render::scene::f32_of(d.prop(r, k)).unwrap_or(0.0);
-        let anchored = |p: Ref| {
-            matches!(d.prop(p, "Anchored"), Some(Variant::Bool(true)))
-                || d.class_of(p).is_some_and(|c| c == "Terrain")
+        let k_cur = rustudio_core::ukey!("CurrentAngle");
+        let k_want = rustudio_core::ukey!("DesiredAngle");
+        let k_vel = rustudio_core::ukey!("MaxVelocity");
+        let k_en = rustudio_core::ukey!("Enabled");
+        let k_tr = rustudio_core::ukey!("Transform");
+        let k_p0 = rustudio_core::ukey!("Part0");
+        let k_p1 = rustudio_core::ukey!("Part1");
+        let k_anch = rustudio_core::ukey!("Anchored");
+        let k_cf = rustudio_core::ukey!("CFrame");
+        let k_c0 = rustudio_core::ukey!("C0");
+        let k_c1 = rustudio_core::ukey!("C1");
+        let f_val = |v: Option<&Variant>| match v {
+            Some(Variant::Float32(v)) => *v,
+            Some(Variant::Float64(v)) => *v as f32,
+            _ => 0.0,
         };
-        let cf = |r: Ref, k: &str| match d.prop(r, k) {
-            Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(&c),
+        let anchored = |p: Ref| {
+            d.dom.get_by_ref(p).is_some_and(|i| {
+                i.class == "Terrain" || matches!(i.properties.get(&k_anch), Some(Variant::Bool(true)))
+            })
+        };
+        let cf_key = |r: Ref, k: rbx_dom_weak::Ustr| match d.dom.get_by_ref(r).and_then(|i| i.properties.get(&k)) {
+            Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(c),
             _ => anim_ik::ident(),
         };
-        for m in motors {
+        for &m in &st.motors {
             let Some(inst) = d.dom.get_by_ref(m) else { continue };
-            if matches!(d.prop(m, "Enabled"), Some(Variant::Bool(false))) || !d.is_ancestor(ws, m) {
-                continue;
-            }
-            if inst.class == "Motor6D" {
-                let tr = cf(m, "Transform");
-                if tr.pos.length_squared() > 1e-10 || !tr.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5) {
-                    continue;
-                }
-            }
-            let part = |k: &str| match d.prop(m, k) {
-                Some(Variant::Ref(p)) if p.is_some() && d.exists(p) && d.is_ancestor(ws, p) => Some(p),
-                _ => None,
-            };
-            let (Some(p0), Some(p1)) = (part("Part0"), part("Part1")) else { continue };
-            if p0 == p1 || (anchored(p0) && anchored(p1)) {
-                continue;
-            }
-            let (cur, want, vel) = (f(m, "CurrentAngle"), f(m, "DesiredAngle"), f(m, "MaxVelocity").abs());
+            let cur = f_val(inst.properties.get(&k_cur));
+            let want = f_val(inst.properties.get(&k_want));
             if (want - cur).abs() < 1e-7 {
                 continue;
             }
+            if matches!(inst.properties.get(&k_en), Some(Variant::Bool(false))) || !d.is_ancestor(ws, m) {
+                continue;
+            }
+            if inst.class == "Motor6D" {
+                if let Some(Variant::CFrame(c)) = inst.properties.get(&k_tr) {
+                    let tr = rustudio_core::math::Xform::from_cframe(c);
+                    if tr.pos.length_squared() > 1e-10 || !tr.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5) {
+                        continue;
+                    }
+                }
+            }
+            let part = |k: rbx_dom_weak::Ustr| match inst.properties.get(&k) {
+                Some(Variant::Ref(p)) if p.is_some() && d.exists(*p) && d.is_ancestor(ws, *p) => Some(*p),
+                _ => None,
+            };
+            let (Some(p0), Some(p1)) = (part(k_p0), part(k_p1)) else { continue };
+            if p0 == p1 || (anchored(p0) && anchored(p1)) {
+                continue;
+            }
+            let vel = f_val(inst.properties.get(&k_vel)).abs();
             let stepv = vel * 60.0 * dt;
             let new = cur + (want - cur).clamp(-stepv, stepv);
             let place = if !anchored(p1) {
                 let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(new) };
                 let xf = anim_ik::mul(
-                    &anim_ik::mul(&anim_ik::mul(&cf(p0, "CFrame"), &cf(m, "C0")), &rz),
-                    &cf(m, "C1").inverse(),
+                    &anim_ik::mul(&anim_ik::mul(&cf_key(p0, k_cf), &cf_key(m, k_c0)), &rz),
+                    &cf_key(m, k_c1).inverse(),
                 );
                 Some((p1, xf))
             } else if !anchored(p0) {
                 let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(-new) };
                 let xf = anim_ik::mul(
-                    &anim_ik::mul(&anim_ik::mul(&cf(p1, "CFrame"), &cf(m, "C1")), &rz),
-                    &cf(m, "C0").inverse(),
+                    &anim_ik::mul(&anim_ik::mul(&cf_key(p1, k_cf), &cf_key(m, k_c1)), &rz),
+                    &cf_key(m, k_c0).inverse(),
                 );
                 Some((p0, xf))
             } else {

@@ -2190,8 +2190,17 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         let scale = {
             let w = world(lua)?;
             let d = w.d();
-            match d.class_of(*rig) {
-                Some(c) if rustudio_core::doc::is_a(&c, "Model") => rustudio_render::scene::f32_of(d.prop(*rig, "Scale")).unwrap_or(1.0),
+            match d.dom.get_by_ref(*rig) {
+                Some(inst)
+                    if inst.class == "Model"
+                        || rustudio_core::doc::is_a(inst.class.as_str(), "Model") =>
+                {
+                    match inst.properties.get(&rustudio_core::ukey!("Scale")) {
+                        Some(Variant::Float32(v)) => *v,
+                        Some(Variant::Float64(v)) => *v as f32,
+                        _ => 1.0,
+                    }
+                }
                 _ => 1.0,
             }
         };

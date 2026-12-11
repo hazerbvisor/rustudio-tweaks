@@ -796,7 +796,10 @@ fn builder_of(dom: &WeakDom, r: Ref) -> Option<InstanceBuilder> {
             continue;
         }
         if matches!(v, Variant::CFrame(_) | Variant::OptionalCFrame(Some(_)) | Variant::Attributes(_)) {
-            wire_updates.push((*k, wire_prop_variant(class, ks, v.clone())));
+            let wire_v = wire_prop_variant(class, ks, v.clone());
+            if !rbx_dom_weak::same_variant(v, &wire_v) {
+                wire_updates.push((*k, wire_v));
+            }
         }
     }
     for k in strip {
@@ -962,6 +965,9 @@ fn send_camera_mirror(server: &Document, client: &Runtime, map: &RepMap, vpf: Re
 /// is nil until it arrives, as in Studio; one that never replicates stays nil.
 fn remap_refs(server: Option<&Document>, dst: &mut WeakDom, created: &[Ref], map: &mut RepMap) {
     for c in created {
+        if dst.get_by_ref(*c).is_none_or(|i| !i.properties.has_non_none_ref()) {
+            continue;
+        }
         let Some(i) = dst.get_by_ref_mut(*c) else {
             continue;
         };
@@ -1034,20 +1040,21 @@ pub fn initial_client_for(
         map.streaming = Some(Streaming::new(server));
     }
     let sroot = server.dom.root();
-    let mut root_b = InstanceBuilder::new(sroot.class).with_name(sroot.name.clone());
-    for (k, v) in &sroot.properties {
-        root_b.add_property(*k, v.clone());
-    }
+    let root_b = InstanceBuilder::empty()
+        .with_class(sroot.class)
+        .with_name(sroot.name.clone())
+        .with_prop_map(sroot.properties.clone());
     let mut dom = WeakDom::new(root_b);
+    let mut created = Vec::new();
     if !map.streaming() {
         let est = server.dom.len();
         dom.reserve(est);
         map.s2c.reserve(est);
         map.c2s.reserve(est);
+        created.reserve(est);
     }
     let croot = dom.root_ref();
     map.link(sroot.referent(), croot);
-    let mut created = Vec::new();
     for child in sroot.children().to_vec() {
         let class = server
             .dom

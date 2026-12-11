@@ -713,6 +713,32 @@ pub fn forget_part(part: Ref) -> Vec<u32> {
     freed
 }
 
+/// Bulk-remaps GPU skin slot and last-pose bindings across an Edit ↔ Play
+/// document switch (`surviving: old_ref -> new_ref`). Bone `LOOKUPS` are
+/// cleared so the next pose resolves bone targets in the new document.
+pub fn rekey_parts(surviving: &rustc_hash::FxHashMap<Ref, Ref>) {
+    if let Ok(mut m) = LOOKUPS.lock() {
+        m.clear();
+    }
+    if !surviving.iter().any(|(o, n)| o != n) {
+        return;
+    }
+    if let Ok(mut s) = SLOTS.lock() {
+        let old = std::mem::take(&mut *s);
+        for ((r, tag), val) in old {
+            let nr = surviving.get(&r).copied().unwrap_or(r);
+            s.insert((nr, tag), val);
+        }
+    }
+    if let Ok(mut m) = LAST.lock() {
+        let old = std::mem::take(&mut *m);
+        for ((r, tag), val) in old {
+            let nr = surviving.get(&r).copied().unwrap_or(r);
+            m.insert((nr, tag), val);
+        }
+    }
+}
+
 /// Drops all per-part skinning lookups, cached palettes, and deformed GPU mesh
 /// slot bindings (called when switching to a new place and resetting the
 /// renderer's mesh pool).

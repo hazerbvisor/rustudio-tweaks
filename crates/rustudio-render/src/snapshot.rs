@@ -77,7 +77,12 @@ pub struct RenderSnapshot {
 pub type ServerEffects<'a> = (u64, &'a dyn Fn(Ref) -> Option<Ref>);
 
 enum Body {
-    Replace(Box<Document>),
+    Replace {
+        mirror: Box<Document>,
+        /// Optional `old_displayed_ref -> new_displayed_ref` mapping for
+        /// seamless scene/renderer rekeying across Edit ↔ Server ↔ Client.
+        rekey: Option<rustc_hash::FxHashMap<Ref, Ref>>,
+    },
     Delta(Delta),
 }
 
@@ -132,29 +137,20 @@ impl SnapshotSource {
                 // Share immutable property payloads via COW before cloning so
                 // the presentation mirror does not duplicate property vectors.
                 displayed.dom.share_properties();
-                // The mirror's undo limbo does not use a gameplay referent.
+                // Skip the ~47k CorePackages ModuleScript children on all
+                // platforms during the clone itself: CorePackages is never
+                // shown in Explorer, has zero 3D geometry or ScreenGuis, and
+                // cloning+dropping it adds ~60-100 ms + ~80 MB RAM per switch.
                 let mut mirror = rbx_dom_weak::with_scratch_refs(|| {
-                    Document::from_play_dom(displayed.dom.clone(), displayed.title.clone())
+                    Document::from_play_dom(
+                        displayed.dom.clone_skipping_children_of(&["CorePackages"]),
+                        displayed.title.clone(),
+                    )
                 });
-                // On mobile (tight unified RAM), strip the ~47k CorePackages
-                // ModuleScript children from the presentation mirror (keeping
-                // the CorePackages service node itself): CorePackages has zero
-                // 3D geometry or ScreenGuis and is never rendered by the viewport.
-                #[cfg(any(target_os = "ios", target_os = "android"))]
-                if let Some(cp) = mirror.find_child(mirror.dom.root_ref(), "CorePackages") {
-                    let children: Vec<Ref> = mirror
-                        .dom
-                        .get_by_ref(cp)
-                        .map(|i| i.children().to_vec())
-                        .unwrap_or_default();
-                    for child in children {
-                        mirror.dom.destroy(child);
-                    }
-                }
                 mirror.kind = displayed.kind;
                 mirror.path.clone_from(&displayed.path);
                 mirror.cloud.clone_from(&displayed.cloud);
-                Body::Replace(Box::new(mirror))
+                Body::Replace { mirror: Box::new(mirror), rekey: None }
             }
         };
         self.serial += 1;
@@ -178,30 +174,47 @@ impl RenderSnapshot {
     }
 
     pub fn replaces_document(&self) -> bool {
-        matches!(self.body, Body::Replace(_))
+        matches!(self.body, Body::Replace { .. })
+    }
+
+    /// Attaches an `old_displayed_ref -> new_displayed_ref` mapping to a
+    /// `Replace` snapshot so the main thread can rekey `Scene`/`Renderer` in
+    /// place instead of clearing GPU batches.
+    pub fn with_rekey(mut self, map: rustc_hash::FxHashMap<Ref, Ref>) -> Self {
+        if let Body::Replace { rekey, .. } = &mut self.body {
+            *rekey = Some(map);
+        }
+        self
     }
 
     /// Applies a publication to the main-thread mirror and camera together.
+    /// When the snapshot replaces `doc`, returns `Some((old_doc, rekey_map))`
+    /// so the caller can rekey `Scene`/`Renderer` in place and drop `old_doc`
+    /// off the main thread.
     pub fn apply(
         self,
         receiver: &mut SnapshotReceiver,
         doc: &mut Document,
         camera: &mut Camera,
-    ) -> Result<(), MissingSnapshot> {
+    ) -> Result<Option<(Document, Option<rustc_hash::FxHashMap<Ref, Ref>>)>, MissingSnapshot> {
         let _scope = rustudio_core::bench::scope("render_snapshot_apply");
-        match self.body {
-            Body::Replace(mirror) => *doc = *mirror,
+        let replaced = match self.body {
+            Body::Replace { mirror, rekey } => {
+                let old = std::mem::replace(doc, *mirror);
+                Some((old, rekey))
+            }
             Body::Delta(delta) => {
                 if receiver.applied != Some((self.source_document_id, self.serial - 1, doc.id)) {
                     return Err(MissingSnapshot);
                 }
                 delta.apply(doc);
+                None
             }
-        }
+        };
         self.effects.publish(doc.id);
         *camera = self.camera;
         receiver.applied = Some((self.source_document_id, self.serial, doc.id));
-        Ok(())
+        Ok(replaced)
     }
 }
 
@@ -516,12 +529,12 @@ mod tests {
             ..Camera::default()
         };
         let _dropped = source.capture(&mut live, &view);
-        assert_eq!(
+        assert!(matches!(
             source
                 .capture(&mut live, &view)
                 .apply(&mut receiver, &mut mirror, &mut camera),
             Err(MissingSnapshot)
-        );
+        ));
         assert_ne!(camera.pos, view.pos);
         assert_eq!(mirror.id, first_mirror_id);
         source.reset();

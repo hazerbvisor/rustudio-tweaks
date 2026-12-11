@@ -23,6 +23,7 @@ fn addr(key: Ustr) -> usize {
 pub(crate) struct Template {
     keys: Vec<Ustr>,
     vals: Vec<Variant>,
+    has_non_none_ref: bool,
 }
 
 impl Template {
@@ -59,7 +60,10 @@ impl PropTemplate {
         }
         keys.shrink_to_fit();
         vals.shrink_to_fit();
-        PropTemplate(Arc::new(Template { keys, vals }))
+        let has_non_none_ref = vals
+            .iter()
+            .any(|v| matches!(v, Variant::Ref(r) if r.is_some()));
+        PropTemplate(Arc::new(Template { keys, vals, has_non_none_ref }))
     }
 
     /// Stable pointer identity for deduplicating shared templates during spill.
@@ -206,6 +210,38 @@ impl PropMap {
     /// with at least one other [`PropMap`].
     pub fn is_own_shared(&self) -> bool {
         self.own.as_ref().is_some_and(|o| Arc::strong_count(o) > 1)
+    }
+
+    /// O(1) copy-on-write identity check: true when both maps share the exact
+    /// same `own` and `base` backing buffers (so their contents are guaranteed
+    /// bit-for-bit identical without inspecting any property).
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        let own_eq = match (&self.own, &other.own) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !own_eq {
+            return false;
+        }
+        match (&self.base, &other.base) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Fast O(own_len) check for whether this map contains any non-null
+    /// `Variant::Ref` property. Lets DOM clone and replication ref-remapping
+    /// skip the ~95% of instances that hold no `Ref` properties.
+    #[inline]
+    pub fn has_non_none_ref(&self) -> bool {
+        self.base.as_ref().is_some_and(|b| b.has_non_none_ref)
+            || self
+                .own_vals()
+                .iter()
+                .any(|s| matches!(s, Slot::Value(Variant::Ref(r)) if r.is_some()))
     }
 
     #[inline]
@@ -457,6 +493,53 @@ impl PropMap {
         self.base.is_some()
     }
 
+    /// O(own_len) check: true when both maps share the same `Arc<Template>` base
+    /// and every own override matches except possibly `skip_key` (e.g. `CFrame`
+    /// after wire quantization during Server → Client replication).
+    #[inline]
+    pub fn same_except_key(&self, other: &Self, skip_key: Ustr) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
+        let base_eq = match (&self.base, &other.base) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !base_eq {
+            return false;
+        }
+        match (&self.own, &other.own) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                if Arc::ptr_eq(a, b) {
+                    return true;
+                }
+                if a.keys.len() != b.keys.len() {
+                    return false;
+                }
+                for ((&ka, va), (&kb, vb)) in a.keys.iter().zip(&a.vals).zip(b.keys.iter().zip(&b.vals)) {
+                    if ka != kb {
+                        return false;
+                    }
+                    if ka == skip_key {
+                        continue;
+                    }
+                    let eq = match (va, vb) {
+                        (Slot::Removed, Slot::Removed) => true,
+                        (Slot::Value(xa), Slot::Value(xb)) => same(xa, xb),
+                        _ => false,
+                    };
+                    if !eq {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Bytes this map holds itself (not the shared values), roughly.
     pub fn own_bytes(&self) -> usize {
         match self.own.as_deref() {
@@ -549,8 +632,11 @@ pub(crate) fn share<'a>(maps: &mut [&'a mut PropMap]) {
         return;
     }
     pairs.sort_by_key(|(k, _)| addr(*k));
-    let (keys, vals) = pairs.into_iter().unzip();
-    let template = Arc::new(Template { keys, vals });
+    let (keys, vals): (Vec<Ustr>, Vec<Variant>) = pairs.into_iter().unzip();
+    let has_non_none_ref = vals
+        .iter()
+        .any(|v| matches!(v, Variant::Ref(r) if r.is_some()));
+    let template = Arc::new(Template { keys, vals, has_non_none_ref });
     for map in maps.iter_mut() {
         map.rebase(&template);
     }

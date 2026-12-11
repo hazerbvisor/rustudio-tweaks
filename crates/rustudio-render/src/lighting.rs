@@ -824,6 +824,45 @@ fn is_light(d: &Document, r: Ref) -> bool {
 }
 
 impl LightCache {
+    /// Remaps cached light entries across a document switch (`old_ref -> new_ref`)
+    /// using the live light list collected during `Scene::rekey_and_diff`, so
+    /// `gather` keeps shadow-atlas slots and picks up newly spawned lights
+    /// with zero extra Workspace scan.
+    pub fn rekey(&mut self, d: &mut Document, old_to_new: &rustc_hash::FxHashMap<Ref, Ref>, live_lights: Vec<Ref>) {
+        if self.doc_id == 0 || old_to_new.is_empty() {
+            return;
+        }
+        let _ = d.marks_for(doc::Reader::Lights);
+        self.doc_id = d.id;
+        self.lights = live_lights;
+        self.set = self.lights.iter().copied().collect();
+        // Refresh cached light poses/properties on the first frame after switch
+        // (O(lights), ~0.05 ms) while keeping GPU shadow_slots and dependents warm.
+        self.records.clear();
+        let old_deps = std::mem::take(&mut self.dependents);
+        for (old_k, list) in old_deps {
+            if let Some(&nk) = old_to_new.get(&old_k) {
+                let mapped: Vec<Ref> = list
+                    .into_iter()
+                    .filter_map(|r| old_to_new.get(&r).copied())
+                    .filter(|r| self.set.contains(r))
+                    .collect();
+                if !mapped.is_empty() {
+                    self.dependents.insert(nk, mapped);
+                }
+            }
+        }
+        let old_slots = std::mem::take(&mut self.shadow_slots);
+        for (old_r, slot) in old_slots {
+            if let Some(&nr) = old_to_new.get(&old_r) {
+                if self.set.contains(&nr) {
+                    self.shadow_slots.insert(nr, slot);
+                }
+            }
+        }
+        self.last_light_refs.clear();
+    }
+
     fn refresh(&mut self, d: &mut Document) {
         let marks = d.marks_for(doc::Reader::Lights);
         if let doc::Marks::Some(marks) = marks {
