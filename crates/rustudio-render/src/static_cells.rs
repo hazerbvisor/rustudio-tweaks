@@ -621,6 +621,7 @@ mod tests {
                 water: Default::default(),
                 clouds: None,
                 probe: None,
+                wireframe: false,
             };
             r.render(&rs, size, &frame);
             r.finish_frame(&rs);

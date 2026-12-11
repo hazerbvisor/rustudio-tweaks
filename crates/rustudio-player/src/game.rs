@@ -219,6 +219,7 @@ pub struct Game {
     /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack, …)
     /// is shown (View > Show Core UI; off by default in `--headless` runs).
     pub show_core_gui: bool,
+    pub show_wireframe: bool,
     #[cfg(test)]
     pub(crate) force_native_touch: bool,
 }
@@ -540,6 +541,7 @@ impl Game {
             extra_adorn: Vec::new(),
             extra_highlights: Vec::new(),
             show_core_gui: true,
+            show_wireframe: false,
             #[cfg(test)]
             force_native_touch: false,
         }

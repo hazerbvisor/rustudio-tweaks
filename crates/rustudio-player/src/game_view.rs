@@ -3162,6 +3162,7 @@ impl Game {
         // technologies' 128 px indoor reflection cube. Skipped on wasm32/iOS
         // where 6-face probe rendering + CPU raycasts stall frame times.
         let probe = (!bg_server
+            && !self.show_wireframe
             && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && quality.is_none_or(|p| p.detail() >= 2.0)
             && globals.env_spec[2] > 0.5
@@ -3193,8 +3194,8 @@ impl Game {
                         quality,
                         cull_view_proj: self.cam.view_proj(rrect),
                         fov_y: self.cam.fov_deg.to_radians(),
-                        lights: &lights,
-                        shadows,
+                        lights: if self.show_wireframe { &[] } else { &lights },
+                        shadows: shadows && !self.show_wireframe,
                         immediate_shadows: self.play.is_none(),
                         sun_cascades,
                         lines: &lines,
@@ -3206,6 +3207,7 @@ impl Game {
                         clouds: quality.is_none_or(|p| p.clouds())
                             .then(|| rustudio_render::clouds::look(&self.doc)).flatten(),
                         probe,
+                        wireframe: self.show_wireframe,
                     },
                 )
             }
@@ -5774,6 +5776,7 @@ impl Game {
                             },
                             clouds,
                             probe: None,
+                            wireframe: self.show_wireframe,
                         },
                     )
                 }

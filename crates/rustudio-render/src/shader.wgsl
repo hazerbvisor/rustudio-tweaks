@@ -3562,6 +3562,44 @@ fn fs_line(in: LineOut) -> LineFrag {
     return o;
 }
 
+struct WireOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_part_wireframe(v: PartIn) -> WireOut {
+    var o: WireOut;
+    let rel = part_rel(v, g.cam_pos.xyz);
+    o.clip = g.view_proj * vec4<f32>(rel, 1.0);
+    o.clip.z = o.clip.z * (1.0 + v.size.w);
+    var col = v.color;
+    if (v.vcol.a > 0.5) {
+        col = vec4<f32>(sq(v.vcol.rgb), v.color.a);
+    } else if (v.vcol.a < -0.5) {
+        col = vec4<f32>(col.rgb * sq(v.vcol.rgb), v.color.a * (-v.vcol.a - 1.0));
+    }
+    o.color = col;
+    return o;
+}
+
+@vertex
+fn vs_terrain_wireframe(v: TerrainIn) -> WireOut {
+    var o: WireOut;
+    o.clip = g.view_proj * vec4<f32>(v.pos - g.cam_pos.xyz, 1.0);
+    let col = tp.p[v.palette.x * 4u + 3u].rgb;
+    o.color = vec4<f32>(sq(col), 1.0);
+    return o;
+}
+
+@fragment
+fn fs_wireframe(in: WireOut) -> @location(0) vec4<f32> {
+    if (in.color.a <= 0.001) {
+        discard;
+    }
+    return vec4<f32>(scene_enc(in.color.rgb), clamp(in.color.a, 0.2, 1.0));
+}
+
 // ------------------------------------------------------- final image
 
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
