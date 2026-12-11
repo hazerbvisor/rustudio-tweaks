@@ -90,13 +90,87 @@ impl DeviceInput {
     }
 }
 
+/// A standard gamepad's inputs as Studio 0.750's GetSupportedGamepadKeyCodes
+/// lists them (used for the Device Simulator / virtual controller slot): its
+/// mapping's elements by SDL name (a, b, back, dpdown, dpleft, dpright, dpup,
+/// leftshoulder, leftstick, lefttrigger, leftx, lefty, rightshoulder,
+/// rightstick, righttrigger, rightx, righty, start, x, y), so each
+/// thumbstick comes once per axis.
+pub const STANDARD_GAMEPAD_KEYS: &[&str] = &[
+    "ButtonA",
+    "ButtonB",
+    "ButtonSelect",
+    "DPadDown",
+    "DPadLeft",
+    "DPadRight",
+    "DPadUp",
+    "ButtonL1",
+    "ButtonL3",
+    "ButtonL2",
+    "Thumbstick1",
+    "Thumbstick1",
+    "ButtonR1",
+    "ButtonR3",
+    "ButtonR2",
+    "Thumbstick2",
+    "Thumbstick2",
+    "ButtonStart",
+    "ButtonX",
+    "ButtonY",
+];
+
+/// One connected controller as the Play session reads it (rustudio-player
+/// `gamepad.rs` / `virtual_pad.rs`). Its `UserInputType` is its slot in
+/// `Inputs::gamepads`. Inputs are named by their `Enum.KeyCode` item name.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct GamepadDevice {
+    /// The inputs the controller has, in Studio's order (a thumbstick once
+    /// per mapped axis: `GetSupportedGamepadKeyCodes`, `GamepadSupports`).
+    pub keys: Vec<&'static str>,
+    /// The buttons held now (`IsGamepadButtonDown`).
+    pub held: Vec<&'static str>,
+    /// Thumbsticks' current (x, y); a stick missing here is centred.
+    pub axes: Vec<(&'static str, [f32; 2])>,
+}
+
+impl GamepadDevice {
+    /// A generic gamepad with all standard buttons and both thumbsticks at rest.
+    pub fn standard() -> Self {
+        Self {
+            keys: STANDARD_GAMEPAD_KEYS.to_vec(),
+            held: Vec::new(),
+            axes: Vec::new(),
+        }
+    }
+
+    /// An input event for this pad (the Play session's, or VirtualInput's)
+    /// moves the table with it, so a press and release in one frame are
+    /// both seen by the scripts the events run. Inputs the pad doesn't
+    /// have are ignored.
+    pub fn apply(&mut self, key: &str, state: &str, xy: [f32; 2]) {
+        let Some(&key) = self.keys.iter().find(|k| **k == key) else { return };
+        if key.starts_with("Thumbstick") {
+            match self.axes.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => *v = xy,
+                None => self.axes.push((key, xy)),
+            }
+        } else if state == "Begin" {
+            if !self.held.contains(&key) {
+                self.held.push(key);
+            }
+        } else if state == "End" {
+            self.held.retain(|k| *k != key);
+        }
+    }
+}
+
 /// What the play session tells scripts each frame.
 #[derive(Default, Clone)]
 pub struct Inputs {
     /// The in-game menu is open (GuiService.MenuIsOpen).
     pub menu_open: bool,
-    /// Connected gamepad slots, from the least significant bit (Gamepad1).
-    pub gamepads: u8,
+    /// Connected gamepads by slot: index 0 is Gamepad1, … 7 is Gamepad8.
+    pub gamepads: [Option<GamepadDevice>; 8],
     /// Point and part under the cursor (client).
     pub mouse_hit: Option<Xform>,
     pub mouse_target: Option<Ref>,
@@ -127,6 +201,13 @@ pub struct Inputs {
     pub virtual_pad: Option<u8>,
     /// Incremented whenever the main thread installs a fresh `gui_layout`.
     pub gui_layout_gen: u64,
+}
+
+impl Inputs {
+    /// Connected gamepad slots, from the least significant bit (Gamepad1).
+    pub fn gamepad_mask(&self) -> u8 {
+        self.gamepads.iter().enumerate().fold(0, |m, (i, p)| m | (u8::from(p.is_some()) << i))
+    }
 }
 
 /// Deprecated camelCase spellings (still used by old models) → current name.
@@ -7628,7 +7709,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         ("UserInputService", "TouchEnabled") => b(flags()?.touch),
         ("UserInputService", "KeyboardEnabled") => b(flags()?.keyboard),
         ("UserInputService", "MouseEnabled") => b(flags()?.mouse),
-        ("UserInputService", "GamepadEnabled") => b(flags()?.gamepad),
+        ("UserInputService", "GamepadEnabled") => b(flags()?.gamepad || world(lua)?.input.gamepad_mask() != 0),
         (
             "UserInputService",
             "VREnabled"
@@ -11176,9 +11257,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             Some(i) => one(crate::ltypes::enum_value(lua, i)?),
             None => one(Value::Nil),
         },
-        // The slots assigned by the Play session.
-        "GetConnectedGamepads" | "GetNavigationGamepads" => {
-            let n = world(lua)?.input.gamepads;
+        // The slots assigned by the Play session (GetNavigationGamepads is
+        // handled in gui_input.luau so it respects SetNavigationGamepad).
+        "GetConnectedGamepads" => {
+            let n = world(lua)?.input.gamepad_mask();
             let t = lua.create_table()?;
             for i in (0..8).filter(|i| n & (1 << i) != 0) {
                 if let Some(e) = LEnumItem::from_name("UserInputType", &format!("Gamepad{}", i + 1)) {
@@ -11188,7 +11270,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(t))
         }
         "GetGamepadConnected" => {
-            let n = world(lua)?.input.gamepads;
+            let n = world(lua)?.input.gamepad_mask();
             let slot = opt_ud::<LEnumItem>(&arg(args, 1))
                 .and_then(|e| e.name.strip_prefix("Gamepad").and_then(|k| k.parse::<usize>().ok()));
             one(Value::Boolean(slot.is_some_and(|k| (1..=8).contains(&k) && n & (1 << (k - 1)) != 0)))

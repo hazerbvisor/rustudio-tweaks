@@ -3959,7 +3959,11 @@ impl Editor {
                     None
                 };
                 let hit = gui_hit.or_else(|| self.pick(rect, p, alt));
-                let add_mode = ctrl || shift || (touch_look_mode && self.mobile_ui.multi_select_add);
+                let add_mode = ctrl
+                    || shift
+                    || (touch_look_mode
+                        && (self.mobile_ui.multi_select_add
+                            || (!mobile_on && self.explorer.multi_select)));
                 let is_double_tap = touch_look_mode
                     && self.mobile_ui.layout.double_tap_focus
                     && hit.is_some()

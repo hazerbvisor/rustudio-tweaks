@@ -7807,6 +7807,9 @@ impl Game {
                         frame.inputs.extend(s.virtual_pad.release_all());
                     }
                     s.virtual_pad.heard = accepts_gamepad;
+                    if let Some(slot) = s.virtual_pad.slot {
+                        frame.devices[slot] = Some(s.virtual_pad.device());
+                    }
                     frame
                 })
                 .unwrap_or_default()
@@ -7949,6 +7952,9 @@ impl Game {
                 }
                 w.input.menu_open = menu_open;
                 w.input.virtual_pad = virtual_pad;
+                // Before the device's Changed events, so their handlers read
+                // GamepadEnabled / the pads as they are now.
+                w.input.gamepads = gamepads.devices.clone();
                 drop(w);
                 rustudio_engine::runtime::domains::anim::set_physics_humanoids(&rt.lua, phys_hums);
             }
@@ -8170,9 +8176,6 @@ impl Game {
             }
             phase.fire_humanoid_all(rt, Some(&map_s2c), true);
             phase.fire_npcs(rt, Some(&map_s2c));
-            if let Some(mut w) = rt.world_mut() {
-                w.input.gamepads = gamepads.connected;
-            }
             if let Some(uis) = cuis {
                 let pad = |i: usize| {
                     LEnumItem::from_name("UserInputType", &format!("Gamepad{}", i + 1))
