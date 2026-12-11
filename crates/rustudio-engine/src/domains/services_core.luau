@@ -185,6 +185,30 @@ M["StarterGui.RegisterGetCore"] = function(self, name, fn)
 	get_core_idents[k] = rs.identity()
 end
 
+-- SetCore values cross into CoreScript code the way Bindable arguments
+-- do: tables are copied without metatables and raw functions are dropped,
+-- so a game script can't hand a CoreScript a metatable or function that
+-- would run its code inside the CoreScript's frames or at its identity.
+local function bindable_copy(v, seen, depth)
+	local t = type(v)
+	if t == "function" or t == "thread" then
+		return nil
+	elseif t ~= "table" then
+		return v
+	end
+	if depth > 64 then return nil end
+	if seen[v] then return seen[v] end
+	local out = {}
+	seen[v] = out
+	for k, x in next, v do
+		local ck = bindable_copy(k, seen, depth + 1)
+		if ck ~= nil then
+			rawset(out, ck, bindable_copy(x, seen, depth + 1))
+		end
+	end
+	return out
+end
+
 -- StarterGui:SetCore for a registered name. A function handler runs at once
 -- on a new thread at its registrant's identity, as GetCore's does: a game
 -- script's SetCore("CoreGuiChatConnections") reaches the chat CoreScript's
@@ -198,6 +222,7 @@ end
 function __rs_core_set_core(name, val)
 	local h = set_core_handlers[name]
 	if h == nil then return false end
+	val = bindable_copy(val, {}, 0)
 	if type(h) == "function" then
 		local ok, err = true, nil
 		rs.spawn_as(set_core_idents[name], function()
