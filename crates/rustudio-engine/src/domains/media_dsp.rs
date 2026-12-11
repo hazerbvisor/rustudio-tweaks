@@ -577,16 +577,16 @@ impl Fx {
         match self {
             Fx::Fader => gain(x, p.f("Volume")),
             Fx::Distortion => {
-                // Level 0..1 → drive 1..50 into tanh, output normalised.
-                let level = p.f("Level").clamp(0.0, 1.0);
+                // FMOD_DSP_TYPE_DISTORTION waveshaper: level in 0..1 → k = 2*level/(1-level).
+                let level = p.f("Level").clamp(0.0, 0.9999);
                 if level <= 0.0 {
                     return;
                 }
-                let k = 1.0 + level * 49.0;
-                let norm = 1.0 / k.tanh();
+                let k = 2.0 * level / (1.0 - level);
+                let scale = 1.0 + k;
                 for c in x.iter_mut() {
                     for s in c.iter_mut() {
-                        *s = (*s * k).tanh() * norm;
+                        *s = scale * *s / (1.0 + k * s.abs());
                     }
                 }
             }

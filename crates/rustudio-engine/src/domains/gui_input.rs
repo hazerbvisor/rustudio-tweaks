@@ -2786,7 +2786,90 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             w.output.push((rustudio_core::log::Level::Error, format!("gui_input step: {}", error_message(&e))));
         }
     }
+    if side != Some(Side::Server) {
+        validate_selection(lua);
+    }
     Ok(())
+}
+
+/// True when `r` exists in `d` under `game` (and under `CoreGui` when
+/// `require_core_gui` is set), every `GuiObject` along its ancestor chain has
+/// `Visible ~= false`, and every `LayerCollector` ancestor has
+/// `Enabled ~= false`. Matches Roblox's effective-visibility check for
+/// `GuiService.SelectedCoreObject` / `SelectedObject` and pointer-entry events.
+pub fn gui_is_effectively_visible(
+    d: &rustudio_core::doc::Document,
+    r: Ref,
+    require_core_gui: bool,
+) -> bool {
+    let root = d.dom.root_ref();
+    let mut cur = r;
+    let mut saw_core_gui = false;
+    let mut depth = 0usize;
+    while !cur.is_none() && depth < 256 {
+        depth += 1;
+        let Some(inst) = d.dom.get_by_ref(cur) else {
+            return false;
+        };
+        if cur == root {
+            return !require_core_gui || saw_core_gui;
+        }
+        let cls = inst.class.as_str();
+        if cls == "CoreGui" {
+            saw_core_gui = true;
+        }
+        if rustudio_core::doc::is_a(cls, "GuiObject")
+            && matches!(d.prop(cur, "Visible"), Some(Variant::Bool(false)))
+        {
+            return false;
+        }
+        if rustudio_core::doc::is_a(cls, "LayerCollector")
+            && matches!(d.prop(cur, "Enabled"), Some(Variant::Bool(false)))
+        {
+            return false;
+        }
+        cur = inst.parent();
+    }
+    false
+}
+
+/// Clears `GuiService.SelectedCoreObject` and `GuiService.SelectedObject` when
+/// their targets are no longer effectively visible (e.g. an ancestor became
+/// `Visible = false`, a `LayerCollector` became `Enabled = false`, or the
+/// object left the tree), matching Roblox's `GuiService` selection lifecycle.
+/// Returns `true` if either selection was cleared.
+pub fn validate_selection(lua: &Lua) -> bool {
+    let (clear_core, clear_game) = {
+        let Ok(w) = world(lua) else { return false };
+        let d = w.d();
+        let Some(gs) = d.find_child(d.dom.root_ref(), "GuiService") else {
+            return false;
+        };
+        let core = match d.prop(gs, "SelectedCoreObject") {
+            Some(Variant::Ref(r)) if !r.is_none() => !gui_is_effectively_visible(d, r, true),
+            _ => false,
+        };
+        let game = match d.prop(gs, "SelectedObject") {
+            Some(Variant::Ref(r)) if !r.is_none() => !gui_is_effectively_visible(d, r, false),
+            _ => false,
+        };
+        (core, game)
+    };
+    if !clear_core && !clear_game {
+        return false;
+    }
+    let Ok(m) = module(lua) else { return false };
+    let Ok(f) = m.get::<Function>("clear_invalid_selection") else { return false };
+    if let Err(e) = f.call::<()>((clear_core, clear_game)) {
+        if let Ok(mut w) = world(lua) {
+            w.output.push((
+                rustudio_core::log::Level::Error,
+                format!("gui_input validate_selection: {}", error_message(&e)),
+            ));
+        }
+        return false;
+    }
+    true
 }
 
 /// StyleSheets applied again after all of a client frame's scripts ran
@@ -3300,5 +3383,76 @@ mod prompt_ui_tests {
             assert(got == "ButtonA,ButtonB,ButtonSelect,DPadDown,DPadLeft,DPadRight,DPadUp,ButtonL1,ButtonL3,ButtonL2,"
                 .. "Thumbstick1,Thumbstick1,ButtonR1,ButtonR3,ButtonR2,Thumbstick2,Thumbstick2,ButtonStart,ButtonX,ButtonY", got)
         "#);
+    }
+
+    #[test]
+    fn selected_core_and_game_object_clear_when_ancestor_hidden() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+        use rustudio_core::log::Level;
+
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Test").with_property(
+                "Source",
+                r#"
+                local GuiService = game:GetService("GuiService")
+                local CoreGui = game:GetService("CoreGui")
+
+                local core_sg = Instance.new("ScreenGui")
+                core_sg.Parent = CoreGui
+                local shield = Instance.new("Frame")
+                shield.Parent = core_sg
+                local selector = Instance.new("ImageButton")
+                selector.Parent = shield
+
+                local core_lost = 0
+                selector.SelectionLost:Connect(function() core_lost += 1 end)
+                GuiService.SelectedCoreObject = selector
+                assert(GuiService.SelectedCoreObject == selector, "selected core while visible")
+
+                -- Staying visible keeps selection across a step.
+                task.wait()
+                assert(GuiService.SelectedCoreObject == selector, "still selected while visible")
+
+                -- Hiding an ancestor (like SettingsHub closing Shield / Page) clears SelectedCoreObject.
+                shield.Visible = false
+                task.wait()
+                assert(GuiService.SelectedCoreObject == nil, "cleared when ancestor Visible=false")
+                assert(core_lost == 1, "SelectionLost fired once, got " .. tostring(core_lost))
+
+                -- Same for SelectedObject when LayerCollector.Enabled becomes false.
+                local game_sg = Instance.new("ScreenGui")
+                game_sg.Parent = CoreGui
+                local btn = Instance.new("TextButton")
+                btn.Parent = game_sg
+                local game_lost = 0
+                btn.SelectionLost:Connect(function() game_lost += 1 end)
+                GuiService.SelectedObject = btn
+                assert(GuiService.SelectedObject == btn, "selected game obj while enabled")
+                game_sg.Enabled = false
+                task.wait()
+                assert(GuiService.SelectedObject == nil, "cleared when ScreenGui.Enabled=false")
+                assert(game_lost == 1, "game SelectionLost fired once, got " .. tostring(game_lost))
+                print("OK")
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script_as(script, security::CORE);
+        for _ in 0..6 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        assert!(w.output.iter().any(|(_, s)| s.contains("OK")), "{:?}", w.output);
     }
 }

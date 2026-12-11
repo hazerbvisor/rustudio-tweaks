@@ -5108,6 +5108,26 @@ function M.ui_button(btn, down)
     if not ok then log("error", "gui_input: " .. tostring(err)) end
 end
 
+function M.clear_invalid_selection(clear_core, clear_game)
+    local gs = svc("GuiService")
+    if not gs then return end
+    if clear_core then
+        if gs_state.selected_core ~= nil then
+            set["GuiService.SelectedCoreObject"](gs, "SelectedCoreObject", nil)
+        else
+            G.set_selected_core(gs, nil)
+        end
+    end
+    if clear_game then
+        if gs.SelectedObject ~= nil then
+            set["GuiService.SelectedObject"](gs, "SelectedObject", nil)
+        else
+            selected = nil
+            __rs_set_raw(gs, "SelectedObject", nil)
+        end
+    end
+end
+
 function M.step(dt)
     local ok, res = xpcall(step_all, debug.traceback, dt)
     if not ok then

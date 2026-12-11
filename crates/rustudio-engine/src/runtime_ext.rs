@@ -5232,24 +5232,41 @@ fn sound_set_time(w: &World, r: Ref) -> f64 {
 }
 
 /// Sound playback requests. `events` is false for Sound.Playing writes,
-/// which pause / go on without Played, Paused or Resumed (Studio).
-/// Studio's TimePosition: Play() starts at the TimePosition a script set
-/// since the last start, else 0 (also after Pause or the end); Stop()
-/// puts it to 0; Pause keeps it. Changed fires for Playing and for a
-/// TimePosition that moved.
+/// which pause / resume without firing Played, Paused, or Resumed.
+/// Studio playback guards:
+/// - `IsPaused` is `!Playing`: `Resume()` starts from the
+///   current `TimePosition` whenever not playing (including fresh/stopped
+///   sounds) and is a no-op if already playing.
+/// - `Pause()` and `Stop()` are no-ops when already not playing.
+/// - `Play()` always restarts from the explicitly set `TimePosition` (else 0),
+///   firing `Played` only when transitioning from not playing.
 pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<()> {
-    if world(lua)?.mode == RunMode::Edit
-        && matches!(cmd, SoundCmd::Play | SoundCmd::Resume | SoundCmd::PlayLocal)
-    {
-        super::domains::media::touch_sound(lua, r)?;
-    }
     if cmd == SoundCmd::PlayLocal {
+        if world(lua)?.mode == RunMode::Edit {
+            super::domains::media::touch_sound(lua, r)?;
+        }
         // SoundService:PlayLocalSound: a copy plays on this client only;
         // the Sound itself is untouched (Playing stays false, no events).
         world(lua)?.requests.sounds.push((r, cmd));
         return Ok(());
     }
-    if events {
+    let was_playing = {
+        let w = world(lua)?;
+        if w.mode == RunMode::Edit {
+            matches!(w.d().prop(r, "Playing"), Some(Variant::Bool(true)))
+        } else {
+            w.input.sound_playing.contains(&r)
+        }
+    };
+    match cmd {
+        SoundCmd::Resume if was_playing => return Ok(()),
+        SoundCmd::Pause | SoundCmd::Stop if !was_playing => return Ok(()),
+        _ => {}
+    }
+    if world(lua)?.mode == RunMode::Edit && matches!(cmd, SoundCmd::Play | SoundCmd::Resume) {
+        super::domains::media::touch_sound(lua, r)?;
+    }
+    if events && (cmd != SoundCmd::Play || !was_playing) {
         let ev = match cmd {
             SoundCmd::Play => "Played",
             SoundCmd::Stop => "Stopped",
@@ -5270,18 +5287,20 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
         let mut w = world(lua)?;
         let old = sound_time(&w, r);
         let new = match cmd {
-            SoundCmd::Play => Some(sound_set_time(&w, r)),
+            SoundCmd::Play => {
+                let t = sound_set_time(&w, r);
+                w.input.sound_pos.insert(r, t);
+                Some(t)
+            }
             SoundCmd::Stop => {
                 if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
                     i.properties.insert(ustr("TimePosition"), Variant::Float64(0.0));
                 }
+                w.input.sound_pos.remove(&r);
                 Some(0.0)
             }
             _ => None,
         };
-        if let Some(t) = new {
-            w.input.sound_pos.insert(r, t);
-        }
         if w.mode != RunMode::Edit {
             w.requests.sounds.push((r, cmd));
         }
@@ -8588,24 +8607,21 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         ("Sound", "Playing") => {
             // Idempotent, unlike Play(): setting the value it already has
-            // does nothing; false pauses (TimePosition is kept), true goes
-            // on from there (Roblox Sound.Playing).
+            // does nothing; false pauses (TimePosition is kept), true starts
+            // from the current TimePosition without firing Played/Resumed.
             let on = matches!(value, Value::Boolean(true));
-            let (playing, paused) = {
+            let playing = {
                 let w = world(lua)?;
-                let p = if w.mode == RunMode::Edit {
+                if w.mode == RunMode::Edit {
                     matches!(w.d().prop(r, "Playing"), Some(Variant::Bool(true)))
                 } else {
                     w.input.sound_playing.contains(&r)
-                };
-                (p, w.input.sound_paused.contains(&r))
+                }
             };
-            let cmd = match (on, playing, paused) {
-                (true, true, _) | (false, false, _) => return Ok(true),
-                (true, false, true) => SoundCmd::Resume,
-                (true, false, false) => SoundCmd::Play,
-                (false, true, _) => SoundCmd::Pause,
-            };
+            if on == playing {
+                return Ok(true);
+            }
+            let cmd = if on { SoundCmd::Resume } else { SoundCmd::Pause };
             sound_ev(lua, r, cmd, false)?;
             Ok(true)
         }

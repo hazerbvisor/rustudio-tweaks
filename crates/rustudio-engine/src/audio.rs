@@ -16,7 +16,7 @@
 //! small slack so it does not cut off audio that is still buffered).
 #![allow(dead_code)] // parts of the API are not wired into the app yet
 
-use crate::audio_dsp::{self as dsp, Control, Process, Settings};
+use crate::audio_dsp::{self as dsp, Control, Process, Resample, Settings};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -308,6 +308,7 @@ struct Sound {
     region: Region,
     player: Option<Player>,
     ctl: Option<Arc<Ctl>>,
+    speed_ctl: Option<Arc<AtomicU32>>,
 }
 
 impl Sound {
@@ -390,9 +391,11 @@ impl Sound {
     }
 
     fn apply(&self, gain: f32) {
+        if let Some(sc) = &self.speed_ctl {
+            sc.store(self.speed.max(0.01).to_bits(), Ordering::Relaxed);
+        }
         if let Some(p) = &self.player {
             p.set_volume(volume_gain(self.volume) * gain);
-            p.set_speed(self.speed.max(0.01));
             if self.paused || self.speed <= 0.0 {
                 p.pause();
             } else {
@@ -709,7 +712,7 @@ impl Audio {
             ));
         }
 
-        let (player, ctl) = match self.mixer() {
+        let (player, ctl, speed_ctl) = match self.mixer() {
             None => {
                 if len.secs.get().is_none() {
                     // Silent timing needs the length now: count the decoded frames.
@@ -726,7 +729,7 @@ impl Audio {
                         }
                     }
                 }
-                (None, None)
+                (None, None, None)
             }
             Some(mixer) => {
                 if len.secs.get().is_none() && !len.scanning.swap(true, Ordering::AcqRel) {
@@ -741,8 +744,8 @@ impl Audio {
                 }
                 let target = self.buses.get(&bus).map(|b| &b.0).unwrap_or(&mixer);
                 let (player, output) = Player::new();
+                let speed_ctl = Arc::new(AtomicU32::new(speed.max(0.01).to_bits()));
                 player.set_volume(volume_gain(volume) * self.effective_gain());
-                player.set_speed(speed.max(0.01));
                 if speed <= 0.0 {
                     player.pause();
                 }
@@ -750,9 +753,10 @@ impl Audio {
                     first,
                     inner: source,
                 };
-                player.append(Process::new(source, control, false).tagged(key));
+                let resampled = Resample::new(source, speed_ctl.clone());
+                player.append(Process::new(resampled, control, false).tagged(key));
                 target.add(output);
-                (Some(player), Some(ctl))
+                (Some(player), Some(ctl), Some(speed_ctl))
             }
         };
 
@@ -770,6 +774,7 @@ impl Audio {
             region,
             player,
             ctl,
+            speed_ctl,
         };
         sound.apply(self.effective_gain());
         self.sounds.insert(key, sound);

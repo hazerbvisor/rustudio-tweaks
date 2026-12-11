@@ -1,6 +1,7 @@
 //! Stereo DSP graph used by both the device and the silent WAV renderer.
 //! Reverb is a Schroeder approximation, not FMOD's proprietary SFX implementation.
 use rodio::{ChannelCount, SampleRate, Source};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const RATE: u32 = 48000;
@@ -117,12 +118,15 @@ impl State {
             "EqualizerSoundEffect" => {
                 let a = 1. - (-std::f32::consts::TAU * 400. / RATE as f32).exp();
                 let b = 1. - (-std::f32::consts::TAU * 4000. / RATE as f32).exp();
+                let low_g = db(v(0, 0.).clamp(-80., 10.));
+                let mid_g = db(v(1, 0.).clamp(-80., 10.));
+                let high_g = db(v(2, 0.).clamp(-80., 10.));
                 for c in 0..2 {
                     self.low[c] += a * (x[c] - self.low[c]);
                     self.high[c] += b * (x[c] - self.high[c]);
-                    x[c] = self.low[c] * db(v(0, 0.))
-                        + (self.high[c] - self.low[c]) * db(v(1, 0.))
-                        + (x[c] - self.high[c]) * db(v(2, 0.));
+                    x[c] = self.low[c] * low_g
+                        + (self.high[c] - self.low[c]) * mid_g
+                        + (x[c] - self.high[c]) * high_g;
                 }
             }
             "CompressorSoundEffect" => {
@@ -181,8 +185,14 @@ impl State {
                 self.cursor = (self.cursor + 1) % self.delay.len();
             }
             "DistortionSoundEffect" => {
-                let k = 1. + v(0, 0.5).clamp(0., 1.) * 99.;
-                x = x.map(|s| (s * k).tanh() / k.tanh());
+                // FMOD_DSP_TYPE_DISTORTION waveshaper: level in 0..1 maps to
+                // k = 2*level/(1-level), keeping mild levels (e.g. 0.25) warm
+                // rather than boosting quiet tails by +25 dB into square waves.
+                let level = v(0, 0.5).clamp(0., 0.9999);
+                if level > 0. {
+                    let k = 2. * level / (1. - level);
+                    x = x.map(|s| (1. + k) * s / (1. + k * s.abs()));
+                }
             }
             "TremoloSoundEffect" => {
                 self.phase = (self.phase + v(0, 5.) / RATE as f32).fract();
@@ -196,6 +206,101 @@ impl State {
         x
     }
 }
+/// Variable-speed stereo linear resampler at `RATE` Hz. Reads `speed`
+/// (`f32::to_bits()` in an `AtomicU32`) live on every frame so initial
+/// `PlaybackSpeed` is exact from sample 0, live speed changes never click or
+/// reset phase, downstream `SoundEffect` DSPs run at true `RATE` Hz, and
+/// `rodio::SampleRateConverter` (which starts at speed 1.0 for the first 512
+/// samples and can overflow `u32` on coprime rates) is bypassed.
+pub struct Resample<S> {
+    inner: S,
+    speed: Arc<AtomicU32>,
+    cur: Option<[f32; 2]>,
+    next: Option<[f32; 2]>,
+    phase: f64,
+    started: bool,
+    right: Option<f32>,
+}
+
+impl<S> Resample<S> {
+    pub fn new(inner: S, speed: Arc<AtomicU32>) -> Self {
+        Self {
+            inner,
+            speed,
+            cur: None,
+            next: None,
+            phase: 0.0,
+            started: false,
+            right: None,
+        }
+    }
+}
+
+impl<S: Iterator<Item = f32>> Resample<S> {
+    #[inline]
+    fn read_frame(inner: &mut S) -> Option<[f32; 2]> {
+        let l = inner.next()?;
+        let r = inner.next().unwrap_or(0.0);
+        Some([l, r])
+    }
+}
+
+impl<S: Source> Iterator for Resample<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(r) = self.right.take() {
+            return Some(r);
+        }
+        if !self.started {
+            self.started = true;
+            self.cur = Self::read_frame(&mut self.inner);
+            self.next = if self.cur.is_some() {
+                Self::read_frame(&mut self.inner)
+            } else {
+                None
+            };
+        }
+        let c = self.cur?;
+        let out = match self.next {
+            Some(n) => {
+                let t = self.phase as f32;
+                [c[0] + (n[0] - c[0]) * t, c[1] + (n[1] - c[1]) * t]
+            }
+            None => c,
+        };
+        let sp = f32::from_bits(self.speed.load(Ordering::Relaxed));
+        let step = if sp.is_finite() { sp.clamp(0.01, 100.0) } else { 1.0 } as f64;
+        self.phase += step;
+        while self.phase >= 1.0 {
+            self.phase -= 1.0;
+            self.cur = self.next;
+            if self.cur.is_some() {
+                self.next = Self::read_frame(&mut self.inner);
+            } else {
+                break;
+            }
+        }
+        self.right = Some(out[1]);
+        Some(out[0])
+    }
+}
+
+impl<S: Source> Source for Resample<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(2).unwrap()
+    }
+    fn sample_rate(&self) -> SampleRate {
+        SampleRate::new(RATE).unwrap()
+    }
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        None
+    }
+}
+
 /// Always stereo/48 kHz. A bus remains alive when its input mixer is empty.
 pub struct Process<S> {
     inner: S,
@@ -380,5 +485,80 @@ mod tests {
             energy += y[0] * y[0];
         }
         assert!(energy > 0.01);
+    }
+
+    #[test]
+    fn audio_distortion_fmod_curve_and_gain_bounds() {
+        let mut bypass = State::new(Effect {
+            id: 1,
+            kind: "DistortionSoundEffect".into(),
+            p: vec![0.0],
+        });
+        assert_eq!(bypass.process([0.25, -0.5]), [0.25, -0.5]);
+
+        let mut mild = State::new(Effect {
+            id: 2,
+            kind: "DistortionSoundEffect".into(),
+            p: vec![0.25],
+        });
+        let q = mild.process([0.01, -0.01]);
+        assert!(q[0] > 0.01 && q[0] < 0.02, "quiet tail must not blow up: {q:?}");
+        let m = mild.process([0.25, -0.25]);
+        assert!((m[0] - 0.35714).abs() < 1e-3 && (m[1] + 0.35714).abs() < 1e-3, "{m:?}");
+
+        let mut heavy = State::new(Effect {
+            id: 3,
+            kind: "DistortionSoundEffect".into(),
+            p: vec![0.95],
+        });
+        let h = heavy.process([0.25, -1.0]);
+        assert!(h[0] > m[0] && h[0] <= 1.0 && h[1] >= -1.0 && h[1] < -0.99, "{h:?}");
+    }
+
+    #[test]
+    fn audio_resample_exact_from_sample_zero_and_live_speed() {
+        use rodio::buffer::SamplesBuffer;
+        use std::num::NonZero;
+        // 100 stereo frames: linear ramp 0.0..1.0 on L, -0.0..-1.0 on R.
+        let mut data = Vec::with_capacity(200);
+        for i in 0..100 {
+            let v = i as f32 / 100.0;
+            data.push(v);
+            data.push(-v);
+        }
+        let buf = || SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(RATE).unwrap(), data.clone());
+
+        // Speed 1.0: exact pass-through.
+        let sp = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let out1: Vec<f32> = Resample::new(buf(), sp).collect();
+        assert_eq!(out1.len(), 200);
+        assert!((out1[20] - 0.1).abs() < 1e-6);
+
+        // Speed 2.0: exact from sample 0 (50 frames = 100 samples, stepping by 2 frames).
+        let sp2 = Arc::new(AtomicU32::new(2.0f32.to_bits()));
+        let out2: Vec<f32> = Resample::new(buf(), sp2).collect();
+        assert_eq!(out2.len(), 100);
+        assert!((out2[0] - 0.0).abs() < 1e-6);
+        assert!((out2[2] - 0.02).abs() < 1e-6);
+
+        // Speed 0.5: 200 frames = 400 samples, linear midpoint at frame 1.
+        let sp_half = Arc::new(AtomicU32::new(0.5f32.to_bits()));
+        let out_half: Vec<f32> = Resample::new(buf(), sp_half.clone()).collect();
+        assert_eq!(out_half.len(), 400);
+        assert!((out_half[2] - 0.005).abs() < 1e-6);
+
+        // Live speed change mid-stream takes effect immediately without clicks or NaN.
+        let sp_live = Arc::new(AtomicU32::new(0.8f32.to_bits()));
+        let mut r = Resample::new(buf(), sp_live.clone());
+        let first_l = r.next().unwrap();
+        let _first_r = r.next().unwrap();
+        let second_l = r.next().unwrap();
+        let _second_r = r.next().unwrap();
+        assert!((first_l - 0.0).abs() < 1e-6);
+        assert!((second_l - 0.008).abs() < 1e-5, "speed 0.8 must apply on frame 1, got {second_l}");
+        sp_live.store(2.0f32.to_bits(), Ordering::Relaxed);
+        let rest: Vec<f32> = r.collect();
+        assert!(rest.iter().all(|s| s.is_finite()));
+        assert!(rest.len() < 120, "live speedup should shorten remaining stream: {}", rest.len());
     }
 }

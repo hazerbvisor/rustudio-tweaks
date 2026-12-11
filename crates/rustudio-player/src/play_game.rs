@@ -117,6 +117,9 @@ struct Track {
     /// SoundService:PlayLocalSound's copy: plays, but the Sound's own state
     /// (Playing, TimePosition, Ended) is not touched.
     detached: bool,
+    /// Started via Resume() / Playing = true: start from the current
+    /// TimePosition rather than resetting to the explicitly set TimePosition.
+    resume: bool,
 }
 
 #[derive(Clone)]
@@ -241,6 +244,11 @@ impl GameState {
         self.audio.as_ref().map(|a| a.is_local_muted())
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
     /// Whether a Sound with this SoundId is still being played (self-test).
     pub fn is_sound_live(&self, id: &str) -> bool {
         self.tracks.iter().any(|(k, t)| {
@@ -325,6 +333,15 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
     let lua = &rt.lua;
     let debug = std::env::var_os("RUSTUDIO_GUI_DEBUG").is_some();
     rustudio_engine::runtime::domains::gui_input::focus_now(lua);
+    let is_visible_now = |r: Ref, require_core: bool| -> bool {
+        rt.world_mut().is_some_and(|w| {
+            rustudio_engine::runtime::domains::gui_input::gui_is_effectively_visible(
+                w.d(),
+                r,
+                require_core,
+            )
+        })
+    };
     for ev in events {
         if debug
             && !matches!(
@@ -342,6 +359,27 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
         }
         match ev {
             GuiEvent::Fire(r, name, args) => {
+                // Threaded Play hit-tests against the previous snapshot: drop
+                // stale hover / press / click events if the GuiObject (or any
+                // ancestor) is already hidden or removed on the worker, so a
+                // just-closed menu (e.g. SettingsHub) cannot re-select itself
+                // via MouseEnter after clearing GuiService.SelectedCoreObject.
+                if matches!(
+                    name,
+                    "MouseEnter"
+                        | "MouseMoved"
+                        | "InputBegan"
+                        | "InputChanged"
+                        | "MouseButton1Down"
+                        | "MouseButton1Click"
+                        | "MouseButton2Down"
+                        | "MouseButton2Click"
+                        | "Activated"
+                        | "TouchTap"
+                ) && !is_visible_now(r, false)
+                {
+                    continue;
+                }
                 let vals: Vec<Value> = args
                     .iter()
                     .filter_map(|a| match a {
@@ -415,6 +453,11 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                 );
             }
             GuiEvent::Select(sel) => {
+                if let Some(s) = sel {
+                    if !is_visible_now(s, false) {
+                        continue;
+                    }
+                }
                 if let Some(gs) = gui_service {
                     rt.set(
                         gs,
@@ -424,6 +467,11 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                 }
             }
             GuiEvent::SelectCore(sel) => {
+                if let Some(s) = sel {
+                    if !is_visible_now(s, true) {
+                        continue;
+                    }
+                }
                 if let Some(gs) = gui_service {
                     let _ = rustudio_engine::runtime::security::with_main_identity(
                         lua,
@@ -2726,22 +2774,38 @@ impl Game {
             key ^= s.game.local_plays.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             s.game.tracks.insert(
                 key,
-                Track { server, client, pending: None, id: None, detached: true },
+                Track { server, client, pending: None, id: None, detached: true, resume: false },
             );
             self.start_sound(key);
             return;
         }
-        if let Some(s) = self.play.as_mut() {
-            let t = s.game.tracks.entry(key).or_insert(Track {
-                server,
-                client,
-                pending: None,
-                id: None,
-                detached: false,
-            });
-            t.server = t.server.or(server);
-            t.client = t.client.or(client);
+        let starting = matches!(cmd, SoundCmd::Play | SoundCmd::Resume);
+        if starting {
+            if let Some(s) = self.play.as_mut() {
+                let t = s.game.tracks.entry(key).or_insert(Track {
+                    server,
+                    client,
+                    pending: None,
+                    id: None,
+                    detached: false,
+                    resume: cmd == SoundCmd::Resume,
+                });
+                t.server = t.server.or(server);
+                t.client = t.client.or(client);
+                t.resume = cmd == SoundCmd::Resume;
+            }
         }
+        // Snapshot the live playback clock before Pause releases the channel
+        // and disconnects per-frame updates while preserving TimePosition.
+        let paused_pos = if cmd == SoundCmd::Pause {
+            self.play
+                .as_ref()
+                .and_then(|s| s.game.audio.as_ref())
+                .filter(|a| a.is_playing(key))
+                .map(|a| a.position(key))
+        } else {
+            None
+        };
         // The other side's view of the same Sound (the side that asked has
         // set its own in the runtime).
         let stopped = cmd == SoundCmd::Stop;
@@ -2755,30 +2819,45 @@ impl Game {
                 inp.sound_playing.remove(&r);
                 if stopped {
                     inp.sound_paused.remove(&r);
-                    inp.sound_pos.insert(r, 0.0);
+                    inp.sound_pos.remove(&r);
                 } else {
                     inp.sound_paused.insert(r);
+                    if let Some(pos) = paused_pos {
+                        inp.sound_pos.insert(r, pos);
+                    }
                 }
             }
         });
         match cmd {
             SoundCmd::PlayLocal => {}
-            SoundCmd::Play => self.start_sound(key),
-            SoundCmd::Stop | SoundCmd::Pause | SoundCmd::Resume => {
-                if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
-                    match cmd {
-                        SoundCmd::Stop => a.stop(key),
-                        SoundCmd::Pause => a.pause(key),
-                        _ => a.resume(key),
+            // Both Play() and Resume()/Playing=true create an audio channel
+            // when not playing; Play starts from the explicitly set
+            // TimePosition (else 0), Resume starts from the current TimePosition.
+            SoundCmd::Play | SoundCmd::Resume => self.start_sound(key),
+            SoundCmd::Stop | SoundCmd::Pause => {
+                if let Some(s) = self.play.as_mut() {
+                    if let Some(a) = s.game.audio.as_mut() {
+                        a.stop(key);
                     }
-                }
-                if cmd == SoundCmd::Stop {
-                    if let Some(t) = self.play.as_mut().and_then(|s| s.game.tracks.get_mut(&key)) {
-                        t.pending = None;
-                    }
+                    s.game.tracks.remove(&key);
                 }
             }
         }
+    }
+
+    fn current_sound_pos(&self, server: Option<Ref>, client: Option<Ref>) -> Option<f64> {
+        let s = self.play.as_ref()?;
+        if let (Some(r), Some(w)) = (client, s.client.as_ref().and_then(|c| c.world.as_ref())) {
+            if let Some(&pos) = w.input.sound_pos.get(&r) {
+                return Some(pos.max(0.0));
+            }
+        }
+        if let (Some(r), Some(w)) = (server, s.server.as_ref().and_then(|srv| srv.world.as_ref())) {
+            if let Some(&pos) = w.input.sound_pos.get(&r) {
+                return Some(pos.max(0.0));
+            }
+        }
+        None
     }
 
     fn audio_listener(&self) -> Option<(u32, Option<rustudio_core::math::Xform>, Option<Ref>)> {
@@ -2790,11 +2869,11 @@ impl Game {
             .and_then(|w| w.input.sound_listener)
     }
     fn start_sound(&mut self, key: u64) {
-        let Some((server, client)) = self
+        let Some((server, client, resume)) = self
             .play
             .as_ref()
             .and_then(|s| s.game.tracks.get(&key))
-            .map(|t| (t.server, t.client))
+            .map(|t| (t.server, t.client, t.resume))
         else {
             return;
         };
@@ -2832,18 +2911,34 @@ impl Game {
                 )
             })
         else {
+            if let Some(s) = self.play.as_mut() {
+                s.game.tracks.remove(&key);
+            }
             return;
         };
-        // Where Play() starts: the TimePosition a script set on either side
-        // (both are put back to 0 once used).
         let doc_time = |d: &Document, r: Option<Ref>| {
             r.filter(|r| d.exists(*r))
                 .map_or(0.0, |r| (f32_prop(d, r, "TimePosition", 0.0) as f64).max(0.0))
         };
-        let start = start
+        let stored_time = start
             .max(doc_time(&self.doc, server))
-            .max(self.play.as_ref().and_then(|s| s.other_doc.as_ref()).map_or(0.0, |d| doc_time(d, client)));
+            .max(
+                self.play
+                    .as_ref()
+                    .and_then(|s| s.other_doc.as_ref())
+                    .map_or(0.0, |d| doc_time(d, client)),
+            );
+        // Play() starts at the explicitly set TimePosition (else 0); Resume()
+        // and Playing = true start at the current playback TimePosition.
+        let start = if resume {
+            self.current_sound_pos(server, client).unwrap_or(stored_time)
+        } else {
+            stored_time
+        };
         if id.trim().is_empty() {
+            if let Some(s) = self.play.as_mut() {
+                s.game.tracks.remove(&key);
+            }
             return;
         }
         if self
@@ -2851,6 +2946,9 @@ impl Game {
             .as_ref()
             .is_some_and(|s| s.game.sound_unavailable.contains(&id))
         {
+            if let Some(s) = self.play.as_mut() {
+                s.game.tracks.remove(&key);
+            }
             return;
         }
         if let Some(s) = self.play.as_mut() {
@@ -2877,6 +2975,7 @@ impl Game {
                     audio.configure(key, groups, settings);
                 }
                 if let Err(e) = audio.play(key, bytes, volume, speed, looped, start, region) {
+                    s.game.tracks.remove(&key);
                     if s.game.warned.insert(id.clone()) {
                         // Studio's wording for a sound that fails to load.
                         self.warn(format!("Failed to load sound {id}: {e}"));
@@ -2914,9 +3013,7 @@ impl Game {
             rustudio_core::assets::Fetch::Unavailable(why) => {
                 // Given up on: no per-frame retry, one warning, the game goes on.
                 if let Some(s) = self.play.as_mut() {
-                    if let Some(t) = s.game.tracks.get_mut(&key) {
-                        t.pending = None;
-                    }
+                    s.game.tracks.remove(&key);
                     s.game.sound_unavailable.insert(id.clone());
                 }
                 let first = self
@@ -2947,7 +3044,7 @@ impl Game {
                     audio.configure(key, sound.groups, sound.settings);
                     if audio.play(key, bytes, sound.volume, sound.speed, false, sound.position, sound.region).is_ok() {
                         s.game.tracks.insert(key, Track {
-                            server: None, client: None, pending: None, id: None, detached: true,
+                            server: None, client: None, pending: None, id: None, detached: true, resume: false,
                         });
                         self.log_audio_start(key, &sound.id);
                     } else {
@@ -3234,151 +3331,150 @@ impl Game {
             a.set_local_muted(!audible);
         }
 
-        // A Sound taken out of the game (Destroy, Debris, Parent = nil)
-        // stops, as in Roblox: Place A removes each SoundBank clip with Debris.
-        let gone: Vec<u64> = self
+        if self
             .play
             .as_ref()
-            .map(|s| {
+            .is_some_and(|s| !s.game.removed_sounds.is_empty())
+        {
+            self.play_removed_sounds();
+        }
+
+        if self.play.as_ref().is_some_and(|s| !s.game.tracks.is_empty()) {
+            // A Sound taken out of the game (Destroy, Debris, Parent = nil)
+            // stops, as in Roblox: Place A removes each SoundBank clip with Debris.
+            let mut gone = Vec::new();
+            if let Some(s) = self.play.as_ref() {
                 let alive = |d: Option<&Document>, r: Option<Ref>| {
                     d.zip(r)
                         .is_some_and(|(d, r)| d.exists(r) && d.is_ancestor(d.dom.root_ref(), r))
                 };
-                s.game
-                    .tracks
-                    .iter()
-                    .filter(|(_, t)| {
-                        (t.server.is_some() || t.client.is_some())
-                            && !alive(Some(&self.doc), t.server)
-                            && !alive(s.other_doc.as_ref(), t.client)
-                    })
-                    .map(|(k, _)| *k)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(s) = self.play.as_mut() {
-            for k in gone {
-                s.game.tracks.remove(&k);
-                if let Some(a) = s.game.audio.as_mut() {
-                    a.stop(k);
+                for (k, t) in &s.game.tracks {
+                    if (t.server.is_some() || t.client.is_some())
+                        && !alive(Some(&self.doc), t.server)
+                        && !alive(s.other_doc.as_ref(), t.client)
+                    {
+                        gone.push(*k);
+                    }
                 }
             }
-        }
-
-        self.play_removed_sounds();
-
-        // Sounds still downloading.
-        let pending: Vec<u64> = self
-            .play
-            .as_ref()
-            .map(|s| {
-                s.game
-                    .tracks
-                    .iter()
-                    .filter(|(_, t)| t.pending.is_some())
-                    .map(|(k, _)| *k)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for k in pending {
-            self.start_sound(k);
-        }
-
-        // Ended / DidLoop, playback position and 3D volume.
-        let (cam, cam_right) = self.active_client_cam_pos_right();
-        let (done, looped) = match self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
-            Some(a) => (a.poll_finished(), a.looped_since_poll()),
-            None => (Vec::new(), Vec::new()),
-        };
-        for k in done {
-            let Some((server, client, detached, id)) = self
-                .play
-                .as_ref()
-                .and_then(|s| s.game.tracks.get(&k))
-                .map(|t| (t.server, t.client, t.detached, t.id.clone().unwrap_or_default()))
-            else {
-                continue;
-            };
-            if detached {
+            if !gone.is_empty() {
                 if let Some(s) = self.play.as_mut() {
-                    s.game.tracks.remove(&k);
+                    for k in gone {
+                        s.game.tracks.remove(&k);
+                        if let Some(a) = s.game.audio.as_mut() {
+                            a.stop(k);
+                        }
+                    }
                 }
-                continue;
             }
-            let srv = server.filter(|_| update_server);
-            // Studio, at the end of a sound that isn't looped: Playing and
-            // IsPlaying false, IsPaused true, TimePosition 0, all already so
-            // when Ended runs (once, on each side); no Changed signal.
-            self.set_sound_info(srv, client, |inp, r| {
-                inp.sound_playing.remove(&r);
-                inp.sound_paused.remove(&r);
-                inp.sound_pos.insert(r, 0.0);
-            });
-            self.set_sound_doc(srv, client, |i| {
-                i.properties.insert(ustr("Playing"), Variant::Bool(false));
-                i.properties.insert(ustr("TimePosition"), Variant::Float64(0.0));
-            });
-            self.fire_sound_event(srv, client, "Ended", &id, None);
-        }
-        for (k, count) in looped {
-            let Some((server, client, id)) = self
-                .play
-                .as_ref()
-                .and_then(|s| s.game.tracks.get(&k))
-                .filter(|t| !t.detached)
-                .map(|t| (t.server, t.client, t.id.clone().unwrap_or_default()))
-            else {
-                continue;
+
+            // Sounds still downloading.
+            let mut pending = Vec::new();
+            if let Some(s) = self.play.as_ref() {
+                for (k, t) in &s.game.tracks {
+                    if t.pending.is_some() {
+                        pending.push(*k);
+                    }
+                }
+            }
+            for k in pending {
+                self.start_sound(k);
+            }
+
+            // Ended / DidLoop, playback position and 3D volume.
+            let (cam, cam_right) = self.active_client_cam_pos_right();
+            let (looped, done) = match self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
+                Some(a) => (a.looped_since_poll(), a.poll_finished()),
+                None => (Vec::new(), Vec::new()),
             };
-            self.fire_sound_event(server.filter(|_| update_server), client, "DidLoop", &id, Some(count));
-        }
-        let tracks: Vec<(u64, Option<Ref>, Option<Ref>, bool)> = self
-            .play
-            .as_ref()
-            .map(|s| {
-                s.game
-                    .tracks
-                    .iter()
-                    .map(|(k, t)| (*k, t.server, t.client, t.detached))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (k, server, client, detached) in tracks {
-            let playing = self
+            for (k, count) in looped {
+                let Some((server, client, id)) = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.game.tracks.get(&k))
+                    .filter(|t| !t.detached)
+                    .map(|t| (t.server, t.client, t.id.clone().unwrap_or_default()))
+                else {
+                    continue;
+                };
+                self.fire_sound_event(server.filter(|_| update_server), client, "DidLoop", &id, Some(count));
+            }
+            for k in done {
+                let Some((server, client, detached, id)) = self
+                    .play
+                    .as_mut()
+                    .and_then(|s| s.game.tracks.remove(&k))
+                    .map(|t| (t.server, t.client, t.detached, t.id.unwrap_or_default()))
+                else {
+                    continue;
+                };
+                if detached {
+                    continue;
+                }
+                let srv = server.filter(|_| update_server);
+                // Studio, at the end of a sound that isn't looped: Playing and
+                // IsPlaying false, IsPaused true, TimePosition 0, all already so
+                // when Ended runs (once, on each side); no Changed signal.
+                self.set_sound_info(srv, client, |inp, r| {
+                    inp.sound_playing.remove(&r);
+                    inp.sound_paused.remove(&r);
+                    inp.sound_pos.remove(&r);
+                });
+                self.set_sound_doc(srv, client, |i| {
+                    i.properties.insert(ustr("Playing"), Variant::Bool(false));
+                    i.properties.insert(ustr("TimePosition"), Variant::Float64(0.0));
+                });
+                self.fire_sound_event(srv, client, "Ended", &id, None);
+            }
+            let tracks: Vec<(u64, Option<Ref>, Option<Ref>, bool)> = self
                 .play
                 .as_ref()
-                .and_then(|s| s.game.audio.as_ref())
-                .is_some_and(|a| a.is_playing(k));
-            if !playing {
-                continue;
-            }
-            if !detached {
-                let pos = self
+                .map(|s| {
+                    s.game
+                        .tracks
+                        .iter()
+                        .filter(|(_, t)| t.pending.is_none())
+                        .map(|(k, t)| (*k, t.server, t.client, t.detached))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (k, server, client, detached) in tracks {
+                let playing = self
                     .play
                     .as_ref()
                     .and_then(|s| s.game.audio.as_ref())
-                    .map(|a| a.position(k))
-                    .unwrap_or(0.0);
-                self.set_sound_info(server.filter(|_| update_server), client, |inp, r| {
-                    inp.sound_pos.insert(r, pos);
+                    .is_some_and(|a| a.is_playing(k));
+                if !playing {
+                    continue;
+                }
+                if !detached {
+                    let pos = self
+                        .play
+                        .as_ref()
+                        .and_then(|s| s.game.audio.as_ref())
+                        .map(|a| a.position(k))
+                        .unwrap_or(0.0);
+                    self.set_sound_info(server.filter(|_| update_server), client, |inp, r| {
+                        inp.sound_pos.insert(r, pos);
+                    });
+                }
+                let settings = self.sound_doc(server, client).map(|(d, r)| {
+                    (
+                        f32_prop(d, r, "Volume", 0.5).clamp(0., 10.),
+                        f32_prop(d, r, "PlaybackSpeed", 1.),
+                        matches!(d.prop(r, "Looped"), Some(Variant::Bool(true))),
+                        rustudio_engine::audio_scene::settings(d, r, cam, cam_right, self.audio_listener()),
+                    )
                 });
-            }
-            let settings = self.sound_doc(server, client).map(|(d, r)| {
-                (
-                    f32_prop(d, r, "Volume", 0.5).clamp(0., 10.),
-                    f32_prop(d, r, "PlaybackSpeed", 1.),
-                    matches!(d.prop(r, "Looped"), Some(Variant::Bool(true))),
-                    rustudio_engine::audio_scene::settings(d, r, cam, cam_right, self.audio_listener()),
-                )
-            });
-            if let (Some((vol, speed, looped, (groups, settings))), Some(a)) = (
-                settings,
-                self.play.as_mut().and_then(|s| s.game.audio.as_mut()),
-            ) {
-                a.configure(k, groups, settings);
-                a.set_volume(k, vol);
-                a.set_speed(k, speed);
-                a.set_looped(k, looped);
+                if let (Some((vol, speed, looped, (groups, settings))), Some(a)) = (
+                    settings,
+                    self.play.as_mut().and_then(|s| s.game.audio.as_mut()),
+                ) {
+                    a.configure(k, groups, settings);
+                    a.set_volume(k, vol);
+                    a.set_speed(k, speed);
+                    a.set_looped(k, looped);
+                }
             }
         }
 
@@ -5742,5 +5838,91 @@ end)
         );
 
         game.stop_play(&mut ());
+    }
+
+    #[test]
+    fn fire_gui_events_skips_stale_mouse_enter_on_hidden_ancestor() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+        use rustudio_core::log::Level;
+        use rustudio_engine::gui::{GuiArg, GuiEvent};
+        use rustudio_engine::runtime::{RunMode, Runtime, Side, World, security};
+
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let cg = d.find_child(root, "CoreGui").unwrap_or_else(|| {
+            d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"))
+        });
+        let sg = d.dom.insert(cg, InstanceBuilder::new("ScreenGui").with_name("RobloxGui"));
+        let shield = d.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_name("SettingsShield")
+                .with_property("Visible", false),
+        );
+        let row = d.dom.insert(shield, InstanceBuilder::new("ImageButton").with_name("PerfRow"));
+        let gs = d.find_child(root, "GuiService").unwrap_or_else(|| {
+            d.dom.insert(root, InstanceBuilder::new("GuiService").with_name("GuiService"))
+        });
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Test").with_property(
+                "Source",
+                r#"
+                local row = game:GetService("CoreGui").RobloxGui.SettingsShield.PerfRow
+                row:SetAttribute("Enters", 0)
+                row:SetAttribute("Leaves", 0)
+                row.MouseEnter:Connect(function()
+                    row:SetAttribute("Enters", (row:GetAttribute("Enters") or 0) + 1)
+                end)
+                row.MouseLeave:Connect(function()
+                    row:SetAttribute("Leaves", (row:GetAttribute("Leaves") or 0) + 1)
+                end)
+                "#
+                .to_string(),
+            ),
+        );
+
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script_as(script, security::CORE);
+        rt.dispatch();
+
+        fire_gui_events(
+            &rt,
+            vec![
+                GuiEvent::Fire(row, "MouseEnter", vec![GuiArg::Num(10.0), GuiArg::Num(10.0)]),
+                GuiEvent::Fire(row, "MouseLeave", vec![GuiArg::Num(10.0), GuiArg::Num(10.0)]),
+                GuiEvent::SelectCore(Some(row)),
+            ],
+            Some(gs),
+        );
+
+        let (enters, leaves, sel_nil): (i64, i64, bool) = security::with_main_identity(
+            &rt.lua,
+            security::CORE,
+            || {
+                rt.lua
+                    .load(
+                        r#"
+                        local row = game:GetService("CoreGui").RobloxGui.SettingsShield.PerfRow
+                        return row:GetAttribute("Enters") or 0,
+                               row:GetAttribute("Leaves") or 0,
+                               game:GetService("GuiService").SelectedCoreObject == nil
+                        "#,
+                    )
+                    .eval()
+            },
+        )
+        .unwrap();
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        assert_eq!(enters, 0, "stale MouseEnter must not fire on hidden ancestor");
+        assert_eq!(leaves, 1, "MouseLeave must still fire for cleanup");
+        assert!(sel_nil, "stale SelectCore must not select hidden CoreGui object");
     }
 }

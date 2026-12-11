@@ -2056,6 +2056,11 @@ impl Game {
             sh.microprofiler_req = None;
             sh.saved_quality = None;
         }
+        // Enable (or disable) disk-persisted UserGameSettings BEFORE creating
+        // the Server/Client runtimes so `domains::services::install` hydrates
+        // `user-game-settings.json` (SavedQualityLevel, ControlMode, etc.) on
+        // the very first Play session.
+        rustudio_engine::runtime::domains::services::set_keep_game_settings(self.keep_game_settings);
         rustudio_core::load_trace::mark("play: start asked");
         rustudio_core::log::reset_play_log_mirror();
         // A play-testing teleport plays its destination instead of the edit
@@ -2493,7 +2498,6 @@ impl Game {
         // The menu's settings from earlier playtests (volume, camera
         // sensitivity, inverted): onto the mixer now, and onto the client's
         // UserGameSettings on its first tick.
-        rustudio_engine::runtime::domains::services::set_keep_game_settings(self.keep_game_settings);
         if self.keep_game_settings {
             let saved = rustudio_core::game_settings::load();
             if let Some(v) = saved.volume {
@@ -2766,6 +2770,7 @@ impl Game {
             .server_world()
             .map(|w| w.groups.clone())
             .unwrap_or_else(|| rustudio_core::collision_groups::shared_from_place(&self.doc));
+        rustudio_engine::runtime::domains::services::set_keep_game_settings(self.keep_game_settings);
         let mut side = match new_side(RunMode::Play, Side::Client, true, signal_mode) {
             Ok(c) => c,
             Err(e) => {
@@ -8307,6 +8312,9 @@ impl Game {
             if !gamepads.inputs.is_empty() {
                 rustudio_engine::gui::share().selection_visible = true;
             }
+            if rustudio_engine::runtime::domains::gui_input::validate_selection(&rt.lua) {
+                rt.dispatch();
+            }
             for input in &gamepads.inputs {
                 ev(
                     input.state,
@@ -12399,6 +12407,185 @@ mod autoplay_sound_tests {
         }
     }
 
+    /// Studio Sound playback & channel lifecycle parity:
+    /// - `Sound:Resume()` on a fresh or stopped Sound starts playback from its
+    ///   current `TimePosition` (Aquarius's music controller starts every zone
+    ///   track with `:Resume()` without ever calling `:Play()`).
+    /// - `Resume()` while playing, `Pause()` while paused, and `Stop()` while
+    ///   stopped/paused are no-ops (no events, no work queued).
+    /// - `Pause()` and `Stop()` release the audio channel and disconnect
+    ///   per-frame tracking (0 active voices and 0 tracked entries while idle),
+    ///   while `Pause()` preserves `TimePosition` for the next `Resume()`.
+    #[test]
+    fn sound_resume_starts_playback_and_pause_releases_channel() {
+        let dir = rustudio_core::assets::content_dir().join("sounds");
+        let _ = std::fs::create_dir_all(&dir);
+        let rate = 8000u32;
+        let samples = rate * 2; // 2 s silent 16-bit mono WAV
+        let data_len = samples * 2;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(44 + data_len as usize, 0);
+        let fname = "resume-parity-probe.wav";
+        std::fs::write(dir.join(fname), &wav).expect("write probe wav");
+
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        game.play.as_mut().unwrap().game.init_silent_audio();
+        let ctx = egui::Context::default();
+        let id = format!("rbxasset://sounds/{fname}");
+
+        // Fresh Sound started via Resume() (never Play()).
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                &format!(
+                    r#"
+                    local SS = game:GetService("SoundService")
+                    local s = Instance.new("Sound")
+                    s.Name = "Music"
+                    s.SoundId = "{id}"
+                    s.Looped = true
+                    s.Volume = 0
+                    s.Parent = SS
+                    _G.evs = {{}}
+                    for _, ev in {{ "Played", "Paused", "Resumed", "Stopped" }} do
+                        s[ev]:Connect(function() table.insert(_G.evs, ev) end)
+                    end
+                    s:Pause()  -- no-op while not playing
+                    s:Stop()   -- no-op while not playing
+                    s:Resume() -- starts from 0
+                    s:Resume() -- no-op while already playing
+                    assert(s.Playing and s.IsPlaying and not s.IsPaused)
+                    assert(table.concat(_G.evs, ",") == "Resumed", "got: " .. table.concat(_G.evs, ","))
+                    "#
+                ),
+            ),
+            None
+        );
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        {
+            let g = &game.play.as_ref().unwrap().game;
+            assert_eq!(g.audio_voices(), 1, "fresh Sound:Resume() must start an audio voice");
+            assert_eq!(g.active_track_count(), 1);
+            assert_eq!(g.audio_starts_by_id.get(&id).copied().unwrap_or(0), 1);
+        }
+
+        // Let playback advance, then Pause() and verify channel + track release.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local s = game:GetService("SoundService").Music
+                assert(s.TimePosition > 0.02, "TimePosition did not advance: " .. tostring(s.TimePosition))
+                _G.pausedAt = s.TimePosition
+                s:Pause()
+                s:Pause() -- no-op
+                s:Stop()  -- no-op while paused
+                assert(not s.Playing and not s.IsPlaying and s.IsPaused)
+                assert(math.abs(s.TimePosition - _G.pausedAt) < 1e-4, "Pause/no-op Stop changed TimePosition")
+                assert(table.concat(_G.evs, ",") == "Resumed,Paused", "got: " .. table.concat(_G.evs, ","))
+                "#,
+            ),
+            None
+        );
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        {
+            let g = &game.play.as_ref().unwrap().game;
+            assert_eq!(g.audio_voices(), 0, "Pause() must release the audio voice");
+            assert_eq!(g.active_track_count(), 0, "Pause() must disconnect per-frame tracking");
+        }
+
+        // Resume() picks up from the saved paused TimePosition.
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local s = game:GetService("SoundService").Music
+                s:Resume()
+                assert(s.Playing and s.IsPlaying and not s.IsPaused)
+                assert(s.TimePosition >= _G.pausedAt - 1e-4, "Resume lost paused position")
+                assert(table.concat(_G.evs, ",") == "Resumed,Paused,Resumed", "got: " .. table.concat(_G.evs, ","))
+                "#,
+            ),
+            None
+        );
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        {
+            let g = &game.play.as_ref().unwrap().game;
+            assert_eq!(g.audio_voices(), 1);
+            assert_eq!(g.active_track_count(), 1);
+            assert_eq!(g.audio_starts_by_id.get(&id).copied().unwrap_or(0), 2);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local s = game:GetService("SoundService").Music
+                assert(s.TimePosition >= _G.pausedAt - 1e-4, "Audio position jumped back after Resume: " .. tostring(s.TimePosition))
+                -- Play() while already playing restarts from 0 without firing Played again.
+                s:Play()
+                assert(s.TimePosition < 0.05, "Play() while playing must restart from 0")
+                assert(table.concat(_G.evs, ",") == "Resumed,Paused,Resumed", "Play() while playing must not fire Played: " .. table.concat(_G.evs, ","))
+                s:Stop()
+                assert(not s.Playing and not s.IsPlaying and s.IsPaused and s.TimePosition == 0)
+                assert(table.concat(_G.evs, ",") == "Resumed,Paused,Resumed,Stopped", "got: " .. table.concat(_G.evs, ","))
+                "#,
+            ),
+            None
+        );
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        {
+            let g = &game.play.as_ref().unwrap().game;
+            assert_eq!(g.audio_voices(), 0, "Stop() must release the audio voice");
+            assert_eq!(g.active_track_count(), 0, "Stop() must disconnect per-frame tracking");
+        }
+
+        // Set TimePosition while stopped, then Resume() starts from that offset.
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local s = game:GetService("SoundService").Music
+                s.TimePosition = 0.5
+                s:Resume()
+                assert(s.Playing and s.IsPlaying and s.TimePosition >= 0.5 - 1e-4)
+                "#,
+            ),
+            None
+        );
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        {
+            let g = &game.play.as_ref().unwrap().game;
+            assert_eq!(g.audio_voices(), 1);
+            assert_eq!(g.active_track_count(), 1);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local s = game:GetService("SoundService").Music
+                assert(s.TimePosition >= 0.5 - 1e-4, "Resume after Stop+TimePosition started at: " .. tostring(s.TimePosition))
+                "#,
+            ),
+            None
+        );
+        let _ = std::fs::remove_file(dir.join(fname));
+    }
+
     /// `trim_play_memory` is called from the host frame loop while the client
     /// DataModel is in `self.doc` (`shown_front()`). It must swap the server
     /// document back to front before entering `with_side`, otherwise the client
@@ -12914,5 +13101,88 @@ mod autoplay_sound_tests {
             "#),
             None
         );
+    }
+
+    #[test]
+    fn first_play_hydrates_persisted_saved_quality_level() {
+        use rustudio_engine::runtime::domains::services;
+
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                services::set_test_ugs_settings_file(None);
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(self.0.with_extension("json.tmp"));
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "rustudio-test-ugs-quality-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            r#"{"SavedQualityLevel":{"enum":"SavedQualitySetting","value":10}}"#,
+        )
+        .unwrap();
+        let _guard = Guard(path.clone());
+        services::set_test_ugs_settings_file(Some(path.clone()));
+        // Simulate a fresh Rustudio launch where KEEP_UGS_PERSIST starts false.
+        services::set_keep_game_settings(false);
+
+        let mut game = Game::new(None);
+        game.keep_game_settings = true;
+        game.start_play(RunMode::Play, &mut (), false, None);
+
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local ugs = UserSettings():GetService("UserGameSettings")
+                assert(
+                    ugs.SavedQualityLevel == Enum.SavedQualitySetting.QualityLevel10,
+                    "expected QualityLevel10 on first Play, got " .. tostring(ugs.SavedQualityLevel)
+                )
+                "#,
+            ),
+            None
+        );
+        assert_eq!(rustudio_engine::gui::share().saved_quality, Some(10));
+
+        // Updating SavedQualityLevel persists to disk and survives the next Play.
+        assert_eq!(
+            game.run_luau_as(
+                Side::Client,
+                r#"
+                UserSettings():GetService("UserGameSettings").SavedQualityLevel =
+                    Enum.SavedQualitySetting.QualityLevel7
+                "#,
+                rustudio_engine::runtime::security::CORE,
+            ),
+            None
+        );
+        game.stop_play(&mut ());
+        services::set_keep_game_settings(false);
+
+        game.start_play(RunMode::Play, &mut (), false, None);
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local ugs = UserSettings():GetService("UserGameSettings")
+                assert(
+                    ugs.SavedQualityLevel == Enum.SavedQualitySetting.QualityLevel7,
+                    "expected QualityLevel7 on next Play, got " .. tostring(ugs.SavedQualityLevel)
+                )
+                "#,
+            ),
+            None
+        );
+        assert_eq!(rustudio_engine::gui::share().saved_quality, Some(7));
+        game.stop_play(&mut ());
     }
 }

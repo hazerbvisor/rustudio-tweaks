@@ -4451,13 +4451,32 @@ fn sync_ugs_side_effects(lua: &Lua, r: Ref, key: &str, v: &Value) -> mlua::Resul
 
 static KEEP_UGS_PERSIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    static TEST_UGS_SETTINGS_FILE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Enable disk persistence of UserGameSettings (`user-game-settings.json`) for
 /// interactive Play sessions (`Game::keep_game_settings`).
 pub fn set_keep_game_settings(on: bool) {
     KEEP_UGS_PERSIST.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Test-only thread-local override for `user-game-settings.json`. Unlike
+/// `RUSTUDIO_GAME_SETTINGS_FILE`, this still honors `KEEP_UGS_PERSIST` so tests
+/// can verify the exact `set_keep_game_settings` + hydration lifecycle without
+/// touching the user's real config directory.
+#[doc(hidden)]
+pub fn set_test_ugs_settings_file(path: Option<std::path::PathBuf>) {
+    TEST_UGS_SETTINGS_FILE.with(|cell| *cell.borrow_mut() = path);
+}
+
 fn ugs_settings_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = TEST_UGS_SETTINGS_FILE.with(|cell| cell.borrow().clone()) {
+        return KEEP_UGS_PERSIST
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some(p);
+    }
     if cfg!(test) || std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some() {
         return None;
     }
@@ -4554,7 +4573,10 @@ fn persist_ugs_prop(key: &str, v: &Value) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(text) = serde_json::to_string_pretty(&map) {
-        let _ = std::fs::write(&path, text);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
