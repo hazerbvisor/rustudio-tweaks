@@ -4940,7 +4940,12 @@ local function prune()
         while c ~= nil and not isa(c, "InputContext") do c = c.Parent end
         if s ~= zero_of(a.Type) and (not action_live(a) or (r and (c ~= r.ctx or under_gui(a) ~= r.gui))) then held[#held + 1] = a end
     end
-    for _, a in held do set_state(a, zero_of(a.Type)) end
+    -- Its press record goes with it: a key pressed later is a new press,
+    -- not one tied to the context it was fired under.
+    for _, a in held do
+        action_press[a] = nil
+        set_state(a, zero_of(a.Type))
+    end
     -- Entries of actions that left the DOM (destroyed with their context)
     -- drop only after the release above has fired their Released.
     drop_gone(action_state, action_press)

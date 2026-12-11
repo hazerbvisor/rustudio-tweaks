@@ -845,8 +845,9 @@ struct State {
     streams: Streams,
     /// DataModel:DefineFastFlag and friends (services_core.rs).
     fast_flags: core_members::FastFlags,
-    /// Services explicitly created via GetService in this session.
-    created_services: HashSet<String>,
+    /// Services explicitly created via GetService in this session (their
+    /// Refs, which no other session's DataModel has: kept across frames).
+    created_services: HashSet<Ref>,
     /// Whether Chat:FilterStringAsync / FilterStringForBroadcast already emitted the client deprecation warning.
     chat_filter_warned: bool,
     /// True when started via `Game::start_play` (`wrap_post_bind`), enabling
@@ -1949,7 +1950,6 @@ pub fn on_enter(lua: &Lua) {
     let len = lua.app_data_ref::<World>().map(|w| w.output.len()).unwrap_or(0);
     if let Some(mut st) = lua.app_data_mut::<State>() {
         st.seen = len;
-        st.created_services.clear();
     }
     super::world::on_enter(lua);
     utf8_norm::ensure_installed(lua);
@@ -2724,13 +2724,14 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
             return Err(rt_err("The current thread cannot create 'NetworkClient' (lacking capability Plugin)"));
         }
     }
-    let was_created = lua
-        .app_data_ref::<State>()
-        .is_some_and(|st| st.created_services.contains(c));
     let existing = {
         let w = world(lua)?;
         w.d().find_child(dm, c)
     };
+    let was_created = existing.is_some_and(|r| {
+        lua.app_data_ref::<State>()
+            .is_some_and(|st| st.created_services.contains(&r))
+    });
     if method == "FindService" {
         if is_starting_service(side, c) {
             let r = match existing {
@@ -2764,7 +2765,7 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
     if let Some(r) = existing {
         if method == "GetService" {
             if let Some(mut st) = lua.app_data_mut::<State>() {
-                st.created_services.insert(c.to_string());
+                st.created_services.insert(r);
             }
         }
         return ok(inst_value(lua, r)?);
@@ -2799,7 +2800,7 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
     let r = ensure_dm_service(lua, dm, c)?;
     if method == "GetService" {
         if let Some(mut st) = lua.app_data_mut::<State>() {
-            st.created_services.insert(c.to_string());
+            st.created_services.insert(r);
         }
     }
     ok(inst_value(lua, r)?)
@@ -2932,14 +2933,19 @@ fn text_filter_string_async(lua: &Lua, args: &MultiValue, translated: bool) -> m
             }
         }
         let uid = crate::runtime::ext::cast_int64_arg(&arg(args, 2), 2)?;
-        let _text = crate::runtime::ext::cast_bytes_param(lua, &arg(args, 1), 1, false)?;
+        let text = crate::runtime::ext::cast_bytes_param(lua, &arg(args, 1), 1, false)?;
         if world(lua)?.side != Side::Server && world(lua)?.mode != RunMode::Edit {
             return Err(rt_err("Must only be called from server scripts"));
         }
         if !player_connected(lua, uid)? {
             return Err(rt_err("The sender must be connected to the current server"));
         }
-        return ok(Value::Nil);
+        // A TextFilterTranslatedResult whose SourceText is the text's
+        // TextFilterResult [API dump] (web_social.rs reads SourceText).
+        let source = text_filter_result(lua, &text, uid)?;
+        let r = crate::runtime::ext::create_any(lua, "TextFilterTranslatedResult")?;
+        filter_state(lua)?.raw_set(format!("filter:{r:?}:SourceText"), inst_value(lua, source)?)?;
+        return ok(inst_value(lua, r)?);
     }
     // (string, int64, Enum.TextFilterContext?) cast last to first.
     let _ctx = cast_text_filter_context(&arg(args, 3))?;
@@ -2951,18 +2957,29 @@ fn text_filter_string_async(lua: &Lua, args: &MultiValue, translated: bool) -> m
     if !player_connected(lua, uid)? {
         return Err(rt_err("The sender must be connected to the current server"));
     }
-    let r = crate::runtime::ext::create_any(lua, "TextFilterResult")?;
-    let ws_tbl: Table = match lua.named_registry_value::<Table>("web_social.teleport") {
-        Ok(t) => t,
+    let r = text_filter_result(lua, &text, uid)?;
+    ok(inst_value(lua, r)?)
+}
+
+/// web_social's table, where a filter result's text and sender live.
+fn filter_state(lua: &Lua) -> mlua::Result<Table> {
+    match lua.named_registry_value::<Table>("web_social.teleport") {
+        Ok(t) => Ok(t),
         Err(_) => {
             let t = lua.create_table()?;
             lua.set_named_registry_value("web_social.teleport", t.clone())?;
-            t
+            Ok(t)
         }
-    };
-    ws_tbl.raw_set(format!("filter:{r:?}:text"), lua.create_string(&text)?)?;
+    }
+}
+
+/// A TextFilterResult holding `text` from `uid`.
+fn text_filter_result(lua: &Lua, text: &[u8], uid: i64) -> mlua::Result<Ref> {
+    let r = crate::runtime::ext::create_any(lua, "TextFilterResult")?;
+    let ws_tbl = filter_state(lua)?;
+    ws_tbl.raw_set(format!("filter:{r:?}:text"), lua.create_string(text)?)?;
     ws_tbl.raw_set(format!("filter:{r:?}:sender"), uid)?;
-    ok(inst_value(lua, r)?)
+    Ok(r)
 }
 
 fn check_player_object_arg(lua: &Lua, v: &Value, arg_idx: usize) -> mlua::Result<Ref> {
@@ -3417,11 +3434,30 @@ pub mod perf {
         Mutex::new([VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new()]);
     static NET_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(test)]
+    thread_local! {
+        /// This thread's bytes in `NET`'s order (tests: other tests' traffic
+        /// and the clock don't reach it).
+        static THREAD_NET: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    }
+
+    /// Bytes `net` has counted on this thread so far.
+    #[cfg(test)]
+    pub fn thread_bytes(to_client: bool, physics: bool) -> u64 {
+        THREAD_NET.with(|t| t.get()[(!to_client as usize) * 2 + physics as usize])
+    }
+
     pub fn net(to_client: bool, physics: bool, bytes: u64) {
         if bytes == 0 {
             return;
         }
         NET_TOTAL.fetch_add(bytes, Relaxed);
+        #[cfg(test)]
+        THREAD_NET.with(|t| {
+            let mut n = t.get();
+            n[(!to_client as usize) * 2 + physics as usize] += bytes;
+            t.set(n);
+        });
         if rustudio_core::profiler::active() {
             use rustudio_core::profiler::{rate, Cat, Unit};
             let name = match (to_client, physics) {
@@ -4958,6 +4994,53 @@ mod offline_data_model_tests {
             )
             .exec()
             .unwrap();
+        runtime.leave();
+    }
+
+    /// FindService returns a service GetService made, also in a later frame
+    /// [verified: Studio 0.750, GeometryService: FindService was nil before
+    /// GetService and the same instance after task.wait(1)].
+    #[test]
+    fn find_service_keeps_finding_a_service_get_service_made() {
+        let runtime = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        runtime.enter(w);
+        runtime.bind_globals().unwrap();
+        runtime.lua.load(r#"
+            assert(game:FindService("HapticService") == nil, "not made yet")
+            _G.made = game:GetService("HapticService")
+        "#).exec().unwrap();
+        // The next frame.
+        let w = runtime.leave();
+        runtime.enter(w);
+        let found: bool = runtime.lua.load(r#"return game:FindService("HapticService") == _G.made"#).eval().unwrap();
+        assert!(found);
+        runtime.leave();
+    }
+
+    /// TextService:FilterAndTranslateStringAsync returns a
+    /// TextFilterTranslatedResult whose SourceText is the filtered text's
+    /// TextFilterResult [API dump: the method returns
+    /// TextFilterTranslatedResult; as before #147].
+    #[test]
+    fn filter_and_translate_string_async_returns_a_translated_result() {
+        use rbx_dom_weak::{types::Variant, InstanceBuilder};
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap();
+        doc.dom.insert(players, InstanceBuilder::new("Player").with_name("P1").with_property("UserId", Variant::Int64(1)));
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc, RunMode::Run));
+        runtime.bind_globals().unwrap();
+        // (the methods a Play session's server answers with)
+        super::wrap_post_bind(&runtime.lua).unwrap();
+        let got: String = runtime.lua.load(r#"
+            local r = game:GetService("TextService"):FilterAndTranslateStringAsync("hi", 1, { "es-es" })
+            if r == nil then return "nil" end
+            return r.ClassName .. "|" .. r.SourceText.ClassName .. "|" .. r.SourceText:GetNonChatStringForBroadcastAsync()
+        "#).eval().unwrap();
+        assert_eq!(got, "TextFilterTranslatedResult|TextFilterResult|hi");
         runtime.leave();
     }
 

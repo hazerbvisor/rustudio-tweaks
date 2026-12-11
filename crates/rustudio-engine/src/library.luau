@@ -1513,6 +1513,17 @@ local function cas_bind(self, at_priority, name_arg, fn_arg, touch_arg, ...)
         table.insert(inputs, hk)
     end
     cas_unbind(self, name)
+    -- A Cancel callback that bound this name again: this bind replaces
+    -- that entry too (one action per name), so none is left behind.
+    local rebound = actions[name]
+    if rebound then
+        for i = 1, #action_list do
+            if action_list[i] == rebound then
+                table.remove(action_list, i)
+                break
+            end
+        end
+    end
     action_seq += 1
     local owner = if rs_get_script_owner and type(fn) == "function" then rs_get_script_owner(fn) else 0
     local entry = {

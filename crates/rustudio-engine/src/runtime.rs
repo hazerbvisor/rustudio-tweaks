@@ -2258,6 +2258,15 @@ pub(super) fn prop_hidden_from_scripts(class: &str, name: &str) -> bool {
         })
 }
 
+/// A property the reflection database hides (Scriptability::None) that game
+/// scripts read anyway: only Instance.Capabilities, the one checked
+/// [verified: Studio 0.750, a Script and a LocalScript read a
+/// SecurityCapabilities]. Instance is the API dump's only class with a
+/// Capabilities member.
+fn script_reads_hidden_prop(name: &str) -> bool {
+    name == "Capabilities"
+}
+
 fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>, bool)> {
     // Decal.ColorMapContent is a non-serialized view of the stored texture.
     // Route it through the real Content property, not the string-valued stub.
@@ -4519,7 +4528,7 @@ fn prop_get_plain(
     // Instance.Attributes): a child of that name answers, as in Studio.
     // A game's `require(Packages.Attributes)` got nil here and its
     // whole player setup failed (2026-11-21).
-    if prop.is_some_and(|p| p.hidden) && !security::internal(lua) {
+    if prop.is_some_and(|p| p.hidden) && !security::internal(lua) && !script_reads_hidden_prop(key) {
         return Ok(None);
     }
     let (enum_name, value, defaulted) = match prop {
@@ -15980,6 +15989,86 @@ mod tests {
                 assert(instance.CameraMinZoomDistance == 10 and instance.CameraMaxZoomDistance == 25)
             end
         "#).exec().unwrap();
+    }
+
+    /// A Cancel callback that binds its own name again while BindAction
+    /// replaces it leaves one action of that name, which UnbindAction
+    /// removes (as before #147).
+    #[test]
+    fn a_cancel_callback_rebinding_its_name_leaves_no_stale_action() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local CAS = game:GetService("ContextActionService")
+            local once = true
+            local function f(_, state)
+                if state == Enum.UserInputState.Cancel and once then
+                    once = false
+                    CAS:BindAction("A", f, false)
+                end
+            end
+            CAS:BindAction("A", f, false)
+            CAS:BindAction("A", f, false)
+            CAS:UnbindAction("A")
+            assert(next(CAS:GetBoundActionInfo("A")) == nil, "GetBoundActionInfo")
+            assert(CAS:GetAllBoundActionInfo().A == nil, "GetAllBoundActionInfo still lists A")
+        "#).exec().unwrap();
+    }
+
+    /// A Bool action released because it moved to another InputContext reads
+    /// true while its key is held afterwards, and a later tree change doesn't
+    /// release it (as before #147: Pressed and StateChanged(true) fire, so
+    /// GetState false contradicted them).
+    #[test]
+    fn an_input_action_released_by_a_context_move_presses_again() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local ctx1 = Instance.new("InputContext", workspace)
+            local ctx2 = Instance.new("InputContext", workspace)
+            local a = Instance.new("InputAction")
+            a.Type = Enum.InputActionType.Bool
+            Instance.new("InputBinding", a).KeyCode = Enum.KeyCode.Space
+            a.Parent = ctx1
+            _G.a, _G.ctx2, _G.log = a, ctx2, {}
+            a.Released:Connect(function() table.insert(_G.log, "Released") end)
+        "#).exec().unwrap();
+        rt.step(1.0 / 60.0);
+        rt.lua.load("_G.a:Fire(true) _G.a.Parent = _G.ctx2").exec().unwrap();
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"
+            assert(_G.a:GetState() == false, "the move released it")
+            _G.log = {}
+            __rs_input_event("Begin", "Keyboard", "Space", 0, 0, 0, 0, 0, false)
+            assert(_G.a:GetState() == true, "Space held")
+            Instance.new("Part", workspace)
+        "#).exec().unwrap();
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"
+            assert(_G.a:GetState() == true and #_G.log == 0, `after a tree change: {_G.a:GetState()} {table.concat(_G.log, ",")}`)
+        "#).exec().unwrap();
+    }
+
+    /// Instance.Capabilities reads from a game script as a
+    /// SecurityCapabilities [verified: Studio 0.750, Script and LocalScript].
+    #[test]
+    fn a_game_script_reads_instance_capabilities() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let got: String = security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load(r#"
+                local f, m = Instance.new("Folder"), Instance.new("Model")
+                return typeof(f.Capabilities) .. " " .. typeof(m.Capabilities)
+            "#).set_name("=Workspace.Script").eval()
+        }).unwrap();
+        assert_eq!(got, "SecurityCapabilities SecurityCapabilities");
     }
 
     #[test]
