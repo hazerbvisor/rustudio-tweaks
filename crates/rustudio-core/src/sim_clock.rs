@@ -33,6 +33,7 @@ static FIXED: OnceLock<Fixed> = OnceLock::new();
 /// 2026-01-01 00:00:00 UTC.
 const FIXED_EPOCH: f64 = 1_767_225_600.0;
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Turns simulated time on (once, at startup, before any clock is read).
 pub fn enable(dt: f64) {
@@ -41,16 +42,22 @@ pub fn enable(dt: f64) {
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(FIXED_EPOCH);
     let _ = FIXED.set(Fixed { dt, base: Instant::now(), epoch });
+    ACTIVE.store(true, Ordering::Relaxed);
+}
+
+/// Temporarily switches simulated time on or off after `enable` (used by
+/// probes that spin on wall-clock `os.clock()` without yielding).
+pub fn set_active(on: bool) {
+    ACTIVE.store(on, Ordering::Relaxed);
 }
 
 pub fn on() -> bool {
-    FIXED.get().is_some()
+    FIXED.get().is_some() && ACTIVE.load(Ordering::Relaxed)
 }
 
 pub fn dt() -> Option<f32> {
-    FIXED.get().map(|f| f.dt as f32)
+    on().then(|| FIXED.get().unwrap().dt as f32)
 }
-
 /// One frame's step of simulated time (no-op on the wall clock).
 pub fn advance() {
     if on() {
@@ -68,15 +75,17 @@ fn wall_epoch() -> f64 {
 
 /// `Instant::now()`, or the start plus simulated time.
 pub fn now() -> Instant {
-    match FIXED.get() {
-        Some(f) => f.base + Duration::from_secs_f64(sim_secs(f)),
-        None => Instant::now(),
+    if on() {
+        let f = FIXED.get().unwrap();
+        f.base + Duration::from_secs_f64(sim_secs(f))
+    } else {
+        Instant::now()
     }
 }
 
 /// Simulated seconds so far (None on the wall clock).
 pub fn seconds() -> Option<f64> {
-    FIXED.get().map(sim_secs)
+    on().then(|| sim_secs(FIXED.get().unwrap()))
 }
 
 /// Time since `t` (an instant from `now`).
@@ -86,9 +95,11 @@ pub fn since(t: Instant) -> Duration {
 
 /// Seconds since the Unix epoch (wall, or epoch + simulated time).
 pub fn epoch_secs() -> f64 {
-    match FIXED.get() {
-        Some(f) => f.epoch + sim_secs(f),
-        None => wall_epoch(),
+    if on() {
+        let f = FIXED.get().unwrap();
+        f.epoch + sim_secs(f)
+    } else {
+        wall_epoch()
     }
 }
 

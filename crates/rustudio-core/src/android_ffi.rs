@@ -14,6 +14,9 @@ use jni_sys::{jclass, jfloatArray, jint, jobject, jstring, JNIEnv, JavaVM, JNI_E
 struct AndroidRuntime {
     vm: *mut JavaVM,
     activity: jobject,
+    /// Cached global reference to `RustudioActivity`'s `jclass` so JNI calls
+    /// never repeat `GetObjectClass` + `DeleteLocalRef`.
+    class: jclass,
     files_dir: PathBuf,
     cache_dir: PathBuf,
     resource_dir: PathBuf,
@@ -21,11 +24,16 @@ struct AndroidRuntime {
 
 impl Drop for AndroidRuntime {
     fn drop(&mut self) {
-        if !self.vm.is_null() && !self.activity.is_null() {
+        if !self.vm.is_null() {
             unsafe {
                 let _ = with_env_raw(self.vm, |env| {
                     if let Some(del) = (**env).DeleteGlobalRef {
-                        del(env, self.activity);
+                        if !self.activity.is_null() {
+                            del(env, self.activity);
+                        }
+                        if !self.class.is_null() {
+                            del(env, self.class as jobject);
+                        }
                     }
                     clear_exc(env);
                 });
@@ -34,14 +42,29 @@ impl Drop for AndroidRuntime {
     }
 }
 
-// SAFETY: `JavaVM` is process-global and thread-safe; `activity` is a JNI global
-// reference valid for the lifetime of the activity.
+// SAFETY: `JavaVM` is process-global and thread-safe; `activity` and `class`
+// are JNI global references valid for the lifetime of the activity.
 unsafe impl Send for AndroidRuntime {}
 unsafe impl Sync for AndroidRuntime {}
 
 static RUNTIME: RwLock<Option<Arc<AndroidRuntime>>> = RwLock::new(None);
 static SMALLEST_WIDTH_DP_BITS: AtomicU32 = AtomicU32::new(0);
 static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
+/// Push-updated from `RustudioActivity`'s `OnApplyWindowInsetsListener` /
+/// `OnGlobalLayoutListener` (and seeded on `init`/`resumed`) so per-frame
+/// inset/IME queries are pure atomic loads with zero JNI overhead.
+static SAFE_INSETS_DP_BITS: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static IME_HEIGHT_DP_BITS: AtomicU32 = AtomicU32::new(0);
+static INPUT_BLURRED: AtomicBool = AtomicBool::new(false);
+static HAS_IME_EVENTS: AtomicBool = AtomicBool::new(false);
+static HAS_PENDING_OPEN: AtomicBool = AtomicBool::new(true);
+static HAS_HARDWARE_KEYBOARD: AtomicBool = AtomicBool::new(false);
+static HARDWARE_KEYBOARD_CHECKED: AtomicBool = AtomicBool::new(false);
 
 /// Initializes (or re-initializes on Activity recreation) the Android runtime
 /// bridge from `android_main`.
@@ -60,30 +83,51 @@ pub unsafe fn init(
         return;
     }
     let vm_ptr = vm as *mut JavaVM;
-    let global_activity = with_env_raw(vm_ptr, |env| {
-        let Some(new_global) = (**env).NewGlobalRef else {
-            return std::ptr::null_mut();
+    let (global_activity, global_class) = with_env_raw(vm_ptr, |env| {
+        let (Some(new_global), Some(get_class)) = ((**env).NewGlobalRef, (**env).GetObjectClass) else {
+            return (std::ptr::null_mut(), std::ptr::null_mut());
         };
-        let g = new_global(env, activity as jobject);
-        clear_exc(env);
-        g
+        let g_act = new_global(env, activity as jobject);
+        if clear_exc(env) || g_act.is_null() {
+            return (std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        let local_cls = get_class(env, g_act);
+        if clear_exc(env) || local_cls.is_null() {
+            if let Some(del) = (**env).DeleteGlobalRef {
+                del(env, g_act);
+            }
+            return (std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        let g_cls = new_global(env, local_cls as jobject) as jclass;
+        delete_local_ref(env, local_cls as jobject);
+        if clear_exc(env) || g_cls.is_null() {
+            if let Some(del) = (**env).DeleteGlobalRef {
+                del(env, g_act);
+            }
+            return (std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        (g_act, g_cls)
     })
-    .unwrap_or(std::ptr::null_mut());
+    .unwrap_or((std::ptr::null_mut(), std::ptr::null_mut()));
 
-    if global_activity.is_null() {
+    if global_activity.is_null() || global_class.is_null() {
         return;
     }
     let prev = RUNTIME.write().ok().and_then(|mut slot| {
         slot.replace(Arc::new(AndroidRuntime {
             vm: vm_ptr,
             activity: global_activity,
+            class: global_class,
             files_dir,
             cache_dir,
             resource_dir,
         }))
     });
     SMALLEST_WIDTH_DP_BITS.store(0, Ordering::Relaxed);
+    HAS_PENDING_OPEN.store(true, Ordering::Release);
+    HARDWARE_KEYBOARD_CHECKED.store(false, Ordering::Release);
     drop(prev);
+    refresh_window_metrics();
 }
 
 pub fn files_dir() -> Option<PathBuf> {
@@ -152,19 +196,7 @@ unsafe fn with_env_raw<R>(vm: *mut JavaVM, f: impl FnOnce(*mut JNIEnv) -> R) -> 
 
 fn with_activity<R>(f: impl FnOnce(*mut JNIEnv, jobject, jclass) -> R) -> Option<R> {
     let rt = RUNTIME.read().ok()?.as_ref().map(Arc::clone)?;
-    unsafe {
-        with_env_raw(rt.vm, |env| {
-            let get_class = (**env).GetObjectClass?;
-            let cls = get_class(env, rt.activity);
-            if cls.is_null() || clear_exc(env) {
-                return None;
-            }
-            let res = f(env, rt.activity, cls);
-            delete_local_ref(env, cls);
-            Some(res)
-        })
-        .flatten()
-    }
+    unsafe { with_env_raw(rt.vm, |env| f(env, rt.activity, rt.class)) }
 }
 
 unsafe fn new_jstring(env: *mut JNIEnv, s: &str) -> jstring {
@@ -316,7 +348,46 @@ fn call_string(method: &str) -> Option<String> {
     .flatten()
 }
 
-pub fn safe_insets_dp() -> [f32; 4] {
+/// Called from `RustudioActivity` via JNI whenever safe cutouts or IME height change.
+pub fn on_window_metrics(l: f32, t: f32, r: f32, b: f32, ime_h: f32) {
+    SAFE_INSETS_DP_BITS[0].store(l.max(0.0).to_bits(), Ordering::Relaxed);
+    SAFE_INSETS_DP_BITS[1].store(t.max(0.0).to_bits(), Ordering::Relaxed);
+    SAFE_INSETS_DP_BITS[2].store(r.max(0.0).to_bits(), Ordering::Relaxed);
+    SAFE_INSETS_DP_BITS[3].store(b.max(0.0).to_bits(), Ordering::Relaxed);
+    IME_HEIGHT_DP_BITS.store(ime_h.max(0.0).to_bits(), Ordering::Relaxed);
+}
+
+/// Called from `RustudioActivity` via JNI when the OS soft keyboard closes externally.
+pub fn on_input_blurred() {
+    INPUT_BLURRED.store(true, Ordering::Release);
+}
+
+/// Called from `RustudioActivity` via JNI when an IME event is enqueued.
+pub fn on_ime_events_dirty() {
+    HAS_IME_EVENTS.store(true, Ordering::Release);
+}
+
+/// Called from `RustudioActivity` via JNI when an incoming `ACTION_VIEW` file arrives.
+pub fn on_pending_open_dirty() {
+    HAS_PENDING_OPEN.store(true, Ordering::Release);
+}
+
+/// Called from `RustudioActivity` via JNI when hardware keyboard state changes.
+pub fn on_hardware_keyboard_changed(active: bool) {
+    HAS_HARDWARE_KEYBOARD.store(active, Ordering::Relaxed);
+    HARDWARE_KEYBOARD_CHECKED.store(true, Ordering::Release);
+}
+
+/// Pulls safe insets and IME height from Java once (called on init/resume).
+pub fn refresh_window_metrics() {
+    let insets = poll_safe_insets_dp_jni();
+    let ime_h = call_float("getImeHeightDp").max(0.0);
+    on_window_metrics(insets[0], insets[1], insets[2], insets[3], ime_h);
+    let hw_kb = call_bool("hasHardwareKeyboard");
+    on_hardware_keyboard_changed(hw_kb);
+}
+
+fn poll_safe_insets_dp_jni() -> [f32; 4] {
     with_activity(|env, act, cls| unsafe {
         let (Some(get_mid), Some(call), Some(get_len), Some(get_region)) = (
             (**env).GetMethodID,
@@ -345,19 +416,30 @@ pub fn safe_insets_dp() -> [f32; 4] {
     .unwrap_or([0.0; 4])
 }
 
+pub fn safe_insets_dp() -> [f32; 4] {
+    [
+        f32::from_bits(SAFE_INSETS_DP_BITS[0].load(Ordering::Relaxed)),
+        f32::from_bits(SAFE_INSETS_DP_BITS[1].load(Ordering::Relaxed)),
+        f32::from_bits(SAFE_INSETS_DP_BITS[2].load(Ordering::Relaxed)),
+        f32::from_bits(SAFE_INSETS_DP_BITS[3].load(Ordering::Relaxed)),
+    ]
+}
+
 pub fn ime_height_dp() -> f32 {
-    call_float("getImeHeightDp").max(0.0)
+    f32::from_bits(IME_HEIGHT_DP_BITS.load(Ordering::Relaxed))
 }
 
 pub fn take_input_blurred() -> bool {
-    call_bool("takeInputBlurred")
+    INPUT_BLURRED.swap(false, Ordering::AcqRel)
 }
 
 pub fn show_keyboard() {
+    INPUT_BLURRED.store(false, Ordering::Release);
     call_void("showKeyboard");
 }
 
 pub fn hide_keyboard() {
+    INPUT_BLURRED.store(false, Ordering::Release);
     call_void("hideKeyboard");
 }
 
@@ -381,12 +463,11 @@ pub fn set_pointer_capture(capture: bool) {
 }
 
 /// Drains queued IME events from `RustudioActivity`'s `ImeBridgeView`.
-/// Each event is prefixed:
-/// - `"T:<utf8>"`: text to insert
-/// - `"B:<count>"`: backspace count
-/// - `"E"`: Enter / Done
-/// - `"K:<name>"`: named key (`tab`, `left`, `right`, `up`, `down`, `esc`)
+/// Zero-JNI fast path when no IME events were enqueued since the last frame.
 pub fn take_ime_events() -> Vec<String> {
+    if !HAS_IME_EVENTS.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
     let Some(raw) = call_string("takeImeEvents") else {
         return Vec::new();
     };
@@ -473,6 +554,9 @@ pub fn memory_stats_mb() -> Option<(u64, u64)> {
 }
 
 pub fn take_pending_open_url() -> Option<PathBuf> {
+    if !HAS_PENDING_OPEN.swap(false, Ordering::AcqRel) {
+        return None;
+    }
     call_string("takePendingOpenPath").map(PathBuf::from)
 }
 
@@ -575,7 +659,12 @@ pub fn is_chromeos() -> bool {
 
 /// Returns `true` when an attached physical QWERTY keyboard is currently active.
 pub fn has_hardware_keyboard() -> bool {
-    call_bool("hasHardwareKeyboard")
+    if HARDWARE_KEYBOARD_CHECKED.load(Ordering::Acquire) {
+        return HAS_HARDWARE_KEYBOARD.load(Ordering::Relaxed);
+    }
+    let active = call_bool("hasHardwareKeyboard");
+    on_hardware_keyboard_changed(active);
+    active
 }
 
 /// Returns the `scenario` extra for a Firebase Test Lab Game Loop launch (default 1).

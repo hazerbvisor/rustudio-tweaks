@@ -540,7 +540,7 @@ pub fn sync_web_text_rects(single_tap: &[[f32; 4]], double_tap: &[[f32; 4]]) {
 }
 
 pub fn set_orientation(mode: u8) {
-    let clamped = mode.min(2);
+    let clamped = mode.min(3);
     ORIENTATION_MODE.store(clamped, Ordering::Relaxed);
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::set_orientation(clamped);
@@ -556,6 +556,7 @@ pub fn orientation_label(mode: u8) -> &'static str {
     match mode {
         1 => "Landscape",
         2 => "Portrait",
+        3 => "Locked",
         _ => "Auto",
     }
 }

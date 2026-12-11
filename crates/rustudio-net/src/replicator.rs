@@ -16,6 +16,7 @@
 
 use rbx_dom_weak::types::Ref;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// Roblox top-level packet ids (the first byte of a message).
 pub mod packet_id {
@@ -1403,11 +1404,12 @@ pub fn decode_ping_packet(frame: &[u8], ping_extra_float: bool) -> Option<PingDa
 #[derive(Default)]
 pub struct Decoder {
     pub schema: Option<Schema>,
-    /// Shared strings by hash (script sources and other blobs).
+    /// Shared strings received from the server on this stream, keyed by hash.
     pub shared: HashMap<[u8; 16], Vec<u8>>,
-    /// Newly inserted shared-string hashes waiting to be synced incrementally
-    /// into `SharedSent` (keeps large-place joins O(N) instead of O(N^2)).
-    new_shared: Vec<[u8; 16]>,
+    /// Shared strings this client has sent to the server on this connection,
+    /// used to resolve `<hash> 0x01` echo markers when the server references a
+    /// string that only this client had sent.
+    sent_shared: Option<Arc<Mutex<crate::writer::SharedSent>>>,
     /// Undecoded tails of the initial-stream stages (records cross chunks).
     stage_buf: HashMap<u8, Vec<u8>>,
     began: bool,
@@ -2110,49 +2112,62 @@ impl Decoder {
         Ok(())
     }
 
-    /// Drains shared-string hashes newly added to `self.shared` since the last
-    /// drain, allowing callers to sync `SharedSent` in O(delta) instead of O(N).
-    pub fn drain_new_shared(&mut self) -> std::vec::Drain<'_, [u8; 16]> {
-        self.new_shared.drain(..)
+    /// Attaches the client → server [`crate::writer::SharedSent`] map so the
+    /// decoder can resolve server `<hash> 0x01` echo markers.
+    pub fn set_sent_shared(&mut self, sent: Arc<Mutex<crate::writer::SharedSent>>) {
+        self.sent_shared = Some(sent);
     }
 
-    pub fn has_new_shared(&self) -> bool {
-        !self.new_shared.is_empty()
-    }
-
-    fn insert_shared(&mut self, hash: [u8; 16], data: Vec<u8>) {
-        if self.shared.insert(hash, data).is_none() {
-            self.new_shared.push(hash);
+    fn resolve_echo_shared(&mut self, hash: [u8; 16]) {
+        if let Some(bytes) = self
+            .sent_shared
+            .as_ref()
+            .and_then(|s| s.lock().ok()?.get(&hash).cloned())
+        {
+            self.shared.insert(hash, bytes);
         }
     }
 
-    /// The inline copy of a shared string after its hash: `<hash> 00
-    /// <varint len> <bytes>`. The server leaves it out when this peer already
-    /// holds the string (a live place, 2026-11-21: a 37-byte frame echoing a Source our
-    /// File Sync had just sent: hash only, then the next item), so it is read
-    /// only when the next 16 bytes repeat the hash.
+    /// The inline copy of a shared string after its hash:
+    /// - `<hash> 00 <varint len> <bytes>`: fresh contents sent by the server.
+    /// - `<hash> 01`: echo marker — the server saw `<hash>` in its received
+    ///   dictionary (this client sent it earlier) and omits the body.
+    /// Once the server has already sent `<hash>` on this stream, it omits the
+    /// inline entry altogether, so it is read only when the next 16 bytes
+    /// repeat the hash.
     fn inline_shared(&mut self, c: &mut Cur, expected: &[u8; 16]) -> R<()> {
         if c.left() < 16 || c.d[c.o..c.o + 16] != expected[..] {
             return Ok(());
         }
         c.take(16)?;
-        if c.u8()? != 0 {
-            return bad("shared-string encoding");
+        match c.u8()? {
+            0 => {
+                let len = c.varint()? as usize;
+                let data = c.take(len)?.to_vec();
+                self.shared.insert(*expected, data);
+                Ok(())
+            }
+            1 => {
+                self.resolve_echo_shared(*expected);
+                Ok(())
+            }
+            _ => bad("shared-string encoding"),
         }
-        let len = c.varint()? as usize;
-        let data = c.take(len)?.to_vec();
-        self.insert_shared(*expected, data);
-        Ok(())
     }
 
     fn shared_strings(&mut self, d: &[u8]) -> R<()> {
         let mut c = Cur::new(d);
         while c.left() > 0 {
             let h: [u8; 16] = c.take(16)?.try_into().unwrap();
-            c.u8()?;
-            let n = c.varint()? as usize;
-            let data = c.take(n)?.to_vec();
-            self.insert_shared(h, data);
+            match c.u8()? {
+                0 => {
+                    let n = c.varint()? as usize;
+                    let data = c.take(n)?.to_vec();
+                    self.shared.insert(h, data);
+                }
+                1 => self.resolve_echo_shared(h),
+                _ => return bad("shared-string encoding"),
+            }
         }
         Ok(())
     }

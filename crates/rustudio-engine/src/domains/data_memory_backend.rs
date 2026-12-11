@@ -22,10 +22,10 @@ local function json(v)return http():JSONEncode(v)end
 local function decode(v)if v==''then return nil end;local ok,result=pcall(http().JSONDecode,http(),v);if ok then return result end;return nil end
 local function q(v)return http():UrlEncode(tostring(v))end
 local function request(method,path,body)
+ if game.PlaceId==0 then error('You must publish this place to use MemoryStoreService.',0)end
  local id=wire.begin(json({method=method,path=path,body=body and json(body)or'',headers={}}),#game:GetService('Players'):GetPlayers())
  repeat task.wait();local done,data,err=wire.poll(id);if done then if err then error(err,0)end;local r=decode(data);return r,decode(r.body)end until false
 end
-local statuses={[1]='InvalidRequest',[2]='InvalidParameter',[3]='AccessDenied',[4]='ItemValueSizeTooLarge',[5]='TotalMemoryOverLimit',[6]='TotalRequestsOverLimit',[0]='Unknown',[7]='Created',[8]='DataUpdateConflict',[9]='NoItemFound',[10]='Success',[11]='OutOfRange',[12]='InsufficientScope',[13]='NotFound',[14]='Aborted',[15]='Cancelled',[16]='Timeout',[17]='Throttled',[18]='InternalError',[19]='DataStructureItemsOverLimit',[20]='DataStructureMemoryOverLimit',[21]='DataStructureRequestsOverLimit',[22]='PartitionRequestsOverLimit'}
 local function checked(r,v)
  if r.status>=200 and r.status<300 then return v end
  if type(v)=='table'and v.message then error((statuses[v.code]or'Unknown')..': '..v.message..(v.correlationId and' RequestId: '..v.correlationId or''),0)end
@@ -36,18 +36,38 @@ local function path(s,suffix,key)
  local p='/ums-service/studio/'..s.kind..'/v1/'..suffix..'?universeId='..game.GameId..'&name='..q(s.name);if key~=nil then p=p..'&key='..q(key)end;return p
 end
 local function expiration(n)if type(n)~='number'or n~=n or n<0 or n>3888000 then error("InvalidExpirationTime: The field 'expiration' time must be between 0 and 3,888,000.",0)end;return math.floor(n)*1000 end
-local function key(k)if k==nil then error('Argument 1 missing or nil',0)end;return tostring(k)end
+local function castStr(v)
+ local t=typeof(v)
+ if t=='string' then return v
+ elseif t=='table' then return '{}'
+ elseif t=='Instance' then return 'Instance'
+ elseif t=='EnumItem' then return v.Name
+ else return tostring(v) end
+end
+local function key(k)if k==nil then error('Argument 1 missing or nil',0)end;return castStr(k)end
 local function open(class,kind,name,invisibility)
- if not game:GetService('RunService'):IsServer()then error('MemoryStoreService can only be executed by game server',0)end
- if game.PlaceId==0 then error('You must publish this place to use MemoryStoreService.',0)end
- name=key(name);local id=class..':'..name..':'..tostring(invisibility)
- if not handles[id]then local o=wire.create(class);states[o]={kind=kind,name=name,invisibility=invisibility or 30};handles[id]=o end;return handles[id]
+ if invisibility~=nil then
+  local n=tonumber(invisibility)
+  if n==nil then error('Unable to cast '..typeof(invisibility)..' to int',0)end
+  invisibility=math.modf(n)
+ end
+ name=key(name)
+ if not game:GetService('RunService'):IsServer()then error('MemoryStoreService must be called from a Server.',0)end
+ local id=class..':'..name..':'..tostring(invisibility)
+ if not handles[id]then
+  local o=wire.create(class)
+  o.Name='Instance'
+  o.Parent=game:GetService('MemoryStoreService')
+  states[o]={kind=kind,name=name,invisibility=invisibility or 30}
+  handles[id]=o
+ end
+ return handles[id]
 end
 local function wrap(class,name,fn)local prior=M[name];M[name]=function(self,...)if self.ClassName==class then return fn(self,...)end;return prior(self,...)end end
 wrap('MemoryStoreService','GetHashMap',function(_,name)return open('MemoryStoreHashMap','hash-map',name)end)
 wrap('MemoryStoreService','GetSortedMap',function(_,name)return open('MemoryStoreSortedMap','sorted-map',name)end)
 wrap('MemoryStoreService','GetQueue',function(_,name,invisibility)return open('MemoryStoreQueue','queue',name,invisibility)end)
--- Counter acquisition keeps the directly observed disabled-feature gate.
+wrap('MemoryStoreService','GetDistributedCounter',function(_,name)if name==nil then error('Argument 1 missing or nil',0)end;error('MemoryStoreDistributedCounter is not enabled.',0)end)
 for _,class in {'MemoryStoreHashMap','MemoryStoreSortedMap'}do
  local sorted=class=='MemoryStoreSortedMap'
  wrap(class,'GetAsync',function(self,k)local s=states[self];local r,v=request('GET',path(s,'item',key(k)));v=checked(r,v);if not v then return nil end;if sorted then return copy(v.data),v.sortKey end;return copy(v.data)end)

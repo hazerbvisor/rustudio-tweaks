@@ -497,13 +497,95 @@ fn store_equipped(lua: &Lua, r: Ref, list: &[(i64, String)]) -> mlua::Result<()>
 
 fn ids_of(v: &Value) -> Option<Vec<i64>> {
     match v {
-        Value::Table(t) => Some(
-            t.clone()
-                .sequence_values::<Value>()
-                .filter_map(|x| x.ok().and_then(|x| num(&x)).map(|n| n as i64))
-                .collect(),
-        ),
+        Value::Table(t) => {
+            let mut ids = Vec::new();
+            for pair in t.clone().pairs::<Value, Value>() {
+                let Ok((k, val)) = pair else { continue };
+                // Only positive integer keys contribute (allows holes like {1, nil, 3}).
+                let is_idx = match k {
+                    Value::Integer(i) => i >= 1,
+                    Value::Number(f) => f >= 1.0 && f.fract() == 0.0,
+                    _ => false,
+                };
+                if !is_idx {
+                    continue;
+                }
+                let id = match val {
+                    Value::Integer(i) => Some(i as i64),
+                    Value::Number(f) if f.is_finite() => Some(f.round() as i64),
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    ids.push(id);
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            (!ids.is_empty()).then_some(ids)
+        }
         _ => None,
+    }
+}
+
+fn cast_kind_name(v: &Value) -> &'static str {
+    if opt_inst(v).is_some() {
+        return "Instance";
+    }
+    match v {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "bool",
+        Value::Integer(_) | Value::Number(_) => "double",
+        Value::String(_) => "string",
+        Value::Table(_) => "table",
+        Value::Function(_) => "function",
+        Value::Thread(_) => "thread",
+        _ => "userdata",
+    }
+}
+
+fn check_dict_arg(args: &MultiValue, i: usize) -> mlua::Result<Table> {
+    match args.get(i) {
+        None | Some(Value::Nil) => Err(rt_err(format!("Argument {i} missing or nil"))),
+        Some(Value::Table(t)) => {
+            if t.raw_len() > 0 {
+                return Err(rt_err("Unable to cast Array to Dictionary"));
+            }
+            Ok(t.clone())
+        }
+        Some(v) => Err(rt_err(format!("Unable to cast {} to Dictionary", cast_kind_name(v)))),
+    }
+}
+
+fn check_array_arg(args: &MultiValue, i: usize) -> mlua::Result<Table> {
+    match args.get(i) {
+        None | Some(Value::Nil) => Err(rt_err(format!("Argument {i} missing or nil"))),
+        Some(Value::Table(t)) => {
+            for pair in t.clone().pairs::<Value, Value>() {
+                let (k, _) = pair?;
+                let is_num = matches!(k, Value::Integer(_) | Value::Number(_));
+                if !is_num {
+                    return Err(rt_err("Unable to cast Dictionary to Array"));
+                }
+            }
+            Ok(t.clone())
+        }
+        Some(v) => Err(rt_err(format!("Unable to cast {} to Array", cast_kind_name(v)))),
+    }
+}
+
+fn round_int64_arg(args: &MultiValue, i: usize) -> mlua::Result<i64> {
+    match args.get(i) {
+        None | Some(Value::Nil) => Err(rt_err(format!("Argument {i} missing or nil"))),
+        Some(Value::Integer(n)) => Ok(*n as i64),
+        Some(Value::Number(f)) if f.is_finite() => Ok(f.round() as i64),
+        Some(Value::String(s)) => s
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i64)
+            .ok_or_else(|| rt_err("Unable to cast string to int64")),
+        Some(v) => Err(rt_err(format!("Unable to cast {} to int64", cast_kind_name(v)))),
     }
 }
 
@@ -543,15 +625,19 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
         "GetEquippedEmotes" => one(Value::Table(equipped_table(lua, &equipped(lua, this)?)?)),
         "AddEmote" => {
             let name = string_arg(args, 1)?;
-            let id = int64_arg(args, 2)?;
+            let id = round_int64_arg(args, 2)?;
             let mut list = emotes(lua, this)?;
             match list.iter_mut().find(|(n, _)| *n == name) {
                 Some((_, ids)) => {
                     if !ids.contains(&id) {
                         ids.push(id);
+                        ids.sort_unstable();
                     }
                 }
-                None => list.push((name, vec![id])),
+                None => {
+                    list.push((name, vec![id]));
+                    list.sort_by(|a, b| a.0.cmp(&b.0));
+                }
             }
             store_emotes(lua, this, &list)?;
             Ok(MultiValue::new())
@@ -567,13 +653,20 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
             Ok(MultiValue::new())
         }
         "SetEmotes" => {
-            let t = table_arg(args, 1, "Dictionary")?;
+            let t = check_dict_arg(args, 1)?;
             let mut list = Vec::new();
             for pair in t.pairs::<Value, Value>() {
                 let (k, v) = pair?;
-                let Value::String(k) = k else { continue };
+                let key_str = match k {
+                    Value::String(s) => s.to_string_lossy(),
+                    Value::Integer(n) => n.to_string(),
+                    Value::Number(f) if f.is_finite() => {
+                        if f.fract() == 0.0 { (f as i64).to_string() } else { f.to_string() }
+                    }
+                    _ => continue,
+                };
                 if let Some(ids) = ids_of(&v) {
-                    list.push((k.to_string_lossy(), ids));
+                    list.push((key_str, ids));
                 }
             }
             list.sort_by(|a, b| a.0.cmp(&b.0));
@@ -581,20 +674,38 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
             Ok(MultiValue::new())
         }
         "SetEquippedEmotes" => {
-            let t = table_arg(args, 1, "Array")?;
-            let mut list = Vec::new();
-            for (i, v) in t.sequence_values::<Value>().enumerate() {
-                match v? {
-                    Value::String(s) => list.push(((i + 1) as i64, s.to_string_lossy())),
+            let t = check_array_arg(args, 1)?;
+            let mut entries: Vec<(i64, Value)> = Vec::new();
+            for pair in t.pairs::<Value, Value>() {
+                let (k, v) = pair?;
+                let idx = match k {
+                    Value::Integer(i) if i >= 1 => i as i64,
+                    Value::Number(f) if f >= 1.0 && f.fract() == 0.0 => f as i64,
+                    _ => continue,
+                };
+                entries.push((idx, v));
+            }
+            entries.sort_by_key(|(idx, _)| *idx);
+            let mut by_slot: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
+            for (idx, v) in entries {
+                match v {
+                    Value::String(s) => {
+                        by_slot.insert(idx, s.to_string_lossy());
+                    }
                     Value::Table(e) => {
-                        let slot = num(&e.get::<Value>("Slot")?).map(|n| n as i64).unwrap_or((i + 1) as i64);
-                        if let Value::String(n) = e.get::<Value>("Name")? {
-                            list.push((slot, n.to_string_lossy()));
+                        let slot = match e.get::<Value>("Slot")? {
+                            Value::Integer(i) => Some(i as i64),
+                            Value::Number(f) if f.is_finite() => Some(f.round() as i64),
+                            _ => None,
+                        };
+                        if let (Some(slot), Value::String(n)) = (slot, e.get::<Value>("Name")?) {
+                            by_slot.insert(slot, n.to_string_lossy());
                         }
                     }
                     _ => {}
                 }
             }
+            let list: Vec<(i64, String)> = by_slot.into_iter().collect();
             store_equipped(lua, this, &list)?;
             Ok(MultiValue::new())
         }

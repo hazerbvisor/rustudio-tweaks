@@ -1355,6 +1355,9 @@ pub fn run() -> eframe::Result<()> {
     // rustudio's own options: likewise only for runs a person drives, never
     // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
     rustudio_core::rustudio_settings::init(layout_store::enabled(&harness));
+    if layout_store::enabled(&harness) {
+        android_bridge::set_orientation(rustudio_core::rustudio_settings::rotation_lock_mode());
+    }
     // RusTudio Addons: built-in themes always load; Desktop user addons auto-load
     // only for interactive, non-deterministic runs unless opted in via --addon / --with-addons.
     addons::init(addons::discovery_config_for_harness(&harness, layout_store::enabled(&harness)));

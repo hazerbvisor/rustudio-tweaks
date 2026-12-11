@@ -192,6 +192,9 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
         // Explosion setter clamps (BlastRadius, DestroyJointRadiusPercent, LocalTransparencyModifier).
         ("Explosion", "BlastRadius") => v.clamp(0.0, EXPLOSION_BLAST_RADIUS_MAX),
         ("Explosion", "DestroyJointRadiusPercent") => v.clamp(0.0, 1.0),
+        // Humanoid.MaxHealth: below 0 or NaN stores 0 (Studio 0.750, measured:
+        // -1 and 0/0 both read back 0).
+        ("Humanoid", "MaxHealth") => v.max(0.0),
         ("Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
             v.clamp(0.0, 1.0)
         }
@@ -226,7 +229,7 @@ pub const LIGHT_CELL_MAX_ENTRIES: usize = 65536; // light listings the cell buff
 pub const SCENE_PREPASS_DEPTH_BIAS: i32 = -4; // render.rs depth prepass: its depth this many float depth units farther than the surface, so the opaque draws' Greater test passes for the nearest surface (estimate; vs_part's position is @invariant)
 pub const SHADOW_MAP_TEXELS: u32 = 2048; // the depth map the sun's cascades are drawn into one at a time: the largest tile (SUN_CASCADE_TILES)
 pub const SHADOW_LOD_SCALE: f32 = 2.0; // casters can be this much smaller on screen than drawn parts before they're skipped
-pub const ENV_SPEC_ROUGHNESS: f32 = 0.5; // the roughness of every material for the sky reflection and the sun highlight (Studio: 0.089 + 0.911 × a per-material vertex value, VARYING4.w; the table isn't read yet; estimated from Place B Newer's N1 road)
+pub const ENV_SPEC_ROUGHNESS: f32 = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * 0.6; // Plastic perceptual roughness (0.6356): 0.089 + 0.911 × Plastic's 0.6 roughness parameter (matches DefaultUnifiedPlasticFS and flat decal gloss byte 16)
 pub const ENV_SPEC_LOD_SPAN: f32 = 5.0; // the sky reflection reads the skybox at mip (coarsest − this × (1 − roughness)); Studio's part FS reads its prefiltered cube at roughness × 5 (ShadowMap part FS)
 pub const ENV_DIFFUSE_GAIN: f32 = 1.0; // EnvironmentDiffuseScale × skybox irradiance × this (calibrated against Studio)
 pub const TEXTURE_ANISOTROPY: u16 = 8; // part textures: mipmapped, trilinear, 8× anisotropic, no mip bias. Studio binds material maps with filter 2 and anisotropy 0 = the device default, which a running offline Studio holds at 8; Vulkan's sampler has mipLodBias 0
@@ -281,7 +284,7 @@ pub const SCREENSHOT_FRAMES: u64 = 120;
 /// Studio.ScriptTimeoutLength, ("Lua Debugger");
 /// its GlobalSettings_13.xml holds 10. (Was an estimated 3 s.)
 pub const SCRIPT_TIMEOUT_S: f32 = 10.0;
-pub const MAX_DISPATCH_ROUNDS: usize = 64; // chained signal fires handled per frame
+pub const MAX_DISPATCH_ROUNDS: usize = 128; // chained signal fires handled per frame (> MAX_REENTRANCY = 80)
 
 // Physics
 pub const GRAVITY: f32 = 196.2; // studs/s², Workspace.Gravity default
@@ -1327,76 +1330,73 @@ pub struct PhysicalProperties {
 /// default value, so this is an estimate.
 pub const DEFAULT_ACOUSTIC_ABSORPTION: f32 = 1.0;
 
-/// (material, density, elasticity, friction, elasticityWeight, frictionWeight)
-/// from the "Materials" page of the Roblox creator docs.
-const MATERIAL_PHYSICS: &[(&str, f32, f32, f32, f32, f32)] = &[
-    ("Asphalt", 2.36, 0.2, 0.8, 1.0, 0.3),
-    ("Basalt", 2.691, 0.15, 0.7, 1.0, 0.3),
-    ("Brick", 1.922, 0.15, 0.8, 1.0, 0.3),
-    ("Cardboard", 0.7, 0.05, 0.5, 2.0, 1.0),
-    ("Carpet", 1.1, 0.25, 0.4, 2.0, 1.0),
-    ("CeramicTiles", 2.4, 0.2, 0.51, 1.0, 1.0),
-    ("ClayRoofTiles", 2.0, 0.2, 0.51, 1.0, 1.0),
-    ("Cobblestone", 2.691, 0.17, 0.5, 1.0, 1.0),
-    ("Concrete", 2.403, 0.2, 0.7, 1.0, 0.3),
-    ("CorrodedMetal", 7.85, 0.2, 0.7, 1.0, 1.0),
-    ("CrackedLava", 2.691, 0.15, 0.65, 1.0, 1.0),
-    ("DiamondPlate", 7.85, 0.25, 0.35, 1.0, 1.0),
-    ("Fabric", 0.7, 0.05, 0.35, 1.0, 1.0),
-    ("Foil", 2.7, 0.25, 0.4, 1.0, 1.0),
-    ("ForceField", 2.403, 0.2, 0.25, 1.0, 1.0),
-    ("Glacier", 0.919, 0.15, 0.05, 1.0, 2.0),
-    ("Glass", 2.403, 0.2, 0.25, 1.0, 1.0),
-    ("Granite", 2.691, 0.2, 0.4, 1.0, 1.0),
-    ("Grass", 0.9, 0.1, 0.4, 1.5, 1.0),
-    ("Ground", 0.9, 0.1, 0.45, 1.0, 1.0),
-    ("Ice", 0.919, 0.15, 0.02, 1.0, 3.0),
-    ("LeafyGrass", 0.9, 0.1, 0.4, 2.0, 2.0),
-    ("Leather", 0.86, 0.25, 0.35, 1.0, 1.0),
-    ("Limestone", 2.691, 0.15, 0.5, 1.0, 1.0),
-    ("Marble", 2.563, 0.17, 0.2, 1.0, 1.0),
-    ("Metal", 7.85, 0.25, 0.4, 1.0, 1.0),
-    ("Mud", 0.9, 0.07, 0.3, 4.0, 3.0),
-    ("Neon", 0.7, 0.2, 0.3, 1.0, 1.0),
-    ("Pavement", 2.691, 0.17, 0.5, 1.0, 0.3),
-    ("Pebble", 2.403, 0.17, 0.4, 1.5, 1.0),
-    ("Plaster", 0.75, 0.2, 0.6, 1.0, 0.3),
-    ("Plastic", 0.7, 0.5, 0.3, 1.0, 1.0),
-    ("Rock", 2.691, 0.17, 0.5, 1.0, 1.0),
-    ("RoofShingles", 2.36, 0.2, 0.8, 1.0, 0.3),
-    ("Rubber", 1.3, 0.95, 1.5, 2.0, 3.0),
-    ("Salt", 2.165, 0.05, 0.5, 1.0, 1.0),
-    ("Sand", 1.602, 0.05, 0.5, 2.5, 5.0),
-    ("Sandstone", 2.691, 0.15, 0.5, 1.0, 5.0),
-    ("SmoothPlastic", 0.7, 0.5, 0.2, 1.0, 1.0),
-    ("Slate", 2.691, 0.2, 0.4, 1.0, 1.0),
-    ("Snow", 0.9, 0.03, 0.3, 4.0, 3.0),
-    ("Wood", 0.35, 0.2, 0.48, 1.0, 1.0),
-    ("WoodPlanks", 0.35, 0.2, 0.48, 1.0, 1.0),
+/// (material, density, friction, elasticity, frictionWeight, elasticityWeight, acousticAbsorption)
+/// matching Studio 0.747's PhysicalProperties.new(material) table
+/// (credit: roblox-engine-emulator / lune-roblox).
+const MATERIAL_PHYSICS: &[(&str, [f32; 6])] = &[
+    ("Plastic", [0.7, 0.3, 0.5, 1.0, 1.0, 0.3]),
+    ("SmoothPlastic", [0.7, 0.2, 0.5, 1.0, 1.0, 0.2]),
+    ("Neon", [0.7, 0.3, 0.2, 1.0, 1.0, 0.3]),
+    ("Wood", [0.35, 0.48, 0.2, 1.0, 1.0, 0.25]),
+    ("WoodPlanks", [0.35, 0.48, 0.2, 1.0, 1.0, 0.25]),
+    ("Marble", [2.563, 0.2, 0.17, 1.0, 1.0, 0.01]),
+    ("Basalt", [2.691, 0.7, 0.15, 0.3, 1.0, 0.2]),
+    ("Slate", [2.691, 0.4, 0.2, 1.0, 1.0, 0.03]),
+    ("CrackedLava", [2.691, 0.65, 0.15, 1.0, 1.0, 0.35]),
+    ("Concrete", [2.403, 0.7, 0.2, 0.3, 1.0, 0.05]),
+    ("Limestone", [2.691, 0.5, 0.15, 1.0, 1.0, 0.15]),
+    ("Granite", [2.691, 0.4, 0.2, 1.0, 1.0, 0.2]),
+    ("Pavement", [2.691, 0.5, 0.17, 0.3, 1.0, 0.6]),
+    ("Brick", [1.922, 0.8, 0.15, 0.3, 1.0, 0.35]),
+    ("Pebble", [2.403, 0.4, 0.17, 1.0, 1.5, 0.4]),
+    ("Cobblestone", [2.691, 0.5, 0.17, 1.0, 1.0, 0.45]),
+    ("Rock", [2.691, 0.5, 0.17, 1.0, 1.0, 0.15]),
+    ("Sandstone", [2.691, 0.5, 0.15, 5.0, 1.0, 0.2]),
+    ("CorrodedMetal", [7.85, 0.7, 0.2, 1.0, 1.0, 0.15]),
+    ("DiamondPlate", [7.85, 0.35, 0.25, 1.0, 1.0, 0.05]),
+    ("Foil", [2.7, 0.4, 0.25, 1.0, 1.0, 0.1]),
+    ("Metal", [7.85, 0.4, 0.25, 1.0, 1.0, 0.1]),
+    ("Grass", [0.9, 0.4, 0.1, 1.0, 1.5, 0.7]),
+    ("LeafyGrass", [0.9, 0.4, 0.1, 2.0, 2.0, 0.75]),
+    ("Sand", [1.602, 0.5, 0.05, 5.0, 2.5, 0.55]),
+    ("Fabric", [0.7, 0.35, 0.05, 1.0, 1.0, 0.65]),
+    ("Snow", [0.9, 0.3, 0.03, 3.0, 4.0, 0.8]),
+    ("Mud", [0.9, 0.3, 0.07, 3.0, 4.0, 0.65]),
+    ("Ground", [0.9, 0.45, 0.1, 1.0, 1.0, 0.6]),
+    ("Asphalt", [2.36, 0.8, 0.2, 0.3, 1.0, 0.4]),
+    ("Salt", [2.165, 0.5, 0.05, 1.0, 1.0, 0.15]),
+    ("Ice", [0.919, 0.02, 0.15, 3.0, 1.0, 0.2]),
+    ("Glacier", [0.919, 0.05, 0.15, 2.0, 1.0, 0.7]),
+    ("Glass", [2.403, 0.25, 0.2, 1.0, 1.0, 0.1]),
+    ("ForceField", [2.403, 0.25, 0.2, 1.0, 1.0, 0.0]),
+    ("Air", [0.01, 0.01, 0.01, 1.0, 1.0, 0.01]),
+    ("Water", [1.0, 0.005, 0.01, 1.0, 1.0, 0.01]),
+    ("Cardboard", [0.7, 0.5, 0.05, 1.0, 2.0, 0.55]),
+    ("Carpet", [1.1, 0.4, 0.25, 1.0, 2.0, 0.65]),
+    ("CeramicTiles", [2.4, 0.51, 0.2, 1.0, 1.0, 0.04]),
+    ("ClayRoofTiles", [2.0, 0.51, 0.2, 1.0, 1.0, 0.3]),
+    ("RoofShingles", [2.36, 0.8, 0.2, 0.3, 1.0, 0.3]),
+    ("Leather", [0.86, 0.35, 0.25, 1.0, 1.0, 0.65]),
+    ("Plaster", [0.75, 0.6, 0.2, 0.3, 1.0, 0.3]),
+    ("Rubber", [1.3, 1.5, 0.95, 3.0, 2.0, 0.5]),
 ];
 
 impl PhysicalProperties {
     /// Default physical properties of a material (by Enum.Material name).
-    /// Materials missing from the docs table (e.g. Air, Water, newer
-    /// materials) fall back to Plastic — an estimate.
+    /// Materials missing from the table fall back to Plastic.
     pub fn for_material(name: &str) -> Self {
-        let row = MATERIAL_PHYSICS
-            .iter()
-            .find(|r| r.0 == name)
-            .or_else(|| MATERIAL_PHYSICS.iter().find(|r| r.0 == "Plastic"))
-            .copied();
-        let (_, density, elasticity, friction, ew, fw) =
-            row.unwrap_or(("Plastic", 0.7, 0.5, 0.3, 1.0, 1.0));
-        let acoustic_absorption = match name {
-            "Plastic" => 0.3,
-            _ => DEFAULT_ACOUSTIC_ABSORPTION,
-        };
+        let [density, friction, elasticity, friction_weight, elasticity_weight, acoustic_absorption] =
+            MATERIAL_PHYSICS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or(&MATERIAL_PHYSICS[0])
+                .1;
         PhysicalProperties {
             density,
             friction,
             elasticity,
-            friction_weight: fw,
-            elasticity_weight: ew,
+            friction_weight,
+            elasticity_weight,
             acoustic_absorption,
             default: false,
         }

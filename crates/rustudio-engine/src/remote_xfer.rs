@@ -28,10 +28,12 @@ use crate::ltypes::*;
 use crate::runtime::domains::geometry::nav::LPathWaypoint;
 use crate::runtime::domains::services::reflect::LCaps;
 use crate::runtime::editable::LContent;
-use crate::runtime::{LInst, LObj, World, inst_value, rt_err};
+use crate::runtime::{LInst, World, inst_value, rt_err};
 
 /// Maximum table recursion depth before raising `"Max lua stack size reached"`.
 const MAX_TABLE_DEPTH: usize = 300;
+/// Maximum total visited Lua values in one exported payload before raising `"table too large"`.
+const MAX_COPY_VALUES: u64 = 1 << 22;
 
 /// Maximum user Tuple payload size in bytes for `UnreliableRemoteEvent`.
 pub const UNRELIABLE_MAX_PAYLOAD_BYTES: usize = 1000;
@@ -70,6 +72,8 @@ pub enum Xfer {
     /// Studio `ValueTable` (`0x1f`): string-keyed dictionary when `#t == 0`.
     Dict(Box<[(Box<[u8]>, Xfer)]>),
     Inst(Ref),
+    /// `InstanceHandle` (`Ref::none()` represents an empty handle).
+    InstanceHandle(Ref),
     V3(Vec3),
     V2(Vec2),
     V3i([i16; 3]),
@@ -161,32 +165,32 @@ impl ActiveTables {
     }
 }
 
-/// Converts a `ValueTable` key to bytes matching Roblox Studio's table key rules.
-fn key_to_bytes(k: &Value) -> mlua::Result<Box<[u8]>> {
+/// Converts a `ValueTable` key to bytes matching Roblox Studio's table key rules
+/// (adapted from roblox-engine-emulator).
+fn key_to_bytes(lua: &Lua, k: &Value) -> mlua::Result<Box<[u8]>> {
     match k {
         Value::String(s) => Ok(Box::from(&*s.as_bytes())),
         Value::Integer(i) => Ok(format_i64_bytes(*i)),
         Value::Number(n) => {
             // Numeric dictionary keys truncate to int64 and format as base-10.
-            let iv = if n.is_nan() { 0i64 } else { *n as i64 };
+            let iv = if n.is_finite() && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
+                n.trunc() as i64
+            } else {
+                i64::MIN
+            };
             Ok(format_i64_bytes(iv))
         }
-        Value::Vector(_) => Ok(b"<Vector3> 0".as_slice().into()),
-        Value::Table(t) => Ok(format!("<Table> {:X}", t.to_pointer() as usize).into_bytes().into_boxed_slice()),
-        Value::Function(f) => Ok(format!("<Function> {:X}", f.to_pointer() as usize).into_bytes().into_boxed_slice()),
-        Value::Buffer(_) => Ok(format!("<Buffer> {:X}", k.to_pointer() as usize).into_bytes().into_boxed_slice()),
-        Value::UserData(u) => {
-            let ty = userdata_type_name(k, u);
-            Ok(format!("<{ty}> {:X}", u.to_pointer() as usize).into_bytes().into_boxed_slice())
-        }
-        // Boolean, thread, and lightuserdata keys are rejected.
-        Value::Boolean(_) | Value::Thread(_) | Value::LightUserData(_) | Value::Nil | Value::Error(_) => {
+        // Boolean, thread, nil, lightuserdata, and error keys are rejected.
+        Value::Boolean(_) | Value::Thread(_) | Value::LightUserData(_) | Value::Nil | Value::Error(_) | Value::Other(..) => {
             Err(rt_err("Invalid table key type used"))
         }
-        _ => Err(rt_err("Invalid table key type used")),
+        _ => {
+            let text = crate::runtime::table_copy::raw_tostring_key(lua, k)?;
+            let tag = crate::runtime::ext::table_key_type_tag(k);
+            Ok(format!("<{tag}> ({text})").into_bytes().into_boxed_slice())
+        }
     }
 }
-
 /// Formats an `i64` into base-10 ASCII without intermediate `String` overhead.
 #[inline]
 fn format_i64_bytes(n: i64) -> Box<[u8]> {
@@ -209,79 +213,78 @@ fn format_i64_bytes(n: i64) -> Box<[u8]> {
     buf[i..].into()
 }
 
-/// Lightweight type-name lookup for non-string userdata keys (`<TypeName> PTR`).
-fn userdata_type_name(v: &Value, u: &AnyUserData) -> &'static str {
-    let Some(tid) = u.type_id() else {
-        return if cframe_value(v).is_some() { "CFrame" } else { "userdata" };
-    };
-    if tid == TypeId::of::<LInst>() {
-        "Instance"
-    } else if tid == TypeId::of::<LObj>() {
-        "Object"
-    } else if tid == TypeId::of::<LVector3>() {
-        "Vector3"
-    } else if tid == TypeId::of::<LVector2>() {
-        "Vector2"
-    } else if tid == TypeId::of::<LCFrame>() {
-        "CFrame"
-    } else if tid == TypeId::of::<LColor3>() {
-        "Color3"
-    } else if tid == TypeId::of::<LEnumItem>() {
-        "EnumItem"
-    } else if tid == TypeId::of::<LBrickColor>() {
-        "BrickColor"
-    } else if tid == TypeId::of::<LUDim>() {
-        "UDim"
-    } else if tid == TypeId::of::<LUDim2>() {
-        "UDim2"
-    } else if tid == TypeId::of::<LContent>() {
-        "Content"
-    } else {
-        "userdata"
-    }
-}
-
 /// Single-dispatch userdata export using `AnyUserData::type_id()` (one `TypeId`
 /// lookup instead of up to 30 sequential `mlua::borrow::<T>()` FFI checks).
 #[inline]
-fn export_userdata(v: &Value, u: &AnyUserData) -> Xfer {
+fn export_userdata(v: &Value, u: &AnyUserData) -> mlua::Result<Xfer> {
     let Some(tid) = u.type_id() else {
-        // Native C-tagged CFrame userdata has no Rust `TypeId`.
-        return match cframe_value(v) {
-            Some(cf) => Xfer::CF(Box::new(cf)),
-            None => Xfer::Nil,
-        };
+        // Inline C-tagged userdata (CFrame, Vector2, Color3, UDim, UDim2,
+        // BrickColor, Rect, NumberRange, Instance) have no mlua Rust TypeId.
+        if let Some(cf) = cframe_of(u) {
+            return Ok(Xfer::CF(Box::new(cf)));
+        }
+        if let Some(r) = crate::runtime::opt_inst(v) {
+            return Ok(Xfer::Inst(r));
+        }
+        if let Some(x) = vector2_of(u) {
+            return Ok(Xfer::V2(x.0));
+        }
+        if let Some(x) = color3_of(u) {
+            return Ok(Xfer::C3(x.0));
+        }
+        if let Some(x) = udim_of(u) {
+            return Ok(Xfer::UDim(x));
+        }
+        if let Some(x) = udim2_of(u) {
+            return Ok(Xfer::UDim2(x));
+        }
+        if let Some(x) = brickcolor_of(u) {
+            return Ok(Xfer::Brick(x.0));
+        }
+        if let Some(x) = rect_of(u) {
+            return Ok(Xfer::Rect(x));
+        }
+        if let Some(x) = numberrange_of(u) {
+            return Ok(Xfer::NumberRange(x));
+        }
+        return Ok(Xfer::Nil);
     };
     // Ordered by hot-path frequency in real Roblox games.
     if tid == TypeId::of::<LInst>() {
-        return u.borrow::<LInst>().map(|r| Xfer::Inst(r.0)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LInst>().map(|r| Xfer::Inst(r.0)).unwrap_or(Xfer::Nil));
+    }
+    if tid == TypeId::of::<crate::runtime::instance_handle::LInstanceHandle>() {
+        return Ok(u
+            .borrow::<crate::runtime::instance_handle::LInstanceHandle>()
+            .map(|h| Xfer::InstanceHandle(h.0.unwrap_or_else(Ref::none)))
+            .unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LCFrame>() {
-        return u.borrow::<LCFrame>().map(|c| Xfer::CF(Box::new(c.0))).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LCFrame>().map(|c| Xfer::CF(Box::new(c.0))).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LVector3>() {
-        return u.borrow::<LVector3>().map(|v| Xfer::V3(v.0)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LVector3>().map(|v| Xfer::V3(v.0)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LColor3>() {
-        return u.borrow::<LColor3>().map(|c| Xfer::C3(c.0)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LColor3>().map(|c| Xfer::C3(c.0)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LEnumItem>() {
-        return u.borrow::<LEnumItem>().map(|e| Xfer::EnumItem(Box::new(e.clone()))).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LEnumItem>().map(|e| Xfer::EnumItem(Box::new(e.clone()))).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LVector2>() {
-        return u.borrow::<LVector2>().map(|v| Xfer::V2(v.0)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LVector2>().map(|v| Xfer::V2(v.0)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LUDim2>() {
-        return u.borrow::<LUDim2>().map(|x| Xfer::UDim2(*x)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LUDim2>().map(|x| Xfer::UDim2(*x)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LUDim>() {
-        return u.borrow::<LUDim>().map(|x| Xfer::UDim(*x)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LUDim>().map(|x| Xfer::UDim(*x)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LBrickColor>() {
-        return u.borrow::<LBrickColor>().map(|b| Xfer::Brick(b.0)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LBrickColor>().map(|b| Xfer::Brick(b.0)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LContent>() {
-        return u
+        return Ok(u
             .borrow::<LContent>()
             .map(|c| {
                 let xc = match c.0.value() {
@@ -292,99 +295,120 @@ fn export_userdata(v: &Value, u: &AnyUserData) -> Xfer {
                 };
                 Xfer::Content(Box::new(xc))
             })
-            .unwrap_or(Xfer::Nil);
+            .unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LRect>() {
-        return u.borrow::<LRect>().map(|x| Xfer::Rect(*x)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LRect>().map(|x| Xfer::Rect(*x)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LRay>() {
-        return u.borrow::<LRay>().map(|x| Xfer::Ray(Box::new(*x))).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LRay>().map(|x| Xfer::Ray(Box::new(*x))).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LRegion3>() {
-        return u.borrow::<LRegion3>().map(|x| Xfer::Region3(Box::new(*x))).unwrap_or(Xfer::Nil);
+        return Ok(u
+            .borrow::<LRegion3>()
+            .map(|x| {
+                // Roblox wire format transmits Region3 as (center, size), then
+                // reconstructs (min, max) = (center - size*0.5, center + size*0.5).
+                let center = (x.min + x.max) * 0.5;
+                let half = (x.max - x.min) * 0.5;
+                Xfer::Region3(Box::new(LRegion3 {
+                    min: center - half,
+                    max: center + half,
+                }))
+            })
+            .unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LRegion3int16>() {
-        return u.borrow::<LRegion3int16>().map(|x| Xfer::Region3i(*x)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LRegion3int16>().map(|x| Xfer::Region3i(*x)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LVector3int16>() {
-        return u.borrow::<LVector3int16>().map(|x| Xfer::V3i(x.0)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LVector3int16>().map(|x| Xfer::V3i(x.0)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LVector2int16>() {
-        return u.borrow::<LVector2int16>().map(|x| Xfer::V2i(x.0)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LVector2int16>().map(|x| Xfer::V2i(x.0)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LNumberRange>() {
-        return u.borrow::<LNumberRange>().map(|x| Xfer::NumberRange(*x)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LNumberRange>().map(|x| Xfer::NumberRange(*x)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LNumberSequence>() {
-        return u
+        return Ok(u
             .borrow::<LNumberSequence>()
             .map(|x| Xfer::NumberSequence(x.keypoints.clone().into_boxed_slice()))
-            .unwrap_or(Xfer::Nil);
+            .unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LNumberSequenceKeypoint>() {
-        return u
+        return Ok(u
             .borrow::<LNumberSequenceKeypoint>()
             .map(|x| Xfer::NumberSequenceKeypoint(*x))
-            .unwrap_or(Xfer::Nil);
+            .unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LColorSequence>() {
-        return u
-            .borrow::<LColorSequence>()
-            .map(|x| Xfer::ColorSequence(x.keypoints.clone().into_boxed_slice()))
-            .unwrap_or(Xfer::Nil);
+        if let Ok(x) = u.borrow::<LColorSequence>() {
+            for kp in &x.keypoints {
+                if kp.value.iter().any(|c| !(0.0..=1.0).contains(c)) {
+                    return Err(rt_err("ColorSequence: color value out of range"));
+                }
+            }
+            return Ok(Xfer::ColorSequence(x.keypoints.clone().into_boxed_slice()));
+        }
+        return Ok(Xfer::Nil);
     }
     if tid == TypeId::of::<LColorSequenceKeypoint>() {
-        return u
+        return Ok(u
             .borrow::<LColorSequenceKeypoint>()
             .map(|x| Xfer::ColorSequenceKeypoint(*x))
-            .unwrap_or(Xfer::Nil);
+            .unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LPhysicalProperties>() {
-        return u
+        return Ok(u
             .borrow::<LPhysicalProperties>()
             .map(|x| Xfer::PhysicalProperties(Box::new(*x)))
-            .unwrap_or(Xfer::Nil);
+            .unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LTweenInfo>() {
-        return u
+        return Ok(u
             .borrow::<LTweenInfo>()
             .map(|x| Xfer::TweenInfo(Box::new(x.clone())))
-            .unwrap_or(Xfer::Nil);
+            .unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LDateTime>() {
-        return u.borrow::<LDateTime>().map(|x| Xfer::DateTime(x.millis)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LDateTime>().map(|x| Xfer::DateTime(x.millis)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LFaces>() {
-        return u.borrow::<LFaces>().map(|x| Xfer::Faces(x.0)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LFaces>().map(|x| Xfer::Faces(x.0)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LAxes>() {
-        return u.borrow::<LAxes>().map(|x| Xfer::Axes(x.0)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LAxes>().map(|x| Xfer::Axes(x.0)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LFont>() {
-        return u.borrow::<LFont>().map(|x| Xfer::Font(Box::new(x.0.clone()))).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LFont>().map(|x| Xfer::Font(Box::new(x.0.clone()))).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LPathWaypoint>() {
-        return u
+        return Ok(u
             .borrow::<LPathWaypoint>()
             .map(|x| Xfer::PathWaypoint(Box::new(x.clone())))
-            .unwrap_or(Xfer::Nil);
+            .unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LRandom>() {
-        return u.borrow::<LRandom>().map(|x| Xfer::Random(*x)).unwrap_or(Xfer::Nil);
+        return Ok(u.borrow::<LRandom>().map(|x| Xfer::Random(*x)).unwrap_or(Xfer::Nil));
     }
     if tid == TypeId::of::<LCaps>() {
-        return u
+        return Ok(u
             .borrow::<LCaps>()
             .map(|x| Xfer::SecurityCapabilities(x.0.clone().into_boxed_slice()))
-            .unwrap_or(Xfer::Nil);
+            .unwrap_or(Xfer::Nil));
     }
     // Non-wire types (`SharedTable`, `RaycastParams`, `OverlapParams`, `RaycastResult`,
     // `EditableMesh`/`EditableImage` directly via `LObj`, `CatalogSearchParams`,
     // `DockWidgetPluginGuiInfo`, `FloatCurveKey`, `RotationCurveKey`, etc.) serialize as nil.
-    Xfer::Nil
+    Ok(Xfer::Nil)
 }
 
-fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables) -> mlua::Result<Xfer> {
+fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut u64) -> mlua::Result<Xfer> {
+    *tally += 1;
+    if *tally > MAX_COPY_VALUES {
+        return Err(rt_err("table too large"));
+    }
     match v {
         Value::Nil => Ok(Xfer::Nil),
         Value::Boolean(b) => Ok(Xfer::Bool(*b)),
@@ -408,16 +432,23 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables) -> mlua::Res
                     let mut out = Vec::with_capacity(array_len);
                     for i in 1..=array_len {
                         let elem: Value = t.raw_get(i)?;
-                        out.push(export_inner(&elem, depth + 1, active)?);
+                        out.push(export_inner(&elem, depth + 1, active, tally)?);
                     }
                     Ok(Xfer::Array(out.into_boxed_slice()))
                 } else {
+                    let lua = t.weak_lua().upgrade();
+                    let next_fn: mlua::Function = lua.globals().get("next")?;
                     let mut out: Vec<(Box<[u8]>, Xfer)> = Vec::new();
-                    for pair in t.pairs::<Value, Value>() {
-                        let (k, val) = pair?;
-                        let kb = key_to_bytes(&k)?;
-                        let xv = export_inner(&val, depth + 1, active)?;
+                    let mut cur_key = Value::Nil;
+                    loop {
+                        let (k, val): (Value, Value) = next_fn.call((t.clone(), cur_key))?;
+                        if k.is_nil() {
+                            break;
+                        }
+                        let kb = key_to_bytes(&lua, &k)?;
+                        let xv = export_inner(&val, depth + 1, active, tally)?;
                         out.push((kb, xv));
+                        cur_key = k;
                     }
                     if out.is_empty() {
                         Ok(Xfer::Array(Box::new([])))
@@ -429,7 +460,7 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables) -> mlua::Res
             active.remove(id);
             res
         }
-        Value::UserData(u) => Ok(export_userdata(v, u)),
+        Value::UserData(u) => export_userdata(v, u),
         // Functions, threads, lightuserdata, errors become nil across remotes.
         _ => Ok(Xfer::Nil),
     }
@@ -439,17 +470,27 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables) -> mlua::Res
 /// cyclic-table, mixed-table, and table-key rules.
 pub fn export(v: &Value) -> mlua::Result<Xfer> {
     let mut active = ActiveTables::new();
-    export_inner(v, 0, &mut active)
+    let mut tally = 0u64;
+    export_inner(v, 0, &mut active, &mut tally)
 }
 
 /// Converts a sequence of Lua remote arguments, reusing one stack-allocated
 /// `ActiveTables` across all arguments.
 pub fn export_args<'a>(it: impl Iterator<Item = &'a Value>) -> mlua::Result<Vec<Xfer>> {
+    export_args_with_depth(it, 0)
+}
+
+/// Converts a sequence of Lua remote arguments starting from `initial_depth`.
+pub fn export_args_with_depth<'a>(
+    it: impl Iterator<Item = &'a Value>,
+    initial_depth: usize,
+) -> mlua::Result<Vec<Xfer>> {
     let (lo, _) = it.size_hint();
     let mut out = Vec::with_capacity(lo);
     let mut active = ActiveTables::new();
+    let mut tally = 0u64;
     for v in it {
-        out.push(export_inner(v, 0, &mut active)?);
+        out.push(export_inner(v, initial_depth, &mut active, &mut tally)?);
     }
     Ok(out)
 }
@@ -486,6 +527,10 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
             Some(m) => inst_value(lua, m)?,
             None => Value::Nil,
         },
+        Xfer::InstanceHandle(r) => {
+            let target = if r.is_some() { map(*r) } else { None };
+            crate::runtime::instance_handle::make_handle(lua, target)?
+        }
         Xfer::V3(v) => LVector3(*v).into_value(),
         Xfer::V2(v) => ud(lua.create_userdata(LVector2(*v))?),
         Xfer::V3i(v) => ud(lua.create_userdata(LVector3int16(*v))?),
@@ -572,24 +617,46 @@ fn is_axis_aligned(cf: &Xform) -> bool {
 
 /// Serialized wire size in bytes for one tagged `Xfer` element.
 pub fn wire_xfer_bytes(x: &Xfer) -> usize {
+    wire_xfer_bytes_inner(x, false)
+}
+
+fn buffer_wire_bytes(bytes: &[u8], compress: bool) -> usize {
+    let raw = 2 + varint_bytes(bytes.len()) + bytes.len();
+    if !compress || bytes.is_empty() {
+        return raw;
+    }
+    match zstd::bulk::compress(bytes, 1) {
+        Ok(frame) => {
+            let comp = 1 + varint_bytes(bytes.len()) + varint_bytes(frame.len()) + frame.len();
+            comp.min(raw)
+        }
+        Err(_) => raw,
+    }
+}
+
+fn wire_xfer_bytes_inner(x: &Xfer, compress_buffers: bool) -> usize {
     match x {
         Xfer::Nil => 1,
         Xfer::Bool(_) => 2,
         Xfer::Num(_) => 9,
         Xfer::Str(s) => 1 + varint_bytes(s.len()) + s.len(),
         // `0x38`: 1B tag + varint comp_len (1B when 0) + varint decomp_len + raw bytes
-        Xfer::Buffer(b) => 2 + varint_bytes(b.len()) + b.len(),
+        Xfer::Buffer(b) => buffer_wire_bytes(b, compress_buffers),
         Xfer::Array(items) => {
-            1 + varint_bytes(items.len()) + items.iter().map(wire_xfer_bytes).sum::<usize>()
+            1 + varint_bytes(items.len())
+                + items
+                    .iter()
+                    .map(|item| wire_xfer_bytes_inner(item, compress_buffers))
+                    .sum::<usize>()
         }
         Xfer::Dict(items) => {
             1 + varint_bytes(items.len())
                 + items
                     .iter()
-                    .map(|(k, v)| varint_bytes(k.len()) + k.len() + wire_xfer_bytes(v))
+                    .map(|(k, v)| varint_bytes(k.len()) + k.len() + wire_xfer_bytes_inner(v, compress_buffers))
                     .sum::<usize>()
         }
-        Xfer::Inst(r) => 1 + if r.is_some() { 5 } else { 1 },
+        Xfer::Inst(r) | Xfer::InstanceHandle(r) => 1 + if r.is_some() { 5 } else { 1 },
         Xfer::V3(_) => 13,
         Xfer::V2(_) => 9,
         Xfer::V3i(_) => 7,
@@ -694,7 +761,17 @@ impl UnreliableRateTracker {
 /// if the event should be sent, or `false` if dropped (emitting Roblox Studio's
 /// warning when oversized).
 pub fn check_unreliable_send(w: &mut World, target: Option<Ref>, payload: &[Xfer]) -> bool {
-    let payload_bytes = wire_tuple_bytes(payload);
+    let mut payload_bytes = wire_tuple_bytes(payload);
+    if payload_bytes > UNRELIABLE_MAX_PAYLOAD_BYTES + 1
+        || UNRELIABLE_ITEM_OVERHEAD_BYTES + payload_bytes > UNRELIABLE_MAX_ITEM_BYTES
+    {
+        let compressed = varint_bytes(payload.len())
+            + payload
+                .iter()
+                .map(|x| wire_xfer_bytes_inner(x, true))
+                .sum::<usize>();
+        payload_bytes = payload_bytes.min(compressed);
+    }
     let over_payload = payload_bytes.saturating_sub(UNRELIABLE_MAX_PAYLOAD_BYTES + 1);
     let item_bytes = UNRELIABLE_ITEM_OVERHEAD_BYTES + payload_bytes;
     let over_item = item_bytes.saturating_sub(UNRELIABLE_MAX_ITEM_BYTES);

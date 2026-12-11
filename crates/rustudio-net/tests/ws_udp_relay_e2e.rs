@@ -236,7 +236,7 @@ fn pure_rust_quic_over_node_tc_udp_relay_end_to_end() {
     let join_token = [0x11u8; 16];
     let rotated_token = [0x22u8; 16];
     let rcc = (Ipv4Addr::new(10, 26, 5, 150), server_udp_addr.port());
-    let mut client_rupp = RuppFramer::new(rcc, join_token);
+    let mut client_rupp = RuppFramer::new(rcc, Some(join_token));
 
     // 4. Connect client to the dumb Node WS<->UDP relay targeting `server_udp_addr`.
     let mut ws = MiniWsClient::connect(

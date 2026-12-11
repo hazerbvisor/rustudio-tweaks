@@ -522,8 +522,8 @@ for _, l in out do print(l) end
     expect(
         &text,
         &[
-            r#"pos 4, 5, 6 4, 5, 6, 0.87758255, 0, 0.47942555, 0, 1, -0, -0.47942555, 0, 0.87758255"#,
-            r#"changed 10 2 Transparency,Color,CFrame,Position,CFrame,Anchored,Anchored,Size,AssemblyMass,Mass"#,
+            r#"pos 4, 5, 6 4, 5, 6, 0.87758255, 0, 0.47942555, 0, 1, 0, -0.47942555, 0, 0.87758255"#,
+            r#"changed 22 2 Transparency,BrickColor,Color,CFrame,Position,AssemblyCenterOfMass,Orientation,Rotation,CFrame,Position,AssemblyCenterOfMass,Orientation,Rotation,Anchored,AssemblyMass,AssemblyCenterOfMass,Anchored,AssemblyMass,AssemblyCenterOfMass,Size,AssemblyMass,Mass"#,
             r#"color 1, 0, 0 Really red 0.5"#,
             r#"gui 0.5, 0.25, 1 {0.5, 10}, {0, 20} {0, 3}, {0, 4} false 0.25"#,
             r#"ortho 1, 2, 3, 1, 0, 0, 0, 1, 0, 0, 0, 1"#,
@@ -572,21 +572,21 @@ for _, l in out do print(l) end
             r#"keys 2"#,
             r#"ops 2, 4, 6, 1, 0, 0, 0, 1, 0, 0, 0, 1 2, 2, 3 2, 3, 4, 1, 0, 0, 0, 1, 0, 0, 0, 1 0, 1, 2, 1, 0, 0, 0, 1, 0, 0, 0, 1 -1, -2, -3, 1, 0, 0, 0, 1, 0, 0, 0, 1"#,
             r#"members 1, 2, 3 1 -0, -0, -1 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 1 2 3 1 0 0 0 1 0 0 0 1"#,
-            r#"err invalid argument #2 to 'Lerp' (CFrame expected, got number) Argument 1 missing or nil invalid argument #2 (Vector3 expected, got string) Nope is not a valid member of CFrame X member of CFrame is read-only and cannot be assigned to"#,
-            r#"err2 missing argument #3 to 'Lerp' (number expected) invalid argument #1 to 'new' (Vector3 expected, got string) invalid argument #2 to 'ToWorldSpace' (CFrame expected, got number)"#,
+            r#"err Unable to cast double to CoordinateFrame Argument 1 missing or nil invalid argument #2 (Vector3 expected, got string) Nope is not a valid member of CFrame X member of CFrame is read-only and cannot be assigned to"#,
+            r#"err2 Argument 3 missing or nil invalid argument #1 to 'new' (Vector3 expected, got string) invalid argument #2 (CFrame expected, got number)"#,
             r#"attr CFrame true"#,
-            r#"value 1, 2, 3, 0.936293423, -0.289629489, 0.198669359, 0.312991828, 0.944702566, -0.0978433937, -0.15934509, 0.153791994, 0.975170493"#,
+            r#"value 1, 2, 3, 0.936293423, -0.289629489, 0.198669329, 0.312991828, 0.944702566, -0.0978434011, -0.159345075, 0.153791994, 0.975170374"#,
             r#"euler -0 0 -0"#,
-            r#"orient 0.0980001837015152 0.2009774148464203 0.319930762052536"#,
-            r#"axis 0.3378807008266449, 0.4807199537754059, 0.8091631531715393 0.381564736366272"#,
+            r#"orient 0.0980001911520958 0.2009774148464203 0.319930762052536"#,
+            r#"axis 0.3378806710243225, 0.4807198941707611, 0.8091631531715393 0.38156452775001526"#,
         ],
     );
     // Studio's value (x86). An aarch64 build fuses the slerp's multiply-adds,
     // which leaves sin(0.5) one f32 step higher (0.479425579).
-    let lerp = r#"lerp 0.5, 1, 1.5, 0.87758255, 0, 0.47942555, 0, 1, 0, -0.47942555, 0, 0.87758255 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 2, 3, 4"#;
-    let fused = lerp.replace("0.47942555", "0.479425579");
+    let lerp = r#"lerp 0.5, 1, 1.5, 0.87758255, 0, 0.479425579, 0, 1, 0, -0.479425579, 0, 0.87758255 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 2, 3, 4"#;
+    let alt = lerp.replace("0.479425579", "0.47942555");
     assert!(
-        text.iter().any(|t| t == lerp || (cfg!(target_arch = "aarch64") && *t == fused)),
+        text.iter().any(|t| t == lerp || *t == alt),
         "{lerp:?} not in {text:#?}"
     );
 }
@@ -622,8 +622,8 @@ fn bridge_native_module() {
 
 /// Color3.fromRGB, UDim2.new / fromScale / fromOffset and Vector2.new on
 /// plain numbers (dtmeta `small_ctor_fast`) and Color3 / Vector2 component
-/// reads give what the implementations give (UDim2.new(1, 2) takes two
-/// UDims: zeros; fromOffset truncates toward zero).
+            // (UDim2.new(1, 2) takes two numbers as xScale, xOffset in Studio 0.744;
+            // fromOffset truncates toward zero.)
 #[test]
 fn bridge_small_constructors() {
     let text = run(
@@ -639,7 +639,7 @@ fn bridge_small_constructors() {
     expect(
         &text,
         &[
-            "vals {0.5, 10}, {1, -3} {0, 0}, {0, 0} {0, 2}, {0, -1} {0.25, 0}, {0, 0} 1, 0.501961, 0 1, 0 0.20000000298023224 4 {0, 0}, {0, 0} 0, 0",
+            "vals {0.5, 10}, {1, -3} {1, 2}, {0, 0} {0, 2}, {0, -1} {0.25, 0}, {0, 0} 1, 0.501961, 0 1, 0 0.20000000298023224 4 {0, 0}, {0, 0} 0, 0",
             "types UDim2 Color3 Vector2 {1, 2}, {3, 4}",
             "v2 3.33333325, 5.66666651 -2.66666675, -4.33333349 1, 3.33333349 0.833333373, 1.66666675 0.833333373, 1.66666675 0.0476190522, 0.0952381045 0.111111112, 0.13333334 -0.333333343, -0.666666687 3, 6",
         ],

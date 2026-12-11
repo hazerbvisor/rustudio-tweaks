@@ -26,14 +26,31 @@ type Slot = RefCell<Box<dyn Any + Send>>;
 /// type and its slot in the map, valid until the map changes (`insert` /
 /// `remove` clear them; no entry moves otherwise).
 const RECENT: usize = 8;
+pub(crate) const FAST_SLOTS: usize = 8;
 
 /// A container for arbitrary data associated with the Lua state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AppData {
     container: Container,
     borrow: Cell<usize>,
     recent: [Cell<Option<(TypeId, *const Slot)>>; RECENT],
     next: Cell<usize>,
+    /// rustudio: fixed-index direct slots `(RefCell ptr, typed data ptr)` for hot
+    /// engine singletons (`World`, `Cache`, `Signals`, `Sched`, `Reentry`, `Budget`,
+    /// `ChildIndex`, `Invokes`). Cleared on every `insert` / `remove`.
+    fast_slots: [Cell<(*const Slot, *mut ())>; FAST_SLOTS],
+}
+
+impl Default for AppData {
+    fn default() -> Self {
+        Self {
+            container: Default::default(),
+            borrow: Cell::new(0),
+            recent: [const { Cell::new(None) }; RECENT],
+            next: Cell::new(0),
+            fast_slots: [const { Cell::new((std::ptr::null(), std::ptr::null_mut())) }; FAST_SLOTS],
+        }
+    }
 }
 
 impl AppData {
@@ -68,6 +85,9 @@ impl AppData {
     fn forget_recent(&self) {
         for c in &self.recent {
             c.set(None);
+        }
+        for c in &self.fast_slots {
+            c.set((std::ptr::null(), std::ptr::null_mut()));
         }
     }
 
@@ -142,6 +162,66 @@ impl AppData {
             }
             None => Ok(None),
         }
+    }
+
+    /// rustudio: scoped immutable access skipping `Ref::filter_map`, `Any::downcast_ref` vtable,
+    /// and `self.borrow` cell bump. Safe because `slot::<T>()` matched `TypeId::of::<T>()`.
+    #[inline]
+    pub(crate) fn try_with_ref<T: 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let slot = self.slot::<T>()?;
+        let guard = slot.try_borrow().ok()?;
+        let ptr = (&**guard) as *const _ as *const T;
+        Some(f(unsafe { &*ptr }))
+    }
+
+    /// rustudio: scoped mutable access skipping `RefMut::filter_map`, `Any::downcast_mut` vtable,
+    /// and `self.borrow` cell bump. Safe because `slot::<T>()` matched `TypeId::of::<T>()`.
+    #[inline]
+    pub(crate) fn try_with_mut<T: 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let slot = self.slot::<T>()?;
+        let mut guard = slot.try_borrow_mut().ok()?;
+        let ptr = (&mut **guard) as *mut _ as *mut T;
+        Some(f(unsafe { &mut *ptr }))
+    }
+
+    /// rustudio: O(1) fixed-slot immutable access (zero TypeId compare, zero recent loop,
+    /// zero downcast, zero borrow counter). Caller must use a unique `SLOT` per type `T`.
+    #[inline(always)]
+    pub(crate) fn try_with_fast_ref<const SLOT: usize, T: 'static, R>(
+        &self,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        const { assert!(SLOT < FAST_SLOTS) };
+        let (cell, ptr) = self.fast_slots[SLOT].get();
+        if !cell.is_null() {
+            let _guard = unsafe { (*cell).try_borrow().ok()? };
+            return Some(f(unsafe { &*(ptr as *const T) }));
+        }
+        let slot = self.slot::<T>()?;
+        let guard = slot.try_borrow().ok()?;
+        let ptr = (&**guard) as *const _ as *const T;
+        self.fast_slots[SLOT].set((slot as *const Slot, ptr as *mut ()));
+        Some(f(unsafe { &*ptr }))
+    }
+
+    /// rustudio: O(1) fixed-slot mutable access (zero TypeId compare, zero recent loop,
+    /// zero downcast, zero borrow counter). Caller must use a unique `SLOT` per type `T`.
+    #[inline(always)]
+    pub(crate) fn try_with_fast_mut<const SLOT: usize, T: 'static, R>(
+        &self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        const { assert!(SLOT < FAST_SLOTS) };
+        let (cell, ptr) = self.fast_slots[SLOT].get();
+        if !cell.is_null() {
+            let _guard = unsafe { (*cell).try_borrow_mut().ok()? };
+            return Some(f(unsafe { &mut *(ptr as *mut T) }));
+        }
+        let slot = self.slot::<T>()?;
+        let mut guard = slot.try_borrow_mut().ok()?;
+        let ptr = (&mut **guard) as *mut _ as *mut T;
+        self.fast_slots[SLOT].set((slot as *const Slot, ptr as *mut ()));
+        Some(f(unsafe { &mut *ptr }))
     }
 
     #[track_caller]

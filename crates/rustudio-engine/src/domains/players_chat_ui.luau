@@ -2154,6 +2154,9 @@ local function layout_query(class, key)
 	return sx, sy
 end
 
+local chat_bar_disabled_core = nil
+local chat_window_pos_core = nil
+local chat_window_size_core = nil
 local function set_core(key, val)
 	if key == "TopbarEnabled" then
 		topbar_enabled = not not val
@@ -2164,6 +2167,7 @@ local function set_core(key, val)
 		update_topbar_badge()
 	elseif key == "ChatBarDisabled" then
 		chat_bar_disabled = not not val
+		chat_bar_disabled_core = chat_bar_disabled
 	elseif key == "ChatMakeSystemMessage" and type(val) == "table" then
 		local txt = tostring(val.Text or "")
 		local col = typeof(val.Color) == "Color3" and val.Color or Color3.fromRGB(255, 255, 255)
@@ -2180,22 +2184,20 @@ local function set_core(key, val)
 		else
 			add_legacy_line(txt, col, sz)
 		end
-	elseif key == "ChatWindowPosition" and typeof(val) == "UDim2" and legacy_window then
-		legacy_window.Position = val
-	elseif key == "ChatWindowSize" and typeof(val) == "UDim2" and legacy_window then
-		legacy_window.Size = val
+	elseif key == "ChatWindowPosition" and typeof(val) == "UDim2" then
+		chat_window_pos_core = val
+		if legacy_window then legacy_window.Position = val end
+	elseif key == "ChatWindowSize" and typeof(val) == "UDim2" then
+		chat_window_size_core = val
+		if legacy_window then legacy_window.Size = val end
 	end
 end
 
 local function get_core(key)
 	if key == "ChatActive" then return chat_visible end
-	if key == "ChatBarDisabled" then return chat_bar_disabled end
-	if key == "ChatWindowPosition" then
-		return legacy_window and legacy_window.Position or UDim2.fromOffset(8, 8)
-	end
-	if key == "ChatWindowSize" then
-		return legacy_window and legacy_window.Size or UDim2.fromOffset(360, 175)
-	end
+	if key == "ChatBarDisabled" then return chat_bar_disabled_core end
+	if key == "ChatWindowPosition" then return chat_window_pos_core end
+	if key == "ChatWindowSize" then return chat_window_size_core end
 	return nil
 end
 
