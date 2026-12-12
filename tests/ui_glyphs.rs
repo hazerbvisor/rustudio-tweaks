@@ -30,6 +30,10 @@ fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSe
                 };
                 for ch in value.chars().filter(|c| !c.is_ascii()) {
                     let file = path.file_name().unwrap().to_str().unwrap();
+                    // Clip serialization round-trips arbitrary event names through Luau.
+                    if ch == '🦀' && path.ends_with("bee_animate/tests.rs") {
+                        continue;
+                    }
                     if matches!(
                         (file, ch),
                         // Unicode transport/segmentation test data.
