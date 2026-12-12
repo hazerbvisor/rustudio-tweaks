@@ -19,18 +19,38 @@ const SPRITE_QUALITY: [u8; 21] = [
 ];
 
 #[derive(Clone, Copy, Debug)]
-pub struct Profile(u8);
+pub struct Profile {
+    level: u8,
+    full_pbr: bool,
+}
 
 impl Profile {
     /// The profile of quality level `level` (1..=21).
     pub fn at(level: u8) -> Self {
-        Self(level.clamp(1, MAX_LEVEL))
+        Self { level: level.clamp(1, MAX_LEVEL), full_pbr: false }
     }
+
+    /// Keep every level-based budget capped, even when the user explicitly
+    /// requests high shading. A lower in-game quality selection wins.
+    pub fn native_mobile(requested: Option<Self>, full_pbr: bool) -> Self {
+        const CAP: u8 = 10;
+        Self {
+            level: requested.map_or(CAP, |p| p.level().min(CAP)),
+            full_pbr: full_pbr && requested.is_none_or(|p| p.detail() >= 2.0),
+        }
+    }
+
+    /// Shared by the opaque/decal pipelines, light gathering and WGSL perf.x.
+    /// UI blur and reflection-probe eligibility still use the budget's detail.
+    pub fn material_detail(self) -> f32 {
+        if self.full_pbr { 2.0 } else { self.detail() }
+    }
+
     pub fn level(self) -> u8 {
-        self.0
+        self.level
     }
     pub fn distance(self) -> f32 {
-        DRAW_DISTANCE[usize::from(self.0 - 1)]
+        DRAW_DISTANCE[usize::from(self.level - 1)]
     }
     /// Small-part screen-size cull radius in viewport pixels.
     /// Studio 0.748: `max(0.05, low + (high - low) * min(level / 21, 1)) / 1080`
@@ -38,7 +58,7 @@ impl Profile {
     /// high-level pixel cutoff, and `low = 8.0` is the desktop profile override
     /// (`4.0` built-in default).
     pub fn lod_radius_pixels(self, height: u32) -> f32 {
-        let cutoff = (8.0 + (1.0 - 8.0) * f32::from(self.0) / f32::from(MAX_LEVEL)).max(0.05);
+        let cutoff = (8.0 + (1.0 - 8.0) * f32::from(self.level) / f32::from(MAX_LEVEL)).max(0.05);
         0.5 * cutoff * height as f32 / 1080.0
     }
     /// Small-caster cull radius in shadow-map texels: a caster whose
@@ -50,36 +70,36 @@ impl Profile {
     /// atlas chart size by `ShadowCascadeDispatchView::reset`]; halved
     /// into a radius as lod_radius_pixels does (an estimate, as there).
     pub fn shadow_cull_texels(self) -> f32 {
-        0.5 * (8.0 + (2.0 - 8.0) * f32::from(self.0) / f32::from(MAX_LEVEL)).max(0.05)
+        0.5 * (8.0 + (2.0 - 8.0) * f32::from(self.level) / f32::from(MAX_LEVEL)).max(0.05)
     }
     pub fn detail(self) -> f32 {
-        match self.0 {
+        match self.level {
             1..=6 => 0.0,
             7..=14 => 1.0,
             _ => 2.0,
         }
     }
     pub fn samples(self) -> u32 {
-        match self.0 {
+        match self.level {
             1..=16 => 1,
             17 => 2,
             _ => 4,
         }
     }
     pub fn ssao(self) -> bool {
-        self.0 >= 20
+        self.level >= 20
     }
     pub fn shadow_tile_divisor(self) -> u32 {
         #[cfg(target_arch = "wasm32")]
         {
-            return match self.0 {
+            return match self.level {
                 1..=3 => 0,
                 4..=13 => 2,
                 _ => 1,
             };
         }
         #[cfg(not(target_arch = "wasm32"))]
-        match self.0 {
+        match self.level {
             1..=3 => 0,
             4..=5 => 4,
             6..=13 => 2,
@@ -88,7 +108,7 @@ impl Profile {
     }
     pub fn grass(self) -> usize {
         // (weak-GPU mode: off below level 4, where sun shadows start)
-        if self.0 <= 3 && rustudio_core::rustudio_settings::weak_gpu() {
+        if self.level <= 3 && rustudio_core::rustudio_settings::weak_gpu() {
             2
         } else if cfg!(target_arch = "wasm32") {
             // Keep grass density constant across automatic levels on wasm32 so
@@ -96,19 +116,19 @@ impl Profile {
             // grass chunk on the main thread (which caused ~10s oscillation
             // spikes and visible grass popping on terrain places like Castle).
             if rustudio_core::rustudio_settings::mobile_ui() { 1 } else { 0 }
-        } else if self.0 <= 6 {
+        } else if self.level <= 6 {
             1
         } else {
             0
         }
     }
     pub fn bloom(self) -> bool {
-        self.0 >= 6
+        self.level >= 6
     }
     /// Studio post-FX quality tier:
     /// L1..7 = 0, L8..11 = 1, L12..15 = 2, L16..21 = 3.
     pub fn post_fx_tier(self) -> u8 {
-        match self.0 {
+        match self.level {
             1..=7 => 0,
             8..=11 => 1,
             12..=15 => 2,
@@ -116,7 +136,7 @@ impl Profile {
         }
     }
     pub fn clouds(self) -> bool {
-        self.0 > 10
+        self.level > 10
     }
     pub fn depth_of_field(self) -> bool {
         self.post_fx_tier() >= 3
@@ -125,7 +145,7 @@ impl Profile {
         self.post_fx_tier() >= 3
     }
     pub fn particle_budget(self) -> usize {
-        let sprite = usize::from(SPRITE_QUALITY[usize::from(self.0 - 1)]);
+        let sprite = usize::from(SPRITE_QUALITY[usize::from(self.level - 1)]);
         rustudio_core::mech::FX_PARTICLES_MAX * (sprite + 3) / 20
     }
     /// Maximum summed viewport-clipped particle quad area per frame (`1.0` =
@@ -134,7 +154,7 @@ impl Profile {
     /// clouds (e.g. stacked `Fire` or high-rate `ParticleEmitter` balls)
     /// while leaving normal scenes untouched.
     pub fn particle_overdraw_budget(self) -> f32 {
-        let t = f32::from(SPRITE_QUALITY[usize::from(self.0 - 1)]) / 17.0;
+        let t = f32::from(SPRITE_QUALITY[usize::from(self.level - 1)]) / 17.0;
         if cfg!(any(target_os = "ios", target_os = "android"))
             || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui())
         {
@@ -279,7 +299,7 @@ impl Automatic {
                 .ok()
                 .filter(|level| (1..=MAX_LEVEL).contains(level))
         });
-        Profile(fixed.unwrap_or(self.level))
+        Profile::at(fixed.unwrap_or(self.level))
     }
 
     /// Feed the interval between consecutive rendered frames in milliseconds.
@@ -431,15 +451,49 @@ mod tests {
 
     #[test]
     fn lower_levels_reduce_draw_distance_and_optional_passes() {
-        assert_eq!(Profile(1).distance(), 500.0);
-        assert!(!Profile(1).ssao());
-        assert!(!Profile(1).clouds());
-        assert_eq!(Profile(21).distance(), 100000.0);
-        assert!(Profile(21).ssao());
+        assert_eq!(Profile::at(1).distance(), 500.0);
+        assert!(!Profile::at(1).ssao());
+        assert!(!Profile::at(1).clouds());
+        assert_eq!(Profile::at(21).distance(), 100000.0);
+        assert!(Profile::at(21).ssao());
         assert_eq!(
-            Profile(21).particle_budget(),
+            Profile::at(21).particle_budget(),
             rustudio_core::mech::FX_PARTICLES_MAX
         );
+    }
+
+    #[test]
+    fn mobile_pbr_changes_shading_not_budgets() {
+        let off = Profile::native_mobile(None, false);
+        let on = Profile::native_mobile(None, true);
+        assert_eq!(off.material_detail(), 1.0);
+        assert_eq!(on.material_detail(), 2.0);
+        assert_eq!(on.level(), 10);
+        assert_eq!(on.detail(), 1.0);
+        assert_eq!(on.distance(), off.distance());
+        assert_eq!(on.lod_radius_pixels(1080), off.lod_radius_pixels(1080));
+        assert_eq!(on.shadow_cull_texels(), off.shadow_cull_texels());
+        assert_eq!(on.shadow_tile_divisor(), off.shadow_tile_divisor());
+        assert_eq!(on.particle_budget(), off.particle_budget());
+        assert_eq!(on.particle_overdraw_budget(), off.particle_overdraw_budget());
+        assert_eq!(on.grass(), off.grass());
+        assert_eq!(on.samples(), 1);
+        assert_eq!(on.post_fx_tier(), 1);
+        assert!(!on.clouds() && !on.ssao() && !on.depth_of_field() && !on.sun_rays());
+    }
+
+    #[test]
+    fn mobile_pbr_respects_lower_play_quality_and_can_be_switched_off() {
+        for level in 1..=MAX_LEVEL {
+            let requested = Profile::at(level);
+            let on = Profile::native_mobile(Some(requested), true);
+            let off = Profile::native_mobile(Some(requested), false);
+            assert_eq!(on.level(), level.min(10));
+            assert_eq!(off.level(), on.level());
+            assert_eq!(on.material_detail(), requested.detail());
+            assert_eq!(off.material_detail(), Profile::at(level.min(10)).detail());
+            assert_eq!(requested.material_detail(), requested.detail());
+        }
     }
 
     #[test]

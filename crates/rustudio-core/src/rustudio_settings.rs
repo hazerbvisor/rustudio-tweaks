@@ -314,6 +314,8 @@ pub const OPTS: &[Opt] = &[
     Opt { key: "quality", cat: "Performance", label: "Graphics quality", desc: "Automatic adjusts the viewport quality level using recent frame times. Manual uses the settings below.", env: "RUSTUDIO_PERF_QUALITY", kind: OptKind::Choice(&[("manual", "Manual"), ("automatic", "Automatic")]) },
     Opt { key: "resolution", cat: "Performance", label: "3D resolution", desc: "Scales the 3D scene while keeping editor text sharp. The biggest saving on a weak graphics chip: 50% draws a quarter of the pixels.", env: "RUSTUDIO_PERF_RESOLUTION", kind: OptKind::Choice(&[("100", "100%"), ("75", "75%"), ("50", "50%"), ("33", "33%"), ("25", "25%")]) },
     Opt { key: "detail", cat: "Performance", label: "Shading detail", desc: "Medium drops sky reflections and extra lighting work; Low also drops material maps, the light grid, local lights and multisample anti-aliasing (as Studio's lower quality levels do), keeping sun, shadow and ambient. The biggest saving on a weak graphics chip.", env: "RUSTUDIO_PERF_DETAIL", kind: OptKind::Choice(&[("high", "High"), ("medium", "Medium"), ("low", "Low")]) },
+    #[cfg(target_os = "ios")]
+    Opt { key: "ios_full_pbr", cat: "Performance", label: "Full PBR", desc: "Use high-quality material maps and lighting on iPhone and iPad. Requires Manual and High shading detail. May increase GPU load and battery use.", env: "RUSTUDIO_PERF_IOS_FULL_PBR", kind: OptKind::Choice(&[("off", "Off"), ("on", "On")]) },
     Opt { key: "ssao", cat: "Performance", label: "Ambient occlusion", desc: "Darkens creases and corners. Off skips the screen-space pass, which costs several milliseconds a frame on a weak graphics chip.", env: "RUSTUDIO_PERF_SSAO", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
     Opt { key: "shadows", cat: "Performance", label: "Shadow quality", desc: "Reduced draws smaller sun shadow tiles. Off also disables local light shadows.", env: "RUSTUDIO_PERF_SHADOWS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "grass", cat: "Performance", label: "Grass detail", desc: "Reduced grows fewer blades over a shorter distance.", env: "RUSTUDIO_PERF_GRASS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
@@ -1365,6 +1367,16 @@ pub fn performance_value(key: &str) -> &'static str {
     items.get(performance_choice(key)).map_or("", |(id, _)| *id)
 }
 
+fn manual_high_shading() -> bool {
+    performance_value("quality") == "manual" && performance_value("detail") == "high"
+}
+
+/// The separate opt-in leaves existing iOS installs (Manual / High by default)
+/// on the mobile shader. Never promote an adaptive or reduced preset.
+pub fn ios_full_pbr() -> bool {
+    cfg!(target_os = "ios") && performance_value("ios_full_pbr") == "on" && manual_high_shading()
+}
+
 pub fn shown(o: &Opt) -> Shown {
     match o.key {
         key if o.cat == "Performance" => Shown::Choice(performance_choice(key)),
@@ -1413,6 +1425,9 @@ pub fn shown(o: &Opt) -> Shown {
 /// Greyed and disabled because another option makes it meaningless (spin guard
 /// under Legacy solver; per-tool built-in choices when built-in plugins are off).
 pub fn inactive(o: &Opt) -> Option<&'static str> {
+    if o.key == "ios_full_pbr" && !manual_high_shading() {
+        return Some("Choose Manual graphics quality and High shading detail to use Full PBR.");
+    }
     if o.key == "spin_guard" && solver_now() == SolverKind::Rapier {
         return Some("No effect with the Legacy solver.");
     }

@@ -5498,7 +5498,7 @@ impl eframe::App for RustudioApp {
             .mobile_ui
             .virtual_keyboard
             .inject_into_raw_input(raw, vk_text_focus);
-        // Drain queued virtual mouse operations (touchpad + Android hardware
+        // Drain queued virtual mouse operations (touchpad + iOS/Android hardware
         // pointer capture) into `raw.events` on the exact same frame.
         crate::virtual_mouse::before_frame(ctx, raw);
         let game_owns_tab = self.ed.game.play_game_input()
@@ -5533,6 +5533,7 @@ impl eframe::App for RustudioApp {
             #[cfg(target_os = "ios")]
             {
                 let wake_ctx = ctx_clone.clone();
+                rustudio_core::ios_ffi::set_mouse_callback(crate::virtual_mouse::on_ios_mouse);
                 rustudio_core::ios_ffi::set_input_wake_callback(move || {
                     wake_ctx.request_repaint();
                 });

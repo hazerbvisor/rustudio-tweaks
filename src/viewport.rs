@@ -2613,7 +2613,10 @@ impl Editor {
         // unified virtual cursor engine knows when RMB over the 3D viewport
         // should lock cursor position for 3D camera orbit.
         let vm_rect = self.virtual_mouse.active_rect();
-        let vm_active = crate::virtual_mouse::is_virtual_mouse_active();
+        // UIKit draws the actual hardware pointer; it still needs desktop
+        // hover picking and direct part drags in the mobile editor.
+        let vm_active = crate::virtual_mouse::is_virtual_mouse_active()
+            || (cfg!(target_os = "ios") && crate::virtual_mouse::is_physical_mouse_active());
         {
             let mut vm_blocked = Vec::new();
             if let Some(r) = vm_rect {

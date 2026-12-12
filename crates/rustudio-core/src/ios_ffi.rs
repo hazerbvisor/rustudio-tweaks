@@ -53,6 +53,8 @@ unsafe extern "C" {
     fn rustudio_ios_has_hardware_keyboard() -> bool;
     fn rustudio_ios_modifier_flags() -> u32;
     fn rustudio_ios_pop_input_event() -> *mut c_char;
+    fn rustudio_ios_set_mouse_callback(cb: extern "C" fn(i32, i32, f32, f32, f32, f32));
+    fn rustudio_ios_set_mouse_lock(enabled: bool);
     fn rustudio_ios_set_input_wake_cb(cb: Option<extern "C" fn()>);
     fn rustudio_ios_set_objc_exception_cb(
         cb: Option<extern "C" fn(*const c_char, *const c_char, *const c_char)>,
@@ -215,6 +217,16 @@ pub fn take_input_events() -> Vec<String> {
         out.push(ev);
     }
     out
+}
+
+/// Install the native pointer packet sink. The Swift bridge runs it on the main queue.
+pub fn set_mouse_callback(cb: extern "C" fn(i32, i32, f32, f32, f32, f32)) {
+    unsafe { rustudio_ios_set_mouse_callback(cb) };
+}
+
+/// A request, not a guarantee: UIKit can decline lock while multitasking.
+pub fn set_mouse_lock(enabled: bool) {
+    unsafe { rustudio_ios_set_mouse_lock(enabled) };
 }
 
 static INPUT_WAKE: std::sync::RwLock<Option<Box<dyn Fn() + Send + Sync>>> =

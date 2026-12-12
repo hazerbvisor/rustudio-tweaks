@@ -3,7 +3,7 @@
 //!
 //! Works identically across Android, iOS, Web, and Desktop mobile preview:
 //! - Maintains a single [`VirtualMouseState`] shared by both the on-screen
-//!   [`VirtualMousePad`] touchpad and Android API 26+ hardware pointer capture.
+//!   [`VirtualMousePad`] touchpad, iOS pointer and Android API 26+ hardware capture.
 //! - Drains queued relative deltas, button transitions, and scroll events into
 //!   `egui::RawInput::events` on the **same frame** inside `App::raw_input_hook`
 //!   so the 3D viewport, gizmos, plugins, Playtest, and all egui UI consume the
@@ -106,6 +106,12 @@ struct VirtualMouseState {
 }
 
 impl VirtualMouseState {
+    // An uncaptured hardware mouse already has a native cursor, even on
+    // the first frame before the on-screen touchpad has auto-hidden.
+    fn draws_cursor(&self) -> bool {
+        self.initialized && if self.active { self.is_captured } else { self.soft_active }
+    }
+
     const fn new() -> Self {
         Self {
             pos: Pos2::ZERO,
@@ -137,6 +143,19 @@ impl egui::Plugin for VirtualCursorPlugin {
     }
 
     fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        // winit 0.30 cannot grab or warp on iOS. Translate both Locked and
+        // Confined requests, including those from embedded Playtest clients.
+        #[cfg(target_os = "ios")]
+        for vp in output.viewport_output.values_mut() {
+            vp.commands.retain(|cmd| match cmd {
+                egui::ViewportCommand::CursorGrab(mode) => {
+                    rustudio_core::ios_ffi::set_mouse_lock(!matches!(mode, egui::viewport::CursorGrab::None));
+                    false
+                }
+                egui::ViewportCommand::CursorPosition(_) => false,
+                _ => true,
+            });
+        }
         for vp in output.viewport_output.values() {
             for cmd in &vp.commands {
                 if let egui::ViewportCommand::CursorVisible(visible) = cmd {
@@ -194,7 +213,7 @@ pub fn paint_virtual_cursor(ctx: &egui::Context) {
     let (active, hidden, pos) = {
         let vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
         (
-            ((vm.active && vm.is_captured) || vm.soft_active) && vm.initialized,
+            vm.draws_cursor(),
             vm.locked_look || vm.cursor_hidden,
             vm.pos,
         )
@@ -332,6 +351,39 @@ pub fn on_mouse_capture(
     });
 }
 
+/// NativeMouse.Packet in IosBridge.swift. UIKit owns the visible pointer, so
+/// even a locked relative packet must not enable the synthetic Android cursor.
+/// Negative positions mean "keep the current anchor"; the queue coalesces
+/// adjacent motion but never across a button transition.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) extern "C" fn on_ios_mouse(kind: i32, buttons: i32, x: f32, y: f32, dx: f32, dy: f32) {
+    if ![x, y, dx, dy].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let buttons = buttons & (BUTTON_PRIMARY | BUTTON_SECONDARY | BUTTON_TERTIARY);
+    match kind {
+        0 if x >= 0.0 && y >= 0.0 => {
+            on_mouse_capture(ACTION_MOVE, dx, dy, buttons, 0, 0.0, 0.0, x, y, false);
+        }
+        1 => {
+            on_mouse_capture(ACTION_MOVE, dx, dy, buttons, 0, 0.0, 0.0, -1.0, -1.0, false);
+        }
+        2 => {
+            on_mouse_capture(ACTION_SCROLL, 0.0, 0.0, buttons, 0, dx, dy, x, y, false);
+        }
+        3 | 4 => {
+            if kind == 3 {
+                // Release before PointerGone, including when the soft pad is
+                // also enabled. A handoff (4) already has a new touch position.
+                on_mouse_capture(ACTION_CANCEL, 0.0, 0.0, 0, 0, 0.0, 0.0, -1.0, -1.0, false);
+                on_mouse_capture(ACTION_HOVER_EXIT, 0.0, 0.0, 0, 0, 0.0, 0.0, -1.0, -1.0, false);
+            }
+            on_hardware_mouse_detected(false);
+        }
+        _ => {}
+    }
+}
+
 /// Enables or disables the on-screen soft virtual mouse cursor without
 /// affecting physical hardware mouse capture state.
 pub fn set_soft_virtual_mouse(active: bool) {
@@ -381,7 +433,7 @@ pub fn is_virtual_mouse_active() -> bool {
 /// Returns the current virtual cursor position in logical points, if active & initialized.
 pub fn cursor_pos() -> Option<Pos2> {
     let vm = VIRTUAL_MOUSE.lock().ok()?;
-    (((vm.active && vm.is_captured) || vm.soft_active) && vm.initialized).then_some(vm.pos)
+    vm.draws_cursor().then_some(vm.pos)
 }
 
 /// Returns true while RMB viewport orbit lock is holding the virtual cursor.
@@ -2978,6 +3030,66 @@ mod tests {
         assert!(!vm.is_visible(false));
         rs::set_virtual_mouse_auto_hide(false);
         assert!(vm.is_visible(false));
+    }
+
+    #[test]
+    fn ios_pointer_moves_clicks_scrolls_and_releases_without_a_second_cursor() {
+        let _g = begin_test();
+        let ctx = test_ctx();
+        let mut pad = VirtualMousePad::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 600.));
+        let pos = Pos2::new(200., 150.);
+        let _ = pump_frame(&ctx, &mut pad, screen, vec![]);
+        let ppp = ctx.pixels_per_point();
+        let (x, y) = (pos.x * ppp, pos.y * ppp);
+        on_ios_mouse(0, 0, x, y, 0., 0.);
+        let raw = pump_frame(&ctx, &mut pad, screen, vec![]);
+        assert!(raw.events.contains(&Event::PointerMoved(pos)));
+        assert!(is_physical_mouse_active());
+        assert!(rustudio_engine::mouse_lock::virtual_mouse_active());
+        assert_eq!(cursor_pos(), None, "UIKit alone draws the hardware pointer");
+
+        for (mask, button) in [(1, PointerButton::Primary), (4, PointerButton::Middle)] {
+            on_ios_mouse(0, mask, x, y, 0., 0.);
+            on_ios_mouse(0, mask, x, y, 0., 0.);
+            on_ios_mouse(0, 0, x, y, 0., 0.);
+            let raw = pump_frame(&ctx, &mut pad, screen, vec![]);
+            let clicks: Vec<_> = raw.events.iter().filter_map(|e| match e {
+                Event::PointerButton { button: b, pressed, pos: p, .. } if *b == button && *p == pos => Some(*pressed),
+                _ => None,
+            }).collect();
+            assert_eq!(clicks, vec![true, false]);
+        }
+        on_ios_mouse(2, 0, x, y, -0.5, 2.);
+        let wheel = pump_frame(&ctx, &mut pad, screen, vec![]);
+        assert!(wheel.events.iter().any(|e| matches!(e,
+            Event::MouseWheel { unit: MouseWheelUnit::Line, delta, .. } if *delta == Vec2::new(-0.5, 2.)
+        )));
+        on_ios_mouse(0, 2, x, y, 0., 0.);
+        let press = pump_frame(&ctx, &mut pad, screen, vec![]);
+        assert!(press.events.iter().any(|e| matches!(e, Event::PointerButton {
+            button: PointerButton::Secondary, pressed: true, .. })));
+        // Bounded fallback before the OS grants lock, then raw locked movement.
+        on_ios_mouse(0, 2, x + 5., y, 5., 0.);
+        on_ios_mouse(1, 2, -1., -1., 3., -2.);
+        let drag = pump_frame(&ctx, &mut pad, screen, vec![]);
+        assert!(drag.events.contains(&Event::MouseMoved(Vec2::new(8., -2.))));
+        assert!(!drag.events.iter().any(|e| matches!(e, Event::PointerMoved(_))));
+        on_ios_mouse(3, 0, -1., -1., 0., 0.);
+        let exit = pump_frame(&ctx, &mut pad, screen, vec![]);
+        assert!(exit.events.iter().any(|e| matches!(e, Event::PointerButton {
+            button: PointerButton::Secondary, pressed: false, pos: p, .. } if *p == pos)));
+        assert_eq!(exit.events.last(), Some(&Event::PointerGone));
+        assert!(!is_physical_mouse_active());
+        assert!(!is_locked_look());
+
+        on_ios_mouse(0, 0, x, y, 0., 0.);
+        on_ios_mouse(4, 0, -1., -1., 0., 0.);
+        let touch = touch_ev(12, TouchPhase::Start, Pos2::new(12., 12.));
+        let handoff = pump_frame(&ctx, &mut pad, screen, vec![touch.clone()]);
+        assert!(handoff.events.contains(&touch));
+        assert!(!handoff.events.contains(&Event::PointerGone));
+        assert!(!is_physical_mouse_active());
     }
 
     #[test]

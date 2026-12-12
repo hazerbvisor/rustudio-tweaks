@@ -12787,6 +12787,29 @@ impl Editor {
                                             }
                                         });
 
+                                        if cfg!(target_os = "ios") {
+                                            use rustudio_core::rustudio_settings as rs;
+                                            let opt = rs::opt("ios_full_pbr");
+                                            let high = rs::inactive(opt).is_none();
+                                            let locked = rs::overridden_by(opt).is_some();
+                                            let mut enabled = rs::ios_full_pbr();
+                                            let t = if enabled { 1.0 } else { 0.0 };
+                                            ui.add_enabled_ui(high && !locked, |ui| {
+                                                if menu_toggle(ui, inner_w, opt.label, &mut enabled, t) {
+                                                    rs::set_choice(opt.key, if enabled { "on" } else { "off" }, "off");
+                                                    rs::flush();
+                                                }
+                                            });
+                                            let hint = if !high {
+                                                "Choose High to use Full PBR."
+                                            } else if locked {
+                                                "Full PBR is set by the environment."
+                                            } else {
+                                                "Detailed materials and lighting. Uses more GPU power."
+                                            };
+                                            ui.label(RichText::new(hint).size(11.0).color(theme::text_dim()));
+                                        }
+
                                         ui.add_space(4.0);
                                         section_hdr(ui, "UI SCALE");
                                         ui.horizontal(|ui| {

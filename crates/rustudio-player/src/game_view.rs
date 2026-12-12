@@ -3116,20 +3116,13 @@ impl Game {
     }
 
     fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
-        let mut prof = if self.is_playing() {
-            if let Some(level) = rustudio_engine::gui::share().saved_quality {
-                Some(match level {
-                    0 => self.automatic_quality.profile(),
-                    1..=9 => rustudio_render::quality::Profile::at(level * 2),
-                    _ => rustudio_render::quality::Profile::at(21),
-                })
-            } else {
-                (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
-                    .then(|| self.automatic_quality.profile())
-            }
-        } else {
-            (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
-                .then(|| self.automatic_quality.profile())
+        let play_quality = self.is_playing().then(|| rustudio_engine::gui::share().saved_quality).flatten();
+        let mut prof = match play_quality {
+            Some(0) => Some(self.automatic_quality.profile()),
+            Some(level @ 1..=9) => Some(rustudio_render::quality::Profile::at(level * 2)),
+            Some(_) => Some(rustudio_render::quality::Profile::at(21)),
+            None => (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
+                .then(|| self.automatic_quality.profile()),
         };
         // On WASM:
         // - Mobile caps automatic quality at level 3 to stay under iOS Safari's
@@ -3144,15 +3137,12 @@ impl Game {
             let lvl = prof.map_or(cap, |p| p.level().min(cap));
             prof = Some(rustudio_render::quality::Profile::at(lvl));
         }
-        // On native iOS/Android, unconditionally cap quality at level 10 (keeps
-        // full PBR materials, per-pixel local lights, sun shadows, and bloom
-        // while preventing volumetric clouds [L11+], 6-face CPU-raycast env
-        // probes [L15+], DoF/SunRays [L16+], MSAA [L17+], and 5-pass SSAO [L20+]).
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        {
-            const CAP: u8 = 10;
-            let lvl = prof.map_or(CAP, |p| p.level().min(CAP));
-            prof = Some(rustudio_render::quality::Profile::at(lvl));
+        // Native mobile keeps its level-10 ceiling (Medium shading by
+        // default). Full PBR only changes the material/light path. Never
+        // override a playtest's Automatic request, even at a high level.
+        if cfg!(any(target_os = "ios", target_os = "android")) {
+            let full_pbr = play_quality != Some(0) && rustudio_core::rustudio_settings::ios_full_pbr();
+            prof = Some(rustudio_render::quality::Profile::native_mobile(prof, full_pbr));
         }
         prof
     }
@@ -4956,7 +4946,7 @@ impl Game {
         }
         let planes = rustudio_render::render::frustum(self.cam.view_proj(rect));
         let lt_gather = rustudio_core::bench::scope("lt_gather");
-        let voxel_lights = quality.is_some_and(|profile| profile.detail() < 2.0);
+        let voxel_lights = quality.is_some_and(|profile| profile.material_detail() < 2.0);
         let mut lights = self.lighting.lights.gather(&mut self.doc, &self.cam, &|c, r| {
             rustudio_render::render::sphere_visible(&planes, c, r)
         }, voxel_lights);
@@ -4975,8 +4965,7 @@ impl Game {
             &self.lighting.indoor_irr,
         );
         if let Some(profile) = quality {
-            fl.globals.perf[0] = profile.detail();
-            fl.globals.perf[3] = 1.0;
+            fl.globals.apply_shading_profile(profile);
             fl.postfx.post_fx_tier = profile.post_fx_tier();
             if !profile.depth_of_field() {
                 fl.globals.dof = [0.0; 4];

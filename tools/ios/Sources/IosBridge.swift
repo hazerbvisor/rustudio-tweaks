@@ -586,6 +586,228 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     }
 }
 
+// UIKit publishes absolute pointer positions and the system's accelerated wheel
+// gestures. GameController publishes *relative* motion with +Y up. Only consume
+// the latter while the scene has actually granted our pointer lock; consuming
+// both paths together would double every movement and click.
+private final class NativeMouse: NSObject {
+    static let shared = NativeMouse()
+
+    // Matches virtual_mouse::on_ios_mouse. All UI access and callbacks are on
+    // the main queue. Positions and fallback look deltas are framebuffer pixels.
+    typealias Sink = @convention(c) (Int32, Int32, Float, Float, Float, Float) -> Void
+    private enum Packet: Int32 { case absolute = 0, relative, wheel, leave, handoff }
+    private var sink: Sink?
+    private weak var host: UIView?
+    private var hooksInstalled = false
+    private var buttons: Int32 = 0
+    private var lastPoint: CGPoint?
+    private var active = false
+    private var wantsLock = false
+
+    func start(_ callback: @escaping Sink) {
+        sink = callback
+        if let window = RustudioIosBridge.shared.activeWindow() {
+            attach(to: window)
+        }
+    }
+
+    private var acceptsInput: Bool {
+        guard let window = host?.window, window.isKeyWindow,
+              UIApplication.shared.applicationState == .active else { return false }
+        return RustudioIosBridge.shared.shouldInterceptWindow(window)
+    }
+
+    private var locked: Bool {
+        host?.window?.windowScene?.pointerLockState?.isLocked == true
+    }
+
+    func setLock(_ requested: Bool) {
+        // The soft trackpad can request a look grab too. Never hide the system
+        // pointer on its behalf, or when relative inputs are unavailable.
+        let enable = requested && active && acceptsInput && GCMouse.mice().contains { $0.mouseInput != nil }
+        guard wantsLock != enable else { return }
+        wantsLock = enable
+        host?.window?.rootViewController?.setNeedsUpdateOfPrefersPointerLocked()
+    }
+
+    private func emit(_ kind: Packet, _ x: Float = -1, _ y: Float = -1,
+                      _ dx: Float = 0, _ dy: Float = 0) {
+        sink?(kind.rawValue, buttons, x, y, dx, dy)
+        RustudioIosBridge.shared.notifyInputWake()
+    }
+
+    private func reset(handoff: Bool = false) {
+        setLock(false)
+        guard active else { return }
+        active = false
+        buttons = 0
+        lastPoint = nil
+        // A direct touch has its own position. Don't erase it with PointerGone.
+        emit(handoff ? .handoff : .leave)
+    }
+
+    func attach(to window: UIWindow) {
+        guard sink != nil, let controller = window.rootViewController,
+              let view = controller.view, view !== host,
+              NSStringFromClass(type(of: view)) == "WinitUIView",
+              NSStringFromClass(type(of: controller)) == "WinitUIViewController" else { return }
+        reset()
+        host = view
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        hover.cancelsTouchesInView = false
+        view.addGestureRecognizer(hover)
+        let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
+        scroll.allowedTouchTypes = [] // wheel / two-finger scrolling only, never steal finger pans
+        scroll.allowedScrollTypesMask = .all
+        scroll.cancelsTouchesInView = false
+        view.addGestureRecognizer(scroll)
+
+        guard !hooksInstalled else { return }
+        hooksInstalled = true
+        let viewClass: AnyClass = type(of: view)
+        installTouchHook(viewClass, #selector(UIResponder.touchesBegan(_:with:)), .began)
+        installTouchHook(viewClass, #selector(UIResponder.touchesMoved(_:with:)), .moved)
+        installTouchHook(viewClass, #selector(UIResponder.touchesEnded(_:with:)), .ended)
+        installTouchHook(viewClass, #selector(UIResponder.touchesCancelled(_:with:)), .cancelled)
+        let preference: @convention(block) (UIViewController) -> Bool = { controller in
+            let mouse = NativeMouse.shared
+            return controller === mouse.host?.window?.rootViewController && mouse.wantsLock
+        }
+        class_replaceMethod(type(of: controller), #selector(getter: UIViewController.prefersPointerLocked),
+                            imp_implementationWithBlock(preference), "B@:")
+
+        let nc = NotificationCenter.default
+        for name in [UIApplication.willResignActiveNotification, .GCMouseDidDisconnect] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { _ in
+                NativeMouse.shared.reset()
+            }
+        }
+        nc.addObserver(forName: UIWindow.didResignKeyNotification, object: nil, queue: .main) { note in
+            if let window = note.object as? UIWindow, window === NativeMouse.shared.host?.window {
+                NativeMouse.shared.reset()
+            }
+        }
+        nc.addObserver(forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main) { note in
+            let mouse = NativeMouse.shared
+            guard let state = note.object as? UIPointerLockState,
+                  state === mouse.host?.window?.windowScene?.pointerLockState else { return }
+            mouse.lastPoint = nil // no jump from the last pre-lock hover
+            if !state.isLocked && mouse.buttons != 0 { mouse.reset() }
+        }
+        nc.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { note in
+            if let mouse = note.object as? GCMouse { NativeMouse.shared.bind(mouse) }
+        }
+        GCMouse.mice().forEach { bind($0) }
+    }
+
+    private func bind(_ mouse: GCMouse) {
+        guard let profile = mouse.mouseInput else { return }
+        mouse.handlerQueue = .main
+        profile.mouseMovedHandler = { [weak self] _, dx, dy in
+            guard let self, self.locked, self.acceptsInput else { return }
+            self.emit(.relative, -1, -1, dx, -dy)
+        }
+        let controls: [(GCControllerButtonInput?, Int32)] = [
+            (profile.leftButton, 1), (profile.rightButton, 2), (profile.middleButton, 4)
+        ]
+        for (button, bit) in controls {
+            button?.pressedChangedHandler = { [weak self] _, _, down in
+                guard let self, self.locked, self.acceptsInput else { return }
+                let mask = down ? (self.buttons | bit) : (self.buttons & ~bit)
+                guard mask != self.buttons else { return }
+                self.buttons = mask
+                self.emit(.relative)
+            }
+        }
+        profile.scroll.valueChangedHandler = { [weak self] _, dx, dy in
+            guard let self, self.locked, self.acceptsInput else { return }
+            self.emit(.wheel, -1, -1, dx, dy)
+        }
+    }
+
+    // winit 0.30's iOS backend treats every UITouch as a finger. Filter only
+    // indirect pointers on Rustudio's own view, forwarding the unmodified set
+    // for ordinary touches and preserving Pencil/direct members of mixed sets.
+    private func installTouchHook(_ cls: AnyClass, _ selector: Selector, _ phase: UITouch.Phase) {
+        guard let original = class_getMethodImplementation(cls, selector) else { return }
+        let function = unsafeBitCast(original, to: OrigPressesImp.self)
+        let block: @convention(block) (UIView, NSSet, UIEvent?) -> Void = { view, touches, event in
+            let mouse = NativeMouse.shared
+            var pass = touches
+            if view === mouse.host {
+                let all = touches.compactMap { $0 as? UITouch }
+                let real = all.filter { $0.type != .indirectPointer }
+                if let pointer = all.first(where: { $0.type == .indirectPointer }) {
+                    mouse.click(pointer, phase: phase, event: event, view: view)
+                    if real.isEmpty { return }
+                    pass = NSSet(array: real)
+                }
+                if phase == .began && mouse.buttons == 0 && !mouse.locked {
+                    mouse.reset(handoff: true)
+                }
+            }
+            function(Unmanaged.passUnretained(view).toOpaque(), selector,
+                     Unmanaged.passUnretained(pass).toOpaque(),
+                     event.map { Unmanaged.passUnretained($0).toOpaque() })
+        }
+        class_replaceMethod(cls, selector, imp_implementationWithBlock(block), "v@:@@")
+    }
+
+    private func click(_ touch: UITouch, phase: UITouch.Phase, event: UIEvent?, view: UIView) {
+        guard acceptsInput else { reset(); return }
+        guard !locked else { return } // includes UIKit cancellation on capture
+        if phase == .cancelled { reset(); return }
+        let mask = Int32((event?.buttonMask.rawValue ?? 0) & 7)
+        switch phase {
+        case .began: buttons = mask == 0 ? 1 : mask
+        case .moved: if mask != 0 { buttons = mask }
+        case .ended: buttons = 0
+        default: return
+        }
+        absolute(touch.location(in: view), in: view, moving: phase == .moved)
+    }
+
+    private func absolute(_ point: CGPoint, in view: UIView, moving: Bool) {
+        let scale = view.contentScaleFactor
+        let previous = lastPoint ?? point
+        lastPoint = point
+        active = true
+        // When iPadOS declines lock (e.g. multitasking), feed bounded UIKit
+        // deltas for camera look. Do not create raw deltas on a press, a jump
+        // back from a modal window or ordinary hover over UI.
+        let look = moving && (wantsLock || buttons & 2 != 0)
+        emit(.absolute, Float(max(0, point.x) * scale), Float(max(0, point.y) * scale),
+             look ? Float((point.x - previous.x) * scale) : 0,
+             look ? Float((point.y - previous.y) * scale) : 0)
+    }
+
+    @objc private func hovered(_ gesture: UIHoverGestureRecognizer) {
+        guard let view = host, gesture.view === view, !locked, acceptsInput else { return }
+        switch gesture.state {
+        case .began, .changed:
+            absolute(gesture.location(in: view), in: view, moving: gesture.state == .changed)
+        case .ended, .cancelled:
+            if buttons == 0 && !wantsLock { reset() }
+        default: break
+        }
+    }
+
+    @objc private func scrolled(_ gesture: UIPanGestureRecognizer) {
+        guard let view = host, gesture.view === view, !locked, acceptsInput else { return }
+        let delta = gesture.translation(in: view)
+        gesture.setTranslation(.zero, in: view)
+        guard delta != .zero else { return }
+        let point = gesture.location(in: view)
+        active = true
+        // Match the virtual touchpad's 22 UIKit points per wheel notch. UIKit
+        // already applies natural scroll preferences, so don't flip the signs.
+        emit(.wheel, Float(max(0, point.x) * view.contentScaleFactor),
+             Float(max(0, point.y) * view.contentScaleFactor), Float(delta.x / 22), Float(delta.y / 22))
+    }
+}
+
 /// Native UIKit/AVFoundation bridge called from Rust (`crates/rustudio-core/src/ios_ffi.rs`).
 private final class RustudioIosBridge: NSObject {
     static let shared = RustudioIosBridge()
@@ -993,7 +1215,7 @@ private final class RustudioIosBridge: NSObject {
         lock.unlock()
     }
 
-    private func notifyInputWake() {
+    fileprivate func notifyInputWake() {
         lock.lock()
         let cb = inputWakeCb
         lock.unlock()
@@ -1295,6 +1517,7 @@ private final class RustudioIosBridge: NSObject {
         installAppDelegateOpenURLHookIfNeeded()
         guard let win = activeWindow() else { return }
 
+        NativeMouse.shared.attach(to: win)
         if !editActionHooksInstalled, let root = win.rootViewController?.view {
             editActionHooksInstalled = true
             let viewCls: AnyClass = type(of: root)
@@ -2468,6 +2691,26 @@ public func rustudio_ios_modifier_flags() -> UInt32 {
 @_cdecl("rustudio_ios_pop_input_event")
 public func rustudio_ios_pop_input_event() -> UnsafeMutablePointer<CChar>? {
     dupCString(RustudioIosBridge.shared.popInputEvent())
+}
+
+@_cdecl("rustudio_ios_set_mouse_callback")
+public func rustudio_ios_set_mouse_callback(
+    _ callback: @escaping @convention(c) (Int32, Int32, Float, Float, Float, Float) -> Void
+) {
+    if Thread.isMainThread {
+        NativeMouse.shared.start(callback)
+    } else {
+        DispatchQueue.main.async { NativeMouse.shared.start(callback) }
+    }
+}
+
+@_cdecl("rustudio_ios_set_mouse_lock")
+public func rustudio_ios_set_mouse_lock(_ enabled: Bool) {
+    if Thread.isMainThread {
+        NativeMouse.shared.setLock(enabled)
+    } else {
+        DispatchQueue.main.async { NativeMouse.shared.setLock(enabled) }
+    }
 }
 
 @_cdecl("rustudio_ios_set_input_wake_cb")

@@ -580,6 +580,15 @@ pub struct Globals {
     pub moon_disc_color: [f32; 4],
 }
 
+impl Globals {
+    /// The full pipeline also checks perf.x before sampling surface maps.
+    /// Keep the profile flag and other shader debug controls independent.
+    pub fn apply_shading_profile(&mut self, profile: crate::quality::Profile) {
+        self.perf[0] = profile.material_detail();
+        self.perf[3] = 1.0;
+    }
+}
+
 /// One local light as the shader reads it (see `Light` in shader.wgsl).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
@@ -1812,7 +1821,27 @@ mod cull_tests {
     }
 
     #[test]
+    fn mobile_pbr_uniform_and_specialization_follow_the_toggle() {
+        let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.perf[1] = 1.0;
+        for (on, detail, mask) in [(false, 1.0, 6), (true, 2.0, 4), (false, 1.0, 6)] {
+            globals.apply_shading_profile(crate::quality::Profile::native_mobile(None, on));
+            assert_eq!(globals.perf, [detail, 1.0, 0.0, 1.0]);
+            assert_eq!(spec_mask(&globals), mask);
+        }
+    }
+
+    #[test]
     fn pixel_probe_captures_passes_and_shader_fragments() {
+        check_pixel_probe(None);
+    }
+
+    #[test]
+    fn mobile_full_pbr_uses_the_high_shader_for_opaque_and_transparent_parts() {
+        check_pixel_probe(Some(crate::quality::Profile::native_mobile(None, true)));
+    }
+
+    fn check_pixel_probe(quality: Option<crate::quality::Profile>) {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((mut r, rs, block)) = setup() else {
             return;
@@ -1874,11 +1903,14 @@ mod cull_tests {
         globals.outdoor = [0.3, 0.3, 0.3, 1.0];
         globals.params = [0.0, 1.0, 0.0, 0.0];
         globals.perf = [2.0, 0.0, 0.0, 0.0];
+        if let Some(profile) = quality {
+            globals.apply_shading_profile(profile);
+        }
         let cascades = crate::sun_shadow::cascades(cam.pos, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
         let frame = Frame {
             globals,
             postfx: Default::default(),
-            quality: None,
+            quality,
             cull_view_proj: vp_cull,
             fov_y: cam.fov_deg.to_radians(),
             lights: &[],
@@ -1939,6 +1971,10 @@ mod cull_tests {
                 .find(|f| (f.albedo[2] - 0.9).abs() < 0.02 && (f.alpha - 0.5).abs() < 0.02)
                 .expect("transparent blue part fragment");
             assert!(blue.flags.iter().any(|fl| fl == "Transparent"));
+            for fragment in [red, blue] {
+                assert!(fragment.flags.iter().any(|flag| flag == "PBR"));
+                assert!(!fragment.flags.iter().any(|flag| flag == "MaterialLQ"));
+            }
         }
     }
 
@@ -8731,7 +8767,7 @@ impl Renderer {
         // frames per shading tier, as "ms per frame")
         if let Some(q) = frame.quality {
             rustudio_core::bench::add("count: quality level", f64::from(q.level()), 1);
-            rustudio_core::bench::add(match q.detail() as u32 { 0 => "count: tier low", 1 => "count: tier medium", _ => "count: tier high" }, 1.0, 1);
+            rustudio_core::bench::add(match q.material_detail() as u32 { 0 => "count: tier low", 1 => "count: tier medium", _ => "count: tier high" }, 1.0, 1);
         }
         if rustudio_core::profiler::active() {
             rustudio_core::profiler::counter("lights", rustudio_core::profiler::Cat::Render, frame.lights.len() as f64);
@@ -10751,14 +10787,13 @@ impl Renderer {
         // separate encode/decode passes.
         let has_cutout = !cutout_runs.is_empty()
             || static_ranges.iter().any(|r| r.0 == Pass::Cutout);
+        let low_materials = frame.quality.filter(|profile| profile.material_detail() < 2.0);
         let surface_decals = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
             if !surface_decal_runs.is_empty() {
                 // A Decal / Texture on a solid host is lit as the face under it is
                 // drawn (opaque_pipe): with opaque_low's light at a low profile,
                 // else with fs_part_enc's.
-                let surface_decal_pipe = frame
-                    .quality
-                    .filter(|profile| profile.detail() < 2.0)
+                let surface_decal_pipe = low_materials
                     .and_then(|profile| viewport.decal_low(device, usize::from(profile.shadow_tile_divisor() != 0)))
                     .unwrap_or_else(|| viewport.decal_color(device, 0));
                 unbind();
@@ -11013,7 +11048,7 @@ impl Renderer {
             } else {
             // Loaded meshes are two-sided unless mesh_cull_slot culls them
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
-            let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
+            let low_opaque = low_materials.filter(|_| viewport.has_opaque_low());
             static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let no_debug_view = (viewport.plain_spec_enabled || viewport.opaque_plain.is_some()) && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("RUSTUDIO_NO_PLAIN_PIPELINE").is_some());
             let plain_spec = if no_debug_view { viewport.plain_for(device, spec_mask(&globals)) } else { None };

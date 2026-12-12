@@ -11,6 +11,31 @@ a **texture pack** — a small XML document stored as a Roblox asset that names
 four image assets (colour, normal, roughness, height). Studio downloads them at
 run time. So drawing real materials is a fetch, not a file copy.
 
+## Full PBR on native iOS / iPadOS
+
+**Mobile layout:** open the main menu, select **Display → Graphics → High**,
+then turn on **Full PBR**. In the desktop layout on iPad, use **Studio
+Settings → rustudio → Performance**: set **Graphics quality** to **Manual**,
+**Shading detail** to **High**, and **Full PBR** to **On**. Both layouts
+share one saved preference. It starts off, and switching it off restores the
+mobile shader without changing the place. Auto, Low and Med suspend it.
+During Play, an explicit Automatic or level 1–7 override also takes priority.
+
+This selects the high material and lighting path for parts, decals and
+terrain, including authored SurfaceAppearance normal, roughness and metalness
+maps. It does not create missing maps or change the place's lighting style.
+The renderer retains the mobile level-10 budget for draw distance, culling,
+shadow resolution, particles and post-processing. MSAA stays at 1× and
+indoor scene reflection captures stay off. Shading and local lights can still
+cost more GPU time, memory and battery; turn it off if needed.
+
+To verify on a device, compare an opaque mapped MeshPart from the same close
+camera position with Full PBR off and on. Use Realistic lighting and nonzero
+EnvironmentSpecularScale for reflections. Where shader probes are available,
+the normal opaque path should change from `part_low` / `MaterialLQ` to
+`part` / `PBR`. Check both Edit and Play, then switch back and relaunch
+to check persistence. Compare frame times and memory on the target device.
+
 ## The endpoint that works
 
 Public asset delivery, no authentication:
