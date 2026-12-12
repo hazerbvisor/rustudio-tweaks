@@ -113,6 +113,9 @@ impl PlayerApp {
         let _frame_scope = rustudio_core::bench::scope("frame");
         rustudio_core::sim_clock::advance();
         let ctx = ui.ctx().clone();
+        if rustudio_engine::fallback::poll(&ctx) {
+            rustudio_engine::ti::install(&ctx);
+        }
         let cur_theme_rev = theme::rev();
         if cur_theme_rev != self.applied_theme_rev {
             theme::apply(&ctx);

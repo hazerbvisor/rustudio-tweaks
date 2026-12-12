@@ -73,7 +73,7 @@ impl MobileDrawer {
             Self::Terrain => "Terrain",
             Self::Scripts => "Scripts",
             Self::Anim => "Anim",
-            Self::BeeAnimate => "BeeAnim",
+            Self::BeeAnimate => "Clip+",
             Self::Plugins => "Plugins",
             Self::Assets => "Assets",
             Self::Assistant => "AI",
@@ -92,7 +92,7 @@ impl MobileDrawer {
             Self::Terrain => "Terrain Editor",
             Self::Scripts => "Script Editor",
             Self::Anim => "Animation Editor",
-            Self::BeeAnimate => "BeeAnimate",
+            Self::BeeAnimate => "Clip Editor+",
             Self::Plugins => "Plugins",
             Self::Assets => "Asset Manager",
             Self::Assistant => "AI Assistant",
@@ -2083,6 +2083,7 @@ impl Editor {
             || self.device_sim.calibrating.is_some()
             || self.device_sim.manage.is_some()
             || self.ui.studio_settings.open
+            || self.ui.beta_features.is_some()
             || self.props.number_seq_editor.is_some()
             || self.props.color_seq_editor.is_some()
             || self.ui.debug_report.open
@@ -2102,7 +2103,7 @@ impl Editor {
         }
         let screen = ctx.content_rect();
         let rect = if mobile_on && self.game.device.is_some() { screen } else { self.game.viewport_rect };
-        let (min_w, min_h) = if mobile_on { (260.0, 180.0) } else { (150.0, 130.0) };
+        let (min_w, min_h) = if mobile_on { (260.0, 180.0) } else { (120.0, 86.0) };
         if !rect.is_positive() || rect.width() < min_w || rect.height() < min_h {
             self.mobile_ui.joystick_touch = None;
             self.mobile_ui.joystick_mouse_origin = None;
@@ -2884,7 +2885,8 @@ impl Editor {
                                 }
                             }
 
-                            if customizing || ds.is_first_touch {
+                            // Desktop UI keeps the configured pad visible between gestures.
+                            if customizing || ds.is_first_touch || (desktop_on && !self.mobile_ui.joystick_active) {
                                 // Initial idle appearance (`DynamicThumbstick.lua:429-524`):
                                 // Black outer startImage (`outerRingSize`) + white inner endImage (`0.8 * thumbstickSize`).
                                 let idle_center = rest_center + j_slide;
@@ -3400,22 +3402,26 @@ impl Editor {
                 }
             });
 
-        // 2. Compact floating inspector card pinned near the top center of the 3D viewport.
-        let card_w = (viewport.width() - 20.0).clamp(260.0, 500.0);
-        let card_pos = Pos2::new((viewport.center().x - card_w * 0.5).max(viewport.min.x + 8.0), viewport.min.y + 10.0);
+        // Let the inspector extend over docked panels on short screens so
+        // resizing the viewport cannot put the controls out of reach.
+        let screen = ctx.content_rect().shrink(8.0);
+        let card_w = screen.width().min(500.0);
+        let card_pos = Pos2::new(viewport.center().x - card_w * 0.5, viewport.min.y + 6.0);
         let mut layout_changed = false;
         let mut done = false;
         let vw = viewport.width().max(1.0);
         let vh = viewport.height().max(1.0);
         egui::Area::new(egui::Id::new("desktop_fly_customizer_inspector"))
             .order(egui::Order::Tooltip)
-            .fixed_pos(card_pos)
-            .constrain_to(viewport)
+            .default_pos(card_pos)
+            .constrain_to(screen)
             .show(ctx, |ui| {
                 glass_frame(Margin::symmetric(12, 8), 14, 0.96).show(ui, |ui| {
                     ui.set_max_width(card_w - 24.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Customize Movement Gizmos").size(12.5).strong().color(theme::text()));
+                        if card_w >= 410.0 {
+                            ui.label(RichText::new("Movement Gizmos").size(12.5).strong().color(theme::text()));
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let done_btn = egui::Button::new(RichText::new("Done").size(11.5).color(Color32::WHITE).strong())
                                 .fill(theme::success())
@@ -3439,197 +3445,203 @@ impl Editor {
                             }
                         });
                     });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let tab = |ui: &mut egui::Ui, lbl: &str, active: bool| {
-                            ui.add(
-                                egui::Button::new(RichText::new(lbl).size(11.5).color(if active { Color32::WHITE } else { theme::text() }).strong())
-                                    .fill(if active { theme::accent() } else { glass_ink(16) })
-                                    .corner_radius(8.0),
-                            )
-                            .clicked()
-                        };
-                        if tab(ui, "Joystick", self.mobile_ui.desktop_fly_selected == 0) {
-                            self.mobile_ui.desktop_fly_selected = 0;
-                        }
-                        if tab(ui, "Altitude Pad", self.mobile_ui.desktop_fly_selected == 1) {
-                            self.mobile_ui.desktop_fly_selected = 1;
-                        }
-                        ui.label(RichText::new("Drag box or any green edge/corner").size(10.5).color(theme::text_dim()));
-                    });
-                    ui.add_space(4.0);
-                    let df = &mut self.mobile_ui.layout.desktop_fly;
-                    let is_joy = self.mobile_ui.desktop_fly_selected == 0;
-                    if is_joy {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.checkbox(&mut df.joystick_placement.visible, "Visible").changed() {
-                                layout_changed = true;
+                    egui::ScrollArea::vertical()
+                        .id_salt("movement_settings")
+                        .max_height((screen.height() - 58.0).clamp(60.0, 250.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let tab = |ui: &mut egui::Ui, lbl: &str, active: bool| {
+                                    ui.add(
+                                        egui::Button::new(RichText::new(lbl).size(11.5).color(if active { Color32::WHITE } else { theme::text() }).strong())
+                                            .fill(if active { theme::accent() } else { glass_ink(16) })
+                                            .corner_radius(8.0),
+                                    )
+                                    .clicked()
+                                };
+                                if tab(ui, "Joystick", self.mobile_ui.desktop_fly_selected == 0) {
+                                    self.mobile_ui.desktop_fly_selected = 0;
+                                }
+                                if tab(ui, "Altitude Pad", self.mobile_ui.desktop_fly_selected == 1) {
+                                    self.mobile_ui.desktop_fly_selected = 1;
+                                }
+                                ui.label(RichText::new("Drag box or any green edge/corner").size(10.5).color(theme::text_dim()));
+                            });
+                            ui.add_space(4.0);
+                            let df = &mut self.mobile_ui.layout.desktop_fly;
+                            let is_joy = self.mobile_ui.desktop_fly_selected == 0;
+                            if is_joy {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.checkbox(&mut df.joystick_placement.visible, "Visible").changed() {
+                                        layout_changed = true;
+                                    }
+                                    if ui.checkbox(&mut df.joystick_dynamic, "Dynamic Anchor").changed() {
+                                        layout_changed = true;
+                                    }
+                                    let mut classic_on = rustudio_core::rustudio_settings::classic_thumbstick();
+                                    if ui.checkbox(&mut classic_on, "Classic Thumbstick").changed() {
+                                        rustudio_core::rustudio_settings::set_classic_thumbstick(classic_on);
+                                        android_bridge::haptic(HapticKind::Tick);
+                                    }
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.checkbox(&mut df.altitude_placement.visible, "Visible").changed() {
+                                        layout_changed = true;
+                                    }
+                                    if ui.checkbox(&mut df.altitude_horizontal, "Horizontal Row").changed() {
+                                        layout_changed = true;
+                                    }
+                                });
                             }
-                            if ui.checkbox(&mut df.joystick_dynamic, "Dynamic Anchor").changed() {
-                                layout_changed = true;
-                            }
-                            let mut classic_on = rustudio_core::rustudio_settings::classic_thumbstick();
-                            if ui.checkbox(&mut classic_on, "Classic Thumbstick").changed() {
-                                rustudio_core::rustudio_settings::set_classic_thumbstick(classic_on);
-                                android_bridge::haptic(HapticKind::Tick);
-                            }
+
+                            // Independent Control Position (X, Y across 0..=100% of viewport)
+                            let cur_ctrl_rect = if is_joy { ring_rect } else { alt_rect };
+                            let mut pos_x_pct = if is_joy {
+                                fly_cfg.desktop.joy_pos_x.unwrap_or((cur_ctrl_rect.center().x - viewport.min.x) / vw) * 100.0
+                            } else {
+                                fly_cfg.desktop.alt_pos_x.unwrap_or((cur_ctrl_rect.center().x - viewport.min.x) / vw) * 100.0
+                            };
+                            let mut pos_y_pct = if is_joy {
+                                fly_cfg.desktop.joy_pos_y.unwrap_or((cur_ctrl_rect.center().y - viewport.min.y) / vh) * 100.0
+                            } else {
+                                fly_cfg.desktop.alt_pos_y.unwrap_or((cur_ctrl_rect.center().y - viewport.min.y) / vh) * 100.0
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Position").size(11.5).color(theme::text_dim()));
+                                ui.label(RichText::new("X").size(11.0).color(theme::text_dim()));
+                                let cx_resp = ui.add(egui::DragValue::new(&mut pos_x_pct).range(0.0..=100.0).speed(0.4).suffix("%").fixed_decimals(1));
+                                ui.label(RichText::new("Y").size(11.0).color(theme::text_dim()));
+                                let cy_resp = ui.add(egui::DragValue::new(&mut pos_y_pct).range(0.0..=100.0).speed(0.4).suffix("%").fixed_decimals(1));
+                                if cx_resp.changed() || cy_resp.changed() {
+                                    if is_joy {
+                                        fly_cfg.desktop.joy_pos_x = Some((pos_x_pct / 100.0).clamp(0.0, 1.0));
+                                        fly_cfg.desktop.joy_pos_y = Some((pos_y_pct / 100.0).clamp(0.0, 1.0));
+                                    } else {
+                                        fly_cfg.desktop.alt_pos_x = Some((pos_x_pct / 100.0).clamp(0.0, 1.0));
+                                        fly_cfg.desktop.alt_pos_y = Some((pos_y_pct / 100.0).clamp(0.0, 1.0));
+                                    }
+                                    fly_cfg_dirty = true;
+                                    fly_cfg_flush = true;
+                                }
+                            });
+
+                            // Unconstrained Size/Scale & Opacity
+                            let mut scale_val = if is_joy {
+                                fly_cfg.desktop.joy_scale.unwrap_or(df.joystick_placement.scale)
+                            } else {
+                                fly_cfg.desktop.alt_scale.unwrap_or(df.altitude_placement.scale)
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Size").size(11.5).color(theme::text_dim()));
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut scale_val, 0.25..=4.0)
+                                            .clamping(egui::SliderClamping::Never)
+                                            .show_value(true)
+                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                                    )
+                                    .changed()
+                                {
+                                    let s = scale_val.clamp(0.20, 8.0);
+                                    if is_joy {
+                                        fly_cfg.desktop.joy_scale = Some(s);
+                                        df.joystick_placement.scale = s;
+                                    } else {
+                                        fly_cfg.desktop.alt_scale = Some(s);
+                                        df.altitude_placement.scale = s;
+                                    }
+                                    fly_cfg_dirty = true;
+                                    fly_cfg_flush = true;
+                                }
+                            });
+
+                            let mut op_val = if is_joy {
+                                fly_cfg.desktop.joy_opacity.unwrap_or(df.joystick_opacity)
+                            } else {
+                                fly_cfg.desktop.alt_opacity.unwrap_or(df.altitude_opacity)
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Opacity").size(11.5).color(theme::text_dim()));
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut op_val, 0.0..=1.0)
+                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                                    )
+                                    .changed()
+                                {
+                                    let o = op_val.clamp(0.0, 1.0);
+                                    if is_joy {
+                                        fly_cfg.desktop.joy_opacity = Some(o);
+                                        df.joystick_opacity = o;
+                                    } else {
+                                        fly_cfg.desktop.alt_opacity = Some(o);
+                                        df.altitude_opacity = o;
+                                    }
+                                    fly_cfg_dirty = true;
+                                    fly_cfg_flush = true;
+                                }
+                            });
+
+                            // Independent Activation Zone Geometry (X, Y, Width, Height)
+                            let cur_z = if is_joy {
+                                fly_cfg.desktop.joy_zone.unwrap_or_else(|| rect_to_fly_zone(stick_zone, viewport))
+                            } else {
+                                fly_cfg.desktop.alt_zone.unwrap_or_else(|| rect_to_fly_zone(alt_zone, viewport))
+                            };
+                            let mut zx = cur_z.x * 100.0;
+                            let mut zy = cur_z.y * 100.0;
+                            let mut zw = cur_z.w * 100.0;
+                            let mut zh = cur_z.h * 100.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Zone").size(11.5).color(Color32::from_rgb(80, 230, 138)));
+                                ui.label(RichText::new("W").size(11.0).color(theme::text_dim()));
+                                let rw = ui.add(egui::DragValue::new(&mut zw).range(2.0..=100.0).speed(0.5).suffix("%").fixed_decimals(1));
+                                ui.label(RichText::new("H").size(11.0).color(theme::text_dim()));
+                                let rh = ui.add(egui::DragValue::new(&mut zh).range(2.0..=100.0).speed(0.5).suffix("%").fixed_decimals(1));
+                                ui.label(RichText::new("X").size(11.0).color(theme::text_dim()));
+                                let rx = ui.add(egui::DragValue::new(&mut zx).range(0.0..=100.0).speed(0.5).suffix("%").fixed_decimals(1));
+                                ui.label(RichText::new("Y").size(11.0).color(theme::text_dim()));
+                                let ry = ui.add(egui::DragValue::new(&mut zy).range(0.0..=100.0).speed(0.5).suffix("%").fixed_decimals(1));
+                                if rw.changed() || rh.changed() || rx.changed() || ry.changed() {
+                                    let next = rustudio_core::rustudio_settings::FlyZoneRect {
+                                        x: zx / 100.0,
+                                        y: zy / 100.0,
+                                        w: zw / 100.0,
+                                        h: zh / 100.0,
+                                    }
+                                    .sanitized();
+                                    if is_joy {
+                                        fly_cfg.desktop.joy_zone = Some(next);
+                                    } else {
+                                        fly_cfg.desktop.alt_zone = Some(next);
+                                    }
+                                    fly_cfg_dirty = true;
+                                    fly_cfg_flush = true;
+                                }
+                                if ui.small_button("Fit").on_hover_text("Snap zone tightly around control").clicked() {
+                                    let fit = cur_ctrl_rect.expand(12.0).intersect(viewport);
+                                    let z = rect_to_fly_zone(fit, viewport);
+                                    if is_joy {
+                                        fly_cfg.desktop.joy_zone = Some(z);
+                                    } else {
+                                        fly_cfg.desktop.alt_zone = Some(z);
+                                    }
+                                    fly_cfg_dirty = true;
+                                    fly_cfg_flush = true;
+                                }
+                                if ui.small_button("Reset Zone").clicked() {
+                                    if is_joy {
+                                        fly_cfg.desktop.joy_zone = None;
+                                    } else {
+                                        fly_cfg.desktop.alt_zone = None;
+                                    }
+                                    fly_cfg_dirty = true;
+                                    fly_cfg_flush = true;
+                                }
+                            });
                         });
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.checkbox(&mut df.altitude_placement.visible, "Visible").changed() {
-                                layout_changed = true;
-                            }
-                            if ui.checkbox(&mut df.altitude_horizontal, "Horizontal Row").changed() {
-                                layout_changed = true;
-                            }
-                        });
-                    }
-
-                    // Independent Control Position (X, Y across 0..=100% of viewport)
-                    let cur_ctrl_rect = if is_joy { ring_rect } else { alt_rect };
-                    let mut pos_x_pct = if is_joy {
-                        fly_cfg.desktop.joy_pos_x.unwrap_or((cur_ctrl_rect.center().x - viewport.min.x) / vw) * 100.0
-                    } else {
-                        fly_cfg.desktop.alt_pos_x.unwrap_or((cur_ctrl_rect.center().x - viewport.min.x) / vw) * 100.0
-                    };
-                    let mut pos_y_pct = if is_joy {
-                        fly_cfg.desktop.joy_pos_y.unwrap_or((cur_ctrl_rect.center().y - viewport.min.y) / vh) * 100.0
-                    } else {
-                        fly_cfg.desktop.alt_pos_y.unwrap_or((cur_ctrl_rect.center().y - viewport.min.y) / vh) * 100.0
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Position").size(11.5).color(theme::text_dim()));
-                        ui.label(RichText::new("X").size(11.0).color(theme::text_dim()));
-                        let cx_resp = ui.add(egui::DragValue::new(&mut pos_x_pct).range(0.0..=100.0).speed(0.4).suffix("%").fixed_decimals(1));
-                        ui.label(RichText::new("Y").size(11.0).color(theme::text_dim()));
-                        let cy_resp = ui.add(egui::DragValue::new(&mut pos_y_pct).range(0.0..=100.0).speed(0.4).suffix("%").fixed_decimals(1));
-                        if cx_resp.changed() || cy_resp.changed() {
-                            if is_joy {
-                                fly_cfg.desktop.joy_pos_x = Some((pos_x_pct / 100.0).clamp(0.0, 1.0));
-                                fly_cfg.desktop.joy_pos_y = Some((pos_y_pct / 100.0).clamp(0.0, 1.0));
-                            } else {
-                                fly_cfg.desktop.alt_pos_x = Some((pos_x_pct / 100.0).clamp(0.0, 1.0));
-                                fly_cfg.desktop.alt_pos_y = Some((pos_y_pct / 100.0).clamp(0.0, 1.0));
-                            }
-                            fly_cfg_dirty = true;
-                            fly_cfg_flush = true;
-                        }
-                    });
-
-                    // Unconstrained Size/Scale & Opacity
-                    let mut scale_val = if is_joy {
-                        fly_cfg.desktop.joy_scale.unwrap_or(df.joystick_placement.scale)
-                    } else {
-                        fly_cfg.desktop.alt_scale.unwrap_or(df.altitude_placement.scale)
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Size").size(11.5).color(theme::text_dim()));
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut scale_val, 0.25..=4.0)
-                                    .clamping(egui::SliderClamping::Never)
-                                    .show_value(true)
-                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                            )
-                            .changed()
-                        {
-                            let s = scale_val.clamp(0.20, 8.0);
-                            if is_joy {
-                                fly_cfg.desktop.joy_scale = Some(s);
-                                df.joystick_placement.scale = s;
-                            } else {
-                                fly_cfg.desktop.alt_scale = Some(s);
-                                df.altitude_placement.scale = s;
-                            }
-                            fly_cfg_dirty = true;
-                            fly_cfg_flush = true;
-                        }
-                    });
-
-                    let mut op_val = if is_joy {
-                        fly_cfg.desktop.joy_opacity.unwrap_or(df.joystick_opacity)
-                    } else {
-                        fly_cfg.desktop.alt_opacity.unwrap_or(df.altitude_opacity)
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Opacity").size(11.5).color(theme::text_dim()));
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut op_val, 0.0..=1.0)
-                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                            )
-                            .changed()
-                        {
-                            let o = op_val.clamp(0.0, 1.0);
-                            if is_joy {
-                                fly_cfg.desktop.joy_opacity = Some(o);
-                                df.joystick_opacity = o;
-                            } else {
-                                fly_cfg.desktop.alt_opacity = Some(o);
-                                df.altitude_opacity = o;
-                            }
-                            fly_cfg_dirty = true;
-                            fly_cfg_flush = true;
-                        }
-                    });
-
-                    // Independent Activation Zone Geometry (X, Y, Width, Height)
-                    let cur_z = if is_joy {
-                        fly_cfg.desktop.joy_zone.unwrap_or_else(|| rect_to_fly_zone(stick_zone, viewport))
-                    } else {
-                        fly_cfg.desktop.alt_zone.unwrap_or_else(|| rect_to_fly_zone(alt_zone, viewport))
-                    };
-                    let mut zx = cur_z.x * 100.0;
-                    let mut zy = cur_z.y * 100.0;
-                    let mut zw = cur_z.w * 100.0;
-                    let mut zh = cur_z.h * 100.0;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Zone").size(11.5).color(Color32::from_rgb(80, 230, 138)));
-                        ui.label(RichText::new("W").size(11.0).color(theme::text_dim()));
-                        let rw = ui.add(egui::DragValue::new(&mut zw).range(2.0..=100.0).speed(0.5).suffix("%").fixed_decimals(1));
-                        ui.label(RichText::new("H").size(11.0).color(theme::text_dim()));
-                        let rh = ui.add(egui::DragValue::new(&mut zh).range(2.0..=100.0).speed(0.5).suffix("%").fixed_decimals(1));
-                        ui.label(RichText::new("X").size(11.0).color(theme::text_dim()));
-                        let rx = ui.add(egui::DragValue::new(&mut zx).range(0.0..=100.0).speed(0.5).suffix("%").fixed_decimals(1));
-                        ui.label(RichText::new("Y").size(11.0).color(theme::text_dim()));
-                        let ry = ui.add(egui::DragValue::new(&mut zy).range(0.0..=100.0).speed(0.5).suffix("%").fixed_decimals(1));
-                        if rw.changed() || rh.changed() || rx.changed() || ry.changed() {
-                            let next = rustudio_core::rustudio_settings::FlyZoneRect {
-                                x: zx / 100.0,
-                                y: zy / 100.0,
-                                w: zw / 100.0,
-                                h: zh / 100.0,
-                            }
-                            .sanitized();
-                            if is_joy {
-                                fly_cfg.desktop.joy_zone = Some(next);
-                            } else {
-                                fly_cfg.desktop.alt_zone = Some(next);
-                            }
-                            fly_cfg_dirty = true;
-                            fly_cfg_flush = true;
-                        }
-                        if ui.small_button("Fit").on_hover_text("Snap zone tightly around control").clicked() {
-                            let fit = cur_ctrl_rect.expand(12.0).intersect(viewport);
-                            let z = rect_to_fly_zone(fit, viewport);
-                            if is_joy {
-                                fly_cfg.desktop.joy_zone = Some(z);
-                            } else {
-                                fly_cfg.desktop.alt_zone = Some(z);
-                            }
-                            fly_cfg_dirty = true;
-                            fly_cfg_flush = true;
-                        }
-                        if ui.small_button("Reset Zone").clicked() {
-                            if is_joy {
-                                fly_cfg.desktop.joy_zone = None;
-                            } else {
-                                fly_cfg.desktop.alt_zone = None;
-                            }
-                            fly_cfg_dirty = true;
-                            fly_cfg_flush = true;
-                        }
-                    });
                 });
             });
 
@@ -4242,7 +4254,7 @@ impl Editor {
         }
     }
 
-    fn toggle_anim_world_space(&mut self) {
+    pub(crate) fn toggle_anim_world_space(&mut self) {
         if self.mobile_ui.open_drawer == Some(MobileDrawer::BeeAnimate) || self.bee_animate_active() {
             if let Some(hosted) = self
                 .plugins
@@ -4309,10 +4321,10 @@ impl Editor {
                     };
                     if changed {
                         bee.step_all(&mut self.game.doc, None);
-                        self.info(if is_undo { "Undo: BeeAnimate" } else { "Redo: BeeAnimate" });
+                        self.info(if is_undo { "Undo: Clip Editor+" } else { "Redo: Clip Editor+" });
                         self.show_mobile_toast(
                             if is_undo { "arrow-back-up" } else { "arrow-forward-up" },
-                            if is_undo { "Undo: BeeAnimate" } else { "Redo: BeeAnimate" },
+                            if is_undo { "Undo: Clip Editor+" } else { "Redo: Clip Editor+" },
                             ActionToastTone::Neutral,
                         );
                     } else {
@@ -4867,6 +4879,7 @@ impl Editor {
         if self.start.visible
             || self.mobile_client_playing()
             || self.ui.studio_settings.open
+            || self.ui.beta_features.is_some()
             || self.props.number_seq_editor.is_some()
             || self.props.color_seq_editor.is_some()
             || self.ui.debug_report.open
@@ -11707,7 +11720,7 @@ impl Editor {
                 outcome.touched = true;
                 self.mobile_ui.script_touch_select = false;
                 self.mobile_ui.script_ime_suppressed = false;
-                if crate::script_editor::web_dom::is_enabled() {
+                if self.uses_script_dom() {
                     crate::script_editor::web_dom::exec_command("focus", None);
                 } else if let Some(r) = active {
                     ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new(("script_text", r))));
@@ -12012,7 +12025,7 @@ impl Editor {
         // on pointer-down/up over the bottom toolbar or top-right Select/Fullscreen
         // buttons cannot surrender focus, drop the selection, or dismiss the keyboard.
         if (bar_outcome.touched || keep_script_focus) && !bar_outcome.dismissed_keyboard {
-            if crate::script_editor::web_dom::is_enabled() {
+            if self.uses_script_dom() {
                 crate::script_editor::web_dom::exec_command("focus", None);
             } else if let Some(r) = active {
                 ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new(("script_text", r))));

@@ -138,7 +138,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("audio_discovery", "Audio Discovery", Bottom, &[TabWith("output")], 0.24),
     row("texture_viewer", "Texture Viewer", Bottom, &[TabWith("output")], 0.24),
     row("clip_editor", "Animation Editor", Bottom, &[], 0.3),
-    row("bee_animate", "BeeAnimate", Bottom, &[], 0.38),
+    row("bee_animate", "Clip Editor+", Bottom, &[], 0.38),
     row("scene_analysis", "Scene Analysis", Bottom, &[], 0.22),
     // A narrow full-width strip under all the panes.
     row("command_bar", "Command Bar", BottomFull, &[], 0.05),

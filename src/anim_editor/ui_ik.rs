@@ -20,6 +20,7 @@ pub fn show_ik_window(ctx: &egui::Context, state: &mut EditorState, theme: &AceT
 
     let mut open = state.ik.show_tree;
     egui::Window::new("Inverse Kinematics")
+        .frame(crate::anim_editor::surfaces::window(ctx))
         .order(egui::Order::Foreground)
         .constrain_to(ctx.content_rect().shrink(8.0))
         .id(egui::Id::new("ace_ik_window"))
@@ -30,6 +31,7 @@ pub fn show_ik_window(ctx: &egui::Context, state: &mut EditorState, theme: &AceT
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
+            crate::anim_editor::surfaces::style(ui);
             show_ik_window_contents(ui, state, theme);
         });
     state.ik.show_tree = open;

@@ -131,6 +131,43 @@ impl EditSync {
         out.trees.push((r, old.unwrap_or_else(Ref::none), new.unwrap_or_else(Ref::none), below));
     }
 
+    // Editor plugins attach non-archivable previews to the edit camera.
+    // Ordinary Workspace objects and archivable children still represent edits.
+    fn camera_preview(d: &Document, r: Ref, parent: Ref) -> bool {
+        d.class_of(parent).is_some_and(|c| c.as_str() == "Camera")
+            && matches!(d.prop(r, "Archivable"), Some(rbx_dom_weak::types::Variant::Bool(false)))
+    }
+
+    fn session_only(d: &Document, mut r: Ref) -> bool {
+        if rustudio_core::doc::in_unsaved_service(d, r) {
+            return true;
+        }
+        while let Some(i) = d.dom.get_by_ref(r) {
+            if Self::camera_preview(d, r, i.parent()) {
+                return true;
+            }
+            r = i.parent();
+        }
+        false
+    }
+
+    /// Destroy detaches each descendant before we read the journal. Walk the
+    /// previous hierarchy while we still have it, including the widget root.
+    fn was_session_only(&self, d: &Document, mut r: Ref) -> bool {
+        while let Some(&parent) = self.parents.get(&r) {
+            if Self::camera_preview(d, r, parent) {
+                return true;
+            }
+            if parent == d.dom.root_ref() {
+                return d.class_of(r).is_some_and(|class| {
+                    rustudio_core::doc::UNSAVED_SERVICES.contains(&class.as_str())
+                });
+            }
+            r = parent;
+        }
+        false
+    }
+
     /// After the frame: drops the marks the plugin runtime made itself, and
     /// keeps the parent map current with them. Returns whether any of them
     /// was in the DataModel (a plugin edited the place), not only on
@@ -139,6 +176,13 @@ impl EditSync {
         let root = d.dom.root_ref();
         let mut touched = false;
         if let Marks::Some(list) = d.marks_for(Reader::Plugins) {
+            // Snapshot before tree_change removes the old parent links. A
+            // widget child moved into Workspace still counts as a real edit.
+            let detached_ui: HashSet<Ref> = list.iter().filter_map(|mark| {
+                let Mark::Tree(r) = *mark else { return None };
+                (self.parents.contains_key(&r) && !d.is_ancestor(root, r)
+                    && self.was_session_only(d, r)).then_some(r)
+            }).collect();
             let mut sink = Pending::default();
             let mut seen: HashSet<Ref> = HashSet::new();
             for m in list {
@@ -151,7 +195,8 @@ impl EditSync {
                             let is_camera = d.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
                             let t = (was_in || sink.trees.len() > before)
                                 && !is_camera
-                                && !rustudio_core::doc::in_unsaved_service(d, r);
+                                && !detached_ui.contains(&r)
+                                && !Self::session_only(d, r);
                             if t && std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some() {
                                 eprintln!("plugin touched tree {:?} {:?}", d.class_of(r), d.dom.get_by_ref(r).map(|i| i.name.clone()));
                             }
@@ -165,7 +210,8 @@ impl EditSync {
                         });
                         let t = (r == root || self.parents.contains_key(&r))
                             && !is_camera_prop
-                            && !rustudio_core::doc::in_unsaved_service(d, r);
+                            && !detached_ui.contains(&r)
+                            && !Self::session_only(d, r);
                         if t && std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some() {
                             eprintln!("plugin touched {:?}.{name}", d.class_of(r));
                         }

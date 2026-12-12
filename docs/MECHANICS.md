@@ -3129,3 +3129,7 @@ friction (T10).
 | Emission & cleanup timing | On spawn (non-`StarterCharacter`, `AvatarAccessoryRules.EnableSpawnEffects == true`, and no `ForceField` / `SpawnLocation.Duration <= 0`): sets `Enabled = true`, disables after `SPAWN_EFFECT_LIFETIME_S = 0.25 s` (live `FIntSpawnEffectLifetimeMs = 250`), and destroys via Debris after `0.25 + 5.0 = 5.25 s` (`FIntSpawnEffectDestroyDelayMs = 5000`); latches `Player:HasSpawnEffectPlayed() = true`. If suppressed by `ForceField` or `EnableSpawnEffects == false`, clears `RBX_spawnEffect` children | Studio 0.750 |
 
 
+
+### UIBlur
+
+Studio 0.750 backdrop presets (BETA-FEATURES-RE §3.3) use 10 effects and 1.5 screens per frame. High uses 17 Gaussian samples per axis (σ 5/10/20 px). Medium and low use Dual Kawase with down offset 0.25 and up offsets 0.20 and 0.15/0.10/0.10 respectively. Rustudio maps viewport detail to these tiers and refreshes each frame.

@@ -2336,6 +2336,7 @@ impl Editor {
             || self.device_sim.manage.is_some()
             || self.ui.insert_popup.is_some()
             || self.ui.studio_settings.open
+            || self.ui.beta_features.is_some()
             || (rustudio_core::rustudio_settings::mobile_ui()
                 && (self.props.number_seq_editor.is_some() || self.props.color_seq_editor.is_some()))
             || game_settings_open
@@ -2726,6 +2727,7 @@ impl Editor {
         };
 
         self.game.sync_view_draws(&ctx);
+        self.sync_bee_preview(immersive);
         let mut lines: Vec<LineVertex> = Vec::new();
         // (RUSTUDIO_NO_GRID hides it for lighting comparisons with Studio;
         // Studio's Play view has none, tools/fidelity demo shots.)

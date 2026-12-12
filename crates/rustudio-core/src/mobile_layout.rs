@@ -234,7 +234,7 @@ impl MobileAction {
             Self::DrawerTerrain => "Terrain",
             Self::DrawerScripts => "Scripts",
             Self::DrawerAnim => "Animation Editor",
-            Self::DrawerBeeAnimate => "BeeAnimate",
+            Self::DrawerBeeAnimate => "Clip Editor+",
             Self::DrawerPlugins => "Plugins",
             Self::DrawerAssets => "Asset Manager",
             Self::DrawerAssistant => "AI Assistant",
@@ -280,7 +280,7 @@ impl MobileAction {
             Self::DrawerTerrain => "Terrain",
             Self::DrawerScripts => "Scripts",
             Self::DrawerAnim => "Anim",
-            Self::DrawerBeeAnimate => "BeeAnim",
+            Self::DrawerBeeAnimate => "Clip+",
             Self::DrawerPlugins => "Plugins",
             Self::DrawerAssets => "Assets",
             Self::DrawerAssistant => "AI",
@@ -1562,7 +1562,7 @@ impl MobileLayoutConfig {
                 }
             }
         }
-        // v8 -> v9 upgrade: place BeeAnimate right next to Animation Editor on mobile Panels Dock & dropdowns.
+        // v8 -> v9 upgrade: place Clip Editor Plus right next to Animation Editor on mobile Panels Dock & dropdowns.
         if saved_version < 9
             && !self
                 .widgets

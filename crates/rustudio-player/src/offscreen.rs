@@ -49,7 +49,7 @@ fn target(rs: &egui_wgpu::RenderState, size: [u32; 2]) -> Target {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: rs.target_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -206,7 +206,7 @@ pub fn run<A: eframe::App>(
             let mut enc = rs.device.create_command_encoder(&Default::default());
             let extra = renderer.update_buffers(&rs.device, &rs.queue, &mut enc, &jobs, &screen);
             {
-                let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let pass = wgpu::RenderPassDescriptor {
                     label: Some("offscreen egui"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &t.view,
@@ -218,8 +218,8 @@ pub fn run<A: eframe::App>(
                         },
                     })],
                     ..Default::default()
-                });
-                renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
+                };
+                renderer.render_to_texture(&rs.device, &mut enc, &t.texture, pass, &jobs, &screen);
             }
             rustudio_render::gpu_timing::submit_finished(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([enc.finish()]));
             for id in &textures_delta.free {

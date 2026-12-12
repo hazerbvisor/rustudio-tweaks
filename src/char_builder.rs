@@ -797,7 +797,7 @@ impl Editor {
             self.game.doc.workspace().unwrap_or_else(|| self.game.doc.default_parent())
         };
         let refs = self.game.doc.paste(&bytes, parent, "Insert character");
-        self.select(refs);
+        self.select_created(refs);
         let what = format!("{} ({})", pick.label(), if rig_type == RigType::R15 { "R15" } else { "R6" });
         self.info(if starter {
             format!("StarterCharacter is now {what}: Play spawns it instead of the avatar")

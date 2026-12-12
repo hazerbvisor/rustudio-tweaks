@@ -42,6 +42,11 @@ and GUIs, without Wine.
 - **Files & File Sync:** `.rbxl` / `.rbxlx` places, `.rbxm` / `.rbxmx` models,
   FBX/OBJ import, Rojo/Argon-style project folders (`File > Save as Project Folder…`),
   and live Rojo/Argon File Sync (including in Team Create sessions).
+- **Export** — Select one or more objects and choose **File > Export Model and Assets (.zip)**.
+  The ZIP contains `model.rbxm`, available media grouped by type, and a
+  `manifest.json` mapping properties to files or download errors. The model keeps
+  its original asset references. For individual files, right-click an instance
+  in Explorer and open **Save / Export**. Media stays in its original format.
 - **Play, Multi-Client & Server Authority:** Play / Run with separate server
   and client, **Server & Clients** local multi-client playtesting (`0–8`
   simulated players), **Server Authority** (60 Hz fixed simulation, client

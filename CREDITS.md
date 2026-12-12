@@ -80,3 +80,16 @@ rustudio changed and why:
 | `rustls` 0.23.46 | Apache-2.0 / ISC / MIT | `vendor/rustls/RUSTUDIO-PATCH.md` |
 | `egui` 0.36.2 | MIT / Apache-2.0 | click selection on press (see the root `Cargo.toml`) |
 | `mlua-sys` | MIT | see the root `Cargo.toml` |
+
+
+## Bundled fallback fonts
+
+The editor and player include unmodified regular faces from
+[Noto](https://github.com/notofonts/noto-fonts/tree/main/hinted/ttf),
+[Arimo](https://github.com/googlefonts/arimo/tree/main/fonts/ttf) and
+[Twemoji Mozilla](https://github.com/mozilla/gecko-dev/blob/master/browser/fonts/TwemojiMozilla.ttf).
+When a Chinese, Japanese or Korean glyph is missing, native builds can cache
+[Noto Sans CJK JP 2.004](https://github.com/notofonts/noto-cjk/tree/Sans2.004/Sans/OTF/Japanese).
+See the [copyright notices](assets/fallback/NOTICE.txt),
+[SIL Open Font License](assets/fallback/OFL.txt) and
+[Twemoji credits and license](assets/fallback/Twemoji-LICENSE.md).

@@ -8400,6 +8400,29 @@ impl Renderer {
         self.target.as_ref().map(|t| t.size)
     }
 
+    /// Render a second camera into an independent target, sharing the main scene.
+    /// Keep both the pending post pass and its queue submission inside the swap.
+    pub fn render_monitor(&mut self, rs: &egui_wgpu::RenderState, slot: u64,
+        size: [u32; 2], frame: &Frame<'_>) -> Option<egui::TextureId> {
+        self.finish_frame(rs);
+        crate::render_thread::wait();
+        self.swap_monitor_target(slot);
+        self.set_preserve_shadow_cache(true);
+        let id = self.render(rs, size, frame);
+        self.finish_frame(rs);
+        crate::render_thread::wait();
+        self.set_preserve_shadow_cache(false);
+        self.swap_monitor_target(slot);
+        id
+    }
+
+    fn swap_monitor_target(&mut self, slot: u64) {
+        let entry = self.extra_viewports.entry(slot).or_default();
+        std::mem::swap(&mut self.target, &mut entry.target);
+        std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
+        self.postfx.swap_targets(&mut entry.postfx_targets);
+    }
+
     /// Activates a persistent per-window render target and 3D scene slot
     /// (`Target`, `egui::TextureId`, `PostFxTargets`, and per-Client
     /// `items`/`StaticLayout`) for a detached Client window.

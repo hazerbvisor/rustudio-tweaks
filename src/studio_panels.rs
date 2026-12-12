@@ -163,6 +163,11 @@ pub fn recommended_children(parent_class: &str) -> Vec<&'static str> {
             None => {}
         }
     }
+    if rustudio_core::doc::is_a(parent_class, "GuiObject")
+        && rustudio_core::doc::is_creatable("UIBlur")
+        && !exact.contains(&"UIBlur") && !inherited.contains(&"UIBlur") {
+        inherited.push("UIBlur");
+    }
     let key = |c: &&'static str| (category_of(c), c.to_string());
     exact.sort_by_key(key);
     inherited.sort_by_key(key);

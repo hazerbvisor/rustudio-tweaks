@@ -5,6 +5,9 @@
 //! auto-scroll at the edges, auto-expand on hover), a "+" on the hovered row
 //! that opens Insert Object for that object, and Studio's context menu.
 
+mod query;
+mod search;
+
 use std::collections::HashSet;
 use rustudio_core::time::Instant;
 
@@ -65,7 +68,7 @@ fn contrast_fg(bg: Color32) -> Color32 {
 }
 
 fn selection_dim_fg_for(bg: Color32, preferred: Color32, fallback: Color32, dim: Color32) -> Color32 {
-    if contrast_ratio(dim, bg) >= 4.0 {
+    if contrast_ratio(dim, bg) >= 4.5 {
         dim
     } else {
         let fg = contrast_fg_pair(bg, preferred, fallback);
@@ -125,6 +128,7 @@ pub struct ExplorerState {
     /// via touch long-press so lifting the finger doesn't immediately dismiss it.
     suppress_click: Option<Ref>,
     pub filter: String,
+    search: search::SearchState,
     pub scroll_to: Option<Ref>,
     anchor: Option<Ref>,
     /// Scroll offset and visible height from the last frame.
@@ -147,6 +151,8 @@ pub struct ExplorerState {
     rows_cache: Option<((u64, u64, u64, String), std::rc::Rc<Vec<(Ref, usize)>>)>,
     /// While searching: ancestors of a match, drawn open (caret down).
     forced_open: HashSet<Ref>,
+    /// Direct hits only, excluding ancestors shown for context.
+    pub(super) matches: HashSet<Ref>,
     /// The search text last frame (clearing it reveals the selection).
     last_filter: String,
 }
@@ -289,6 +295,12 @@ fn explorer_rename_edit(state: &mut ExplorerState, ui: &mut egui::Ui, r: Ref, ed
     }
 }
 
+fn has_visible_children(doc: &Document, inst: &rbx_dom_weak::Instance) -> bool {
+    inst.children().iter().any(|&r| {
+        doc.class_of(r).is_some_and(|c| rustudio_core::doc::editor_visible(c.as_str()))
+    })
+}
+
 /// Studio's sibling order: ReflectionMetadata ExplorerOrder (an int on
 /// ReflectionMetadataClass, category "Reflection", registered by
 ///), then the name A–Z (measured in an offline Studio).
@@ -308,6 +320,7 @@ fn sorted_children(doc: &Document, r: Ref) -> Vec<Ref> {
         .iter()
         .filter(|c| listed.as_ref().is_none_or(|l| l.contains(c)))
         .filter_map(|c| doc.dom.get_by_ref(*c))
+        .filter(|i| rustudio_core::doc::editor_visible(i.class.as_str()))
         .map(|i| (crate::studio_panels::explorer_order(i.class.as_str()), i.name.to_lowercase(), i.referent()))
         .collect();
     kids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -330,26 +343,34 @@ fn flatten_open(doc: &Document, st: &ExplorerState, r: Ref, depth: usize, rows: 
 /// The rows to draw, and (while searching) the ancestors drawn open.
 /// Searching keeps the tree: every match shows under its whole parent
 /// chain, like Studio's filtered Explorer.
-fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Ref>) {
+fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Ref>, HashSet<Ref>) {
     let mut rows = Vec::new();
     let root = doc.dom.root_ref();
-    let filter = st.filter.trim().to_lowercase();
+    let filter = st.filter.trim();
     if filter.is_empty() {
         flatten_open(doc, st, root, 0, &mut rows);
-        return (rows, HashSet::new());
+        return (rows, HashSet::new(), HashSet::new());
     }
-    let mut show: HashSet<Ref> = HashSet::new();
+    let mut matches = HashSet::new();
+    let Some(query) = query::Query::parse(filter) else {
+        return (rows, HashSet::new(), matches);
+    };
     let mut ancestors: HashSet<Ref> = HashSet::new();
-    for inst in doc.dom.descendants() {
-        if inst.referent() == root
-            || !(inst.name.to_lowercase().contains(&filter) || inst.class.to_lowercase().contains(&filter))
-        {
+    // Search only the branches Explorer can display. The DOM also holds
+    // plugin internals and transient selection adornments under hidden services.
+    let mut pending = sorted_children(doc, root);
+    while let Some(r) = pending.pop() {
+        let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+        if !rustudio_core::doc::editor_visible(inst.class.as_str()) {
             continue;
         }
-        show.insert(inst.referent());
+        pending.extend_from_slice(inst.children());
+        if !query.matches(doc, inst) {
+            continue;
+        }
+        matches.insert(r);
         let mut p = inst.parent();
         while p.is_some() && p != root && ancestors.insert(p) {
-            show.insert(p);
             p = doc.dom.get_by_ref(p).map(|i| i.parent()).unwrap_or_else(Ref::none);
         }
     }
@@ -363,7 +384,7 @@ fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Re
         rows: &mut Vec<(Ref, usize)>,
     ) {
         for c in sorted_children(doc, r) {
-            if !show.contains(&c) {
+            if !show.contains(&c) && !ancestors.contains(&c) {
                 continue;
             }
             rows.push((c, depth));
@@ -375,8 +396,8 @@ fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Re
             }
         }
     }
-    walk(doc, st, &show, &ancestors, root, 0, &mut rows);
-    (rows, ancestors)
+    walk(doc, st, &matches, &ancestors, root, 0, &mut rows);
+    (rows, ancestors, matches)
 }
 
 impl Editor {
@@ -625,6 +646,8 @@ impl Editor {
             } else {
                 self.explorer.renaming = Some((rr, text));
             }
+        } else if !mobile && !touch_multi {
+            self.explorer_search(ui);
         } else {
             ui.horizontal(|ui| {
                 let search_w = if touch_multi {
@@ -685,7 +708,8 @@ impl Editor {
             });
         }
         // Clearing the search keeps what was picked in it in view.
-        if self.explorer.filter.trim().is_empty() && !self.explorer.last_filter.trim().is_empty() {
+        if rustudio_core::rustudio_settings::explorer_expand_selection()
+            && self.explorer.filter.trim().is_empty() && !self.explorer.last_filter.trim().is_empty() {
             let sel = self.game.doc.selection.clone();
             for &s in &sel {
                 self.explorer.expand_ancestors(&self.game.doc, s);
@@ -700,7 +724,11 @@ impl Editor {
         ui.add_space(2.0);
         let key = (
             self.game.doc.id,
-            self.game.doc.tree_revision,
+            if self.explorer.filter.contains(['=', '<', '>', ':']) {
+                self.game.doc.revision
+            } else {
+                self.game.doc.tree_revision
+            },
             expanded_key(&self.explorer),
             self.explorer.filter.clone(),
         );
@@ -708,13 +736,17 @@ impl Editor {
             Some((k, rows)) if *k == key => rows.clone(),
             _ => {
                 let _p = rustudio_core::bench::scope("explorer_rebuild");
-                let (rows, forced) = flatten(&self.game.doc, &self.explorer);
+                let (rows, forced, matches) = flatten(&self.game.doc, &self.explorer);
+                self.explorer.matches = matches;
                 let rows = std::rc::Rc::new(rows);
                 self.explorer.forced_open = forced;
                 self.explorer.rows_cache = Some((key, rows.clone()));
                 rows
             }
         };
+        if !mobile && !touch_multi {
+            self.explorer_search_results(ui, &rows);
+        }
         if self.explorer.focused
             && self.explorer.renaming.is_none()
             && !ui.ctx().egui_wants_keyboard_input()
@@ -1005,7 +1037,9 @@ impl Editor {
                     let anchor = self.explorer.anchor.unwrap_or(r);
                     if let (Some(a), Some(b)) = (rows.iter().position(|(x, _)| *x == anchor), Some(next)) {
                         let (lo, hi) = (a.min(b), a.max(b));
-                        let mut sel: Vec<Ref> = rows[lo..=hi].iter().map(|(x, _)| *x).collect();
+                        let mut sel: Vec<Ref> = rows[lo..=hi].iter()
+                            .filter(|(x, _)| self.explorer.filter.trim().is_empty() || self.explorer.matches.contains(x))
+                            .map(|(x, _)| *x).collect();
                         // (the moving end last: it is the one the next arrow moves)
                         sel.retain(|x| *x != r);
                         sel.push(r);
@@ -1022,7 +1056,7 @@ impl Editor {
         let Some(c) = cur else {
             return;
         };
-        let has_kids = self.game.doc.dom.get_by_ref(c).is_some_and(|i| !i.children().is_empty());
+        let has_kids = self.game.doc.dom.get_by_ref(c).is_some_and(|i| has_visible_children(&self.game.doc, i));
         if left {
             if self.explorer.expanded.contains(&c) {
                 self.explorer.expanded.remove(&c);
@@ -1056,7 +1090,7 @@ impl Editor {
             _ => None,
         });
         let parent = inst.parent();
-        let has_children = !inst.children().is_empty();
+        let has_children = has_visible_children(&self.game.doc, inst);
         let selected = self.selection_contains(r);
         let expanded = self.explorer.expanded.contains(&r) || self.explorer.forced_open.contains(&r);
 
@@ -1746,9 +1780,13 @@ impl Editor {
                     actions.push(RowAction::ExportGltf);
                     ui.close();
                 }
-                if let Some(asset) = rustudio_core::asset_import::exportable_asset_of(&self.game.doc, r) {
+                if item(ui, "Export Model and Assets (.zip)…", true) {
+                    actions.push(RowAction::Action("export_bundle"));
+                    ui.close();
+                }
+                for asset in rustudio_core::asset_import::exportable_assets_of(&self.game.doc, r) {
                     if item(ui, asset.menu_label, true) {
-                        actions.push(RowAction::ExportAssetFile(r));
+                        actions.push(RowAction::ExportAssetFile(asset));
                         ui.close();
                     }
                 }
@@ -1866,7 +1904,9 @@ impl Editor {
                     let b = rows.iter().position(|(x, _)| *x == r);
                     if let (Some(a), Some(b)) = (a, b) {
                         let (lo, hi) = (a.min(b), a.max(b));
-                        self.game.doc.selection = rows[lo..=hi].iter().map(|(x, _)| *x).collect();
+                        self.game.doc.selection = rows[lo..=hi].iter()
+                            .filter(|(x, _)| self.explorer.filter.trim().is_empty() || self.explorer.matches.contains(x))
+                            .map(|(x, _)| *x).collect();
                         return;
                     }
                 }
@@ -1912,11 +1952,15 @@ impl Editor {
                 }
             }
             RowAction::Insert(class, parent) => {
-                self.explorer.expanded.insert(parent);
+                if rustudio_core::rustudio_settings::explorer_expand_selection() {
+                    self.explorer.expanded.insert(parent);
+                }
                 self.insert_class(class, parent);
             }
             RowAction::InsertDialog(parent, at) => {
-                self.explorer.expanded.insert(parent);
+                if rustudio_core::rustudio_settings::explorer_expand_selection() {
+                    self.explorer.expanded.insert(parent);
+                }
                 self.open_insert_popup(parent, at);
             }
             RowAction::ImportModel(parent) => {
@@ -1927,7 +1971,7 @@ impl Editor {
             RowAction::SaveSelection => self.save_selection(),
             RowAction::ExportObj => self.export_obj_selection(),
             RowAction::ExportGltf => self.export_gltf_selection(),
-            RowAction::ExportAssetFile(r) => self.export_asset_file(r),
+            RowAction::ExportAssetFile(asset) => self.export_asset_file(asset),
             RowAction::PublishAsPlugin => self.publish_as_plugin(),
             RowAction::GroupFolder => {
                 let sel = self.game.doc.selection.clone();
@@ -2040,7 +2084,7 @@ enum RowAction {
     SaveSelection,
     ExportObj,
     ExportGltf,
-    ExportAssetFile(Ref),
+    ExportAssetFile(rustudio_core::asset_import::ExportableAsset),
     PublishAsPlugin,
     Action(&'static str),
     SelectChildren(Ref),
@@ -2066,7 +2110,8 @@ mod tests {
         doc.insert(b, InstanceBuilder::new("Folder").with_name("Other"));
         let mut st = ExplorerState::default();
         st.filter = "indexbut".into();
-        let (rows, open) = flatten(&doc, &st);
+        let (rows, open, matches) = flatten(&doc, &st);
+        assert_eq!(matches, HashSet::from([hit]));
         let refs: Vec<Ref> = rows.iter().map(|r| r.0).collect();
         assert_eq!(refs, vec![ws, a, b, hit]);
         assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
@@ -2075,6 +2120,19 @@ mod tests {
         st.filter.clear();
         st.expand_ancestors(&doc, hit);
         assert!(flatten(&doc, &st).0.iter().any(|r| r.0 == hit));
+    }
+
+    #[test]
+    fn hidden_services_do_not_inflate_search_counts() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let hidden = doc.insert(doc.dom.root_ref(), InstanceBuilder::new("CorePackages"));
+        let hit = doc.insert(ws, InstanceBuilder::new("Part").with_name("SearchCountTest"));
+        doc.insert(hidden, InstanceBuilder::new("Part").with_name("SearchCountTest"));
+        let mut st = ExplorerState::default();
+        st.filter = "SearchCountTest".into();
+        let (_, _, matches) = flatten(&doc, &st);
+        assert_eq!(matches, HashSet::from([hit]));
     }
 
     #[test]

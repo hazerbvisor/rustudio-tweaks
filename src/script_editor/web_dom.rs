@@ -421,17 +421,23 @@ mod imp {
         }
     }
 
-    fn is_rect_occluded_by_egui(
+    enum Overlay {
+        Clear,
+        Hidden,
+        ColorDialog { bounds: Rect, modern: bool },
+    }
+
+    fn editor_overlay(
         ctx: &egui::Context,
         rect: Rect,
         host_layer_id: egui::LayerId,
-    ) -> bool {
+    ) -> Overlay {
         if egui::Popup::is_any_open(ctx) {
-            return true;
+            return Overlay::Hidden;
         }
         if let Some(modal) = ctx.memory(|m| m.top_modal_layer()) {
             if modal != host_layer_id {
-                return true;
+                return Overlay::Hidden;
             }
         }
         let ignore_ids = [
@@ -447,7 +453,7 @@ mod imp {
             egui::Id::new("color_dialog_modern"),
             egui::Id::new("brickcolor_popup"),
         ];
-        let overlays: Vec<Rect> = ctx.memory(|m| {
+        let overlays = ctx.memory(|m| {
             let vis = m.areas().visible_layer_ids();
             let mut seen_host = false;
             m.layer_ids()
@@ -482,13 +488,28 @@ mod imp {
                 })
                 .filter_map(|l| m.area_rect(l.id).map(|r| (l, r)))
                 .collect::<Vec<_>>()
-        })
-        .into_iter()
-        .map(|(l, r)| ctx.layer_transform_to_global(l).map_or(r, |t| t.mul_rect(r)))
-        .filter(|r| r.is_positive())
-        .collect();
-
-        overlays.into_iter().any(|r| r.intersects(rect))
+        });
+        // The full-screen color picker backdrop only intercepts input. Keep the
+        // DOM editor's typography and scroll offsets around the actual dialog.
+        let mut result = Overlay::Clear;
+        for (layer, bounds) in overlays {
+            let bounds = ctx.layer_transform_to_global(layer)
+                .map_or(bounds, |t| t.mul_rect(bounds));
+            if !bounds.is_positive() || layer.id == egui::Id::new("color_dialog_block") {
+                continue;
+            }
+            let modern = layer.id == egui::Id::new("color_dialog_modern");
+            if modern || layer.id == egui::Id::new("color_dialog") {
+                // egui keeps closed areas visible for one extra pass. Only
+                // cut out a dialog when the canvas actually paints its layer.
+                if ctx.graphics(|g| g.get(layer).is_some_and(|list| !list.is_empty())) {
+                    result = Overlay::ColorDialog { bounds, modern };
+                }
+            } else if bounds.intersects(rect) {
+                return Overlay::Hidden;
+            }
+        }
+        result
     }
 
     pub fn end_frame(ctx: &egui::Context, force_hide: bool) {
@@ -515,11 +536,16 @@ mod imp {
             return;
         };
 
-        let occluded = force_hide
+        let overlay = if force_hide
             || !frame.code_rect.is_positive()
             || frame.code_rect.width() < 24.0
             || frame.code_rect.height() < 24.0
-            || is_rect_occluded_by_egui(ctx, frame.code_rect, frame.host_layer_id);
+        {
+            Overlay::Hidden
+        } else {
+            editor_overlay(ctx, frame.code_rect, frame.host_layer_id)
+        };
+        let occluded = matches!(overlay, Overlay::Hidden);
 
         let flipped_occlusion = STATE.with(|s| {
             let mut st = s.borrow_mut();
@@ -540,6 +566,26 @@ mod imp {
 
         set(&cfg, "visible", JsValue::TRUE);
         set(&cfg, "occluded", JsValue::from_bool(occluded));
+        if let Overlay::ColorDialog { bounds, modern } = overlay {
+            let dialog = js_sys::Object::new();
+            let bounds = bounds.translate(-frame.code_rect.min.to_vec2());
+            for (key, value) in [
+                ("left", bounds.left()), ("top", bounds.top()),
+                ("right", bounds.right()), ("bottom", bounds.bottom()),
+                ("radius", if modern { 10.0 } else { 0.0 }),
+            ] {
+                set(&dialog, key, JsValue::from_f64((value * zoom) as f64));
+            }
+            if modern {
+                let scrim = if rustudio_engine::theme::is_dark() {
+                    "rgba(0,0,0,0.412)"
+                } else {
+                    "rgba(15,20,32,0.235)"
+                };
+                set(&dialog, "scrim", JsValue::from_str(scrim));
+            }
+            set(&cfg, "colorDialog", dialog.into());
+        }
         set(&cfg, "scriptId", JsValue::from_str(&frame.script_id));
         set(&cfg, "x", JsValue::from_f64((frame.code_rect.min.x * zoom) as f64));
         set(&cfg, "y", JsValue::from_f64((frame.code_rect.min.y * zoom) as f64));

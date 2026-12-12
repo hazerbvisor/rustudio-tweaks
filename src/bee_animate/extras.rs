@@ -26,13 +26,16 @@ use crate::bee_animate::ops::ticks_per_frame;
 // Onion Skinning & Motion Paths
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OnionSkinConfig {
     pub enabled: bool,
     pub before_count: u8,
     pub after_count: u8,
     pub frame_step: u8,
     pub opacity: f32,
+    pub solid: bool,
+    pub past: [u8; 3],
+    pub future: [u8; 3],
 }
 
 impl Default for OnionSkinConfig {
@@ -42,12 +45,15 @@ impl Default for OnionSkinConfig {
             before_count: 2,
             after_count: 2,
             frame_step: 2,
-            opacity: 0.55,
+            opacity: 0.27,
+            solid: true,
+            past: [58, 196, 241],
+            future: [255, 163, 62],
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MotionPathConfig {
     pub enabled: bool,
     pub show_all_effectors: bool,
@@ -67,7 +73,11 @@ impl Default for MotionPathConfig {
 }
 
 /// Evaluates `EditorState::animation_data` at `tick` into `(root_delta, transforms)` without mutating `Document`.
-pub fn sample_rig_world_at(state: &EditorState, doc: &Document, tick: Tick) -> HashMap<String, Xform> {
+pub fn sample_rig_world_at(
+    state: &EditorState,
+    doc: &Document,
+    tick: Tick,
+) -> HashMap<String, Xform> {
     let mut transforms = HashMap::new();
     let mut root_delta = None;
     if let Some(root) = state
@@ -103,7 +113,8 @@ pub fn append_onion_and_path_lines(
     }
     let fps = state.frame_rate.max(1);
     let tpf = ticks_per_frame(fps);
-    let cur_f = ((state.playback.playhead as f64) * (fps as f64) / (TICK_FREQUENCY as f64)).round() as i32;
+    let cur_f =
+        ((state.playback.playhead as f64) * (fps as f64) / (TICK_FREQUENCY as f64)).round() as i32;
     let end_tick = state
         .animation_data
         .as_ref()
@@ -112,7 +123,7 @@ pub fn append_onion_and_path_lines(
         .max(state.playback.editing_length);
     let max_f = ((end_tick as f64) * (fps as f64) / (TICK_FREQUENCY as f64)).round() as i32;
 
-    if onion.enabled {
+    if onion.enabled && !onion.solid {
         let step = (onion.frame_step as i32).max(1);
         for i in 1..=(onion.before_count as i32) {
             let f = cur_f - i * step;
@@ -121,7 +132,12 @@ pub fn append_onion_and_path_lines(
                 let world = sample_rig_world_at(state, doc, t);
                 let fade = 1.0 - ((i - 1) as f32) / (onion.before_count.max(1) as f32 + 0.5);
                 let alpha = (onion.opacity * fade).clamp(0.12, 0.9);
-                push_skeleton(&state.rig_cache, &world, [0.30, 0.72, 0.90, alpha], lines);
+                push_skeleton(
+                    &state.rig_cache,
+                    &world,
+                    ghost_color(onion.past, alpha),
+                    lines,
+                );
             }
         }
         for i in 1..=(onion.after_count as i32) {
@@ -131,7 +147,12 @@ pub fn append_onion_and_path_lines(
                 let world = sample_rig_world_at(state, doc, t);
                 let fade = 1.0 - ((i - 1) as f32) / (onion.after_count.max(1) as f32 + 0.5);
                 let alpha = (onion.opacity * fade).clamp(0.12, 0.9);
-                push_skeleton(&state.rig_cache, &world, [0.92, 0.60, 0.28, alpha], lines);
+                push_skeleton(
+                    &state.rig_cache,
+                    &world,
+                    ghost_color(onion.future, alpha),
+                    lines,
+                );
             }
         }
     }
@@ -141,11 +162,19 @@ pub fn append_onion_and_path_lines(
         let start_f = (cur_f - half).max(0);
         let end_f = (cur_f + half).min(max_f.max(1));
         let mut parts: Vec<String> = if paths.show_all_effectors {
-            ["LeftHand", "RightHand", "LeftFoot", "RightFoot", "Head", "Left Arm", "Right Arm"]
-                .iter()
-                .filter(|&&n| state.rig_cache.joints_by_part.contains_key(n))
-                .map(|&n| n.to_string())
-                .collect()
+            [
+                "LeftHand",
+                "RightHand",
+                "LeftFoot",
+                "RightFoot",
+                "Head",
+                "Left Arm",
+                "Right Arm",
+            ]
+            .iter()
+            .filter(|&&n| state.rig_cache.joints_by_part.contains_key(n))
+            .map(|&n| n.to_string())
+            .collect()
         } else {
             state
                 .selected_tracks
@@ -188,6 +217,10 @@ pub fn append_onion_and_path_lines(
     }
 }
 
+fn ghost_color([r, g, b]: [u8; 3], alpha: f32) -> [f32; 4] {
+    [r as f32 / 255., g as f32 / 255., b as f32 / 255., alpha]
+}
+
 fn push_skeleton(
     rig_cache: &crate::anim_editor::state::RigCache,
     world: &HashMap<String, Xform>,
@@ -226,12 +259,18 @@ pub fn draw_motion_path_dots(
     if !paths.enabled || !paths.show_dots || state.rig_cache.root_ref.is_none() {
         return;
     }
-    let Some(part) = state.selected_tracks.last().and_then(|p| p.first()).cloned() else {
+    let Some(part) = state
+        .selected_tracks
+        .last()
+        .and_then(|p| p.first())
+        .cloned()
+    else {
         return;
     };
     let fps = state.frame_rate.max(1);
     let tpf = ticks_per_frame(fps);
-    let cur_f = ((state.playback.playhead as f64) * (fps as f64) / (TICK_FREQUENCY as f64)).round() as i32;
+    let cur_f =
+        ((state.playback.playhead as f64) * (fps as f64) / (TICK_FREQUENCY as f64)).round() as i32;
     let end_tick = state
         .animation_data
         .as_ref()
@@ -280,10 +319,11 @@ pub fn draw_motion_path_dots(
 // Dynamic Prop Parenting (Attach / Detach Mid-Animation)
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PropParentSwitch {
     pub tick: Tick,
     pub parent_part: Option<String>,
+    #[serde(with = "crate::anim_editor::model::xform_wire")]
     pub offset: Xform,
 }
 
@@ -396,15 +436,16 @@ pub fn add_selected_prop(doc: &Document, props: &mut Vec<AnimatedProp>) -> Optio
 // Camera Track + PiP Preview + Camera Shake + Impact Frames + Hit-Stop
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CameraKey {
+    #[serde(with = "crate::anim_editor::model::vec3_wire")]
     pub pos: Vec3,
     pub yaw: f32,
     pub pitch: f32,
     pub fov_deg: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShakeEvent {
     pub tick: Tick,
     pub duration_frames: u32,
@@ -413,7 +454,7 @@ pub struct ShakeEvent {
     pub seed: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ImpactStyle {
     WhiteFlash,
     InvertFlash,
@@ -435,19 +476,20 @@ impl ImpactStyle {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ImpactEvent {
     pub tick: Tick,
     pub duration_frames: u32,
     pub style: ImpactStyle,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CameraFxState {
     pub enabled: bool,
     pub pip_preview: bool,
     pub lock_viewport: bool,
     pub keys: BTreeMap<Tick, CameraKey>,
+    pub easing: BTreeMap<Tick, [f32; 2]>,
     pub shakes: Vec<ShakeEvent>,
     pub impacts: Vec<ImpactEvent>,
 }
@@ -500,15 +542,22 @@ pub fn evaluate_camera_fx(fx: &CameraFxState, tick: Tick, fps: u32) -> Option<Ev
     let base = if let Some(exact) = fx.keys.get(&tick) {
         exact.clone()
     } else {
-        match (fx.keys.range(..=tick).next_back(), fx.keys.range(tick..).next()) {
+        match (
+            fx.keys.range(..=tick).next_back(),
+            fx.keys.range(tick..).next(),
+        ) {
             (Some((_, k0)), None) => k0.clone(),
             (None, Some((_, k1))) => k1.clone(),
             (Some((&t0, k0)), Some((&t1, k1))) if t1 > t0 => {
                 let a = (tick - t0) as f32 / (t1 - t0) as f32;
-                let smooth = a * a * (3.0 - 2.0 * a);
+                let smooth = camera_curve(a, fx.easing.get(&t0).copied().unwrap_or([0., 1.]));
                 CameraKey {
                     pos: k0.pos.lerp(k1.pos, smooth),
-                    yaw: k0.yaw + (k1.yaw - k0.yaw) * smooth,
+                    yaw: k0.yaw
+                        + ((k1.yaw - k0.yaw + std::f32::consts::PI)
+                            .rem_euclid(std::f32::consts::TAU)
+                            - std::f32::consts::PI)
+                            * smooth,
                     pitch: k0.pitch + (k1.pitch - k0.pitch) * smooth,
                     fov_deg: k0.fov_deg + (k1.fov_deg - k0.fov_deg) * smooth,
                 }
@@ -535,17 +584,23 @@ pub fn evaluate_camera_fx(fx: &CameraFxState, tick: Tick, fps: u32) -> Option<Ev
 pub fn draw_camera_fx_overlays(
     painter: &Painter,
     rect: Rect,
-    doc: &Document,
+    _doc: &Document,
     state: &EditorState,
     fx: &CameraFxState,
+    monitor: Option<egui::TextureId>,
 ) {
+    if !fx.enabled {
+        return;
+    }
     let eval = evaluate_camera_fx(fx, state.playback.playhead, state.frame_rate);
     if let Some(ec) = eval {
         if let Some((style, strength)) = ec.impact {
             let alpha = (strength * 165.0).clamp(0.0, 195.0) as u8;
             let col = match style {
                 ImpactStyle::WhiteFlash => Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
-                ImpactStyle::InvertFlash => Color32::from_rgba_unmultiplied(20, 220, 255, alpha / 2),
+                ImpactStyle::InvertFlash => {
+                    Color32::from_rgba_unmultiplied(20, 220, 255, alpha / 2)
+                }
                 ImpactStyle::DarkImpact => Color32::from_rgba_unmultiplied(8, 8, 12, alpha),
             };
             painter.rect_filled(rect, CornerRadius::ZERO, col);
@@ -555,13 +610,13 @@ pub fn draw_camera_fx_overlays(
     if !fx.enabled || !fx.pip_preview {
         return;
     }
-    let pip_w = (rect.width() * 0.24).clamp(144.0, 220.0);
+    let pip_w = (rect.width() * 0.28).clamp(144.0, 288.0);
     let pip_h = pip_w * 9.0 / 16.0;
-    if rect.width() < pip_w + 24.0 || rect.height() < pip_h + 60.0 {
+    if rect.width() < pip_w + 24.0 || rect.height() < pip_h + 96.0 {
         return;
     }
     let pip_rect = Rect::from_min_size(
-        Pos2::new(rect.max.x - pip_w - 12.0, rect.min.y + 10.0),
+        Pos2::new(rect.max.x - pip_w - 12.0, rect.min.y + 92.0),
         Vec2::new(pip_w, pip_h),
     );
     painter.rect_filled(
@@ -576,35 +631,31 @@ pub fn draw_camera_fx_overlays(
         egui::StrokeKind::Inside,
     );
 
+    if let Some(id) = monitor {
+        painter.image(
+            id,
+            pip_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+            Color32::WHITE,
+        );
+    }
     if let Some(ec) = eval {
-        let mut pip_cam = Camera::default();
-        pip_cam.pos = ec.pos;
-        pip_cam.yaw = ec.yaw;
-        pip_cam.pitch = ec.pitch;
-        pip_cam.fov_deg = ec.fov_deg;
-
-        let world = sample_rig_world_at(state, doc, state.playback.playhead);
-        let cp = painter.with_clip_rect(pip_rect.shrink(2.0));
-        let col = rustudio_engine::theme::select();
-        for (part_name, joint) in &state.rig_cache.joints_by_part {
-            let Some(p0_name) = joint.part0_name.as_deref() else {
-                continue;
-            };
-            if let (Some(p0), Some(p1)) = (world.get(p0_name), world.get(part_name)) {
-                if let (Some(a), Some(b)) = (
-                    pip_cam.project(pip_rect, p0.pos),
-                    pip_cam.project(pip_rect, p1.pos),
-                ) {
-                    cp.line_segment([a, b], Stroke::new(1.8, col));
-                }
-            }
-        }
+        painter.rect_filled(
+            Rect::from_min_size(pip_rect.min, Vec2::new(66., 19.)),
+            2.,
+            Color32::from_black_alpha(180),
+        );
         painter.text(
             Pos2::new(pip_rect.min.x + 6.0, pip_rect.min.y + 4.0),
             Align2::LEFT_TOP,
             format!("CAM {:.0}°", ec.fov_deg),
             FontId::proportional(10.0),
-            rustudio_engine::theme::text_dim(),
+            Color32::WHITE,
         );
     }
+}
+
+pub fn camera_curve(t: f32, [a, b]: [f32; 2]) -> f32 {
+    let u = 1. - t;
+    3. * u * u * t * a + 3. * u * t * t * b + t * t * t
 }

@@ -63,12 +63,14 @@ pub mod explorer;
 pub mod file_dialog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hypr;
+mod beta_features;
 pub mod studio_settings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fidelity;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod engine_tables;
 pub mod icons;
+mod window_chrome;
 pub mod bytecode_panel;
 pub mod drafts_panel;
 pub mod live_drafts;
@@ -99,6 +101,7 @@ pub mod project;
 pub mod project_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
+mod asset_bundle;
 mod mesh_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_progress;
@@ -122,6 +125,7 @@ pub mod studio_ui;
 pub mod studio_actions;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod studio_hooks;
+mod compact_layout;
 pub mod studio_ribbon;
 pub mod service_visibility;
 pub mod studio_panels;
@@ -1387,6 +1391,9 @@ pub fn run() -> eframe::Result<()> {
         .with_title("rustudio")
         .with_app_id("rustudio")
         .with_icon(icon);
+    if !harness.run.no_ui && window_chrome::enabled() {
+        viewport = viewport.with_decorations(false);
+    }
     // On iOS/Android, leave inner_size unset so winit uses the full native screen
     // bounds instead of a fixed desktop window size (which letterboxes the app).
     if !cfg!(any(target_os = "ios", target_os = "android")) {

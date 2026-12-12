@@ -247,7 +247,7 @@ impl Editor {
                     match result {
                         Ok(refs) => {
                             self.info(format!("Inserted {} object(s) from {}", refs.len(), path.display()));
-                            self.select(refs);
+                            self.select_created(refs);
                         }
                         Err(err) => {
                             self.error(format!("Failed to import {}: {err}", path.display()));

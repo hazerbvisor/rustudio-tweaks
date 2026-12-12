@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use glam::{Mat3, Quat, Vec3};
-use rbx_dom_weak::types::{BinaryString, Enum, Ref, Variant};
+use rbx_dom_weak::types::{Attributes, BinaryString, Enum, Ref, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use rustudio_core::doc::Document;
 use rustudio_core::math::Xform;
@@ -338,6 +338,54 @@ fn read_f32(doc: &Document, r: Ref, name: &str, default: f32) -> f32 {
     }
 }
 
+// The engine Guid property isn't persisted in every place format.
+pub(crate) const CLIP_ID: &str = "BeeAnimateClip";
+
+pub(crate) fn clip_attributes(existing: Option<Variant>, guid: &str) -> Variant {
+    let mut attrs = match existing {
+        Some(Variant::Attributes(a)) => a,
+        _ => Attributes::new(),
+    };
+    attrs.insert(CLIP_ID.to_owned(), Variant::String(guid.to_owned()));
+    Variant::Attributes(attrs)
+}
+
+pub(crate) fn linked_clip_id(attrs: &Attributes) -> Option<&str> {
+    match attrs.get(CLIP_ID)? {
+        Variant::String(id) => Some(id),
+        Variant::BinaryString(bytes) => std::str::from_utf8(bytes.as_ref()).ok(),
+        _ => None,
+    }
+}
+
+// Sparse keys alone cannot distinguish e.g. 24 and 48 fps.
+fn saved_clip_attributes(data: &AnimationData) -> Variant {
+    let mut attrs = Attributes::new();
+    attrs.insert(CLIP_ID.to_owned(), Variant::String(data.metadata.guid.clone()));
+    attrs.insert("BeeAnimateFPS".to_owned(), Variant::Float64(data.metadata.frame_rate as f64));
+    Variant::Attributes(attrs)
+}
+
+fn saved_fps(doc: &Document, r: Ref, fallback: u32) -> u32 {
+    if let Some(Variant::Attributes(attrs)) = doc.prop(r, "Attributes") {
+        if let Some(Variant::Float64(fps)) = attrs.get("BeeAnimateFPS") {
+            if fps.fract() == 0.0 && (MIN_FRAMERATE..=MAX_FRAMERATE).contains(&(*fps as u32)) {
+                return *fps as u32;
+            }
+        }
+    }
+    fallback
+}
+
+fn clip_guid(doc: &Document, r: Ref) -> String {
+    if let Some(Variant::Attributes(attrs)) = doc.prop(r, "Attributes") {
+        if let Some(id) = linked_clip_id(&attrs) {
+            return id.to_owned();
+        }
+    }
+    read_string(doc, r, "Guid")
+}
+
 fn read_string(doc: &Document, r: Ref, name: &str) -> String {
     match doc.prop(r, name) {
         Some(Variant::String(s)) => s,
@@ -470,7 +518,8 @@ pub fn from_keyframe_sequence(
         ));
     }
 
-    let guid = read_string(doc, seq_ref, "Guid");
+    let frame_rate = saved_fps(doc, seq_ref, frame_rate);
+    let guid = clip_guid(doc, seq_ref);
     let mut data =
         AnimationData::new_with_guid(seq_inst.name.clone(), (!guid.is_empty()).then_some(guid));
     data.metadata.looping = read_bool(doc, seq_ref, "Loop", false);
@@ -695,6 +744,7 @@ pub fn to_keyframe_sequence(
 ) -> Ref {
     let mut seq = InstanceBuilder::new("KeyframeSequence")
         .with_name(data.metadata.name.clone())
+        .with_property("Attributes", saved_clip_attributes(data))
         .with_property("Loop", Variant::Bool(data.metadata.looping))
         .with_property(
             "Priority",
@@ -984,7 +1034,8 @@ pub fn from_curve_animation(
         ));
     }
 
-    let guid = read_string(doc, curve_ref, "Guid");
+    let frame_rate = saved_fps(doc, curve_ref, frame_rate);
+    let guid = clip_guid(doc, curve_ref);
     let mut data =
         AnimationData::new_with_guid(curve_inst.name.clone(), (!guid.is_empty()).then_some(guid));
     data.metadata.looping = read_bool(doc, curve_ref, "Loop", false);
@@ -1207,6 +1258,7 @@ pub fn to_curve_animation(
 ) -> Ref {
     let mut anim = InstanceBuilder::new("CurveAnimation")
         .with_name(data.metadata.name.clone())
+        .with_property("Attributes", saved_clip_attributes(data))
         .with_property("Loop", Variant::Bool(data.metadata.looping))
         .with_property(
             "Priority",

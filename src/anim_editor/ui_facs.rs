@@ -52,6 +52,7 @@ pub fn show_face_controls_window(
     let mut focus_requested = false;
 
     egui::Window::new("Face Controls")
+        .frame(crate::anim_editor::surfaces::window(ctx))
         .order(egui::Order::Foreground)
         .constrain_to(ctx.content_rect().shrink(8.0))
         .id(egui::Id::new("ace_face_controls_window"))
@@ -61,6 +62,7 @@ pub fn show_face_controls_window(
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
+            crate::anim_editor::surfaces::style(ui);
             focus_requested = show_face_controls_contents(ui, state, theme);
         });
 

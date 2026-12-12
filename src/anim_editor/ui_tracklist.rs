@@ -264,7 +264,8 @@ pub fn show_mode_toolbar(
         Stroke::new(1.0, theme.border),
     );
 
-    let compact = width < 260.0;
+    let plus = state.viewport_dragger.pivot_mode.is_some();
+    let compact = width < if plus { 454.0 } else { 260.0 };
     let mut x = rect.min.x + if compact { 3.0 } else { 6.0 };
     let btn_h = rect.height() - 4.0;
     let y = rect.min.y + 2.0;
@@ -344,6 +345,65 @@ pub fn show_mode_toolbar(
                 };
             }
             x = tool_rect.max.x + if compact { 2.0 } else { 4.0 };
+        }
+    }
+
+    if let Some(mode) = state.viewport_dragger.pivot_mode.as_mut() {
+        use crate::anim_editor::state::PivotMode;
+        let room = rect.max.x - x - 4.0;
+        let reserve = if state.rig_cache.has_face_controls() { 20.0 } else { 0.0 };
+        let full = room >= 134.0 + 46.0 + reserve;
+        let space = &mut state.viewport_dragger.world_space;
+        if full {
+            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(48.0, btn_h));
+            if draw_toolbar_pill(ui, r, if *space { "World" } else { "Local" }, false, theme,
+                "Switch between local and world axes (Ctrl+L)") {
+                *space = !*space;
+            }
+            x = r.right() + 4.0;
+        }
+        let choices = [
+            (PivotMode::Median, "Median", "Rotate together around the average joint position"),
+            (PivotMode::Individual, "Individual", "Rotate each joint around its own origin"),
+            (PivotMode::Active, "Active", "Rotate together around the last selected joint"),
+        ];
+        if room >= 24.0 {
+            let width = if full { 80.0 } else if room >= 98.0 + reserve { 50.0 } else { 24.0 };
+            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, btn_h));
+            let response = ui.interact(r, ui.id().with("rotation_pivot"), Sense::click());
+            let bg = if response.hovered() { theme.scrollbar_hover } else { theme.scrollbar_control };
+            ui.painter().rect_filled(r, CornerRadius::same(3), bg);
+            let label = if !full { "Pivot" } else if state.ik.enabled { "Active (IK)" }
+                else { choices.iter().find(|c| c.0 == *mode).unwrap().1 };
+            if width > 24.0 {
+                ui.painter().text(r.center() - Vec2::new(5., 0.), Align2::CENTER_CENTER, label,
+                    FontId::proportional(theme.font_size_track - 3.0), theme.text);
+            }
+            let c = Pos2::new(if width > 24.0 {r.right() - 9.} else {r.center().x}, r.center().y);
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![c + Vec2::new(-3.5, -2.), c + Vec2::new(3.5, -2.), c + Vec2::new(0., 2.)],
+                theme.text, Stroke::NONE));
+            egui::Popup::menu(&response).show(|ui| {
+                ui.set_min_width(146.);
+                if !full {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(space, false, "Local");
+                        ui.selectable_value(space, true, "World");
+                    });
+                    ui.separator();
+                }
+                ui.weak("Rotation pivot");
+                ui.add_enabled_ui(!state.ik.enabled, |ui| {
+                    for (value, name, help) in choices {
+                        if ui.selectable_value(mode, value, name).on_hover_text(help).clicked() {
+                            ui.close();
+                        }
+                    }
+                });
+                if state.ik.enabled { ui.weak("Turn off IK to rotate a group."); }
+            });
+            response.on_hover_text("Rotation pivot for selected joints");
+            x = r.right() + 4.;
         }
     }
 

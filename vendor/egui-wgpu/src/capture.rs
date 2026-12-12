@@ -151,6 +151,12 @@ impl CaptureState {
             tex_extent,
         );
 
+        self.present(output_frame, encoder);
+        buffer
+    }
+
+    // rustudio: present the intermediate target without a CPU readback.
+    pub(crate) fn present(&self, output_frame: &wgpu::SurfaceTexture, encoder: &mut wgpu::CommandEncoder) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("texture_copy"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -171,8 +177,6 @@ impl CaptureState {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.draw(0..3, 0..1);
-
-        buffer
     }
 
     /// Handles copying from the [`CaptureState`] texture to the surface texture and the cpu

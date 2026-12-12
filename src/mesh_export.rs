@@ -36,7 +36,7 @@ fn safe_name(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
 }
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn sanitized_base_name(base_name: &str) -> String {
+pub(crate) fn sanitized_base_name(base_name: &str) -> String {
     let stem = safe_name(base_name.trim());
     if stem.is_empty() { "model".to_string() } else { stem }
 }
@@ -1115,7 +1115,7 @@ fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn write_atomic(path: &Path, data: &[u8]) -> Result<(),String> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(),String> {
     write_atomic_with(path,Some(data.len()),|f|f.write_all(data))
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -1753,7 +1753,7 @@ fn crc32(data: &[u8]) -> u32 {
 // Self-contained stored (method 0) ZIP archive writer with IEEE CRC-32.
 // Works identically on native and wasm32 with zero external dependencies.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn write_stored_zip(entries: &[(String, &[u8])]) -> Result<Vec<u8>, String> {
+pub(crate) fn write_stored_zip(entries: &[(String, &[u8])]) -> Result<Vec<u8>, String> {
     let entry_count = u16::try_from(entries.len())
         .map_err(|_| "ZIP archive exceeds 65535 entries".to_string())?;
     let approx: usize = entries
@@ -1761,7 +1761,9 @@ fn write_stored_zip(entries: &[(String, &[u8])]) -> Result<Vec<u8>, String> {
         .map(|(name, data)| 30 + 46 + name.len() * 2 + data.len())
         .sum::<usize>()
         + 22;
-    let mut out = Vec::with_capacity(approx);
+    if approx > u32::MAX as usize { return Err("ZIP archive exceeds 4 GiB limit".into()); }
+    let mut out = Vec::new();
+    out.try_reserve_exact(approx).map_err(|_| "Not enough memory for ZIP archive".to_string())?;
     let mut central = Vec::new();
     const DOS_TIME: u16 = 0;
     const DOS_DATE: u16 = 0x0021; // 1980-01-01
@@ -1769,6 +1771,7 @@ fn write_stored_zip(entries: &[(String, &[u8])]) -> Result<Vec<u8>, String> {
     const UNIX_FILE_ATTR: u32 = 0o100644 << 16;
 
     for (name, data) in entries {
+        progress::check()?;
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| format!("ZIP entry filename too long: {name}"))?;
@@ -2567,12 +2570,46 @@ mod in_memory_export_tests {
             sub,
             InstanceBuilder::new("MeshPart")
                 .with_name("TexturedTri")
-                .with_property("MeshId", mesh_id.to_owned())
-                .with_property("TextureID", tex_id.to_owned())
+                .with_property("MeshId", Variant::ContentId(mesh_id.into()))
+                .with_property("MeshContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(mesh_id)))
+                .with_property("TextureID", Variant::ContentId(tex_id.into()))
+                .with_property("TextureContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(tex_id)))
                 .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
                 .with_property("CFrame", CFrame::identity()),
         );
         (doc, root)
+    }
+
+    #[test]
+    fn export_bundle_tracks_shared_and_missing_assets() {
+        let mesh = "rbxtemp://rustudio/bundle/mesh";
+        let image = "rbxtemp://rustudio/bundle/image";
+        let audio = "rbxtemp://rustudio/bundle/audio";
+        let (mut doc, root) = make_test_model(mesh, image);
+        assets::register_generated(audio, b"RIFF1234WAVE".to_vec());
+        let sound = doc.insert(root, InstanceBuilder::new("Sound").with_name("../track")
+            .with_property("SoundId", Variant::ContentId(audio.into())));
+        doc.insert(root, InstanceBuilder::new("SurfaceAppearance")
+            .with_property("NormalMap", Variant::ContentId(image.into()))
+            .with_property("RoughnessMap", Variant::ContentId("rbxtemp://rustudio/bundle/missing".into())));
+        let result = crate::asset_bundle::build(&doc, &[root, sound]);
+        for uri in [mesh, image, audio] { assets::unregister_generated(uri); }
+        let bundle = result.unwrap();
+        assert_eq!((bundle.saved, bundle.missing), (3, 1));
+        let files = parse_stored_zip(&bundle.bytes);
+        assert_eq!(files.len(), 5);
+        assert!(files["model.rbxm"].starts_with(b"<roblox!"));
+        assert!(files.keys().any(|name| name.ends_with(".obj")));
+        assert!(files.keys().all(|name| !name.contains("..")));
+        let manifest: Vec<serde_json::Value> = serde_json::from_slice(&files["manifest.json"]).unwrap();
+        assert_eq!(manifest.len(), 5);
+        let entry = |key: &str| manifest.iter().find(|row| row["property"] == key).unwrap();
+        assert_eq!(entry("NormalMap")["file"], entry("TextureID")["file"]);
+        assert!(entry("RoughnessMap")["error"].is_string());
+        let name = entry("SoundId")["file"].as_str().unwrap();
+        assert!(name.starts_with("audio/") && name.ends_with(".wav"));
+        assert_eq!(files[name], b"RIFF1234WAVE");
+        assert!(crate::asset_bundle::build(&doc, &[]).is_err());
     }
 
     #[test]

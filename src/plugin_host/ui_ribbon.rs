@@ -962,6 +962,8 @@ impl Editor {
             .cloned()
             .collect();
         // Layout: x of every cell from the strip's left edge.
+        let compact = self.ui.space.icons_only();
+        let strip_h = if compact { BOX } else { STRIP_H };
         let mut cells: Vec<(usize, usize, f32, f32, String)> = Vec::new();
         let mut dividers: Vec<f32> = Vec::new();
         let mut x = 0.0;
@@ -974,7 +976,7 @@ impl Editor {
                 for (bi, b) in g.buttons.iter().enumerate() {
                     let label = elide(|s: &str| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x, &b.label, LABEL_MAX);
                     let tw = f.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE).size().x;
-                    let w = (tw + CELL_PAD).max(CELL_MIN);
+                    let w = if compact { 36.0 } else { (tw + CELL_PAD).max(CELL_MIN) };
                     cells.push((gi, bi, x, w, label));
                     x += w;
                 }
@@ -986,12 +988,12 @@ impl Editor {
         // fades for every tab (including Plugins + addon toolbar buttons), so
         // allocate our exact content width and clip to the visible ribbon rect.
         self.plugin_bar.scroll = 0.0;
-        let (strip, _) = ui.allocate_exact_size(Vec2::new(total.max(0.0), STRIP_H), Sense::hover());
+        let (strip, _) = ui.allocate_exact_size(Vec2::new(total.max(0.0), strip_h), Sense::hover());
         let vis = strip.intersect(ui.clip_rect());
         let ox = strip.min.x;
         let painter = ui.painter_at(vis);
         for d in dividers {
-            let r = Rect::from_min_size(egui::pos2(ox + d, strip.min.y + 4.0), Vec2::new(1.0, STRIP_H - 6.0));
+            let r = Rect::from_min_size(egui::pos2(ox + d, strip.min.y + 4.0), Vec2::new(1.0, strip_h - 6.0));
             painter.rect_filled(r, 0.0, theme::divider());
         }
         self.plugin_bar.rects.clear();
@@ -999,7 +1001,7 @@ impl Editor {
         let mut clicked: Option<Ref> = None;
         for (gi, bi, cx, w, label) in cells {
             let b = &groups[gi].buttons[bi];
-            let cell = Rect::from_min_size(egui::pos2(ox + cx, strip.min.y), Vec2::new(w, STRIP_H));
+            let cell = Rect::from_min_size(egui::pos2(ox + cx, strip.min.y), Vec2::new(w, strip_h));
             self.plugin_bar.rects.push((format!("{}/{}", groups[gi].name, b.id), cell));
             if !cell.intersects(vis) {
                 continue;
@@ -1015,14 +1017,15 @@ impl Editor {
             }
             let dim = |c: Color32| if usable { c } else { c.gamma_multiply(0.45) };
             self.paint_plugin_icon(&ctx, &painter, boxr, &b.icon, dim(Color32::WHITE), dim(theme::text()));
-            painter.text(
+            if !compact { painter.text(
                 egui::pos2(cell.center().x, strip.min.y + 1.0 + BOX + 9.0),
                 egui::Align2::CENTER_CENTER,
                 label,
                 font.clone(),
                 dim(theme::text()),
             );
-            if resp.hovered() {
+            }
+            if resp.hovered() || resp.long_touched() {
                 self.plugin_tooltip(&ctx, cell, strip.max.y, b);
             }
             if usable && resp.clicked() {

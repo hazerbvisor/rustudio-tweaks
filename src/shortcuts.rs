@@ -311,6 +311,16 @@ const EDITOR_ACTIONS: &[BuiltinAction] = &[
         editor_action: true,
     },
     BuiltinAction {
+        id: "focus_explorer_search",
+        name: "Search Explorer",
+        description: "Focus the Explorer search field",
+        default_shortcut: "Ctrl+Shift+X",
+        alt_defaults: &[],
+        scope: ShortcutScope::Workspace,
+        global: false,
+        editor_action: true,
+    },
+    BuiltinAction {
         id: "focus_props_filter",
         name: "Filter Properties",
         description: "Focus the Properties search filter",

@@ -64,6 +64,8 @@ fn class_exists(class: &str) -> bool {
 impl Editor {
     pub(crate) fn mcp_call(&mut self, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
+            "bee_inspect" | "bee_open" | "bee_edit" | "bee_sample" | "bee_seek" | "bee_clip" =>
+                self.mcp_writable().and_then(|_| self.mcp_bee(tool, a)).map(|j| ToolResult::text(j.to_string()).into()),
             "session_info" => Ok(self.mcp_session_info().into()),
             "get_tree" => self.mcp_get_tree(a).map(Into::into),
             "get_properties" => self.mcp_get_properties(a).map(Into::into),

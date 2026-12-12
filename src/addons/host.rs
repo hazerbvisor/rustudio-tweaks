@@ -1225,6 +1225,12 @@ impl AddonHost {
             .any(|i| i.bridge.borrow().on_script_key.is_some())
     }
 
+    /// The browser textarea reports edits after insertion. Key handlers like Vim
+    /// need the egui editor so they can consume input before it changes the text.
+    pub(crate) fn allows_dom_editor(&self) -> bool {
+        !self.has_script_key_handlers()
+    }
+
     /// Returns `true` if any active addon has registered an `on_change` analyzer/decorator.
     pub fn has_script_analysis_handlers(&self) -> bool {
         self.instances
@@ -6472,11 +6478,13 @@ mod tests {
         assert!(vim_addon.runtime_files.is_some());
 
         let mut host = AddonHost::in_memory();
+        assert!(host.allows_dom_editor());
         let (caps, unknown) = vim_addon.manifest.permissions.parse_capabilities();
         assert!(unknown.is_empty(), "unexpected unknown caps: {unknown:?}");
         host.activate_addon_direct(vim_addon, caps)
             .expect("built-in Vim Mode addon must activate cleanly");
 
+        assert!(!host.allows_dom_editor());
         // Starts in Normal mode with Block cursor & NORMAL badge.
         assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Block);
         assert_eq!(
@@ -6549,7 +6557,10 @@ mod tests {
         assert_eq!(src, "local a = 1\nlocal c = 3\nlocal b = 2");
 
         // `i` switches to Insert mode (line cursor + INSERT badge), where typing passes through!
-        apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "i");
+        let insert = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "i");
+        assert!(insert.consumed);
+        assert_eq!(src, "local a = 1\nlocal c = 3\nlocal b = 2");
+        assert!(!host.allows_dom_editor(), "Escape must still reach Vim");
         assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Line);
         assert_eq!(
             host.editor_status_badge().map(|b| b.text),

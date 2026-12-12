@@ -190,7 +190,7 @@ pub fn effects(d: &Document, cam_obj: Option<Ref>) -> Effects {
             if !boolp(d, c, "Enabled", true) {
                 continue;
             }
-            let num = |n: &str, dflt: f32| f32_of(d.prop(c, n)).unwrap_or(dflt);
+            let num = |n: &str, dflt: f32| f32_of(d.visual_prop(c, n)).unwrap_or(dflt);
             match class.as_str() {
                 // Studio: FocusDistance = max, InFocusRadius = last wins,
                 // NearIntensity = max, FarIntensity = max.
@@ -383,7 +383,7 @@ pub fn globals(
     indoor_irr: &[Vec3; 6],
 ) -> FrameLighting {
     let lighting = d.find_child(d.dom.root_ref(), "Lighting");
-    let get = |name: &str| override_prop(name).or_else(|| lighting.and_then(|l| d.prop(l, name)));
+    let get = |name: &str| override_prop(name).or_else(|| lighting.and_then(|l| d.visual_prop(l, name)));
     let clock = clock_hours(get("ClockTime"), get("TimeOfDay"));
     let lat = f32_of(get("GeographicLatitude")).unwrap_or(mech::GEOGRAPHIC_LATITUDE);
     let brightness = f32_of(get("Brightness")).unwrap_or(mech::LIGHT_BRIGHTNESS);
@@ -1094,7 +1094,7 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
     if !boolp(d, l, "Enabled", true) {
         return None;
     }
-    let brightness = f32_of(d.prop(l, "Brightness")).unwrap_or(1.0);
+    let brightness = f32_of(d.visual_prop(l, "Brightness")).unwrap_or(1.0);
     let range = f32_of(d.prop(l, "Range"))
         .unwrap_or(8.0)
         .clamp(0.0, mech::LIGHT_MAX_RANGE);

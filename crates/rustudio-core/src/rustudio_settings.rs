@@ -930,6 +930,23 @@ pub fn android_auto_telemetry() -> bool {
     )
 }
 
+/// Explorer's insertion options are editor preferences shared across places.
+pub fn explorer_increment_names() -> bool {
+    resolve_bool_off_default(None, saved("explorer_increment_names").as_ref())
+}
+
+pub fn set_explorer_increment_names(enabled: bool) {
+    set_bool("explorer_increment_names", enabled);
+}
+
+pub fn explorer_expand_selection() -> bool {
+    resolve_bool_on_default(None, saved("explorer_expand_selection").as_ref())
+}
+
+pub fn set_explorer_expand_selection(enabled: bool) {
+    set_bool("explorer_expand_selection", enabled);
+}
+
 /// Whether the user has completed or skipped the first-run Setup Screen.
 pub fn setup_done() -> bool {
     if std::env::var_os("RUSTUDIO_SKIP_SETUP").is_some() {
@@ -1422,6 +1439,7 @@ pub fn bool_default(key: &str) -> bool {
             | "camera_invert_y"
             | "debug_logging"
             | "setup_done"
+            | "explorer_increment_names"
             | "virtual_mouse"
             | "virtual_mouse_natural_scroll"
     )

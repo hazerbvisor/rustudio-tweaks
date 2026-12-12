@@ -283,6 +283,7 @@ pub struct Document {
     pub visual_part_cframes: std::collections::HashMap<Ref, Xform>,
     /// Transient Edit-mode `FaceControls` FACS preview weights (`(fc_ref, prop)`).
     /// Never serialized or replicated over Team Create.
+    visual_numbers: std::collections::HashMap<(Ref, Ustr), f32>,
     pub visual_facs: std::collections::HashMap<(Ref, Ustr), f32>,
     /// Monotonic counter bumped whenever `visual_part_cframes` or `visual_facs`
     /// changes so local viewport renderers update immediately.
@@ -639,7 +640,34 @@ fn prop_plan(class: Ustr, key: Ustr) -> Option<std::rc::Rc<PropPlan>> {
 }
 
 pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
-    rbx_reflection_database::get().unwrap_or_else(|_| rbx_reflection_database::get_bundled())
+    // Studio 0.750. Keep descriptors even when the editor beta is off:
+    // opening and saving a place must not strip a newer component.
+    use rbx_reflection::{ClassDescriptor, DataType, EnumDescriptor, PropertyDescriptor, Scriptability};
+    use rbx_dom_weak::types::{Color3, Enum};
+    static DB: std::sync::OnceLock<rbx_reflection::ReflectionDatabase<'static>> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = rbx_reflection_database::get()
+            .unwrap_or_else(|_| rbx_reflection_database::get_bundled()).clone();
+        let mut strength = EnumDescriptor::new("UIBlurStrength");
+        strength.items.extend([("Light", 0), ("Medium", 1), ("Heavy", 2)]);
+        db.enums.entry(strength.name).or_insert(strength);
+        let mut blur = ClassDescriptor::new("UIBlur");
+        blur.superclass = Some("UIComponent");
+        for (name, default) in [
+            ("Color", Variant::Color3(Color3::new(1., 1., 1.))),
+            ("Enabled", Variant::Bool(true)),
+            ("Strength", Variant::Enum(Enum::from_u32(2))),
+            ("Transparency", Variant::Float32(0.)),
+        ] {
+            let ty = if name == "Strength" { DataType::Enum("UIBlurStrength") } else { DataType::Value(default.ty()) };
+            let mut property = PropertyDescriptor::new(name, ty);
+            property.scriptability = Scriptability::ReadWrite;
+            blur.properties.insert(name, property);
+            blur.default_properties.insert(name, default);
+        }
+        db.classes.entry(blur.name).or_insert(blur);
+        db
+    })
 }
 
 /// Reflection database sanitized for `rbx_binary` serialization.
@@ -946,9 +974,9 @@ pub fn xml_to_writer<W: std::io::Write>(
         let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
         let roots = dom.clone_multiple_into_external(refs, &mut clean);
         normalize_color3_types_for_refs(&mut clean, &roots);
-        return rbx_xml::to_writer_default(out, &clean, &roots).map_err(|e| e.to_string());
+        return rbx_xml::to_writer(out, &clean, &roots, rbx_xml::EncodeOptions::new().reflection_database(db())).map_err(|e| e.to_string());
     }
-    rbx_xml::to_writer_default(out, dom, refs).map_err(|e| e.to_string())
+    rbx_xml::to_writer(out, dom, refs, rbx_xml::EncodeOptions::new().reflection_database(db())).map_err(|e| e.to_string())
 }
 
 fn binary_to_writer_with_compression<W: std::io::Write>(
@@ -1297,8 +1325,8 @@ pub fn is_a(class: &str, base: &str) -> bool {
             let db = db();
             let v = match db.classes.get(class) {
                 Some(c) => db.superclasses_iter(c).any(|d| d.name == base),
-                // Classes newer than the reflection database (UIBlur,
-                // ParticleEmitter2D…): the API dump's hierarchy.
+                // Classes newer than the reflection database (e.g.
+                // ParticleEmitter2D): the API dump's hierarchy.
                 None => crate::api::get().is_some_and(|a| a.is_a(class, base)),
             };
             CACHE.with(|c| c.borrow_mut().entry(base.into()).or_default().insert(class.into(), v));
@@ -1401,7 +1429,12 @@ pub fn prune_model_dom(tmp: &mut WeakDom, allow_root_services: bool) -> Vec<Ref>
     roots
 }
 
+pub fn editor_visible(class: &str) -> bool {
+    class != "UIBlur" || crate::beta::enabled(&crate::beta::UI_BLUR)
+}
+
 pub fn is_creatable(class: &str) -> bool {
+    if !editor_visible(class) { return false; }
     is_script_creatable(class) && db().classes.get(class).is_some_and(|c| !c.tags.contains(&ClassTag::Deprecated))
 }
 
@@ -1599,6 +1632,7 @@ impl Document {
             },
             history: Default::default(),
             visual_part_cframes: std::collections::HashMap::new(),
+            visual_numbers: Default::default(),
             visual_facs: std::collections::HashMap::new(),
             visual_pose_revision: 0,
             visual_pose_events: Vec::new(),
@@ -1645,6 +1679,30 @@ impl Document {
             self.push_style_mark(mark);
         }
         self.push_mark(mark);
+    }
+
+    /// Preview-only numeric animation. Never write keys to the DOM, undo history or Team Create.
+    pub fn set_visual_number(&mut self, r: Ref, name: &str, value: Option<f32>) {
+        let k = (r, key(name));
+        if self.visual_numbers.get(&k).copied() == value { return; }
+        if let Some(v) = value {
+            self.visual_numbers.insert(k, v);
+        } else {
+            self.visual_numbers.remove(&k);
+        }
+        self.revision = self.revision.wrapping_add(1);
+        // Only emitter and lighting caches consume these overrides.
+        self.journal.read[Reader::Effects as usize] = None;
+        self.journal.read[Reader::Lights as usize] = None;
+    }
+
+    pub fn visual_prop(&self, r: Ref, name: &str) -> Option<Variant> {
+        if !self.visual_numbers.is_empty() {
+            if let Some(&v) = self.visual_numbers.get(&(r, key(name))) {
+                return Some(Variant::Float32(v));
+            }
+        }
+        self.prop(r, name)
     }
 
     fn notify_visual_pose(&mut self, r: Ref) {
@@ -1710,6 +1768,10 @@ impl Document {
 
     /// Clears all transient Edit-mode visual pose overrides (parts + FACS).
     pub fn clear_all_visual_poses(&mut self) {
+        if !self.visual_numbers.is_empty() {
+            self.visual_numbers.clear();
+            self.mark_render_readers();
+        }
         let parts: Vec<Ref> = self.visual_part_cframes.drain().map(|(r, _)| r).collect();
         for r in parts {
             self.notify_visual_pose(r);
@@ -2116,12 +2178,6 @@ impl Document {
         for class in ["Teams", "SoundService"] {
             root.add_child(InstanceBuilder::new(class).with_name(class));
         }
-        // Studio's new places start with TextChatService (Enum.ChatVersion.TextChatService = 1).
-        root.add_child(
-            InstanceBuilder::new("TextChatService")
-                .with_name("TextChatService")
-                .with_property("ChatVersion", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))),
-        );
         let mut doc = Self::from_dom(
             WeakDom::new(root),
             DocKind::Place,
@@ -3087,11 +3143,11 @@ impl Document {
             || head.starts_with(b"<?xml");
         let mut dom = if xml {
             let clean = strip_invalid_xml_char_refs(head);
-            match rbx_xml::from_reader_default(Cursor::new(clean.as_ref())) {
+            match rbx_xml::from_reader(Cursor::new(clean.as_ref()), rbx_xml::DecodeOptions::new().reflection_database(db())) {
                 Ok(dom) => dom,
                 Err(first_err) => {
                     if let Some(fixed) = normalize_xml_struct_properties(clean.as_ref()) {
-                        match rbx_xml::from_reader_default(Cursor::new(&fixed)) {
+                        match rbx_xml::from_reader(Cursor::new(&fixed), rbx_xml::DecodeOptions::new().reflection_database(db())) {
                             Ok(dom) => dom,
                             Err(retry_err) => {
                                 return Err(format!("{retry_err} (original: {first_err})"));
@@ -3104,7 +3160,7 @@ impl Document {
             }
         } else {
             let clean = strip_binary_signature_chunks(bytes);
-            rbx_binary::from_reader(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
+            rbx_binary::Deserializer::new().reflection_database(db()).deserialize(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
         };
         normalize_color3_types_in_place(&mut dom);
         Ok(dom)
@@ -3299,6 +3355,16 @@ impl Document {
                 added.push(*svc);
             }
         }
+        // Match Studio's new places (Enum.ChatVersion.TextChatService = 1).
+        // Older builds also saved an empty service when the source omitted it.
+        // Keep any explicit version, including LegacyChatService (0).
+        if let Some(chat) = self.find_child(root, "TextChatService") {
+            let service = self.dom.get_by_ref_mut(chat).unwrap();
+            let version = ustr("ChatVersion");
+            if !service.properties.contains_key(&version) {
+                service.properties.insert(version, Variant::Enum(Enum::from_u32(1)));
+            }
+        }
         if let Some(sp) = self.find_child(root, "StarterPlayer") {
             for svc in ["StarterPlayerScripts", "StarterCharacterScripts"] {
                 if self.find_child(sp, svc).is_none() {
@@ -3457,7 +3523,7 @@ impl Document {
         self.save_snapshot_async().into_materialized()
     }
 
-    fn save_roots(&self) -> Vec<Ref> {
+    pub(crate) fn save_roots(&self) -> Vec<Ref> {
         self.dom
             .root()
             .children()
@@ -4338,12 +4404,25 @@ impl Document {
         };
         let r = self.dom.insert(parent, builder);
         let class = self.class_of(r).map(|c| c.to_string()).unwrap_or_default();
-        self.push(
-            format!("Insert {class}"),
-            vec![Change::Create { r, parent }],
-            None,
-        );
+        let mut changes = vec![Change::Create { r, parent }];
+        // StudioUIBlurInsertClearsParentBackground. This is an editor
+        // insertion, never a side effect of deserialization or Instance.new.
+        if class == "UIBlur" && editor_visible(&class) {
+            self.clear_blur_background(parent, &mut changes);
+        }
+        self.push(format!("Insert {class}"), changes, None);
         r
+    }
+
+    fn clear_blur_background(&mut self, parent: Ref, changes: &mut Vec<Change>) {
+        if self.class_of(parent).is_some_and(|c| is_a(&c, "GuiObject"))
+            && matches!(self.prop(parent, "BackgroundTransparency"), Some(Variant::Float32(0.)))
+        {
+            let name = ustr("BackgroundTransparency");
+            let new = Variant::Float32(1.);
+            let old = self.dom.get_by_ref_mut(parent).unwrap().properties.insert(name, new.clone());
+            changes.push(Change::Prop { r: parent, name, old, new: Some(new) });
+        }
     }
 
     pub fn remove(&mut self, refs: &[Ref]) -> usize {
@@ -5385,6 +5464,39 @@ mod tests {
     }
 
     #[test]
+    fn blur_defaults_and_serialization() {
+        let mut d = Document::new_place();
+        let frame = d.insert(d.default_parent(), InstanceBuilder::new("Frame"));
+        let b = d.insert(frame, InstanceBuilder::new("UIBlur"));
+        assert!(is_a("UIBlur", "UIComponent"));
+        assert_eq!(d.prop(b, "Enabled"), Some(Variant::Bool(true)));
+        assert_eq!(d.prop(b, "Transparency"), Some(Variant::Float32(0.)));
+        assert_eq!(d.prop(b, "Strength"), Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2))));
+        assert_eq!(d.prop(b, "Color"), Some(Variant::Color3(rbx_dom_weak::types::Color3::new(1.,1.,1.))));
+        for (i, name) in ["Light","Medium","Heavy"].iter().enumerate() {
+            assert_eq!(enum_item_value("UIBlurStrength", name), Some(i as u32));
+        }
+        d.set_prop_live(b, ustr("Transparency"), Variant::Float32(0.4));
+        for xml in [true, false] {
+            let dom = Document::decode(&d.encode(&[b], xml).unwrap()).unwrap();
+            assert_eq!(dom.get_by_ref(dom.root().children()[0]).unwrap().properties.get(&ustr("Transparency")), Some(&Variant::Float32(0.4)));
+        }
+    }
+
+    #[test]
+    fn blur_only_clears_default_background() {
+        let mut d = Document::new_place();
+        let frame = d.insert(d.default_parent(), InstanceBuilder::new("Frame"));
+        let mut changes = Vec::new();
+        d.clear_blur_background(frame, &mut changes);
+        assert_eq!(d.prop(frame, "BackgroundTransparency"), Some(Variant::Float32(1.)));
+        d.set_prop_live(frame, ustr("BackgroundTransparency"), Variant::Float32(0.3));
+        d.clear_blur_background(frame, &mut changes);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(d.prop(frame, "BackgroundTransparency"), Some(Variant::Float32(0.3)));
+    }
+
+    #[test]
     fn undo_redo_insert_delete() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
@@ -5410,6 +5522,27 @@ mod tests {
         let xml = d.encode_all(true).unwrap();
         let back = Document::from_place_bytes(&xml, "t".into()).unwrap();
         assert_eq!(back.count_class("BasePart"), d.count_class("BasePart"));
+    }
+
+    #[test]
+    fn place_chat_version_defaults_to_modern_and_preserves_explicit_versions() {
+        for (service, expected) in [
+            ("", 1),
+            (r#"<Item class="TextChatService"><Properties/></Item>"#, 1),
+            (r#"<Item class="TextChatService"><Properties><token name="ChatVersion">0</token></Properties></Item>"#, 0),
+            (r#"<Item class="TextChatService"><Properties><token name="ChatVersion">1</token></Properties></Item>"#, 1),
+        ] {
+            let xml = format!(r#"<roblox version="4">{service}</roblox>"#);
+            let doc = Document::from_place_bytes(xml.as_bytes(), "scene".into()).unwrap();
+            let chat = doc.find_child(doc.dom.root_ref(), "TextChatService").unwrap();
+            let version = Variant::Enum(Enum::from_u32(expected));
+            assert_eq!(doc.prop(chat, "ChatVersion"), Some(version.clone()), "{service}");
+
+            // Inspect the saved file before ensure_services can fill in missing properties.
+            let saved = Document::decode(&doc.encode_all(false).unwrap()).unwrap();
+            let chat = saved.descendants().find(|i| i.class == "TextChatService").unwrap();
+            assert_eq!(chat.properties.get(&ustr("ChatVersion")), Some(&version), "{service}");
+        }
     }
 
     #[test]

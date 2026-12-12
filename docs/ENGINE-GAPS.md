@@ -391,3 +391,7 @@ not implemented.
 4. ~~GuiService.MenuOpened / MenuClosed with an in-game Esc menu~~ (round 13).
 5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/rustudio-player/src/gamepad.rs).
 6. The rest of `missing_game_members_by_class` in the coverage report.
+
+### UIBlur (Studio 0.750)
+
+UIBlur and UIBlurStrength round-trip in places. File → Beta Features enables insertion and ScreenGui backdrop rendering on native wgpu. CanvasGroup and world-space UI are excluded.

@@ -134,6 +134,7 @@ impl PlayClientOpenMode {
 }
 
 pub struct UiState {
+    pub(crate) space: crate::compact_layout::State,
     pub tab: RibbonTab,
     pub run_type: RunType,
     /// Number of clients to spawn when `run_type == RunType::ServerClients` (`0..=8`, default `2`).
@@ -199,6 +200,7 @@ pub struct UiState {
     pub check_updates_requested: bool,
     /// First-run / quick Setup Screen (theme, mobile/desktop layout, perf, haptics).
     pub setup_open: bool,
+    pub beta_features: Option<crate::beta_features::Dialog>,
     /// File > Studio Settings (src/studio_settings.rs).
     pub studio_settings: crate::studio_settings::Dialog,
     /// File > Customize Shortcuts (src/shortcuts.rs).
@@ -247,6 +249,7 @@ fn default_ui_zoom() -> f32 {
 impl Default for UiState {
     fn default() -> Self {
         UiState {
+            space: Default::default(),
             tab: RibbonTab::Home,
             run_type: RunType::Test,
             server_client_count: 2,
@@ -283,6 +286,7 @@ impl Default for UiState {
             debug_report: Default::default(),
             check_updates_requested: false,
             setup_open: false,
+            beta_features: None,
             studio_settings: Default::default(),
             shortcuts: Default::default(),
             manage_addons: Default::default(),
@@ -392,6 +396,7 @@ pub const FILE: &[M] = &[
     I("Import Roblox Model", "", "import_model"),
     I("Export as .obj", "", "export_obj"),
     I("Export as glTF", "", "export_gltf"),
+    I("Export Model and Assets (.zip)…", "", "export_bundle"),
     S,
     I("Save to File", "", "save"),
     I("Save to File As", "Ctrl+Shift+S", "save_as"),
@@ -452,6 +457,9 @@ pub const EDIT: &[M] = &[
 ];
 
 pub const VIEW: &[M] = &[
+    I("Desktop Layout…", "", "desktop_layout"),
+    I("Collapse Ribbon", "", "collapse_ribbon"),
+    S,
     I("Zoom In", "Ctrl+=", "zoom_in"),
     I("Zoom Out", "Ctrl+-", "zoom_out"),
     I("Reset Zoom", "Ctrl+0", "zoom_reset"),
@@ -559,7 +567,7 @@ pub const WINDOW: &[M] = &[
         I("Material Generator", "", "material_generator"),
         I("Terrain", "", "terrain_editor"),
     ]),
-    Sub("Avatar", &[I("Clip Editor", "", "clip_editor"), I("BeeAnimate", "", "bee_animate"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),
+    Sub("Avatar", &[I("Clip Editor+", "", "bee_animate"), I("Legacy Clip Editor", "", "clip_editor"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),
     Sub("Audio", &[I("View Sounds", "", "audio_discovery")]),
     Sub("UI & 2D", &[
         I("Style Editor", "", "style_editor"),

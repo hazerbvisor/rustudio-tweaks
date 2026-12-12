@@ -817,6 +817,18 @@ impl Game {
     }
 }
 
+/// Navigation only changes the focus point. Keep the orientation entered in
+/// Properties or set by a plugin when mirroring the viewport to the document.
+pub fn set_camera_focus_position(camera: &mut rbx_dom_weak::Instance, position: Vec3) {
+    let key = rbx_dom_weak::ustr("Focus");
+    let mut focus = match camera.properties.get(&key) {
+        Some(Variant::CFrame(cf)) => *cf,
+        _ => rbx_dom_weak::types::CFrame::identity(),
+    };
+    focus.position = rustudio_core::math::rv3(position);
+    camera.properties.insert(key, Variant::CFrame(focus));
+}
+
 impl Game {
     pub fn use_saved_camera(&mut self) -> bool {
         let Some(ws) = self.doc.workspace() else {
@@ -829,7 +841,8 @@ impl Game {
         let Some(xf) = cam.and_then(|c| rustudio_render::scene::xform_of(&self.doc, c)) else {
             return false;
         };
-        if !xf.pos.is_finite() || xf.pos.length() < 1e-3 {
+        // The origin is a valid position entered in Camera properties.
+        if !xf.pos.is_finite() || !xf.rot.is_finite() {
             return false;
         }
         let look = -xf.rot.z_axis;
@@ -842,10 +855,9 @@ impl Game {
             ..Camera::default()
         };
         self.cam.pos = xf.pos;
-        self.cam.pitch = look.y.clamp(-1.0, 1.0).asin();
-        self.cam.yaw = (-look.x).atan2(-look.z);
+        self.cam.set_rotation(xf.rot);
         self.cam.focus = focus
-            .filter(|f| (*f - xf.pos).length() > 0.5)
+            .filter(|f| f.is_finite())
             .unwrap_or(xf.pos + look * 20.0);
         if let Some(fov) = cam.and_then(|c| rustudio_core::doc::f32_of(self.doc.prop(c, "FieldOfView"))) {
             if fov.is_finite() && (1.0..=120.0).contains(&fov) {
@@ -877,12 +889,7 @@ impl Game {
         self.cam.pos = pos;
         self.cam.yaw = yaw;
         self.cam.pitch = pitch.clamp(-max_pitch, max_pitch);
-        let look = self.cam.forward();
-        self.cam.focus = if (focus - pos).length() > 0.5 {
-            focus
-        } else {
-            pos + look * 20.0
-        };
+        self.cam.focus = focus;
         if fov_deg.is_finite() && (1.0..=120.0).contains(&fov_deg) {
             self.cam.fov_deg = fov_deg;
         }
@@ -906,16 +913,10 @@ impl Game {
         }
         let rot = glam::Mat3::from_cols(c.right(), c.up(), -c.forward());
         let cf = rustudio_core::math::Xform { pos: c.pos, rot }.to_cframe();
-        let focus = rustudio_core::math::Xform {
-            pos: c.focus,
-            rot: glam::Mat3::IDENTITY,
-        }
-        .to_cframe();
         if let Some(inst) = self.doc.dom.get_by_ref_mut(cam_ref) {
             inst.properties
                 .insert(rbx_dom_weak::ustr("CFrame"), Variant::CFrame(cf));
-            inst.properties
-                .insert(rbx_dom_weak::ustr("Focus"), Variant::CFrame(focus));
+            set_camera_focus_position(inst, c.focus);
             if c.fov_deg.is_finite() && (1.0..=120.0).contains(&c.fov_deg) {
                 inst.properties
                     .insert(rbx_dom_weak::ustr("FieldOfView"), Variant::Float32(c.fov_deg));
@@ -1224,6 +1225,28 @@ mod native_safe_inset_tests {
         g.force_native_touch = false;
         assert_eq!(g.active_native_safe_insets(g.viewport_rect), [0.0; 4]);
         assert_eq!(g.script_view_size(), [393.0, 852.0]);
+    }
+
+    #[test]
+    fn saved_camera_keeps_origin_roll_and_nearby_focus() {
+        let mut game = Game::new(None);
+        game.doc = doc::Document::new_place();
+        let camera = game.doc.ensure_current_camera().unwrap();
+        let default = rustudio_render::scene::xform_of(&game.doc, camera).unwrap();
+        assert!(game.use_saved_camera());
+        assert_eq!(game.cam.pos, default.pos);
+        game.cam.pos = Vec3::ZERO;
+        game.cam.focus = Vec3::X * 0.1;
+        let rotation = glam::Mat3::from_rotation_z(0.6);
+        game.cam.set_rotation(rotation);
+        game.sync_camera_to_doc();
+        let bytes = game.doc.encode_all(false).unwrap();
+        game.doc = doc::Document::from_place_bytes(&bytes, "camera.rbxl".into()).unwrap();
+        game.cam = Camera::default();
+        assert!(game.use_saved_camera());
+        assert_eq!(game.cam.pos, Vec3::ZERO);
+        assert_eq!(game.cam.focus, Vec3::X * 0.1);
+        assert!(game.cam.right().abs_diff_eq(rotation.x_axis, 1e-5));
     }
 
     #[test]

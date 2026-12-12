@@ -2724,3 +2724,548 @@ fn dynamic_horizontal_zoom_is_multiplicative_cursor_anchored_and_reaches_subfram
         ticks.len()
     );
 }
+
+#[test]
+fn bee_animate_multi_rig_project_round_trip() {
+    use crate::bee_animate::{BeeAnimatePlugin, extras::CameraKey, ops::write_joint_cframe};
+    use crate::plugin_host::native::{NativeHostCtx, NativePlugin};
+    let (mut doc, a) = build_r15_rig_document();
+    let b = doc.duplicate(&[a])[0];
+    let mut camera = Camera::default();
+    let mut requests = vec![];
+    let mut bee = BeeAnimatePlugin::default();
+    doc.selection = vec![a, b];
+    let mut ctx = NativeHostCtx {
+        doc: &mut doc, cam: &mut camera, is_playing: false, play_side: None,
+        interactive: false, requests: &mut requests,
+    };
+    bee.tick(&mut ctx, true);
+    assert_eq!(bee.project.actors.len(), 1);
+    assert!(!bee.project.overview, "adding a rig should keep Clip Editor visible");
+    assert_eq!(bee.inner.state.rig_cache.root_ref, Some(b));
+    for (name, x) in [("Wave", 0.4), ("Nod", -0.2)] {
+        ops::create_new_animation(&mut bee.inner.state, name.into());
+        let xf = Xform {pos: Vec3::ZERO, rot: Mat3::from_rotation_x(x)};
+        write_joint_cframe(&mut bee.inner.state, "Head", 0, ID_XF);
+        write_joint_cframe(&mut bee.inner.state, "Head", 2400, xf);
+        bee.inner.state.animation_data.as_mut().unwrap().add_event(1200,"Beat","1");
+        bee.focus_actor(0, ctx.doc);
+    }
+    bee.inner.state.playback.playhead = 2400;
+    bee.step_all(ctx.doc, None);
+    let other = &bee.project.actors[0].editor;
+    assert_eq!(other.state.playback.playhead, 2400);
+    let head = |rig:&EditorState| ctx.doc.visual_part_cframes[&rig.rig_cache.part_refs["Head"]];
+    assert_ne!(head(&bee.inner.state).rot,head(&other.state).rot);
+    bee.extras.camera_fx.enabled = true;
+    bee.extras.camera_fx.keys.insert(0, CameraKey::capture(ctx.cam));
+    bee.extras.camera_fx.easing.insert(0,[0.1,0.7]);
+    let saved = bee.encode(ctx.doc).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let base = std::env::temp_dir().join(format!("ce-rigs-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        ctx.doc.path = Some(base.join("rigs.rbxl"));
+        bee.start_recovery(ctx.doc, &base);
+        bee.snapshot(ctx.doc, true);
+        let (mut reopened, first) = build_r15_rig_document();
+        let second = reopened.duplicate(&[first])[0];
+        reopened.path = ctx.doc.path.clone();
+        let mut restored = BeeAnimatePlugin::default();
+        restored.start_recovery(&mut reopened, &base);
+        assert_eq!(restored.inner.state.rig_cache.root_ref, Some(second));
+        assert_eq!(restored.project.actors.len(), 1);
+        assert_eq!(restored.encode(&reopened).unwrap(), saved);
+        let (mut missing, _) = build_r15_rig_document();
+        missing.path = ctx.doc.path.clone();
+        let mut incomplete = BeeAnimatePlugin::default();
+        incomplete.start_recovery(&mut missing, &base);
+        assert!(!incomplete.inner.state.active);
+        assert!(incomplete.project.message.contains("Version history"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+    let mut broken:serde_json::Value=serde_json::from_slice(&saved).unwrap();
+    broken["actors"][0]["target"][0][0]="Missing".into();
+    assert!(bee.decode(ctx.doc,&serde_json::to_vec(&broken).unwrap()).is_err());
+    assert_eq!(bee.encode(ctx.doc).unwrap(),saved);
+    bee.decode(ctx.doc,&saved).unwrap();
+    assert_eq!(bee.encode(ctx.doc).unwrap(),saved);
+    assert_eq!(bee.inner.state.rig_cache.root_ref,Some(b));
+    assert!(!bee.project.overview);
+    let path = std::env::temp_dir().join(format!("bee-qa-{}.bee", std::process::id()));
+    bee.on_file_dialog(crate::bee_animate::project::SAVE, path.clone(), &mut ctx);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    bee.on_file_dialog(crate::bee_animate::project::OPEN, path.clone(), &mut ctx);
+    assert_eq!(bee.project.confirm_load.take().unwrap(), saved);
+    std::fs::remove_file(path).unwrap();
+    let module = bee.module_source(ctx.doc).unwrap();
+    assert!(module.contains("Wave") && module.contains("Nod") && module.contains("camera"));
+    bee.on_widget_close(&mut ctx);
+    assert!(ctx.doc.visual_part_cframes.is_empty());
+    bee.tick(&mut ctx, true);
+    assert_eq!(bee.encode(ctx.doc).unwrap(), saved);
+    bee.on_widget_close(&mut ctx);
+    assert!(ctx.doc.visual_part_cframes.is_empty());
+    assert!(bee.project.actors.is_empty());
+}
+
+#[test]
+fn bee_marker_previews_are_rig_local_and_survive_reload() {
+    use crate::anim_editor::event_preview::{Binding, Preview};
+    use crate::bee_animate::BeeAnimatePlugin;
+    use crate::plugin_host::native::{NativeHostCtx, NativePlugin, NativePluginRequest};
+    let (mut doc, a) = build_r15_rig_document();
+    let b = doc.duplicate(&[a])[0];
+    let sound_a = doc.insert(a, InstanceBuilder::new("Sound"));
+    let sound_b = doc.insert(b, InstanceBuilder::new("Sound"));
+    let emitter = doc.insert(a, InstanceBuilder::new("ParticleEmitter"));
+    doc.selection = vec![a, b];
+    let mut camera = Camera::default();
+    let mut requests = vec![];
+    let mut ctx = NativeHostCtx {
+        doc: &mut doc, cam: &mut camera, is_playing: false, play_side: None,
+        interactive: false, requests: &mut requests,
+    };
+    let mut bee = BeeAnimatePlugin::default();
+    bee.tick(&mut ctx, true);
+    for target in [sound_b, sound_a] {
+        let s = &mut bee.inner.state;
+        ops::create_new_animation(s, "Steps".into());
+        s.animation_data.as_mut().unwrap().add_event(1200, "Footstep", "Left");
+        let p = s.event_preview.get_or_insert_with(Box::<Preview>::default);
+        p.settings.bindings.insert("Footstep".into(), vec![Binding {target, count:0}]);
+        if target == sound_a {
+            p.settings.scrub = true;
+            p.settings.bindings.get_mut("Footstep").unwrap().push(Binding {target:emitter, count:15});
+        }
+        bee.focus_actor(0, ctx.doc);
+    }
+    let saved = bee.encode(ctx.doc).unwrap();
+    bee.decode(ctx.doc, &saved).unwrap();
+    assert_eq!(saved, bee.encode(ctx.doc).unwrap());
+    ctx.requests.clear();
+    bee.inner.state.event_preview.as_mut().unwrap().advance(1000, 1400, 2400, false, 0);
+    bee.dispatch_previews(&mut ctx);
+    assert!(matches!(ctx.requests.pop(), Some(NativePluginRequest::PreviewSounds(v)) if v == [sound_b,sound_a]));
+    bee.dispatch_previews(&mut ctx);
+    assert!(ctx.requests.is_empty());
+    bee.inner.state.event_preview.as_mut().unwrap().scrub(1400, 1000);
+    bee.dispatch_previews(&mut ctx);
+    assert!(matches!(ctx.requests.pop(), Some(NativePluginRequest::PreviewSounds(v)) if v == [sound_a]));
+    assert_ne!(ctx.doc.prop(sound_a, "Playing"), Some(Variant::Bool(true)));
+    let mut missing: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    missing["actors"][0]["previews"]["bindings"]["Footstep"][0][0][0][0] = "Missing".into();
+    bee.decode(ctx.doc, &serde_json::to_vec(&missing).unwrap()).unwrap();
+    assert!(bee.project.message.contains("Footstep"));
+}
+
+#[test]
+fn bee_transport_captures_crossed_markers_in_both_directions() {
+    use crate::anim_editor::{event_preview::Binding, state::PlayState};
+    let (_doc, _, mut state) = make_populated_state();
+    let ctx = egui::Context::default();
+    let hit = Binding { target: Ref::new(), count: 0 };
+    let preview = state.event_preview.get_or_insert_with(Default::default);
+    preview.settings.bindings.insert("Footstep".into(), vec![hit]);
+    for (start, direction) in [(1150, PlayState::Play), (1250, PlayState::Reverse)] {
+        for mini in [false, true] {
+            state.playback.set_play_state(PlayState::Pause);
+            state.playback.playhead = start;
+            state.playback.set_play_state(direction);
+            if mini {
+                crate::anim_editor::playback::step_playback(&mut state, 0.05);
+            } else {
+                run_panel_frame(&ctx, default_raw_input(), &mut state, false, 0.05);
+            }
+            let p = state.event_preview.as_mut().unwrap();
+            let mut effects = vec![];
+            for span in p.spans.drain(..) {
+                span.collect(&state.animation_data.as_ref().unwrap().events, &p.settings, &mut effects);
+            }
+            assert_eq!(effects, [hit]);
+        }
+    }
+}
+
+#[test]
+fn event_editor_fits_compact_windows_and_grows_with_effects() {
+    use crate::anim_editor::event_preview::Binding;
+    let (mut doc, rig, mut state) = make_populated_state();
+    let context = egui::Context::default();
+    let sound = doc.insert(rig, InstanceBuilder::new("Sound").with_name("Long name ".repeat(35)));
+    let emitter = doc.insert(rig, InstanceBuilder::new("ParticleEmitter"));
+    state.event_preview = Some(Default::default());
+    events::open_edit_events_dialog(&mut state, 1200);
+    state.event_preview.as_mut().unwrap().prepare(&doc, true);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(460., 590.));
+    let render = |state: &mut EditorState| {
+        for _ in 0..5 {
+            let input = RawInput {screen_rect: Some(screen), ..Default::default()};
+            let mut output = context.run_ui(input, |ui| {
+                let theme = crate::anim_editor::theme::AceTheme::from_egui(ui.visuals());
+                events::show_edit_events_dialog(ui.ctx(), state, &theme);
+            });
+            output.textures_delta.clear();
+        }
+        context.memory(|m| m.area_rect(egui::Id::new("ace_edit_events_dialog"))).unwrap()
+    };
+    let initial = render(&mut state);
+    state.event_preview.as_mut().unwrap().draft.as_mut().unwrap().bindings.insert(
+        "Footstep".into(), vec![Binding { target: sound, count: 0 }, Binding { target: emitter, count: 15 }],
+    );
+    let loaded = render(&mut state);
+    assert!(loaded.height() > initial.height() + 45., "{initial:?} {loaded:?}");
+    assert!(screen.contains_rect(loaded), "{loaded:?}");
+    assert!((loaded.height() - render(&mut state).height()).abs() < 1.);
+}
+
+#[test]
+fn bee_fragment_crossings_pass_context_and_reload_disarmed() {
+    use crate::anim_editor::event_preview::Fragment;
+    use crate::bee_animate::BeeAnimatePlugin;
+    use crate::plugin_host::native::{NativeHostCtx, NativePlugin, NativePluginRequest};
+    let (mut doc, a) = build_r15_rig_document();
+    let b = doc.duplicate(&[a])[0];
+    doc.selection = vec![a,b];
+    let mut cam = Camera::default();
+    let mut requests = vec![];
+    let mut ctx = NativeHostCtx {
+        doc:&mut doc, cam:&mut cam, is_playing:false, play_side:None,
+        interactive:false, requests:&mut requests,
+    };
+    let mut bee = BeeAnimatePlugin::default();
+    bee.tick(&mut ctx,true);
+    let src = "rig:SetAttribute('LastFoot', parameter)";
+    let s = &mut bee.inner.state;
+    ops::create_new_animation(s,"Steps".into());
+    s.animation_data.as_mut().unwrap().add_event(100,"Step","Left");
+    s.animation_data.as_mut().unwrap().add_event(200,"Step","Right");
+    let p = s.event_preview.get_or_insert_with(Default::default);
+    let mut f = Fragment::loaded(src.to_owned());
+    f.enabled=true;
+    p.settings.scripts.insert("Step".into(), f);
+    bee.focus_actor(0,ctx.doc);
+    ctx.requests.clear();
+    bee.inner.state.event_preview.get_or_insert_with(Default::default).advance(250,50,300,true,0);
+    bee.dispatch_previews(&mut ctx);
+    assert_eq!(ctx.requests.len(),2);
+    for (req,(value,tick)) in ctx.requests.iter().zip([("Right",200),("Left",100)]) {
+        let NativePluginRequest::AnimationFragment(hit) = req else {panic!("missing fragment")};
+        assert_eq!((hit.rig,hit.name.as_str(),hit.parameter.as_str(),hit.tick),(b,"Step",value,tick));
+        assert!(hit.reverse && !hit.scrub && !hit.testing);
+    }
+    ctx.requests.clear();
+    let bytes = bee.encode(ctx.doc).unwrap();
+    bee.decode(ctx.doc,&bytes).unwrap();
+    let f=&bee.project.actors[0].editor.state.event_preview.as_ref().unwrap().settings.scripts["Step"];
+    assert_eq!(f.source,src);
+    assert!(!f.enabled);
+    bee.inner.state.event_preview.as_mut().unwrap().advance(0,250,300,false,0);
+    bee.dispatch_previews(&mut ctx);
+    assert!(ctx.requests.is_empty());
+}
+
+#[test]
+fn bee_fragment_executes_in_edit_vm_with_real_rig_and_undo() {
+    use crate::anim_editor::event_preview::Invocation;
+    let context=egui::Context::default();
+    let mut app=crate::app::RustudioApp::new_in(&context,None,None,None,crate::app::Harness::test_empty(),false);
+    let ed=&mut app.ed;
+    let ws=ed.game.doc.workspace().unwrap();
+    let rig=ed.game.doc.insert(ws,InstanceBuilder::new("Model").with_name("Dancer"));
+    let mut hit=Invocation {
+        rig, module:None, source:r#"
+            assert(rig.Name == "Dancer" and name == "Step")
+            assert(parameter == "Left') --" and frame == 15 and seconds == 0.5)
+            assert(reverse and not scrub and testing)
+            rig:SetAttribute("LastFoot", parameter)
+            assert(rig:GetAttribute("LastFoot") == parameter)
+            local marker = Instance.new("Folder",rig)
+            marker.Name = "Triggered"
+            print("BEE_FRAGMENT_RAN")
+        "#.into(),
+        name:"Step".into(),parameter:"Left') --".into(),tick:1200,fps:30,reverse:true,scrub:false,testing:true,
+    };
+    ed.run_animation_fragment(hit.clone());
+    assert!(ed.game.log.iter().any(|l|l.text.contains("BEE_FRAGMENT_RAN")), "{:?}",ed.game.log.iter().map(|l|&l.text).collect::<Vec<_>>());
+    assert!(ed.game.doc.find_named(rig,"Triggered").is_some());
+    ed.undo();
+    assert!(ed.game.doc.find_named(rig,"Triggered").is_none());
+    hit.source="error('BEE_FRAGMENT_ERROR')".into();
+    ed.run_animation_fragment(hit);
+    assert!(ed.game.log.iter().any(|l|l.text.contains("BEE_FRAGMENT_ERROR")));
+}
+
+#[test]
+fn bee_mcp_r15_author_sample_history_and_save() {
+    use crate::mcp::{tree,Step};
+    use serde_json::{Value as J,json};
+    let context=egui::Context::default();
+    let mut app=crate::app::RustudioApp::new_in(&context,None,None,None,crate::app::Harness::test_empty(),false);
+    let ed=&mut app.ed;
+    let (mut doc,r)=build_r15_rig_document();
+    doc.insert(doc.dom.root_ref(),InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+    let mut rig = crate::anim_editor::rig::build_rig_cache(&doc,r);
+    let mut existing = crate::anim_editor::model::AnimationData::new_rig_animation("Existing");
+    existing.add_event(0,"Start","Ready");
+    crate::anim_editor::rig::save_clip_to_anim_saves(&mut doc,&mut rig,&existing,"Existing").unwrap();
+    ed.game.doc=doc;
+    let mut call=|name:&str,args:J|->Result<J,String>{
+        let Step::Done(response)=ed.mcp_call(name,&args) else{panic!("async")};
+        if response.is_error{return Err(response.summary())}
+        Ok(serde_json::from_str(response.content[0]["text"].as_str().unwrap()).unwrap())
+    };
+    let path=tree::id(r);
+    let rig=call("bee_inspect",json!({"rig":path})).unwrap();
+    assert_eq!(rig["joints"]["LeftHand"]["parent"],"LeftLowerArm");
+    let opened=call("bee_open",json!({"rig":path,"new_clip":"Reach","fps":48})).unwrap();
+    let id=&opened["clip"]["clip_id"];
+    assert!(id.is_string());
+    assert!(call("bee_edit",json!({"clip_id":id,"poses":[{"frame":8,"joints":[{"part":"Head","rotation":[10,0,0]},{"part":"Typo","position":[1,0,0]}]}]})).is_err());
+    assert_eq!(call("bee_inspect",json!({})).unwrap()["tracks"],json!({}));
+    let result=call("bee_edit",json!({"clip_id":id,"looping":true,"poses":[
+        {"frame":0,"easing":"Smooth","joints":[{"part":"Head","rotation":[0,0,0]},{"part":"RightUpperArm","rotation":[0,0,0]}]},
+        {"frame":10,"easing":"Smooth","joints":[{"part":"Head","rotation":[0,30,0]},{"part":"RightUpperArm","rotation":[0,0,40]}]},
+        {"frame":20,"copy_frame":10,"mirror":true},{"frame":30,"copy_frame":0}],
+        "markers":[{"frame":10,"name":"Beat","parameter":"Right"}]})).unwrap();
+    assert_eq!(result["clip"]["event_module"],"ReplicatedStorage.Reach_Anim");
+    assert_eq!(result["clip"]["end_frame"],30);
+    assert!(call("bee_open",json!({"rig":path,"new_clip":"DoNotReplace"})).is_err());
+    let sample=call("bee_sample",json!({"clip_id":id,"frames":[0,5,10,20,30],"parts":["Head","RightHand","LeftUpperArm","LeftFoot"]})).unwrap();
+    assert!(sample["world_metrics"]["RightHand"]["max_drift_studs"].as_f64().unwrap()>0.5);
+    assert!(sample["world_metrics"]["Head"]["endpoint_degrees"].as_f64().unwrap()<0.1);
+    assert!((sample["samples"][3]["parts"]["LeftUpperArm"]["local"]["rotation"][2].as_f64().unwrap()+40.).abs()<0.01);
+    assert_eq!(call("bee_inspect",json!({})).unwrap()["clip"]["playhead"],0);
+    call("bee_seek",json!({"clip_id":id,"frame":10})).unwrap();
+    assert_eq!(call("bee_clip",json!({"clip_id":id,"action":"undo"})).unwrap()["clip"]["end_frame"],0);
+    call("bee_clip",json!({"clip_id":id,"action":"redo"})).unwrap();
+    let ik=call("bee_edit",json!({"clip_id":id,"poses":[{"frame":15,"joints":[{"part":"LeftHand","ik_target":[-1.5,2.6,-0.6]}]}]})).unwrap();
+    assert!(ik["ik"][0]["error_studs"].as_f64().unwrap()<0.6,"{ik}");
+    let saved=call("bee_clip",json!({"clip_id":id,"action":"save"})).unwrap();
+    let restored=call("bee_open",json!({"rig":path,"saved_clip":saved["saved_clip"]})).unwrap();
+    assert_eq!(restored["clip"]["clip_id"],*id);
+    assert_eq!(restored["clip"]["fps"],48);
+    assert_eq!(restored["clip"]["end_frame"],30);
+    assert!(call("bee_seek",json!({"clip_id":"stale","frame":1})).is_err());
+}
+
+#[test]
+fn viewport_dragger_rotates_hips_about_selected_pivot() {
+    use crate::anim_editor::state::PivotMode::{Active, Individual, Median};
+    for (mode, single) in [
+        (Some(Median), false),
+        (Some(Individual), false),
+        (Some(Active), false),
+        (Some(Median), true),
+        (None, false),
+    ] {
+        let (mut doc, rig_model) = build_r15_rig_document();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        let mut state = EditorState::default();
+        state.active = true;
+        state.rig_cache = rig::build_rig_cache(&doc, rig_model);
+        ops::create_new_animation(&mut state, "Rotate".into());
+        state.viewport_dragger.pivot_mode = mode;
+        let mut hips = vec![("RightUpperLeg", 0.5)];
+        if !single {
+            hips.insert(0, ("LeftUpperLeg", -0.5));
+        }
+        state.selected_tracks = hips
+            .iter()
+            .map(|&(name, _)| vec![name.to_owned()])
+            .collect();
+
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0., 2.25, 10.);
+        cam.yaw = 0.;
+        cam.pitch = 0.;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let ctx = egui::Context::default();
+        let origin = Vec3::new(
+            if single || mode == Some(Active) || mode.is_none() {
+                0.5
+            } else {
+                0.
+            },
+            2.25,
+            0.,
+        );
+        let pivot = Xform {
+            pos: origin,
+            rot: Mat3::IDENTITY,
+        };
+        let rings = viewport_dragger::build_gizmo_handles(rect, &cam, &pivot, ToolMode::Rotate);
+        // Drag the Z ring a quarter turn away from the other two axes.
+        let start = rings[2].1[12];
+        let end = rings[2].1[36];
+        for (p, down) in [(start, Some(true)), (end, None), (end, Some(false))] {
+            let mut raw = RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            raw.events.push(Event::PointerMoved(p));
+            if let Some(pressed) = down {
+                raw.events.push(Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                viewport_dragger::handle_viewport_interaction(
+                    ui.ctx(),
+                    ui.painter(),
+                    rect,
+                    &resp,
+                    &cam,
+                    &scene,
+                    &mut doc,
+                    &mut state,
+                    None,
+                    None,
+                );
+            });
+            out.textures_delta.clear();
+        }
+        for &(name, x) in &hips {
+            let tf = crate::bee_animate::ops::evaluate_joint_cframe(&state, name, 0);
+            let hip = Vec3::new(x, 2.25, 0.);
+            let center = if mode == Some(Individual) {
+                hip
+            } else {
+                origin
+            };
+            let expected = center + tf.rot * (hip - center) - hip;
+            assert!(tf.rot.x_axis.y.abs() > 0.99, "{mode:?} {name} {:?}", tf.rot);
+            assert!(
+                tf.pos.abs_diff_eq(expected, 1e-4),
+                "{mode:?} {name} {:?} vs {expected:?}",
+                tf.pos
+            );
+        }
+        assert!(history::undo(&mut state));
+        for (name, _) in hips {
+            let tf = crate::bee_animate::ops::evaluate_joint_cframe(&state, name, 0);
+            assert!(tf.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5));
+            assert!(tf.pos.abs_diff_eq(Vec3::ZERO, 1e-5));
+        }
+    }
+}
+
+#[test]
+fn viewport_dragger_shift_precision_preserves_pose_through_snap_transitions() {
+    use crate::anim_editor::state::PivotMode;
+    for tool in [ToolMode::Move, ToolMode::Rotate] {
+        for snapping in [false, true] {
+            let (mut doc, rig) = build_r15_rig_document();
+            let mut scene = Scene::default();
+            scene.sync(&mut doc);
+            let mut state = EditorState::default();
+            state.active = true;
+            state.rig_cache = rig::build_rig_cache(&doc, rig);
+            ops::create_new_animation(&mut state, "Fine".into());
+            state.viewport_dragger.pivot_mode = Some(PivotMode::Median);
+            state.viewport_dragger.tool = tool;
+            state.selected_tracks = vec![vec!["RightUpperLeg".into()]];
+            let pivot = Xform {
+                pos: Vec3::new(0.5, 2.25, 0.),
+                rot: Mat3::IDENTITY,
+            };
+            let mut cam = Camera::default();
+            cam.pos = pivot.pos + Vec3::Z * 10.;
+            cam.yaw = 0.;
+            cam.pitch = 0.;
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+            let ctx = egui::Context::default();
+            let handles = viewport_dragger::build_gizmo_handles(rect, &cam, &pivot, tool);
+            let (start, normal, fine, end, base, adjustment, step) = match tool {
+                ToolMode::Rotate => {
+                    let ring = &handles[2].1;
+                    (
+                        ring[12],
+                        ring[17],
+                        ring[25],
+                        ring[29],
+                        if snapping { 15. } else { 18.75 },
+                        3.,
+                        15.,
+                    )
+                }
+                ToolMode::Move => {
+                    let arrow = &handles[0].1;
+                    let start = arrow[0].lerp(arrow[1], 0.5);
+                    let unit = Vec2::X / cam.world_per_px(rect, pivot.pos);
+                    (
+                        start,
+                        start + unit * 1.25,
+                        start + unit * 2.25,
+                        start + unit * 3.25,
+                        if snapping { 1. } else { 1.25 },
+                        0.1,
+                        1.,
+                    )
+                }
+            };
+            for (p, shift, button, expected) in [
+                (start, false, Some(true), 0.),
+                (normal, false, None, base),
+                (normal, true, None, base),
+                (fine, true, None, base + adjustment),
+                (fine, false, None, base + adjustment),
+                (end, false, None, base + adjustment + step),
+                (end, false, Some(false), base + adjustment + step),
+            ] {
+                let modifiers = if shift {
+                    Modifiers::SHIFT
+                } else {
+                    Modifiers::NONE
+                };
+                let mut raw = RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                };
+                raw.events.push(Event::ModifiersChanged(modifiers));
+                raw.events.push(Event::PointerMoved(p));
+                if let Some(pressed) = button {
+                    raw.events.push(Event::PointerButton {
+                        pos: p,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    });
+                }
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    viewport_dragger::handle_viewport_interaction(
+                        ui.ctx(),
+                        ui.painter(),
+                        rect,
+                        &response,
+                        &cam,
+                        &scene,
+                        &mut doc,
+                        &mut state,
+                        snapping.then_some(1.),
+                        snapping.then_some(15.),
+                    );
+                });
+                out.textures_delta.clear();
+                let tf = crate::bee_animate::ops::evaluate_joint_cframe(&state, "RightUpperLeg", 0);
+                let actual = match tool {
+                    ToolMode::Move => tf.pos.x,
+                    ToolMode::Rotate => tf.rot.x_axis.y.atan2(tf.rot.x_axis.x).to_degrees(),
+                };
+                assert!(
+                    (actual - expected).abs() < 1e-3,
+                    "{tool:?} snap={snapping} shift={shift} got {actual} expected {expected}"
+                );
+            }
+            assert!(history::undo(&mut state));
+            let reset = crate::bee_animate::ops::evaluate_joint_cframe(&state, "RightUpperLeg", 0);
+            assert!(reset.pos.abs_diff_eq(Vec3::ZERO, 1e-5));
+            assert!(reset.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5));
+        }
+    }
+}

@@ -178,30 +178,30 @@ fn paint_model(p: &Painter, r: Rect) {
     );
 }
 
-/// BeeAnimate icon: clean Studio-native wireframe hexagon framing a keyframe diamond.
-fn paint_bee_animate(p: &Painter, r: Rect, color: Color32) {
-    use egui::{pos2, Pos2, Shape, Stroke};
-    let n = r.width().min(r.height());
-    let c = r.center();
-    let rad = n * 0.43;
-    let sw = (n * 0.08).clamp(1.2, 2.2);
+/// Clip Editor+ monogram, drawn on a 36×24 grid with a 12° forward slant.
+fn paint_clip_editor_plus(p: &Painter, r: Rect, color: Color32) {
+    use egui::{pos2, Shape, Stroke};
+    let unit = (r.width() / 36.0).min(r.height() / 24.0);
+    let origin = r.center() - egui::vec2(14.0, 7.0) * unit;
+    let at = |x: f32, y: f32| {
+        pos2(origin.x + (0.96 * x - 0.21256 * y) * unit, origin.y + y * unit)
+    };
+    let letter = Stroke::new(3.3 * unit, color);
+    p.add(Shape::line(vec![
+        at(10., 1.), at(5., 1.), at(1., 5.), at(1., 12.), at(2., 13.), at(10., 13.),
+    ], letter));
+    p.add(Shape::line(vec![at(22., 1.), at(13., 1.), at(13., 13.), at(22., 13.)], letter));
+    p.line_segment([at(13., 7.), at(21., 7.)], letter);
 
-    let hex: Vec<Pos2> = (0..6)
-        .map(|i| {
-            let a = (i as f32) * std::f32::consts::FRAC_PI_3 - std::f32::consts::FRAC_PI_2;
-            pos2(c.x + rad * a.cos(), c.y + rad * a.sin())
-        })
-        .collect();
-    p.add(Shape::closed_line(hex, Stroke::new(sw, color)));
-
-    let dr = n * 0.20;
-    let diamond = vec![
-        pos2(c.x, c.y - dr),
-        pos2(c.x + dr, c.y),
-        pos2(c.x, c.y + dr),
-        pos2(c.x - dr, c.y),
-    ];
-    p.add(Shape::convex_polygon(diamond, color, Stroke::NONE));
+    // Keep the accent legible on light toolbars and match disabled icon opacity.
+    let accent = if color.to_srgba_unmultiplied()[0] > 150 {
+        Color32::from_rgb(255, 123, 64)
+    } else {
+        Color32::from_rgb(204, 72, 15)
+    };
+    let plus = Stroke::new(2.55 * unit, accent.gamma_multiply(color.a() as f32 / 255.0));
+    p.line_segment([at(25., 4.), at(32., 4.)], plus);
+    p.line_segment([at(28.5, 0.5), at(28.5, 7.5)], plus);
 }
 
 /// Whether the active icon set (overlay + bundled Tabler) has an icon of that name.
@@ -421,7 +421,7 @@ pub fn paint(p: &Painter, r: Rect, name: &str, color: Color32) {
         return;
     }
     if eff_name == "rs-bee-animate" {
-        paint_bee_animate(p, r, effective_color);
+        paint_clip_editor_plus(p, r, effective_color);
         return;
     }
     let resolved = if has(eff_name) { eff_name } else { "square" };
@@ -609,12 +609,6 @@ mod tests {
     /// glyph for each character.
     #[test]
     fn monospace_falls_back_to_thai_script_font() {
-        if !rustudio_core::assets::content_dir()
-            .join("fonts/NotoSansThaiUI-Regular.ttf")
-            .is_file()
-        {
-            return; // no Studio content on this machine
-        }
         let ctx = egui::Context::default();
         ctx.set_fonts(build_font_definitions(&FontPackOverrides::default()));
         // Bases, above/below vowels and tone marks, the way a Thai comment

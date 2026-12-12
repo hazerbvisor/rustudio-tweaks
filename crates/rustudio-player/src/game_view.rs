@@ -3190,7 +3190,6 @@ impl Game {
                     }
                 });
                 if !render_now {
-                    rustudio_engine::gui::share().scene = Some((id, rect));
                     painter.image(
                         id,
                         rect,
@@ -3313,8 +3312,7 @@ impl Game {
         if let Some(start) = quality_start {
             self.quality_cpu_ms = start.elapsed().as_secs_f32() * 1_000.0;
         }
-        // The 3D view behind the GUI (UIBlur samples it).
-        rustudio_engine::gui::share().scene = tex.map(|id| (id, rect));
+        rustudio_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
         match tex {
             Some(id) => {
                 painter.image(
@@ -4918,6 +4916,21 @@ impl Game {
         self.frame_lighting_opts(rect, true, quality)
     }
 
+    /// A small live edit-mode monitor. Does not advance simulation, effects or terrain.
+    pub fn camera_monitor(&mut self, camera: rustudio_render::camera::Camera, slot: u64) -> Option<egui::TextureId> {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(480.0, 270.0));
+        let original = std::mem::replace(&mut self.cam, camera);
+        let quality = Some(rustudio_render::quality::Profile::at(3));
+        let (globals, postfx, lights, _, sun_cascades) = self.frame_lighting_opts(rect, false, quality);
+        let camera = std::mem::replace(&mut self.cam, original);
+        self.renderer.as_mut()?.render_monitor(self.render_state.as_ref()?, slot, [480, 270], &Frame {
+            globals, postfx, quality, cull_view_proj: camera.view_proj(rect),
+            fov_y: camera.fov_deg.to_radians(), lights: &lights, shadows: false,
+            immediate_shadows: false, sun_cascades, lines: &[], sky: true,
+            water: self.water_waves, clouds: None, probe: None, wireframe: false,
+        })
+    }
+
     fn frame_lighting_opts(
         &mut self,
         rect: Rect,
@@ -6158,9 +6171,9 @@ impl Game {
         }
 
         // 3. Draw this Client's ScreenGuis / CoreGui / BillboardGuis / SurfaceGuis & handle GUI input.
-        let prev_scene = {
+        let prev_detail = {
             let mut sh = rustudio_engine::gui::share();
-            std::mem::replace(&mut sh.scene, tex.map(|id| (id, rect)))
+            std::mem::replace(&mut sh.blur_detail, quality.map(|p| p.detail() as u8))
         };
         let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         let gui_took = {
@@ -6232,7 +6245,7 @@ impl Game {
             }
             took
         };
-        rustudio_engine::gui::share().scene = prev_scene;
+        rustudio_engine::gui::share().blur_detail = prev_detail;
 
         // 4. Finish this Client's 3D pass (world GUIs + per-window particles +
         //    postfx, plus forcefields/highlights on the focused Client) and

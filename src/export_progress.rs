@@ -13,9 +13,9 @@ const AUTO_DISMISS: Duration = Duration::from_secs(5);
 const CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Format { Obj, Gltf, Roblox }
+pub(crate) enum Format { Obj, Gltf, Roblox, Bundle }
 impl Format {
-    fn label(self) -> &'static str { match self { Self::Obj => "OBJ", Self::Gltf => "glTF / GLB", Self::Roblox => "Roblox model" } }
+    fn label(self) -> &'static str { match self { Self::Obj => "OBJ", Self::Gltf => "glTF / GLB", Self::Roblox => "Roblox model", Self::Bundle => "Model and assets" } }
 }
 #[derive(Clone)]
 struct Progress { label: String, fraction: Option<f32>, detail: String }
@@ -155,6 +155,11 @@ impl ExportJobs {
                 let report = match format {
                     Format::Obj => (ObjExporter { meters_per_stud: scale("RUSTUDIO_OBJ_METERS_PER_STUD") }).export(&snapshot, &roots, &path),
                     Format::Gltf => (GltfExporter { meters_per_stud: scale("RUSTUDIO_GLTF_METERS_PER_STUD") }).export(&snapshot, &roots, &path),
+                    Format::Bundle => {
+                        let bundle = crate::asset_bundle::build(&snapshot, &roots)?;
+                        crate::mesh_export::write_atomic(&path, &bundle.bytes)?;
+                        return Ok(Report { message: bundle.summary(&path.display().to_string()), skipped: 0 });
+                    }
                     Format::Roblox => return roblox(&snapshot, &roots, &path),
                 }?;
                 Ok(Report { message: format!("Exported {} objects to {}", report.count, report.path.display()), skipped: report.skipped })

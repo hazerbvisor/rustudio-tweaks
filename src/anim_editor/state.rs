@@ -904,8 +904,18 @@ pub struct CurveEditorState {
     pub test_scroll_max: f32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PivotMode {
+    #[default]
+    Median,
+    Individual,
+    Active,
+}
+
 #[derive(Debug, Clone)]
 pub struct ViewportDraggerState {
+    /// Clip Editor+ exposes pivot choices. The stock editor keeps its active joint.
+    pub pivot_mode: Option<PivotMode>,
     pub tool: ToolMode,
     pub world_space: bool,
     pub dragging: bool,
@@ -919,6 +929,7 @@ impl Default for ViewportDraggerState {
         Self {
             tool: ToolMode::Rotate,
             world_space: false,
+            pivot_mode: None,
             dragging: false,
             drag_start_transforms: HashMap::new(),
             has_drag_waypoint: false,
@@ -1112,6 +1123,7 @@ pub struct EditorState {
     // Event filtering & editing
     pub available_events: Vec<String>,
     pub event_filters: BTreeSet<String>,
+    pub event_preview: Option<Box<super::event_preview::Preview>>,
     pub event_editing_tick: Option<Tick>,
 
     // Clipboard, drag & context menus
@@ -1180,6 +1192,7 @@ impl Default for EditorState {
 
             available_events: Vec::new(),
             event_filters: BTreeSet::new(),
+            event_preview: None,
             event_editing_tick: None,
 
             clipboard: Clipboard::Empty,

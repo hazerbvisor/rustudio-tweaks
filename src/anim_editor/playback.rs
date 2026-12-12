@@ -36,7 +36,8 @@ pub fn step_playback(state: &mut EditorState, dt: f32) -> bool {
     let prev_playhead = state.playback.playhead;
     let is_reverse = state.playback.play_state == PlayState::Reverse;
 
-    if state.playback.start_time_secs.is_none() {
+    let starting = state.playback.start_time_secs.is_none();
+    if starting {
         let start_playhead = if !is_reverse && state.playback.playhead >= end_tick {
             0
         } else if is_reverse && state.playback.playhead <= 0 {
@@ -53,12 +54,30 @@ pub fn step_playback(state: &mut EditorState, dt: f32) -> bool {
         .playback_speed
         .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED) as f64;
     let dir = if is_reverse { -1.0 } else { 1.0 };
+    let previous_raw = state.playback.start_playhead as f64
+        + state.playback.start_time_secs.unwrap_or_default() * TICK_FREQUENCY as f64;
     let elapsed_scaled = state.playback.start_time_secs.unwrap_or(0.0) + (dt as f64) * speed * dir;
     state.playback.start_time_secs = Some(elapsed_scaled);
 
     let raw_tick =
         (state.playback.start_playhead as f64) + elapsed_scaled * (TICK_FREQUENCY as f64);
 
+    if let Some(p) = &mut state.event_preview {
+        let end = end_tick as f64;
+        let (from, to, wraps) = if looping {
+            let old = (previous_raw + 0.5).floor();
+            let new = (raw_tick + 0.5).floor();
+            if starting && is_reverse && old == end {
+                (end_tick, new.rem_euclid(end) as Tick, (-new.div_euclid(end)).max(0.0) as u32)
+            } else {
+                (old.rem_euclid(end) as Tick, new.rem_euclid(end) as Tick,
+                    (new.div_euclid(end) - old.div_euclid(end)).abs() as u32)
+            }
+        } else {
+            (previous_raw.round() as Tick, nearest_tick(raw_tick).clamp(0,end_tick), 0)
+        };
+        p.advance(from, to, end_tick, is_reverse, wraps);
+    }
     if looping {
         let wrapped = raw_tick.rem_euclid(end_tick as f64);
         let mut new_tick = nearest_tick(wrapped);

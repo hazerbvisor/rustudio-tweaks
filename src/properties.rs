@@ -1173,7 +1173,9 @@ impl Editor {
             let classes: Vec<&str> = classes_set.iter().map(|c| c.as_str()).collect();
             // Origin / Pivot rows stay while every selected class has them
             // (a Part with a WedgePart or MeshPart keeps them).
-            let frame_kind = if doc::is_a(&class, "BasePart") {
+            let frame_kind = if class == "Camera" {
+                "Camera"
+            } else if doc::is_a(&class, "BasePart") {
                 "BasePart"
             } else if doc::is_a(&class, "PVInstance") {
                 "PVInstance"
@@ -1628,6 +1630,7 @@ impl Editor {
     fn prop_value(&self, r: Ref, class: &str, name: &str) -> Option<Variant> {
         let parent_is_root = self.game.doc.dom.get_by_ref(r).is_some_and(|i| i.parent() == self.game.doc.dom.root_ref());
         match name {
+            "FieldOfView" if class == "Camera" && self.edit_camera() == Some(r) => Some(Variant::Float32(self.game.cam.fov_deg)),
             "ClassName" => Some(Variant::String(class.to_string())),
             "Name" => self.game.doc.dom.get_by_ref(r).map(|i| Variant::String(i.name.clone())),
             "Parent" if parent_is_root => Some(Variant::String(self.game.doc.title.clone())),
@@ -3571,6 +3574,7 @@ impl Editor {
     fn frame_rows(&mut self, p: &mut Painter, sel: &[Ref], first: Ref, label: &str, f: Frame, edits: &mut Vec<Edit>) {
         let xf = self.frame_value(first, f).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
         let (r, _, resp) = Self::cells(p, label);
+        self.props.row_rects.insert(label.to_string(), r);
         let folded = self.props.open_rows.contains(&format!("fold:{label}"));
         Self::name_text(p, r, 0.0, label, text(), Some(!folded));
         self.props.drawn.push(label.to_string());
@@ -3591,6 +3595,7 @@ impl Editor {
         for (is_pos, part, value) in [(true, "Position", xf.pos), (false, "Orientation", xf.orientation_deg())] {
             let key = format!("{label}.{part}");
             let (r, v, resp) = Self::cells(p, &key);
+            self.props.row_rects.insert(key.clone(), r);
             let open = self.props.open_rows.contains(&key);
             Self::name_text(p, r, 1.0, part, text(), Some(open));
             let on_value = resp.interact_pointer_pos().is_some_and(|q| q.x >= v.min.x);
@@ -3614,6 +3619,7 @@ impl Editor {
                 for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
                     let akey = format!("{key}.{axis}");
                     let (ar, av, aresp) = Self::cells(p, &akey);
+                    self.props.row_rects.insert(akey.clone(), ar);
                     Self::name_text(p, ar, 2.0, axis, text(), None);
                     let comp_mixed = other_xfs.iter().any(|ox| {
                         let ov = if is_pos { ox.pos } else { ox.orientation_deg() };
@@ -3637,6 +3643,20 @@ impl Editor {
         let offset = cf_of(self.game.doc.prop(r, "PivotOffset")).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
         match f {
             Frame::PartCFrame => cf_of(self.game.doc.prop(r, "CFrame")),
+            Frame::CameraCFrame | Frame::CameraFocus => {
+                let name = if f == Frame::CameraFocus { "Focus" } else { "CFrame" };
+                let mut xf = cf_of(self.game.doc.prop(r, name)).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                if self.edit_camera() == Some(r) {
+                    let cam = &self.game.cam;
+                    if f == Frame::CameraFocus {
+                        xf.pos = cam.focus;
+                    } else {
+                        xf.pos = cam.pos;
+                        xf.rot = Mat3::from_cols(cam.right(), cam.up(), -cam.forward());
+                    }
+                }
+                Some(xf)
+            }
             Frame::PartOrigin => cf_of(self.game.doc.prop(r, "CFrame")).map(|c| mul(&c, &offset)),
             Frame::PivotOffset => Some(offset),
             Frame::ModelOrigin | Frame::WorldPivot => crate::part_drag::editor_model_pivot(&self.game.doc, r),
@@ -3761,8 +3781,61 @@ impl Editor {
         }
     }
 
+    fn edit_camera(&self) -> Option<Ref> {
+        if self.game.play.is_some() {
+            return None;
+        }
+        let doc = &self.game.doc;
+        match doc.prop(doc.workspace()?, "CurrentCamera") {
+            Some(Variant::Ref(r)) if doc.exists(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    // Properties and undo/redo must move the viewport even without a plugin
+    // tick. Only follow fields actually changed on the active edit camera.
+    pub(crate) fn follow_camera_edits(&mut self, since: u64) {
+        let Some(camera) = self.edit_camera() else { return };
+        let doc = &self.game.doc;
+        let Some(marks) = doc.marks_since(since) else { return };
+        let cam = &mut self.game.cam;
+        for mark in marks {
+            let doc::Mark::Prop(r, name) = mark else { continue };
+            if *r != camera { continue }
+            match name.as_str() {
+                "CFrame" => {
+                    if let Some(xf) = cf_of(doc.prop(camera, "CFrame")) {
+                        cam.view_transition = None;
+                        cam.pos = xf.pos;
+                        cam.set_rotation(xf.rot);
+                    }
+                }
+                "Focus" => {
+                    if let Some(xf) = cf_of(doc.prop(camera, "Focus")) {
+                        cam.view_transition = None;
+                        cam.focus = xf.pos;
+                    }
+                }
+                "FieldOfView" => {
+                    if let Some(fov) = doc::f32_of(doc.prop(camera, "FieldOfView")) {
+                        cam.fov_deg = fov.clamp(1.0, 120.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn apply_prop_edits(&mut self, sel: &[Ref], first: Ref, edits: Vec<Edit>) {
+        if edits.is_empty() { return }
+        // Record the actual pre-edit view for undo, including an unsaved camera.
+        if self.game.doc.class_of(first).is_some_and(|c| c == "Camera")
+            && self.edit_camera().is_some_and(|c| sel.contains(&c))
+        {
+            self.game.sync_camera_to_doc();
+        }
         for e in edits {
+            let since = self.game.doc.journal_end();
             match e {
                 Edit::Prop(name, Variant::Ref(target)) if name == "Parent" => {
                     if target.is_some()
@@ -3966,6 +4039,10 @@ impl Editor {
                         .iter()
                         .map(|r| {
                             let val = match (&v, self.game.doc.class_of(*r)) {
+                                // Same bounds as the Camera.FieldOfView Luau setter.
+                                (Variant::Float32(f), Some(c)) if c == "Camera" && name == "FieldOfView" => {
+                                    Variant::Float32(f.clamp(1.0, 120.0))
+                                }
                                 (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
                                     .map(Variant::Float32)
                                     .unwrap_or_else(|| v.clone()),
@@ -4041,6 +4118,7 @@ impl Editor {
                 }),
                 Edit::RemoveTag(t) => self.edit_tags(sel, |tags| tags.retain(|x| *x != t)),
             }
+            self.follow_camera_edits(since);
         }
     }
 
@@ -4076,7 +4154,8 @@ impl Editor {
         };
         let cf = |x: &Xform| Variant::CFrame(x.to_cframe());
         match f {
-            Frame::PartCFrame | Frame::AttachmentCFrame => vec![(r, ustr("CFrame"), cf(&new))],
+            Frame::PartCFrame | Frame::AttachmentCFrame | Frame::CameraCFrame => vec![(r, ustr("CFrame"), cf(&new))],
+            Frame::CameraFocus => vec![(r, ustr("Focus"), cf(&new))],
             Frame::PivotOffset => vec![(r, ustr("PivotOffset"), cf(&new))],
             Frame::PartOrigin => {
                 let offset = cf_of(self.game.doc.prop(r, "PivotOffset")).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
@@ -4119,7 +4198,8 @@ impl Editor {
 
     fn frame_undo_label(f: Frame) -> &'static str {
         match f {
-            Frame::PartCFrame | Frame::AttachmentCFrame => "Set CFrame",
+            Frame::PartCFrame | Frame::AttachmentCFrame | Frame::CameraCFrame => "Set CFrame",
+            Frame::CameraFocus => "Set Focus",
             Frame::PivotOffset => "Set PivotOffset",
             Frame::PartOrigin | Frame::ModelOrigin => "Set Origin",
             Frame::WorldPivot => "Set WorldPivot",
@@ -4815,6 +4895,73 @@ fn collision_fidelity_prop_changes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn camera_properties_edit_the_view_and_preserve_other_cameras() {
+        use super::{Edit, Frame, Variant, Vec3};
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let camera = ed.game.doc.ensure_current_camera().unwrap();
+        ed.game.doc.selection = vec![camera];
+        let before = ed.game.cam.pos;
+        let frame = |ed: &mut crate::app::Editor, events| {
+            ed.game.frame_no += 1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| ed.properties_ui(ui)).textures_delta.clear();
+        };
+        frame(ed, vec![]);
+        for key in ["CFrame.Position", "CFrame.Orientation", "Focus.Position", "Focus.Orientation"] {
+            assert!(ed.props.row_rects.contains_key(key), "missing {key}");
+        }
+        let row = ed.props.row_rects["CFrame.Position"];
+        let pos = egui::pos2(row.right() - 32.0, row.center().y);
+        for pressed in [true, false] {
+            frame(ed, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert!(ed.props.editing_active());
+        frame(ed, vec![]);
+        frame(ed, vec![Event::Text("3, 8, -4".into()), Event::Key {
+            key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        }]);
+        let pos = Vec3::new(3.0, 8.0, -4.0);
+        assert_eq!(ed.game.cam.pos, pos);
+        ed.undo();
+        assert_eq!(ed.game.cam.pos, before);
+        ed.redo();
+        assert_eq!(ed.game.cam.pos, pos);
+
+        let roll = Vec3::new(0.0, 0.0, 90.0);
+        ed.apply_prop_edits(&[camera], camera, vec![
+            Edit::Frame(Frame::CameraCFrame, None, Some(roll)),
+            Edit::FrameAxis(Frame::CameraFocus, true, 1, 12.0),
+            Edit::Frame(Frame::CameraFocus, None, Some(roll)),
+            Edit::Prop("FieldOfView".into(), Variant::Float32(55.0)),
+        ]);
+        assert!(ed.game.cam.right().abs_diff_eq(Vec3::Y, 1e-5));
+        assert_eq!(ed.game.cam.focus.y, 12.0);
+        assert_eq!(ed.game.cam.fov_deg, 55.0);
+        ed.game.sync_camera_to_doc();
+        let focus = super::cf_of(ed.game.doc.prop(camera, "Focus")).unwrap();
+        assert!(focus.rot.x_axis.abs_diff_eq(Vec3::Y, 1e-5));
+
+        let ws = ed.game.doc.workspace().unwrap();
+        let other = ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Camera"));
+        ed.apply_prop_edits(&[other], other, vec![Edit::Frame(Frame::CameraCFrame, Some(Vec3::X), None)]);
+        assert_eq!(ed.frame_value(other, Frame::CameraCFrame).unwrap().pos, Vec3::X);
+        assert_eq!(ed.game.cam.pos, pos);
+    }
+
     /// Attachment Axis / SecondaryAxis edits turn the frame the same way the
     /// Lua runtime does (runtime.rs): Axis = new X, Y kept perpendicular; a
     /// SecondaryAxis parallel to X is ignored; Z = X × Y.

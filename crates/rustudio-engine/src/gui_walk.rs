@@ -871,7 +871,7 @@ pub(super) struct Walk<'a, 'b> {
     pub global_z: bool,
     /// Added to canvas positions for AbsolutePosition (ScreenGui inset).
     pub abs_offset: [f32; 2],
-    /// A ScreenGui's canvas origin on screen (UIBlur samples the view there).
+    /// A ScreenGui's canvas origin on screen.
     pub screen: Option<Pos2>,
     /// SafeAreaCompatibility.FullscreenExtension: (safe_area, full_screen) in
     /// canvas coordinates when a simulated device has notch/home-bar insets.
@@ -2869,7 +2869,7 @@ impl Walk<'_, '_> {
         }
         // UIBlur: what's behind, blurred, under the object's own background.
         if !culled {
-            self.blur(r, rect, &me);
+            self.blur(r, rect, &me, corner_arr, gradient);
         }
         // UIShadow: outer drop shadows, behind the background.
         if !culled {

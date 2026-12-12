@@ -107,6 +107,46 @@ fn plugin_runs_in_the_edit_document() {
 }
 
 #[test]
+fn temporary_camera_preview_does_not_dirty_baseplate() {
+    temp_data();
+    let mut doc = crate::start_page::templates::baseplate();
+    let mut h = PluginHost::default();
+    h.load(source("CameraPreview", r#"
+        local preview = Instance.new("Folder")
+        preview.Archivable = false
+        preview.Parent = workspace.CurrentCamera
+        Instance.new("Part", preview)
+        task.wait()
+        preview:Destroy()
+        print("removed")
+    "#)).unwrap();
+    frames(&mut h, &mut doc, 6);
+    let out = lines(&mut h);
+    assert!(has(&out, "removed"), "{out:?}");
+    assert!(!doc.dirty());
+}
+
+#[test]
+fn destroying_plugin_ui_keeps_the_place_saved() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    h.load(source("TransientUI", r#"
+        local info = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Left, true, true, 200, 200, 100, 100)
+        local widget = plugin:CreateDockWidgetPluginGui("Transient", info)
+        local frame = Instance.new("Frame", widget)
+        Instance.new("TextLabel", frame)
+        task.wait()
+        frame:Destroy()
+        print("removed")
+    "#)).unwrap();
+    frames(&mut h, &mut doc, 6);
+    let out = lines(&mut h);
+    assert!(has(&out, "removed"), "{out:?}");
+    assert!(!doc.dirty());
+}
+
+#[test]
 fn own_bookkeeping_keeps_the_place_saved() {
     temp_data();
     let mut doc = Document::new_place();

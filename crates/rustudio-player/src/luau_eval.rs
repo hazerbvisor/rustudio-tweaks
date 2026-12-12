@@ -39,13 +39,21 @@ fn key(id: u64) -> String {
 /// finishes or first yields. The runtime must be entered; call
 /// `Runtime::dispatch` after.
 pub fn start(lua: &Lua, code: &str, id: u64, identity: u8) -> Result<(), String> {
+    start_with_env(lua, code, id, identity, "=mcp", |_| Ok(()))
+}
+
+/// Bind editor context as Luau values, without injecting source or changing shared globals.
+pub fn start_with_env(
+    lua: &Lua, code: &str, id: u64, identity: u8, label: &str,
+    bind: impl FnOnce(&Table) -> mlua::Result<()>,
+) -> Result<(), String> {
     rustudio_engine::runtime::security::with_main_identity(lua, identity, || -> mlua::Result<()> {
         // A script's environment (public globals, locked), as Studio's
         // command bar has: not the harness one, whose host globals (rustudio
         // internals) a game function called from here could reach with
         // getfenv(0).
         let env = rustudio_engine::globals_parity::new_env(lua, None)?;
-        let f = lua.load(code).set_name("=mcp").set_environment(env).into_function()?;
+        let f = lua.load(code).set_name(label).set_environment(env).into_function()?;
         let sink = lua.create_table()?;
         lua.set_named_registry_value(&key(id), sink.clone())?;
         let wrapper = lua.load(WRAPPER).set_name("=mcp").into_function()?;

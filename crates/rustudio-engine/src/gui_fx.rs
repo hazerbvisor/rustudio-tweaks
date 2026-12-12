@@ -16,10 +16,7 @@
 //!   lighten; TimeScale; LockedToParent keeps them in the parent's frame;
 //!   flipbooks (Grid2x2 / 4x4 / 8x8 / Custom, Loop / OneShot / PingPong /
 //!   Random at FlipbookFramerate).
-//! - UIBlur, a child of a GuiObject on a ScreenGui: what lies behind the
-//!   object (the 3D view and the GUI drawn before it) averaged over a disc
-//!   of taps (Light 4, Medium 8, Heavy 16 px), tinted by Color, faded out by
-//!   Transparency.
+//! - UIBlur uses the Studio 0.750 backdrop presets in rustudio-render.
 
 use egui::epaint::Vertex;
 use egui::Shape;
@@ -763,80 +760,29 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// A UIBlur child of `host`: the view behind it, blurred.
-    pub(super) fn blur(&mut self, host: Ref, rect: Rect, me: &Down) {
+    /// Emit just the mask. The renderer samples the backdrop after z-sort,
+    /// canvas transforms and clipping, immediately before drawing this mesh.
+    pub(super) fn blur(&mut self, host: Ref, rect: Rect, me: &Down, radii: [f32; 4], gradient: Option<Ref>) {
+        use rustudio_core::beta;
+        if self.screen.is_none() || !rect.is_positive() || !beta::enabled(&beta::UI_BLUR) {
+            return;
+        }
         let d = self.input.doc;
-        let Some(b) = children(d, host)
-            .into_iter()
-            .find(|c| d.class_of(*c).is_some_and(|k| k == "UIBlur"))
-        else {
-            return;
-        };
-        if !boolp(d, b, "Enabled", true) || rect.width() <= 0.0 || rect.height() <= 0.0 {
-            return;
+        let Some(b) = child_of_class(d, host, "UIBlur") else { return };
+        let alpha = (1. - num(d, b, "Transparency", 0.)).clamp(0., 1.) * me.alpha;
+        if alpha <= 0. || !blur_supported(d, host) { return; }
+        let Some(rs) = self.input.render_state else { return };
+        let strength = enum_u32(eff_prop(d, b, "Strength")).unwrap_or(2);
+        let texture = rustudio_render::ui_blur::marker(rs, super::share().blur_detail, strength);
+        let tint = color(d, b, "Color", [1.; 3]);
+        let base = if gradient.is_some() { Color32::WHITE } else { rgba(tint, alpha) };
+        let feather = 1. / self.ctx.pixels_per_point().max(1e-3);
+        let mut mesh = fill_rounded_aa_mesh_radii(rect, clamp_corner_radii(rect, radii),
+            feather, None, texture, &|_| base, true);
+        if let Some(g) = gradient {
+            mesh = Grad::new(d, g, rect).modulate_mesh(mesh, tint, alpha);
         }
-        // (it shows the 3D view behind it, which changes every frame)
-        self.gui.no_cache = Some("uiblur");
-        let Some(origin) = self.screen else { return };
-        let radius = match enum_u32(d.prop(b, "Strength")).unwrap_or(2) {
-            0 => 4.0,
-            1 => 8.0,
-            _ => 16.0,
-        } * me.scale;
-        let tint = color(d, b, "Color", [1.0, 1.0, 1.0]);
-        let keep = (1.0 - num(d, b, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
-        if keep <= 0.0 {
-            return;
-        }
-        let scene = super::share().scene;
-        // What was drawn behind it so far in this GUI.
-        let behind: Vec<(Shape, Rect, super::walk::Aff, i32)> = self
-            .items
-            .iter()
-            .filter(|it| it.z <= me.z || !self.global_z)
-            .filter(|it| it.shape.visual_bounding_rect().intersects(rect.expand(radius)))
-            .map(|it| (it.shape.clone(), it.clip, it.aff, it.z))
-            .collect();
-        const TAPS: usize = 12;
-        for k in 0..TAPS {
-            // Golden-angle disc.
-            let f = (k as f32 + 0.5) / TAPS as f32;
-            let ang = k as f32 * 2.399_963;
-            let off = egui::vec2(ang.cos(), ang.sin()) * radius * f.sqrt();
-            let a = keep / (k + 1) as f32;
-            if let Some((tex, srect)) = scene {
-                let s0 = rect.min + origin.to_vec2() + off;
-                let s1 = rect.max + origin.to_vec2() + off;
-                let uv = Rect::from_min_max(
-                    egui::pos2((s0.x - srect.min.x) / srect.width(), (s0.y - srect.min.y) / srect.height()),
-                    egui::pos2((s1.x - srect.min.x) / srect.width(), (s1.y - srect.min.y) / srect.height()),
-                );
-                let c = Color32::from_rgba_unmultiplied(
-                    (tint[0] * 255.0) as u8,
-                    (tint[1] * 255.0) as u8,
-                    (tint[2] * 255.0) as u8,
-                    (a * 255.0) as u8,
-                );
-                let m = quad_mesh(rect, uv, tex, &|_| c, 1);
-                self.push_item(Shape::Mesh(m.into()), me);
-            }
-            for (shape, clip, aff, z) in &behind {
-                let mut s = shape.clone();
-                s.translate(off);
-                fade(&mut s, a, tint);
-                self.seq += 1;
-                self.items.push(Item {
-                    shape: s,
-                    clip: clip.intersect(rect),
-                    rot_clips: self.gui.rot_clips_arc.clone(),
-                    aff: *aff,
-                    z: (*z).max(me.z),
-                    seq: self.seq,
-                    by: self.cur,
-                    tess: Default::default(),
-                });
-            }
-        }
+        self.push_item(Shape::Mesh(mesh.into()), me);
     }
 
     /// 9-sliced Roblox built-in `Frame.Style` / `GuiButton.Style` image helper.
@@ -1647,32 +1593,30 @@ fn rasterize_mesh_premul(
     }
 }
 
-/// A shape's colours times `a` (premultiplied) and a tint.
-fn fade(s: &mut Shape, a: f32, tint: [f32; 3]) {
-    let f = |c: Color32| {
-        Color32::from_rgba_premultiplied(
-            (c.r() as f32 * a * tint[0]) as u8,
-            (c.g() as f32 * a * tint[1]) as u8,
-            (c.b() as f32 * a * tint[2]) as u8,
-            (c.a() as f32 * a) as u8,
-        )
-    };
-    match s {
-        Shape::Mesh(m) => {
-            let m = std::sync::Arc::make_mut(m);
-            for v in &mut m.vertices {
-                v.color = f(v.color);
-            }
+fn blur_supported(doc: &Document, mut node: Ref) -> bool {
+    while let Some(inst) = doc.dom.get_by_ref(node) {
+        match inst.class.as_str() {
+            "ScreenGui" => return true,
+            "CanvasGroup" | "BillboardGui" | "SurfaceGui" => return false,
+            _ => node = inst.parent(),
         }
-        Shape::Text(t) => t.opacity_factor *= a,
-        Shape::Vec(v) => v.iter_mut().for_each(|s| fade(s, a, tint)),
-        Shape::Path(p) => {
-            p.fill = f(p.fill);
-            p.stroke.color = egui::epaint::ColorMode::Solid(match p.stroke.color {
-                egui::epaint::ColorMode::Solid(c) => f(c),
-                _ => Color32::TRANSPARENT,
-            });
+    }
+    false
+}
+
+#[cfg(test)]
+mod blur_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn only_screen_gui_outside_canvas_groups() {
+        let mut d = Document::new_place();
+        let screen = d.insert(d.default_parent(), InstanceBuilder::new("ScreenGui"));
+        for class in ["Frame", "CanvasGroup", "BillboardGui", "SurfaceGui"] {
+            let parent = d.insert(screen, InstanceBuilder::new(class));
+            let frame = d.insert(parent, InstanceBuilder::new("Frame"));
+            assert_eq!(blur_supported(&d, frame), class == "Frame");
         }
-        _ => {}
     }
 }

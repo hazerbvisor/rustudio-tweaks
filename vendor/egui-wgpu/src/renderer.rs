@@ -270,6 +270,33 @@ impl Default for RendererOptions {
     }
 }
 
+/// rustudio: a screen-space texture supplied by the rendered prefix of
+/// the current frame. Ordinary paint callbacks run inside a render pass
+/// and cannot sample its color attachment. Install in CallbackResources.
+pub struct Backdrop {
+    pub matches: fn(epaint::TextureId) -> bool,
+    pub prepare: fn(
+        &wgpu::Device, &mut wgpu::CommandEncoder, &wgpu::Texture,
+        &wgpu::BindGroupLayout, &CallbackResources, epaint::TextureId, egui::Rect,
+        &mut BackdropUsage,
+    ) -> Option<wgpu::BindGroup>,
+}
+
+#[derive(Default)]
+pub struct BackdropUsage {
+    pub count: usize,
+    pub area: f32,
+}
+
+fn backdrop_rect(job: &epaint::ClippedPrimitive, screen: &ScreenDescriptor, effect: &Backdrop) -> Option<egui::Rect> {
+    let Primitive::Mesh(mesh) = &job.primitive else { return None };
+    if !(effect.matches)(mesh.texture_id) { return None; }
+    let rect = mesh.calc_bounds().intersect(job.clip_rect);
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO,
+        egui::vec2(screen.size_in_pixels[0] as f32, screen.size_in_pixels[1] as f32));
+    Some((rect * screen.pixels_per_point).intersect(bounds))
+}
+
 /// Renderer for a egui based GUI.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
@@ -537,6 +564,67 @@ impl Renderer {
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
+        self.render_slice(render_pass, paint_jobs, screen_descriptor, 0, None);
+    }
+
+    pub(crate) fn has_backdrops(&self, jobs: &[epaint::ClippedPrimitive]) -> bool {
+        self.callback_resources.get::<Backdrop>().is_some_and(|effect| {
+            jobs.iter().any(|job| matches!(&job.primitive, Primitive::Mesh(m) if (effect.matches)(m.texture_id)))
+        })
+    }
+
+    /// Draw to a sampleable target, suspending the pass only at backdrop
+    /// meshes. Each resumed slice starts at the next uploaded mesh buffer.
+    pub fn render_to_texture(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        pass: wgpu::RenderPassDescriptor<'_>,
+        jobs: &[epaint::ClippedPrimitive],
+        screen: &ScreenDescriptor,
+    ) {
+        let Some(effect) = self.callback_resources.get::<Backdrop>() else {
+            self.render(&mut encoder.begin_render_pass(&pass).forget_lifetime(), jobs, screen);
+            return;
+        };
+        let mut usage = BackdropUsage::default();
+        let mut start = 0;
+        let mut offset = 0;
+        let mut texture = None;
+        let mut colors = pass.color_attachments.to_vec();
+        let mut draw = |encoder: &mut wgpu::CommandEncoder, range: Range<usize>, offset, texture: Option<&wgpu::BindGroup>| {
+            let desc = wgpu::RenderPassDescriptor { color_attachments: &colors, ..pass.clone() };
+            self.render_slice(&mut encoder.begin_render_pass(&desc).forget_lifetime(),
+                &jobs[range], screen, offset, texture);
+            for color in colors.iter_mut().flatten() {
+                color.ops.load = wgpu::LoadOp::Load;
+            }
+        };
+        for (end, job) in jobs.iter().enumerate() {
+            let Some(rect) = backdrop_rect(job, screen, effect) else { continue };
+            let Primitive::Mesh(mesh) = &job.primitive else { continue };
+            draw(encoder, start..end, offset, texture.as_ref());
+            offset += jobs[start..end].iter().filter(|j| matches!(j.primitive, Primitive::Mesh(_))).count();
+            texture = (effect.prepare)(device, encoder, target, &self.texture_bind_group_layout,
+                &self.callback_resources, mesh.texture_id, rect, &mut usage);
+            start = end;
+            if texture.is_none() {
+                start += 1;
+                offset += 1;
+            }
+        }
+        draw(encoder, start..jobs.len(), offset, texture.as_ref());
+    }
+
+    fn render_slice(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        paint_jobs: &[epaint::ClippedPrimitive],
+        screen_descriptor: &ScreenDescriptor,
+        mesh_offset: usize,
+        backdrop: Option<&wgpu::BindGroup>,
+    ) {
         profiling::function_scope!();
 
         if self.upload_failed {
@@ -550,13 +638,10 @@ impl Renderer {
         // run.
         let mut needs_reset = true;
 
-        let mut index_buffer_slices = self.index_buffer.slices.iter();
-        let mut vertex_buffer_slices = self.vertex_buffer.slices.iter();
+        let mut index_buffer_slices = self.index_buffer.slices[mesh_offset..].iter();
+        let mut vertex_buffer_slices = self.vertex_buffer.slices[mesh_offset..].iter();
 
-        for epaint::ClippedPrimitive {
-            clip_rect,
-            primitive,
-        } in paint_jobs
+        for (index, epaint::ClippedPrimitive { clip_rect, primitive }) in paint_jobs.iter().enumerate()
         {
             if needs_reset {
                 render_pass.set_viewport(
@@ -601,7 +686,7 @@ impl Renderer {
                         .next()
                         .expect("You must call .update_buffers() before .render()");
 
-                    if let Some(Texture { bind_group, .. }) = self.textures.get(&mesh.texture_id) {
+                    if let Some(bind_group) = self.textures.get(&mesh.texture_id).map(|t| &t.bind_group).or_else(|| backdrop.filter(|_| index == 0)) {
                         render_pass.set_bind_group(1, bind_group, &[]);
                         render_pass.set_index_buffer(
                             self.index_buffer.buffer.slice(
@@ -1484,14 +1569,22 @@ impl Renderer {
             };
 
             let mut vertex_offset = 0;
-            for epaint::ClippedPrimitive { primitive, .. } in paint_jobs {
-                match primitive {
+            let effect = self.callback_resources.get::<Backdrop>();
+            for job in paint_jobs {
+                match &job.primitive {
                     Primitive::Mesh(mesh) => {
                         let size = mesh.vertices.len() * core::mem::size_of::<Vertex>();
                         let slice = vertex_offset..(size + vertex_offset);
-                        vertex_buffer_staging
-                            .slice(slice.clone())
-                            .copy_from_slice(bytemuck::cast_slice(&mesh.vertices));
+                        let mut vertices = Cow::Borrowed(mesh.vertices.as_slice());
+                        if let Some(rect) = effect.and_then(|e| backdrop_rect(job, screen_descriptor, e))
+                            && rect.is_positive()
+                        {
+                            // Derive UVs after all transforms (including rotated clips).
+                            for v in vertices.to_mut() {
+                                v.uv = ((v.pos * screen_descriptor.pixels_per_point - rect.min) / rect.size()).to_pos2();
+                            }
+                        }
+                        vertex_buffer_staging.slice(slice.clone()).copy_from_slice(bytemuck::cast_slice(&vertices));
                         self.vertex_buffer.slices.push(slice);
                         vertex_offset += size;
                     }

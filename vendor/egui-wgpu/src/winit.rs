@@ -1049,7 +1049,10 @@ impl Painter {
         {
             let renderer = render_state.renderer.read();
 
-            let target_texture = if capture {
+            // rustudio: split at backdrop meshes so each sees exactly the
+            // scene and UI already painted, including previous effects.
+            let intermediate = renderer.has_backdrops(clipped_primitives);
+            let target_texture = if capture || intermediate {
                 let capture_state = self.screen_capture_state.get_or_insert_with(|| {
                     CaptureState::new(&render_state.device, &output_frame.texture)
                 });
@@ -1068,7 +1071,7 @@ impl Painter {
                     (texture_view, Some(&target_view))
                 });
 
-            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let pass = wgpu::RenderPassDescriptor {
                 label: Some("egui_render"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -1114,17 +1117,15 @@ impl Painter {
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
-            });
-
-            // Forgetting the pass' lifetime means that we are no longer compile-time protected from
-            // runtime errors caused by accessing the parent encoder before the render pass is dropped.
-            // Since we don't pass it on to the renderer, we should be perfectly safe against this mistake here!
-            renderer.render(
-                &mut render_pass.forget_lifetime(),
-                clipped_primitives,
-                &screen_descriptor,
+            };
+            renderer.render_to_texture(
+                &render_state.device, &mut encoder, target_texture, pass,
+                clipped_primitives, &screen_descriptor,
             );
 
+            if intermediate && !capture && let Some(state) = &self.screen_capture_state {
+                state.present(&output_frame, &mut encoder);
+            }
             if capture && let Some(capture_state) = &mut self.screen_capture_state {
                 capture_buffer = Some(capture_state.copy_textures(
                     &render_state.device,

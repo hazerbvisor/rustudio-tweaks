@@ -1500,3 +1500,10 @@ mod tests {
         assert_eq!(service_class_for_name("NotAService"), None);
     }
 }
+
+// Studio 0.750 UIBackdropEffect and UIBlur presets (BETA-FEATURES-RE §3.3).
+pub const UI_BLUR_LIMIT: usize = 10;
+pub const UI_BLUR_AREA: f32 = 1.5;
+pub const UI_BLUR_SIGMA: [f32; 3] = [5., 10., 20.];
+pub const UI_BLUR_DOWN: f32 = 0.25;
+pub const UI_BLUR_UP: [[f32; 3]; 2] = [[0.15, 0.10, 0.10], [0.20; 3]];

@@ -195,6 +195,14 @@ fn git_sha() {
     if let Some(sha) = git(&["rev-parse", "--short=10", "HEAD"]) {
         println!("cargo:rustc-env=RUSTUDIO_GIT_SHA={sha}");
     }
+    // The Linux IPA launcher supplies HEAD even when the branch is packed.
+    // Watching a missing loose ref would invalidate every cached iOS build.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        println!("cargo:rerun-if-env-changed=RUSTUDIO_IOS_HEAD");
+        if std::env::var_os("RUSTUDIO_IOS_HEAD").is_some() {
+            return;
+        }
+    }
     // (a worktree's HEAD and its branch ref live in the git dirs git names)
     if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
         println!("cargo:rerun-if-changed={dir}/HEAD");

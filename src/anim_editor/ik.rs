@@ -769,6 +769,30 @@ fn build_chain_links(
     Some(links)
 }
 
+/// Solve from a sampled frame without posing the live document or reading
+/// joint transforms from a different playhead position.
+pub(crate) fn solve_sampled_limb(
+    doc: &Document, state: &EditorState, tick: i32, part: &str,
+    world: &HashMap<String, Xform>, target: Xform, rotate: bool,
+) -> Option<IkSolveResult> {
+    let rig = &state.rig_cache;
+    let mode = IkState { mode: IkMode::BodyPart, ..Default::default() };
+    let parts = get_ik_chain_parts(rig, &mode, part);
+    let mut links = build_chain_links(doc, rig, &parts)?;
+    let base = *world.get(&links.first()?.part0_name)?;
+    let scale = if rig.rig_scale > 0.0 {rig.rig_scale} else {1.0};
+    for link in &mut links {
+        link.transform = crate::bee_animate::ops::evaluate_joint_cframe(state, &link.part1_name, tick);
+        link.transform.pos *= scale;
+    }
+    let limits = resolve_chain_limits(doc, rig, &links);
+    let (mut joint_transforms, actual_effector_world) = solve_chain(
+        base, &mut links, &limits, target, rotate, false, rig.rig_type == RigTypeKind::R15,
+    );
+    for (_, transform) in &mut joint_transforms { transform.pos /= scale; }
+    Some(IkSolveResult {joint_transforms, actual_effector_world})
+}
+
 /// Solves an IK drag on `effector_part` toward `target_world`, returning the exact local
 /// `Motor6D.Transform` for every affected joint in the chain and the realized effector world frame.
 pub fn solve_ik_drag(

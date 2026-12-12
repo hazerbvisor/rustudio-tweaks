@@ -71,6 +71,9 @@ pub struct NativePluginMeta {
 #[derive(Debug)]
 pub enum NativePluginRequest {
     Log(Level, String),
+    PreviewSounds(Vec<Ref>),
+    OpenScript(Ref),
+    AnimationFragment(crate::anim_editor::event_preview::Invocation),
     Select(Vec<Ref>),
     OpenFileDialog {
         tag: String,

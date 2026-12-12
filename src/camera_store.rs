@@ -35,6 +35,9 @@ pub struct SavedCamera {
     pub pos: [f32; 3],
     pub yaw: f32,
     pub pitch: f32,
+    // Yaw and pitch alone lose camera roll and the heading at vertical views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<[f32; 9]>,
     pub focus: [f32; 3],
     #[serde(default = "default_fov")]
     pub fov_deg: f32,
@@ -56,6 +59,7 @@ impl SavedCamera {
             pos: c.pos.to_array(),
             yaw: c.yaw,
             pitch: c.pitch,
+            basis: c.basis.filter(|b| b.is_finite() && -b.z_axis == c.forward()).map(|b| b.to_cols_array()),
             focus: c.focus.to_array(),
             fov_deg: c.fov_deg.clamp(1.0, 120.0),
             updated_at: now_unix_secs(),
@@ -66,18 +70,29 @@ impl SavedCamera {
         Vec3::from_array(self.pos).distance(Vec3::from_array(other.pos)) < 1e-3
             && (self.yaw - other.yaw).abs() < 1e-4
             && (self.pitch - other.pitch).abs() < 1e-4
+            && self.basis == other.basis
             && Vec3::from_array(self.focus).distance(Vec3::from_array(other.focus)) < 1e-3
             && (self.fov_deg - other.fov_deg).abs() < 1e-2
     }
 
     pub fn apply(&self, game: &mut Game) -> bool {
-        game.apply_saved_camera_pose(
+        if !game.apply_saved_camera_pose(
             Vec3::from_array(self.pos),
             self.yaw,
             self.pitch,
             Vec3::from_array(self.focus),
             self.fov_deg,
-        )
+        ) {
+            return false;
+        }
+        if let Some(basis) = self.basis {
+            let rot = glam::Mat3::from_cols_array(&basis);
+            if rot.is_finite() && (rot.determinant() - 1.0).abs() < 1e-3 {
+                game.cam.set_rotation(rot);
+                game.sync_camera_to_doc();
+            }
+        }
+        true
     }
 }
 
@@ -362,6 +377,7 @@ mod tests {
             pos: [1.0, 2.0, 3.0],
             yaw: 0.5,
             pitch: -0.2,
+            basis: None,
             focus: [0.0, 0.0, 0.0],
             fov_deg: 70.0,
             updated_at: 10,
@@ -370,6 +386,7 @@ mod tests {
             pos: [10.0, 20.0, 30.0],
             yaw: -1.0,
             pitch: 0.1,
+            basis: None,
             focus: [5.0, 5.0, 5.0],
             fov_deg: 65.0,
             updated_at: 20,
@@ -412,6 +429,7 @@ mod tests {
             pos: [15.0, 25.0, -35.0],
             yaw: 1.2,
             pitch: -0.4,
+            basis: None,
             focus: [0.0, 5.0, -10.0],
             fov_deg: 60.0,
             updated_at: 1,
@@ -419,5 +437,12 @@ mod tests {
         assert!(saved.apply(&mut game));
         let round = SavedCamera::from_camera(&game.cam).expect("valid camera");
         assert!(saved.same_pose(&round));
+
+        game.cam.set_rotation(glam::Mat3::from_rotation_z(0.75));
+        let rolled = SavedCamera::from_camera(&game.cam).unwrap();
+        game.cam.set_rotation(glam::Mat3::IDENTITY);
+        assert!(!rolled.same_pose(&SavedCamera::from_camera(&game.cam).unwrap()));
+        assert!(rolled.apply(&mut game));
+        assert!(game.cam.right().abs_diff_eq(glam::Mat3::from_rotation_z(0.75).x_axis, 1e-5));
     }
 }

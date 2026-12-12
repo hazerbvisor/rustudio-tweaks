@@ -486,6 +486,29 @@ enum Action {
 }
 
 impl Editor {
+    pub(crate) fn check_beta_publish(&self, vt: VersionType) -> Result<(), String> {
+        if vt == VersionType::Published {
+            rustudio_core::beta::check_publish(&self.game.doc)?;
+        }
+        Ok(())
+    }
+
+    // Shared by desktop and web, including direct publish, destination changes
+    // and overwrite retries. Never rely only on the initial menu action.
+    pub(crate) fn check_cloud_submission(&self, vt: VersionType) -> Result<(), String> {
+        if self.game.doc.kind != DocKind::Place {
+            return Err("Open a place (.rbxl) to save or publish to Roblox".into());
+        }
+        if self.game.play.is_some() {
+            return Err("Stop the play session before saving to Roblox".into());
+        }
+        if self.cloud_upload_pending() {
+            return Err("A Place Publish / Save is already in progress".into());
+        }
+        self.check_beta_publish(vt)
+    }
+
+
     pub(super) fn roblox_destination_window(&mut self, ctx: &egui::Context) {
         let Some(mode) = self.cloud_upload_mode() else {
             self.account_destination = None;
@@ -684,7 +707,10 @@ impl Editor {
                     picker.error = None;
                 }
                 Action::NewExperience | Action::NewPlace(_) => {}
-                Action::Create(request) => picker.start(ctx, client, request),
+                Action::Create(request) => match self.check_cloud_submission(mode) {
+                    Ok(()) => picker.start(ctx, client, request),
+                    Err(error) => picker.error = Some(error),
+                },
                 Action::Submit(target) => {
                     picker.submitted = Some((target.universe, target.place));
                     picker.error = self

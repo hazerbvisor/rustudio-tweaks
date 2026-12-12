@@ -57,6 +57,8 @@ pub enum Row {
 pub enum Frame {
     /// BasePart.CFrame.
     PartCFrame,
+    CameraCFrame,
+    CameraFocus,
     /// A part's pivot (CFrame × PivotOffset); setting it moves the part.
     PartOrigin,
     /// BasePart.PivotOffset.
@@ -168,7 +170,11 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
         props.sort_by(|a, b| {
             a.2.unwrap_or(i32::MAX).cmp(&b.2.unwrap_or(i32::MAX)).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
         });
-        let mut rows: Vec<Row> = props.iter().map(|f| Row::Prop(f.1.clone(), f.3)).collect();
+        let mut rows: Vec<Row> = props.iter().map(|f| match (class, f.1.as_str(), f.3) {
+            ("Camera", "CFrame", false) => Row::Frame("CFrame", Frame::CameraCFrame),
+            ("Camera", "Focus", false) => Row::Frame("Focus", Frame::CameraFocus),
+            _ => Row::Prop(f.1.clone(), f.3),
+        }).collect();
         // Composite rows (captured): a part's Transform is Size, CFrame and
         // Origin; its Pivot is PivotOffset. A Model's Transform is Origin;
         // its Pivot is PrimaryPart, Scale and WorldPivot.

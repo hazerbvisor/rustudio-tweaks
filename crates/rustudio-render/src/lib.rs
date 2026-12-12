@@ -11,6 +11,7 @@
 //! the editor.
 
 pub mod quality;
+pub mod ui_blur;
 pub mod postfx;
 pub mod occlusion;
 pub mod render;

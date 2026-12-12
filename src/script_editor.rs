@@ -1882,6 +1882,10 @@ pub enum ScriptMobileAction<'a> {
 }
 
 impl Editor {
+    pub(crate) fn uses_script_dom(&self) -> bool {
+        web_dom::is_enabled() && self.ui.addon_host.allows_dom_editor()
+    }
+
     /// Returns the script that should handle top-level `Edit` menu commands
     /// (`Cut` / `Copy` / `Paste` / `Select All` / `Undo` / `Redo`) when a script
     /// editor is visible on screen and was the last focused surface.
@@ -1892,7 +1896,7 @@ impl Editor {
             return None;
         }
         self.game.doc.dom.get_by_ref(drawn_r)?;
-        if web_dom::is_enabled() && web_dom::active_script() == Some(drawn_r) {
+        if self.uses_script_dom() && web_dom::active_script() == Some(drawn_r) {
             return Some(drawn_r);
         }
         if let Some(focused_id) = ctx.memory(|m| m.focused()) {
@@ -1903,7 +1907,7 @@ impl Editor {
 
     /// Lightweight check for `action_state` (no `egui::Context` needed).
     pub fn has_active_edit_script(&self) -> bool {
-        if web_dom::is_enabled() {
+        if self.uses_script_dom() {
             if let Some(r) = web_dom::active_script() {
                 if self.scripts.last_drawn.is_some_and(|(dr, _)| dr == r)
                     && self.game.doc.dom.get_by_ref(r).is_some()
@@ -1986,7 +1990,7 @@ impl Editor {
     /// Returns `(can_undo, can_redo)` for the given script's local text undo stack
     /// (completely isolated from the global scene/document undo stack).
     pub fn script_undo_redo_state(&self, ctx: &egui::Context, r: Ref) -> (bool, bool) {
-        if web_dom::is_enabled() && web_dom::active_script() == Some(r) {
+        if self.uses_script_dom() && web_dom::active_script() == Some(r) {
             return (true, true);
         }
         let Some(buf) = self.scripts.bufs.get(&r) else {
@@ -2028,6 +2032,7 @@ impl Editor {
             _ => String::new(),
         };
         let editor_id = egui::Id::new(("script_text", r));
+        let web_dom_active = self.uses_script_dom() && web_dom::active_script() == Some(r);
         let buf = self.scripts.bufs.entry(r).or_insert_with(|| ScriptBuf {
             text: source.clone(),
             analysis: analysis::AnalysisResult::default(),
@@ -2082,7 +2087,6 @@ impl Editor {
             (a.min(b), a.max(b))
         };
 
-        let web_dom_active = web_dom::is_enabled() && web_dom::active_script() == Some(r);
         let dom_script_id = format!("{r:?}");
         if web_dom_active {
             match action {
@@ -2546,9 +2550,10 @@ impl Editor {
             top_right_pill_rect: None,
         });
         let editor_id = egui::Id::new(("script_text", r));
-        let web_dom_mode = web_dom::is_enabled();
+        let web_dom_mode = self.uses_script_dom();
         let web_dom_active = web_dom_mode && !web_dom::is_occluded();
-        let web_dom_edited = if web_dom_mode {
+        // Drain edits queued just before an addon took over keyboard input.
+        let web_dom_edited = if web_dom_mode || web_dom::active_script() == Some(r) {
             web_dom::ensure_wakeup(ui.ctx());
             self.apply_web_dom_events(ui.ctx(), r, editor_id)
         } else {
@@ -3656,7 +3661,13 @@ impl Editor {
                         .frame(egui::Frame::NONE)
                         .desired_width(f32::INFINITY)
                         .desired_rows(lines.max(24))
-                        .lock_focus(true)
+                        // Keep focus until modal addons can handle Escape.
+                        .event_filter(egui::EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: has_addon_key_handlers,
+                        })
                         .drag_to_select(if touch_editor { Some(self.mobile_ui.script_touch_select) } else { None })
                         .layouter(&mut layouter)
                         .show(ui);
@@ -6402,6 +6413,48 @@ mod tests {
             .expect("section for `local` below");
         assert_eq!(&job.text[below_sec.byte_range.start.0..below_sec.byte_range.end.0], "local");
         assert_eq!(below_sec.format.color, kw_color);
+    }
+
+    #[test]
+    fn vim_mode_consumes_insert_command_before_text_edit() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+        );
+        let registry = rustudio_addons::AddonRegistry::discover(
+            &rustudio_addons::DiscoveryConfig::builtins_only(),
+        );
+        let vim = registry.find_addon(rustudio_addons::VIM_MODE_ADDON_ID).unwrap();
+        let (caps, _) = vim.manifest.permissions.parse_capabilities();
+        app.ed.ui.addon_host.activate_addon_direct(vim, caps).unwrap();
+        let doc = &mut app.ed.game.doc;
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let script = doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", ""),
+        );
+        let frame = |app: &mut crate::app::RustudioApp, events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.ed.script_tab_ui(ui, script));
+            });
+            output.textures_delta.clear();
+        };
+        frame(&mut app, vec![]);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", script))));
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![press(egui::Key::I), egui::Event::Text("i".into())]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "");
+        frame(&mut app, vec![egui::Event::Text("1".into())]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "1");
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.ui.addon_host.editor_status_badge().unwrap().text, "NORMAL");
     }
 
     #[test]

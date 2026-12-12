@@ -31,6 +31,24 @@ macro_rules! tool {
 
 pub static TOOLS: &[ToolDef] = &[
     // ---- read
+    tool!("bee_inspect", Read, false, false,
+        "Inspect a rig before animating (rig path/id, defaults to focused Clip Editor+ actor). Returns exact part names, parent joints, rest transforms, saved clips, actors, and active tracks, frames, markers and event module. Use get_tree to locate Models. Edit mode only.",
+        r#"{"rig":PATH}"#, []),
+    tool!("bee_open", Edit, true, true,
+        "Open Clip Editor+ and focus a rig, retaining other actors. Pass new_clip to create a named clip, saved_clip for an AnimSaves path/id, or neither to focus without replacing. Save dirty work before switching clips. Returns clip_id for edits.",
+        r#"{"rig":PATH,"new_clip":{"type":"string"},"saved_clip":PATH,"fps":{"type":"integer","minimum":1,"maximum":120,"description":"New clips only, default 30."}}"#, ["rig"]),
+    tool!("bee_edit", Edit, true, true,
+        "One undoable Clip Editor+ batch on the focused clip. Poses run in list order. copy_frame copies sampled tracks, mirror swaps Left/Right and reflects X. Then key joints in order. Local position in unscaled studs and XYZ Euler rotation in degrees (omitted components keep sampled values). ik_target solves the limb to a world position in studs, optional rotation is world XYZ. Easing is applied to the written keys. Markers share the linked event ModuleScript; edit its source with set_source. Follow with bee_sample to measure motion.",
+        r#"{"clip_id":{"type":"string"},"looping":{"type":"boolean"},"poses":{"type":"array","maxItems":256,"items":{"type":"object","required":["frame"],"properties":{"frame":{"type":"integer","minimum":0},"copy_frame":{"type":"integer","minimum":0},"mirror":{"type":"boolean"},"easing":{"enum":["Linear","Smooth","Snappy","EaseIn","EaseOut","Bounce","Elastic","Constant"]},"joints":{"type":"array","items":{"type":"object","required":["part"],"properties":{"part":{"type":"string"},"position":VEC3,"rotation":VEC3,"ik_target":VEC3,"delete":{"type":"boolean"},"easing":{"enum":["Linear","Smooth","Snappy","EaseIn","EaseOut","Bounce","Elastic","Constant"]}}}}}}},"markers":{"type":"array","maxItems":256,"items":{"type":"object","required":["frame","name"],"properties":{"frame":{"type":"integer","minimum":0},"name":{"type":"string"},"parameter":{"type":"string"},"delete":{"type":"boolean"}}}}}"#, ["clip_id"]),
+    tool!("bee_sample", Read, false, false,
+        "Sample the focused clip at increasing frame numbers without moving the playhead. Returns local and world transforms (XYZ degrees), displacement from first sample, largest step, and endpoint errors. Sample planted feet across stance for slide, first and last frames for loop seams. World transforms are unavailable for bones.",
+        r#"{"clip_id":{"type":"string"},"frames":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"integer","minimum":0}},"parts":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}}}"#, ["clip_id","frames","parts"]),
+    tool!("bee_seek", Edit, true, true,
+        "Pause and pose all Clip Editor+ actors and scene tracks at a focused clip frame without firing marker scripts. Use screenshot next for visual review.",
+        r#"{"clip_id":{"type":"string"},"frame":{"type":"integer","minimum":0}}"#, ["clip_id","frame"]),
+    tool!("bee_clip", Edit, true, true,
+        "Undo or redo a focused clip edit, or save the clip into the rig's AnimSaves. Save updates a previously opened clip; replacing another same-name save needs overwrite. Use save_place separately to persist the place.",
+        r#"{"clip_id":{"type":"string"},"action":{"enum":["undo","redo","save"]},"overwrite":{"type":"boolean"}}"#, ["clip_id","action"]),
     tool!("session_info", Read, false, false,
         "This rustudio window: pid, title, the open place (file, Roblox place, live Team Create session), mode (edit / play / run and the side shown), whether it has unsaved changes, instance count, which MCP tool groups are on, and the other rustudio windows with MCP on (their URLs).",
         "{}", []),
@@ -257,7 +275,7 @@ pub fn list() -> Vec<J> {
         .iter()
         .filter(|t| available_on_target(t.name))
         .map(|t| {
-            let props: J = serde_json::from_str(&t.props.replace("PATH", PATH)).expect("tool schema JSON");
+            let props: J = serde_json::from_str(&t.props.replace("PATH", PATH).replace("VEC3", r#"{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}"#)).expect("tool schema JSON");
             let mut schema = json!({ "type": "object", "properties": props });
             if !t.required.is_empty() {
                 schema["required"] = json!(t.required);

@@ -915,32 +915,39 @@ impl Editor {
         } else {
             let clamp_i8 = |v: f32| v.clamp(0.0, 120.0).round() as i8;
             let top_inset = insets[1].clamp(0.0, 120.0);
-            let top_h = 48.0 + top_inset;
-            let top_side = 16.0;
+            let top_h = 32.0 + top_inset;
+            let top_side = 6.0;
 
             egui::Panel::top("start_top")
                 .exact_size(top_h)
                 .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
                     left: clamp_i8(insets[0].max(top_side)),
                     right: clamp_i8(insets[2].max(top_side)),
-                    top: clamp_i8(top_inset),
-                    bottom: 0,
+                    top: clamp_i8(top_inset + 2.0),
+                    bottom: 2,
                 }))
-                .show(ui, |ui| self.start_top(ui, false, false, &mut todo));
+                .show(ui, |ui| self.start_top(ui, &mut todo));
+            egui::Panel::top("start_account")
+                .exact_size(36.0)
+                .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin {
+                    right: clamp_i8(insets[2].max(10.0)),
+                    ..Default::default()
+                }))
+                .show(ui, |ui| self.start_account_bar(ui, &mut todo));
             let nav_left = insets[0].max(10.0);
             egui::Panel::left("start_nav")
                 .exact_size(220.0)
                 .resizable(false)
-                .frame(egui::Frame::new().fill(theme::panel_dark()).inner_margin(egui::Margin {
+                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
                     left: clamp_i8(nav_left),
                     right: 10,
-                    top: 14,
+                    top: 15,
                     bottom: clamp_i8(insets[3].max(14.0)),
                 }))
                 .show(ui, |ui| self.start_nav(ui, false, &mut todo));
             let body_right = insets[2].max(20.0);
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
+                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
                     left: 28,
                     right: clamp_i8(body_right),
                     top: 20,
@@ -1136,99 +1143,123 @@ impl Editor {
             });
     }
 
-    fn start_top(&mut self, ui: &mut egui::Ui, touch: bool, narrow: bool, todo: &mut Vec<Do>) {
-        ui.horizontal_centered(|ui| {
-            crate::icons::logo(ui, if narrow { 24.0 } else { 26.0 });
-            if !narrow || ui.available_width() > 300.0 {
-                ui.add_space(4.0);
-                ui.label(RichText::new("rustudio").size(if narrow { 15.0 } else { 16.0 }).strong().color(theme::text()));
+    fn start_top(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
+        use crate::studio_ui::M::{I, S, Sub};
+        use crate::studio_ui::M;
+        const FILE: &[M] = &[
+            I("New Experience", "Ctrl+N", "new"),
+            I("Open from File…", "Ctrl+O", "open"),
+            I("Open Folder…", "", "open_folder"),
+            I("Open from Roblox…", "Ctrl+Shift+O", "open_roblox"),
+            Sub("Recent", &[]),
+            S,
+            I("Studio Settings…", "Alt+S", "studio_settings"),
+            #[cfg(not(target_arch = "wasm32"))]
+            S,
+            #[cfg(not(target_arch = "wasm32"))]
+            I("Exit", "", "exit"),
+        ];
+        const PLUGINS: &[M] = &[
+            I("Manage Plugins", "", "manage_plugins"),
+            #[cfg(target_arch = "wasm32")]
+            I("Import Local Plugin…", "", "plugins_folder"),
+            #[cfg(not(target_arch = "wasm32"))]
+            I("Plugins Folder", "", "plugins_folder"),
+            I("Manage Addons…", "", "manage_addons"),
+        ];
+        const HELP: &[M] = &[
+            I("Documentation", "", "documentation"),
+            I("Tutorials", "", "tutorials"),
+            I("Developer Forum", "", "developer_forum"),
+            S,
+            I("Send Debug Report…", "", "debug_report"),
+            I("Debug Logging", "", "debug_logging"),
+            I("About Rustudio", "", "about"),
+        ];
+
+        let mut chosen = None;
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.spacing_mut().button_padding.x = 7.0;
+            let (badge, _) = ui.allocate_exact_size(Vec2::new(20.0, 28.0), Sense::hover());
+            crate::icons::paint_menu_logo(ui.painter(), badge);
+            for (title, items) in [("File", FILE), ("Plugins", PLUGINS), ("Help", HELP)] {
+                let menu = ui.menu_button(title, |ui| self.menu_items(ui, items, &mut chosen));
+                self.ui_rects.insert(crate::studio_ui::menu_rect_key(title), menu.response.rect);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut label = match &self.game.account.state {
-                    crate::account_ui::SessionState::SignedIn(who) => who.clone(),
-                    crate::account_ui::SessionState::Checking(Some(who)) => format!("Checking {who}…"),
-                    crate::account_ui::SessionState::Checking(None) => "Checking…".to_string(),
-                    crate::account_ui::SessionState::SignedOut(_) => "Sign in".to_string(),
+            let (rect, close) = crate::window_chrome::caption_rect(ui);
+            if close {
+                chosen = Some("exit".into());
+            }
+            crate::window_chrome::caption(ui, rect, "Rustudio");
+        });
+        match chosen.as_deref() {
+            Some("new") => todo.push(Do::Template(self.start.default_template())),
+            Some("open") => todo.push(Do::OpenFile(None)),
+            Some("open_folder") => todo.push(Do::OpenFolder),
+            Some(action) => self.ui_action(ui.ctx(), action),
+            None => {}
+        }
+    }
+
+    fn start_account_bar(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let account = &self.game.account;
+            let acct = if let (true, Some(uid)) = (account.signed_in(), account.active_id()) {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(25.0), Sense::click());
+                let name = account.profile().map(|p| p.name.as_str()).unwrap_or("");
+                account.paint_head(ui, rect, uid, name);
+                resp.on_hover_text(format!("Roblox account  @{name}"))
+            } else {
+                let label = match &account.state {
+                    crate::account_ui::SessionState::Checking(_) => "Checking…",
+                    _ => "Sign in",
                 };
-                if narrow && label.chars().count() > 12 {
-                    label = format!("{}…", label.chars().take(11).collect::<String>());
+                ui.button(label)
+            };
+            self.ui_rects.insert("account", acct.rect);
+            if acct.clicked() {
+                todo.push(Do::Account);
+            }
+
+            let icon = |ui: &mut egui::Ui, name: &str, tip: &str, active: bool| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                if active || resp.hovered() {
+                    ui.painter().rect_filled(r, 4.0, theme::hover_bg());
                 }
-                let acct_btn = egui::Button::new(RichText::new(label).color(theme::text()))
-                    .fill(theme::panel_alt())
-                    .min_size(Vec2::new(0.0, if touch { 32.0 } else { 24.0 }));
-                let acct_resp = ui.add(acct_btn).on_hover_text("Roblox account");
-                self.ui_rects.insert("account", acct_resp.rect);
-                if acct_resp.clicked() {
-                    todo.push(Do::Account);
+                rustudio_engine::ti::paint(ui.painter(), r.shrink(5.5), name, theme::text());
+                resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+            };
+            let alerts = [self.start.open_error.as_deref(), self.cloud.open_error.as_deref(), self.start.url_error.as_deref()];
+            let bell = icon(ui, "bell", "Notifications", false);
+            if alerts.iter().any(Option::is_some) {
+                ui.painter().circle_filled(bell.rect.right_top() + egui::vec2(-5.0, 5.0), 3.0, theme::error());
+            }
+            egui::Popup::menu(&bell).show(|ui| {
+                ui.set_width(232.0);
+                ui.strong("Notifications");
+                ui.separator();
+                if alerts.iter().all(Option::is_none) {
+                    ui.label("No new notifications");
                 }
-                if let (true, Some(uid)) = (self.game.account.signed_in(), self.game.account.active_id()) {
-                    let sz = if touch { 30.0 } else { 24.0 };
-                    let (ar, aresp) = ui.allocate_exact_size(Vec2::splat(sz), Sense::click());
-                    let name = self.game.account.profile().map(|p| p.name.as_str()).unwrap_or("");
-                    self.game.account.paint_head(ui, ar, uid, name);
-                    if aresp.on_hover_text("Roblox account").clicked() {
-                        todo.push(Do::Account);
-                    }
+                for message in alerts.into_iter().flatten() {
+                    ui.add(egui::Label::new(message).wrap());
                 }
-                let set_h = if touch { 32.0 } else { 24.0 };
-                let set_w = if touch { 32.0 } else { 28.0 };
-                let (sr, sresp) = ui.allocate_exact_size(Vec2::new(set_w, set_h), Sense::click());
-                self.ui_rects.insert("settings", sr);
-                let set_open = self.ui.studio_settings.open;
-                let set_hot = sresp.hovered() || sresp.is_pointer_button_down_on();
-                let set_fill = if set_open {
-                    theme::accent()
-                } else if set_hot {
-                    theme::hover_bg()
-                } else {
-                    theme::panel_alt()
-                };
-                let set_fg = if set_open {
-                    theme::text_on(theme::accent())
-                } else {
-                    theme::text()
-                };
-                ui.painter().rect_filled(sr, CornerRadius::same(4), set_fill);
-                if set_hot && !set_open {
-                    ui.painter().rect_stroke(
-                        sr,
-                        CornerRadius::same(4),
-                        Stroke::new(1.0, theme::divider()),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                rustudio_engine::ti::paint(
-                    ui.painter(),
-                    Rect::from_center_size(sr.center(), Vec2::splat(if touch { 17.0 } else { 15.0 })),
-                    "settings",
-                    set_fg,
-                );
-                if set_hot {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if sresp
-                    .on_hover_text(format!(
-                        "Studio Settings ({})",
-                        crate::studio_ui::shortcut_label("Alt+S")
-                    ))
-                    .clicked()
-                {
-                    todo.push(Do::Settings);
-                }
-                ui.add_space(if narrow { 6.0 } else { 8.0 });
-                let search_w = if narrow {
-                    (ui.available_width() - 8.0).clamp(88.0, 220.0)
-                } else {
-                    240.0f32.min((ui.available_width() - 8.0).max(120.0))
-                };
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.start.search)
-                        .id(egui::Id::new("start_page_search"))
-                        .hint_text("🔍  Search")
-                        .margin(egui::Margin::symmetric(8, if touch { 6 } else { 4 }))
-                        .desired_width(search_w),
-                );
             });
+            let settings = icon(ui, "settings", "Studio Settings", self.ui.studio_settings.open);
+            self.ui_rects.insert("settings", settings.rect);
+            if settings.clicked() {
+                todo.push(Do::Settings);
+            }
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.start.search)
+                    .id(egui::Id::new("start_page_search"))
+                    .hint_text("Search")
+                    .margin(egui::Margin { left: 28, right: 8, top: 4, bottom: 4 })
+                    .desired_width(224.0),
+            );
+            let center = egui::pos2(search.rect.left() + 14.0, search.rect.center().y);
+            rustudio_engine::ti::paint(ui.painter(), Rect::from_center_size(center, Vec2::splat(15.0)), "search", theme::text_dim());
         });
     }
 
@@ -1263,6 +1294,13 @@ impl Editor {
     fn start_nav(&mut self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
         ui.spacing_mut().item_spacing.y = if touch { 4.0 } else { 2.0 };
         let w = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_space(10.0);
+            crate::icons::logo(ui, 40.0);
+            ui.label(RichText::new("Rustudio").size(22.0).strong().color(theme::text()));
+        });
+        ui.add_space(11.0);
         let btn_h = if touch { 38.0 } else { 34.0 };
         let big = |ui: &mut egui::Ui, text: &str, fill: Color32| {
             ui.add_sized(
@@ -1369,7 +1407,14 @@ impl Editor {
             });
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Home").size(if touch { 23.0 } else { 22.0 }).strong().color(theme::text()));
+            let welcome = self.game.account.profile()
+                .filter(|p| self.game.account.signed_in() && !p.name.is_empty())
+                .map(|p| format!("Welcome, {}", p.name))
+                .unwrap_or_else(|| "Welcome to Rustudio".to_owned());
+            let width = (ui.available_width() - 164.0).max(80.0);
+            ui.allocate_ui_with_layout(Vec2::new(width, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(welcome).size(26.0).strong().color(theme::text())).truncate());
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let refresh_btn = egui::Button::new("Refresh")
                     .min_size(Vec2::new(0.0, if touch { 34.0 } else { 24.0 }));

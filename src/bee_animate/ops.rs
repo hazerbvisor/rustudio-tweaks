@@ -14,9 +14,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{EulerRot, Mat3, Quat, Vec3};
-use rbx_dom_weak::types::{Ref, Variant};
-use rbx_dom_weak::{ustr, InstanceBuilder};
-use rustudio_core::doc::Document;
 use rustudio_core::math::Xform;
 use serde::{Deserialize, Serialize};
 
@@ -60,7 +57,7 @@ pub fn step_frame(state: &mut EditorState, delta_frames: i32) {
 // Easing Presets (One-Click on Selected or Active Keyframes)
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum EasingPreset {
     Linear,
     Smooth,
@@ -931,18 +928,34 @@ fn save_user_poses(poses: &[SavedPose]) {
 // Luau ModuleScript Export (Directly from AnimationData)
 // ============================================================================
 
-pub fn generate_luau_modulescript(state: &EditorState) -> String {
-    let Some(data) = state.animation_data.as_ref() else {
-        return "-- No active animation clip\nreturn {}\n".to_string();
-    };
-    let name = data.metadata.name.replace('"', "\\\"");
+// Quoted Luau literals use decimal byte escapes for arbitrary control characters.
+pub(super) fn luau_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\{:03}", c as u8)),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn generate_luau_modulescript(state: &EditorState) -> Result<String, String> {
+    let data = state
+        .animation_data
+        .as_ref()
+        .ok_or("Select a clip to export")?;
+    let name = luau_string(&data.metadata.name);
     let fps = data.metadata.frame_rate.max(1);
     let dur = (data.metadata.end_tick as f32) / (TICK_FREQUENCY as f32);
 
     let mut s = String::with_capacity(2048);
-    s.push_str("-- Exported by Rustudio BeeAnimate\n");
+    s.push_str("-- Exported by Rustudio Clip Editor+\n");
     s.push_str("local Clip = {\n");
-    s.push_str(&format!("\tName = \"{name}\",\n"));
+    s.push_str(&format!("\tName = {name},\n"));
     s.push_str(&format!("\tFrameRate = {fps},\n"));
     s.push_str(&format!("\tDuration = {dur:.4},\n"));
     s.push_str(&format!("\tLooping = {},\n", data.metadata.looping));
@@ -958,8 +971,8 @@ pub fn generate_luau_modulescript(state: &EditorState) -> String {
             if ticks.is_empty() {
                 continue;
             }
-            let pname = part_name.replace('"', "\\\"");
-            s.push_str(&format!("\t\t[\"{pname}\"] = {{\n"));
+            let pname = luau_string(part_name);
+            s.push_str(&format!("\t\t[{pname}] = {{\n"));
             for t in ticks {
                 if let Some(xf) = curves::evaluate_cframe_track(tr, t) {
                     let sec = (t as f32) / (TICK_FREQUENCY as f32);
@@ -996,62 +1009,51 @@ pub fn generate_luau_modulescript(state: &EditorState) -> String {
 	return out
 end
 
-return Clip
+Clip.Markers = {}
+Clip.Fragments = {}
 "#,
     );
-    s
+    // Emit one function per name. The preview enable switch is session-only.
+    for (name, source) in clip_fragments(state) {
+        let quoted = luau_string(name);
+        mlua::chunk::Compiler::new()
+            .compile(source)
+            .map_err(|e| format!("Invalid fragment {name:?}: {e}"))?;
+        s.push_str(&format!("\nClip.Markers[{quoted}] = {{\n"));
+        for (&tick, markers) in &data.events.data {
+            if let Some(value) = markers.get(name) {
+                let seconds = tick as f64 / TICK_FREQUENCY as f64;
+                let parameter = luau_string(value);
+                s.push_str(&format!(
+                    "    {{ seconds = {seconds}, parameter = {parameter} }},\n"
+                ));
+            }
+        }
+        s.push_str("}\n");
+        s.push_str(&format!("Clip.Fragments[{quoted}] = function(rig, name, parameter, frame, seconds, reverse, scrub, testing, track, ...)\n"));
+        // Do not reindent user code: whitespace inside multiline literals matters.
+        s.push_str(source);
+        s.push_str("\nend\n");
+    }
+    s.push('\n');
+    s.push_str(include_str!("clip_runtime.luau"));
+    mlua::chunk::Compiler::new()
+        .compile(&s)
+        .map_err(|e| format!("Could not compile clip module: {e}"))?;
+    Ok(s)
 }
 
-pub fn export_modulescript_to_place(doc: &mut Document, state: &EditorState) -> Result<(Ref, String), String> {
-    let source = generate_luau_modulescript(state);
-    let root = doc.dom.root();
-    let parent = root
-        .children()
+pub(super) fn clip_fragments(state: &EditorState) -> impl Iterator<Item = (&str, &str)> {
+    state
+        .event_preview
         .iter()
-        .copied()
-        .find(|&c| doc.class_of(c).as_deref() == Some("ReplicatedStorage"))
-        .or_else(|| {
-            root.children()
-                .iter()
-                .copied()
-                .find(|&c| doc.class_of(c).as_deref() == Some("Workspace"))
+        .flat_map(|p| p.settings.scripts.iter())
+        .filter_map(|(name, f)| {
+            let clip = state.animation_data.as_ref()?;
+            (!f.source.trim().is_empty()
+                && clip.events.data.values().any(|row| row.contains_key(name)))
+            .then_some((name.as_str(), f.source.as_str()))
         })
-        .ok_or_else(|| "Could not find ReplicatedStorage or Workspace".to_string())?;
-
-    let raw_name = state
-        .animation_data
-        .as_ref()
-        .map(|d| d.metadata.name.as_str())
-        .unwrap_or("BeeClip");
-    let clean: String = raw_name
-        .chars()
-        .filter(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
-    let script_name = format!("{}_Anim", if clean.is_empty() { "BeeClip" } else { &clean });
-
-    let existing = doc.dom.get_by_ref(parent).and_then(|p| {
-        p.children().iter().copied().find(|&c| {
-            doc.class_of(c).as_deref() == Some("ModuleScript")
-                && doc.dom.get_by_ref(c).map(|i| i.name.as_str()) == Some(script_name.as_str())
-        })
-    });
-
-    let target = if let Some(r) = existing {
-        if let Some(inst) = doc.dom.get_by_ref_mut(r) {
-            inst.properties.insert(ustr("Source"), Variant::String(source));
-        }
-        doc.mark_prop(r, ustr("Source"));
-        r
-    } else {
-        let builder = InstanceBuilder::new("ModuleScript")
-            .with_name(&script_name)
-            .with_property("Source", Variant::String(source));
-        let r = doc.dom.insert(parent, builder);
-        doc.tree_revision = doc.tree_revision.wrapping_add(1);
-        r
-    };
-
-    Ok((target, script_name))
 }
 
 #[allow(dead_code)]

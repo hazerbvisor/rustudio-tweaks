@@ -1163,9 +1163,7 @@ impl Editor {
                 self.start_play(mode);
             }
         }
-        // The window title, as Studio's: the place's name.
-        let dirty = if self.game.doc.dirty() { " •" } else { "" };
-        let title = format!("{}{dirty} - rustudio", if self.game.doc.title.is_empty() { "Untitled" } else { &self.game.doc.title });
+        let title = self.place_caption("");
         if title != self.cloud.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.cloud.window_title = title;
@@ -3125,7 +3123,10 @@ impl Editor {
         }
         if let Some(save) = live.save_pending.as_mut() {
             if save.sent.is_none() {
-                if let Some(service) = live.publish_service {
+                // The document can change between queueing and the live RPC.
+                if let Err(error) = self.check_beta_publish(save.vt) {
+                    self.fail_live_save(&mut live, error);
+                } else if let Some(service) = live.publish_service {
                     use rustudio_net::replicator::PropValue as P;
                     let options=P::Dictionary(vec![("publish".into(),P::Bool(save.vt==VersionType::Published)),("upload_to_edge".into(),P::Bool(false))]);
                     match live.session.send_event(service,"TeamCreatePublishService".into(),"TeamCreatePlaceUploadRequest".into(),vec![options]) {
@@ -4633,7 +4634,7 @@ impl Editor {
     }
 
     pub fn open_roblox_destination(&mut self, vt: VersionType) {
-        if let Err(error) = self.check_cloud_submission() {
+        if let Err(error) = self.check_cloud_submission(vt) {
             self.warn(error.clone());
             self.cloud.save_error = Some(error);
             return;
@@ -4657,7 +4658,7 @@ impl Editor {
     }
 
     pub fn submit_cloud_upload(&mut self, universe: u64, place: u64, vt: VersionType) -> Result<(), String> {
-        self.check_cloud_submission()?;
+        self.check_cloud_submission(vt)?;
         if self.cloud_upload_mode() != Some(vt) {
             return Err("Reopen the Roblox destination dialog for this document".into());
         }
@@ -4679,19 +4680,6 @@ impl Editor {
         Ok(())
     }
 
-    fn check_cloud_submission(&self) -> Result<(), String> {
-        if self.game.doc.kind != DocKind::Place {
-            return Err("Open a place (.rbxl) to save or publish to Roblox".into());
-        }
-        if self.game.play.is_some() {
-            return Err("Stop the play session before saving to Roblox".into());
-        }
-        if self.cloud_upload_pending() {
-            return Err("A Place Publish / Save is already in progress".into());
-        }
-        Ok(())
-    }
-
     /// Ctrl+S / Save to Roblox / Publish for a document opened from Roblox.
     pub fn save_cloud(&mut self, vt: VersionType, overwrite: bool) {
         if let Err(error) = self.save_linked_cloud(vt, overwrite, false) {
@@ -4701,7 +4689,7 @@ impl Editor {
     }
 
     fn save_linked_cloud(&mut self, vt: VersionType, overwrite: bool, from_dialog: bool) -> Result<(), String> {
-        self.check_cloud_submission()?;
+        self.check_cloud_submission(vt)?;
         if let Some(live) = self.cloud.live.as_mut().filter(|live| live.document_id == Some(self.game.doc.id)) {
             if live.sync_failed {
                 return Err("Some local edits have not synchronized; retain a local copy and reopen the live place before saving".into());

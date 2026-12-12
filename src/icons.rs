@@ -7,17 +7,41 @@ const LOGO_PNG: &[u8] = include_bytes!("../assets/icons/rustudio-256.png");
 /// Compact 64x64 December logo variant (~8 KB) used for the corner logo and window icon.
 const CHRISTMAS_LOGO_PNG: &[u8] = include_bytes!("../assets/icons/rustudio-christmas-64.png");
 
+/// Recolor the regular app icon for the menu. Preserve its silhouette and
+/// use the original shading as opacity so the eyes and tile edges stay visible.
+pub fn paint_menu_logo(p: &Painter, badge: Rect) {
+    let r = Rect::from_center_size(badge.center(), Vec2::splat(20.0));
+    let tint = if rustudio_engine::theme::is_dark() {
+        egui::Color32::WHITE
+    } else {
+        rustudio_engine::theme::text()
+    };
+    paint_logo_texture(p, r, "rustudio-menu-logo", tint, || {
+        let mut icon = image::load_from_memory(LOGO_PNG).expect("embedded Rustudio icon").to_rgba8();
+        for pixel in icon.pixels_mut() {
+            let [r, g, b, a] = pixel.0;
+            let value = r.max(g).max(b);
+            pixel.0 = [255, 255, 255, ((a as u16 * value as u16) / 255) as u8];
+        }
+        image::imageops::resize(&icon, 64, 64, image::imageops::FilterType::Lanczos3).into_raw()
+    });
+}
+
 pub fn paint_logo(p: &Painter, r: Rect) {
-    let id = egui::Id::new("rustudio-app-icon");
+    paint_logo_texture(p, r, "rustudio-app-icon", egui::Color32::WHITE, || logo_rgba(64));
+}
+
+fn paint_logo_texture(p: &Painter, r: Rect, name: &'static str, tint: egui::Color32, rgba: impl FnOnce() -> Vec<u8>) {
+    let id = egui::Id::new(name);
     let texture = p
         .ctx()
         .data_mut(|data| data.get_temp::<egui::TextureHandle>(id))
         .unwrap_or_else(|| {
-            let rgba = logo_rgba(64);
+            let rgba = rgba();
             let image = egui::ColorImage::from_rgba_unmultiplied([64, 64], &rgba);
             let texture =
                 p.ctx()
-                    .load_texture("rustudio-app-icon", image, egui::TextureOptions::LINEAR);
+                    .load_texture(name, image, egui::TextureOptions::LINEAR);
             p.ctx()
                 .data_mut(|data| data.insert_temp(id, texture.clone()));
             texture
@@ -26,7 +50,7 @@ pub fn paint_logo(p: &Painter, r: Rect) {
         texture.id(),
         r,
         Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        egui::Color32::WHITE,
+        tint,
     );
 }
 

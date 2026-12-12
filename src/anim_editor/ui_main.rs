@@ -565,7 +565,15 @@ fn advance_playback(state: &mut EditorState, dt: f32) -> bool {
         1.0_f32
     };
     let delta_ticks = dt * state.playback.playback_speed * (TICK_FREQUENCY as f32) * dir;
-    let next = state.playback.playhead as f32 + delta_ticks;
+    let mut from = state.playback.playhead;
+    if state.event_preview.is_some() {
+        if play_state == PlayState::Reverse && from == 0 && !anim.metadata.looping {
+            from = end_tick;
+        } else if play_state == PlayState::Play && from >= end_tick && !anim.metadata.looping {
+            from = 0;
+        }
+    }
+    let next = from as f32 + delta_ticks;
 
     if anim.metadata.looping {
         let wrapped = next.rem_euclid(end_tick as f32);
@@ -580,6 +588,10 @@ fn advance_playback(state: &mut EditorState, dt: f32) -> bool {
         state.playback.playhead = (next.round() as Tick).clamp(0, end_tick);
     }
 
+    if let Some(p) = &mut state.event_preview {
+        let wraps = if anim.metadata.looping { (next / end_tick as f32).floor().abs() as u32 } else { 0 };
+        p.advance(from, state.playback.playhead, end_tick, play_state == PlayState::Reverse, wraps);
+    }
     true
 }
 

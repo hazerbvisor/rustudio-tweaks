@@ -147,8 +147,8 @@ pub struct GuiShare {
     /// Mouse/touch drags of Draggable objects / UIDragDetectors for the scripts:
     /// (object, 0 begin / 1 move / 2 end, GUI x, y).
     pub drags: Vec<(Ref, u8, f32, f32)>,
-    /// The 3D view's texture and where it was drawn this frame (UIBlur).
-    pub scene: Option<(egui::TextureId, Rect)>,
+    /// Automatic viewport detail. None uses the manual detail setting.
+    pub blur_detail: Option<u8>,
     /// ParticleEmitter2D:Emit(n) / Clear() from the scripts (n = 0: clear).
     pub p2d: Vec<(Ref, u32)>,
     /// GuiService's inspect menu (game_menu.rs draws it): None closed.
@@ -3176,45 +3176,59 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
     static CACHE: std::sync::Mutex<Option<(u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
     let vfs_gen = rustudio_core::studio_vfs::generation();
     let studio_ready = rustudio_core::default_scripts::studio_dir().is_some();
-    if let Ok(guard) = CACHE.lock() {
+    if let Ok(mut guard) = CACHE.lock() {
         if let Some((g, sr, fonts)) = *guard {
             if g == vfs_gen && sr == studio_ready {
+                if let Some(cjk) = crate::fallback::loaded_cjk() {
+                    if !fonts.iter().any(|f| std::ptr::eq(*f, cjk)) {
+                        let mut updated = fonts.to_vec();
+                        updated.push(cjk);
+                        let updated = Box::leak(updated.into_boxed_slice());
+                        *guard = Some((g, sr, updated));
+                        return updated;
+                    }
+                }
                 return fonts;
             }
         }
     }
 
     let mut out: Vec<&'static [u8]> = Vec::new();
-    let mut has_cjk = false;
-
-    // 1. Virtual filesystem (Web / bundled Studio content): read content/fonts and
-    //    PlatformContent/pc/fonts directly from studio_vfs.
-    if rustudio_core::studio_vfs::is_loaded() {
-        let base_names = [
-            "content/fonts/BuilderSans-Regular.otf",
-            "content/fonts/SourceSansPro-Regular.ttf",
-            "content/fonts/RobloxEmoji.ttf",
-            "content/fonts/TwemojiMozilla.ttf",
-            "content/fonts/Arimo-Regular.ttf",
-        ];
-        for rel in base_names {
-            if let Some(bytes) = rustudio_core::studio_vfs::read_studio(rel) {
-                out.push(Box::leak(bytes.as_slice().to_vec().into_boxed_slice()));
-            }
-        }
-        let mut scripts: Vec<String> = rustudio_core::studio_vfs::list_dir("content/fonts")
+    let vfs = rustudio_core::studio_vfs::is_loaded();
+    let content = rustudio_core::assets::content_dir().join("fonts");
+    let mut scripts: Vec<String> = if vfs {
+        rustudio_core::studio_vfs::list_dir("content/fonts")
             .into_iter()
-            .filter_map(|(name, is_dir)| {
-                (!is_dir && (name.starts_with("NotoSans") || name.starts_with("NotoNaskh")))
-                    .then_some(name)
-            })
-            .collect();
-        scripts.sort();
-        for name in scripts {
-            if let Some(bytes) = rustudio_core::studio_vfs::read_studio(&format!("content/fonts/{name}")) {
-                out.push(Box::leak(bytes.as_slice().to_vec().into_boxed_slice()));
-            }
+            .filter_map(|(name, dir)| (!dir).then_some(name))
+            .collect()
+    } else {
+        std::fs::read_dir(&content).into_iter().flatten().flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect()
+    };
+    scripts.retain(|n| n.starts_with("NotoSans") || n.starts_with("NotoNaskh"));
+    scripts.extend(crate::fallback::BUNDLED.iter().map(|(name, _)| name.to_string())
+        .filter(|n| n.starts_with("Noto")));
+    scripts.sort();
+    scripts.dedup();
+    let base = ["BuilderSans-Regular.otf", "SourceSansPro-Regular.ttf", "RobloxEmoji.ttf",
+        "TwemojiMozilla.ttf", "Arimo-Regular.ttf"];
+    for name in base.into_iter().chain(scripts.iter().map(String::as_str)) {
+        let bytes = if vfs {
+            rustudio_core::studio_vfs::read_studio(&format!("content/fonts/{name}"))
+                .map(|bytes| bytes.as_slice().to_vec())
+        } else {
+            std::fs::read(content.join(name)).ok()
+        };
+        if let Some(bytes) = bytes.filter(|b| !b.is_empty()) {
+            out.push(Box::leak(bytes.into_boxed_slice()));
+        } else if let Some((_, bytes)) = crate::fallback::BUNDLED.iter().find(|(n, _)| *n == name) {
+            out.push(bytes);
         }
+    }
+
+    let mut has_cjk = false;
+    if vfs {
         let mut cjk_vfs: Vec<String> = rustudio_core::studio_vfs::list_dir("PlatformContent/pc/fonts")
             .into_iter()
             .filter_map(|(name, is_dir)| (!is_dir && name.starts_with("NotoSansCJK")).then_some(name))
@@ -3227,32 +3241,7 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
             }
         }
     } else {
-        let content = rustudio_core::assets::content_dir().join("fonts");
-        let mut files: Vec<std::path::PathBuf> = [
-            "BuilderSans-Regular.otf",
-            "SourceSansPro-Regular.ttf",
-            "RobloxEmoji.ttf",
-            "TwemojiMozilla.ttf",
-            "Arimo-Regular.ttf",
-        ]
-        .iter()
-        .map(|f| content.join(f))
-        .collect();
-        let mut scripts: Vec<std::path::PathBuf> = std::fs::read_dir(&content)
-            .map(|d| {
-                d.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("NotoSans") || n.starts_with("NotoNaskh"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        scripts.sort();
-        files.extend(scripts);
-
+        let mut files = Vec::new();
         let studio_root = rustudio_core::default_scripts::studio_dir().or_else(|| {
             let c = rustudio_core::assets::content_dir();
             std::fs::canonicalize(&c)
@@ -3320,7 +3309,7 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
             }
             files.push(p);
         }
-        let _ = has_cjk;
+
         for p in &files {
             if let Ok(b) = std::fs::read(p) {
                 if !b.is_empty() {
@@ -3330,6 +3319,11 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
         }
     }
 
+    if let Some(bytes) = crate::fallback::loaded_cjk().or_else(|| {
+        if has_cjk { None } else { crate::fallback::cached_cjk() }
+    }) {
+        out.push(bytes);
+    }
     let leaked: &'static [&'static [u8]] = Box::leak(out.into_boxed_slice());
     if let Ok(mut guard) = CACHE.lock() {
         *guard = Some((vfs_gen, studio_ready, leaked));
@@ -5840,6 +5834,7 @@ pub(super) fn text_fonts_changed() {
 /// `rbx:*` family references from `TEXT_FACES` and signals `Gui::family` to
 /// re-register dynamic Roblox fonts on the next frame.
 pub(super) fn text_fonts_reset() {
+    *STANDALONE_FONTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     FONT_RESET_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     {
         let mut m = TEXT_FACES.lock().unwrap_or_else(|e| e.into_inner());

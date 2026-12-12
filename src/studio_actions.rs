@@ -117,7 +117,7 @@ impl Editor {
         match a {
             "new" | "open" | "open_roblox" | "open_folder" | "close_place" => (edit, None),
             "import_model" => (true, None),
-            "export_obj" | "export_gltf" => (edit && sel, None),
+            "export_obj" | "export_gltf" | "export_bundle" => (edit && sel, None),
             "import_3d" => {
                 if self.builtin_tools.plugins_enabled {
                     let (on, chk) = self.builtin_button_state("AssetImporter", Some("Mesh Importer"), Some("Import"));
@@ -189,7 +189,7 @@ impl Editor {
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID),
                 None,
             ),
-            "about" | "exit" | "studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
+            "about" | "exit" | "beta_features" | "studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
             "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
             "auto_saves" => (!cfg!(target_arch = "wasm32"), Some(self.autosave.browser_open)),
@@ -261,6 +261,8 @@ impl Editor {
             }
             "lock_tool" => (edit, Some(self.tool == Tool::Lock)),
             "unlock_all" | "select_all" => (true, None),
+            "desktop_layout" => (true, None),
+            "collapse_ribbon" => (true, Some(self.ui.space.collapsed())),
             "zoom_in" | "zoom_out" | "zoom_reset" => (true, None),
             "full_screen" => if crate::viewport_fullscreen::supported() {
                 (!self.start.visible, Some(self.viewport_fullscreen.active()))
@@ -544,6 +546,7 @@ impl Editor {
             }
             "import_model" => self.insert_from_file(),
             "export_obj" => self.export_obj_selection(),
+            "export_bundle" => self.export_bundle(),
             "export_gltf" => self.export_gltf_selection(),
             "import_3d" => {
                 let (plugin_ready, _) = if self.builtin_tools.plugins_enabled {
@@ -643,6 +646,7 @@ impl Editor {
                 }
             }
             "auto_saves" => self.autosave.open_browser(),
+            "beta_features" => self.ui.beta_features = Some(crate::beta_features::Dialog::open()),
             "studio_settings" => self.ui.studio_settings.open = true,
             "customize_shortcuts" => self.plugin_bar.shortcuts.open = true,
             "customize_theme" => self.ui.theme_customizer.open_for_active(),
@@ -731,6 +735,9 @@ impl Editor {
                     self.exec_script_edit_action(ctx, sr, "select_all");
                     return;
                 }
+                if self.explorer.focused && self.select_explorer_results() {
+                    return;
+                }
                 // Studio: everything directly in Workspace but the camera and terrain.
                 if let Some(ws) = self.game.doc.workspace() {
                     let kids: Vec<Ref> = self.game
@@ -773,6 +780,8 @@ impl Editor {
                     self.ui.layout_dirty = true;
                 }
             }
+            "desktop_layout" => self.ui.space.dialog = true,
+            "collapse_ribbon" => self.ui.space.pick_tab(self.ui.tab, self.ui.tab),
             "full_screen" => {
                 if crate::viewport_fullscreen::supported() {
                     self.toggle_viewport_fullscreen(ctx);
@@ -816,7 +825,7 @@ impl Editor {
                 }
             }
             "clip_editor" => {
-                // Immediately release BeeAnimate before opening Clip Editor so the two
+                // Immediately release Clip Editor Plus before opening Clip Editor so the two
                 // animators never overlap even for a single tick.
                 if self.capability_state("bee_animate").1 == Some(true) {
                     self.release_anim_editor_for_play();
@@ -825,7 +834,7 @@ impl Editor {
                 self.trigger_capability("clip_editor");
             }
             "bee_animate" => {
-                // Immediately release Clip Editor before opening BeeAnimate so the two
+                // Immediately release Clip Editor before opening Clip Editor Plus so the two
                 // animators never overlap even for a single tick.
                 if self.capability_state("clip_editor").1 == Some(true) {
                     self.release_anim_editor_for_play();
@@ -1463,6 +1472,14 @@ impl Editor {
         self.switch_to_viewport = true;
     }
 
+    /// The editor caption and the OS window title share the unsaved indicator.
+    pub(crate) fn place_caption(&self, details: &str) -> String {
+        let doc = &self.game.doc;
+        let name = if doc.title.is_empty() { "Untitled" } else { &doc.title };
+        let dirty = if doc.dirty() { "• " } else { "" };
+        format!("{dirty}{name}{details} - Rustudio")
+    }
+
     /// The menu bar: Studio's menus in Studio's order.
     /// Returns `(button_rect, popup_id, was_open_before_click)` for touch hitbox extension.
     pub fn studio_menu_bar(&mut self, ui: &mut egui::Ui) -> Vec<(egui::Rect, egui::Id, bool)> {
@@ -1474,14 +1491,9 @@ impl Editor {
             if touch_mode {
                 // Give top menu items genuine touch-sized padding directly on
                 // the MenuButton widgets (instead of a competing overlay area).
-                ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
+                ui.spacing_mut().button_padding = egui::vec2(7.0, if self.ui.space.compact { 2.0 } else { 4.0 });
                 ui.spacing_mut().item_spacing.x = 3.0;
-                // Keep "File" clear of rounded phone corners and display cutouts
-                // with a compact, corner-safe Rustudio emblem badge on the left.
-                // Note: `Panel::top("menu")` already applies the left cutout margin.
-                let safe_left = crate::android_bridge::safe_insets_for(&ctx)[0];
-                let corner_pad = if safe_left > 0.0 { 4.0 } else { 10.0 };
-                ui.add_space(corner_pad);
+                // The panel handles cutouts. The logo itself offsets File from the edge.
                 let (badge_r, badge_resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
                 if crate::christmas::is_active() {
                     let strip_left = ctx.content_rect().left() + 4.0;
@@ -1510,8 +1522,7 @@ impl Editor {
                 if badge_resp.hovered() {
                     ui.painter().rect_filled(badge_r, 5.0, theme::hover_bg());
                 }
-                let logo_r = egui::Rect::from_center_size(badge_r.center(), egui::vec2(14.0, 14.0));
-                crate::icons::paint_logo(ui.painter(), logo_r);
+                crate::icons::paint_menu_logo(ui.painter(), badge_r);
                 if badge_resp.clicked() {
                     crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                     if crate::christmas::is_active() {
@@ -1523,6 +1534,11 @@ impl Editor {
                 let (sep_r, _) = ui.allocate_exact_size(egui::vec2(1.0, 12.0), egui::Sense::hover());
                 ui.painter().rect_filled(sep_r, 0.5, theme::text_dim().gamma_multiply(0.35));
                 ui.add_space(2.0);
+            } else {
+                // Studio's desktop title bar is 32 px including the frame margins.
+                ui.spacing_mut().button_padding.x = 7.0;
+                let (badge, _) = ui.allocate_exact_size(egui::vec2(20.0, 28.0), Sense::hover());
+                crate::icons::paint_menu_logo(ui.painter(), badge);
             }
             for (title, items) in MENUS {
                 let expected_popup_id = ui.next_auto_id().with("popup");
@@ -1549,8 +1565,11 @@ impl Editor {
                     touch_hits.push((r.response.rect, popup_id, was_open));
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dirty = if self.game.doc.dirty() { " •" } else { "" };
+            let (title_rect, close) = crate::window_chrome::caption_rect(ui);
+            if close {
+                chosen = Some("exit".into());
+            }
+            if title_rect.width() > 0.0 {
                 #[cfg(not(target_arch = "wasm32"))]
                 let cloud = match &self.game.doc.cloud {
                     Some(o) => {
@@ -1577,20 +1596,14 @@ impl Editor {
                 };
                 #[cfg(target_arch = "wasm32")]
                 let cloud = String::new();
-                let r = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{}{dirty}{cloud}", self.game.doc.title))
-                            .color(theme::text_dim()),
-                    )
-                    .truncate(),
-                );
+                let r = crate::window_chrome::caption(ui, title_rect, self.place_caption(&cloud));
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some((_, s)) = self.cloud.status.as_ref().filter(|_| self.game.doc.cloud.is_some()) {
                     r.on_hover_text(s.describe());
                 }
                 #[cfg(target_arch = "wasm32")]
                 let _ = r;
-            });
+            }
         });
         if let Some(a) = chosen {
             self.ui_action(&ctx, &a);
@@ -1598,7 +1611,7 @@ impl Editor {
         touch_hits
     }
 
-    fn menu_items(&mut self, ui: &mut egui::Ui, items: &'static [M], chosen: &mut Option<String>) {
+    pub(crate) fn menu_items(&mut self, ui: &mut egui::Ui, items: &'static [M], chosen: &mut Option<String>) {
         let (col, w) = menu_metrics(ui, items, &mut self.ui.shortcuts);
         ui.set_width(w);
         for m in items {
@@ -1687,6 +1700,9 @@ impl Editor {
             crate::studio_settings::set_live([instances, players, models, 0]);
         }
         self.ui.studio_settings.ui(ctx);
+        if self.ui.beta_features.as_mut().is_some_and(|dialog| dialog.show(ctx)) {
+            self.ui.beta_features = None;
+        }
         if std::mem::take(&mut self.ui.studio_settings.open_debug_report_requested) {
             self.ui.debug_report.open_dialog(false);
         }
@@ -1795,7 +1811,7 @@ impl Editor {
             let tab = Tab::Addon(crate::addons::intern_panel_id(&panel_id));
             self.ui.panel_requests.push((tab, Some(true)));
         }
-        if self.game.doc.selection != prev_sel {
+        if self.game.doc.selection != prev_sel && rustudio_core::rustudio_settings::explorer_expand_selection() {
             if let Some(&first) = self.game.doc.selection.first() {
                 self.explorer.expand_ancestors(&self.game.doc, first);
                 self.explorer.scroll_to = Some(first);
@@ -2012,7 +2028,14 @@ impl Editor {
                                 ui.end_row();
 
                                 ui.label(RichText::new("Credits").small().strong().color(theme::text_dim()));
-                                ui.label(RichText::new("Third-party notices & licenses in CREDITS.md").small().color(theme::text()));
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("Third-party notices & licenses in CREDITS.md").small().color(theme::text()));
+                                    ui.collapsing("Font licenses", |ui| {
+                                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                            ui.label(rustudio_engine::fallback::FONT_NOTICES);
+                                        });
+                                    });
+                                });
                                 ui.end_row();
                             });
                     });

@@ -1759,6 +1759,10 @@ impl VirtualMousePad {
     /// [`Order::Tooltip`] (above other UI overlays, below the [`Order::Debug`]
     /// virtual cursor).
     pub fn show(&mut self, ctx: &egui::Context, safe_rect: Rect, kb_open: bool) {
+        self.show_with_pill_bounds(ctx, safe_rect, kb_open, safe_rect);
+    }
+
+    pub(crate) fn show_with_pill_bounds(&mut self, ctx: &egui::Context, safe_rect: Rect, kb_open: bool, pill_bounds: Rect) {
         self.sync_mode(rs::mobile_ui());
         if rs::take_virtual_mouse_reset() {
             self.pos = None;
@@ -1829,6 +1833,15 @@ impl VirtualMousePad {
 
             let center_x = clamped_pos.x + pad_size.x * 0.5;
             let dock_right = center_x >= inset_rect.center().x;
+            // Dock the restore button inside the 3D view without moving or
+            // resizing the user's expanded touchpad when a panel is resized.
+            let viewport = inset_rect.intersect(pill_bounds);
+            let inset_rect = if viewport.width() >= PILL_SIZE.x + 2.0 * PAD_MARGIN
+                && viewport.height() >= PILL_SIZE.y + 2.0 * PAD_MARGIN {
+                viewport
+            } else {
+                inset_rect
+            };
             let edge_margin = 8.0;
             let pill_x = if dock_right {
                 (inset_rect.max.x - PILL_SIZE.x - edge_margin).max(inset_rect.min.x + edge_margin)
@@ -2288,6 +2301,25 @@ mod tests {
         vm.process_touches(ctx, &mut raw, false);
         before_frame(ctx, &mut raw);
         raw
+    }
+
+    #[test]
+    fn collapsed_pill_avoids_side_docks_without_changing_pad_layout() {
+        let _g = begin_test();
+        let ctx = test_ctx();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(926., 428.));
+        let viewport = Rect::from_min_max(Pos2::new(300., 96.), Pos2::new(730., 398.));
+        let mut vm = VirtualMousePad::new();
+        vm.collapsed = true;
+        for x in [10., 545.] {
+            let pos = Pos2::new(x, 105.);
+            vm.pos = Some(pos);
+            let raw = RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| vm.show_with_pill_bounds(ui.ctx(), screen, false, viewport));
+            output.textures_delta.clear();
+            assert!(viewport.contains_rect(vm.pill_rect().unwrap()));
+            assert_eq!(vm.pos, Some(pos));
+        }
     }
 
     #[test]

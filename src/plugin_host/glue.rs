@@ -156,6 +156,9 @@ impl Editor {
         for req in reqs {
             match req {
                 NativePluginRequest::Log(level, msg) => self.push_log(level, msg),
+                NativePluginRequest::AnimationFragment(hit) => self.run_animation_fragment(hit),
+                NativePluginRequest::PreviewSounds(sounds) => self.edit_audio_with_previews(sounds),
+                NativePluginRequest::OpenScript(r) => self.open_script.push(r),
                 NativePluginRequest::Select(refs) => self.select(refs),
                 NativePluginRequest::OpenFileDialog {
                     tag,
@@ -195,6 +198,70 @@ impl Editor {
                     self.run_command_bar_luau(&code);
                 }
             }
+        }
+    }
+
+    pub(crate) fn run_animation_fragment(&mut self, hit: crate::anim_editor::event_preview::Invocation) {
+        use rustudio_player::luau_eval;
+        if self.game.is_playing() || self.place_loading() || !self.game.doc.exists(hit.rig) {
+            return;
+        }
+        self.command_eval_seq = self.command_eval_seq.wrapping_add(1);
+        let id = (1u64 << 62) | self.command_eval_seq;
+        let seconds = hit.tick as f64 / crate::anim_editor::constants::TICK_FREQUENCY as f64;
+        let label = format!("=Clip Editor+ [{}]", hit.name);
+        let result = self.plugins.with_edit_vm(&mut self.game.doc, |rt| {
+            luau_eval::start_with_env(
+                &rt.lua, if hit.module.is_some() {
+                    r#"local clip = cache.clip
+                    if not clip then
+                        clip = loadClip()
+                        cache.clip = clip
+                    end
+                    return clip.Fragments[name](rig, name, parameter, frame, seconds, reverse, scrub, testing, nil)"#
+                } else { &hit.source }, id, rustudio_engine::runtime::security::GAME, &label,
+                |env| {
+                    if let Some(module) = hit.module {
+                        // A separate Edit cache keeps shared locals alive between markers.
+                        // Never reuse a gameplay require result or cache unsaved tests.
+                        let key = format!("BeeAnimate/{module}");
+                        let digest = blake3::hash(hit.source.as_bytes()).to_hex().to_string();
+                        let cache = rt.lua.named_registry_value::<Option<mlua::Table>>(&key)?
+                            .filter(|t| !hit.testing && t.raw_get::<String>("digest").ok().as_ref() == Some(&digest))
+                            .unwrap_or(rt.lua.create_table()?);
+                        if cache.raw_get::<mlua::Value>("clip")?.is_nil() {
+                            let globals = rustudio_engine::globals_parity::new_env(&rt.lua, Some(rt.inst(module)))?;
+                            let loader = rt.lua.load(&hit.source).set_name(&label).set_environment(globals).into_function()?;
+                            env.raw_set("loadClip",loader)?;
+                            cache.raw_set("digest",digest)?;
+                            if !hit.testing {rt.lua.set_named_registry_value(&key,cache.clone())?;}
+                        }
+                        env.raw_set("cache",cache)?;
+                    }
+                    env.raw_set("rig", rt.inst(hit.rig))?;
+                    env.raw_set("name", hit.name.as_str())?;
+                    env.raw_set("parameter", hit.parameter.as_str())?;
+                    env.raw_set("seconds", seconds)?;
+                    env.raw_set("frame", (seconds * hit.fps as f64).round() as i32)?;
+                    env.raw_set("reverse", hit.reverse)?;
+                    env.raw_set("scrub", hit.scrub)?;
+                    env.raw_set("testing", hit.testing)
+                },
+            )?;
+            rt.dispatch();
+            Ok::<_,String>(luau_eval::poll(&rt.lua, id))
+        });
+        self.edit_audio_tick();
+        self.plugin_output();
+        match result {
+            Ok(Ok(Some(value))) => {
+                if let Some(message) = value.get("error").and_then(|v| v.as_str()) {
+                    self.push_log(Level::Error, message.to_owned());
+                }
+                self.game.doc.commit_pending_script_changes("Clip Editor+ event");
+            }
+            Ok(Ok(None)) => self.command_evals.push((None, id)),
+            Ok(Err(e)) | Err(e) => self.push_log(Level::Error, format!("Clip Editor+ [{}] {e}",hit.name)),
         }
     }
 
@@ -376,6 +443,15 @@ impl Editor {
                 interactive,
                 requests: &mut r,
             };
+            #[cfg(not(target_arch = "wasm32"))]
+            if hosted.widget_open && hosted.meta.id == crate::bee_animate::PLUGIN_ID {
+                if let Some(bee) = hosted.plugin.as_any_mut().downcast_mut::<crate::bee_animate::BeeAnimatePlugin>() {
+                    let file = self.project.as_ref().map(|p| &p.file);
+                    if bee.project_file.as_ref() != file {
+                        bee.project_file = file.cloned();
+                    }
+                }
+            }
             if hosted.widget_open != hosted.last_notified_open {
                 hosted.last_notified_open = hosted.widget_open;
                 if hosted.widget_open {
@@ -426,9 +502,7 @@ impl Editor {
                 .as_any_mut()
                 .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
             {
-                if p.inner.state.active || p.inner.state.rig_cache.root_ref.is_some() {
-                    p.release(&mut self.game.doc);
-                }
+                p.suspend(&mut self.game.doc, &mut self.game.cam);
             }
         }
         self.game.doc.clear_all_visual_poses();
@@ -475,6 +549,10 @@ impl Editor {
                         &mut self.game.doc,
                         &p.extras.props,
                     );
+                    for actor in &p.project.actors {
+                        crate::anim_editor::rig::reset_rig_pose(&mut self.game.doc, &actor.editor.state.rig_cache);
+                        crate::bee_animate::extras::reset_animated_props(&mut self.game.doc, &actor.props);
+                    }
                     had_bee_rig = true;
                 }
             }
@@ -835,10 +913,15 @@ impl Editor {
     /// Steps Edit-mode audio loading, `PlayLocalSound`, and Properties-panel
     /// preview playback, bridging incremental DOM edits and Edit VM requests.
     pub fn edit_audio_tick(&mut self) {
+        self.edit_audio_with_previews(Vec::new());
+    }
+
+    fn edit_audio_with_previews(&mut self, sounds: Vec<rbx_dom_weak::types::Ref>) {
         if self.game.play.is_some() || self.place_loading() {
             return;
         }
-        let (cmds, seeks, listener) = self.plugins.take_edit_audio_requests();
+        let (mut cmds, seeks, listener) = self.plugins.take_edit_audio_requests();
+        cmds.extend(sounds.into_iter().map(|r| (r, rustudio_engine::runtime::ext::SoundCmd::PlayLocal)));
         let events = self.game.edit_audio_tick(cmds, seeks, listener);
         self.plugins.sync_edit_audio_to_vm(&self.game.edit_audio.lengths);
         self.plugins.deliver_edit_audio_events(&mut self.game.doc, &events);

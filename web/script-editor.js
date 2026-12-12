@@ -45,6 +45,33 @@
   const BLOCK_OPEN_RE = /\b(then|do|else|repeat)\s*$|\bfunction\b[^)]*\)\s*$|[\{\(]\s*$/;
   const STYLE_ID = "rsw-script-overlay-style";
 
+  // The canvas is below the editor. Cut a hole for its dialog without
+  // replacing the scrolled textarea or changing the zoom wrapper's layout.
+  function syncColorDialog(root, dialog, width, height) {
+    if (!dialog) {
+      if (root.inert) {
+        root.inert = false;
+        root.style.clipPath = "";
+        root.style.removeProperty("--rsw-dialog-scrim");
+      }
+      return;
+    }
+    const { left, top, right, bottom, radius: r } = dialog;
+    const outer = `M0 0 H${width} V${height} H0 Z`;
+    const hole = [
+      `M${left+r} ${top} H${right-r} Q${right} ${top} ${right} ${top+r}`,
+      `V${bottom-r} Q${right} ${bottom} ${right-r} ${bottom}`,
+      `H${left+r} Q${left} ${bottom} ${left} ${bottom-r}`,
+      `V${top+r} Q${left} ${top} ${left+r} ${top} Z`,
+    ].join(" ");
+    if (!root.inert) {
+      if (root.contains(document.activeElement)) document.activeElement.blur();
+      root.inert = true;
+    }
+    root.style.clipPath = `path(evenodd, "${outer} ${hole}")`;
+    root.style.setProperty("--rsw-dialog-scrim", dialog.scrim || "transparent");
+  }
+
   function injectStyles() {
     if (document.getElementById(STYLE_ID)) return;
     const style = document.createElement("style");
@@ -76,6 +103,16 @@
 #rsw-script-overlay.rsw-occluded {
   opacity: 0 !important;
   pointer-events: none !important;
+}
+#rsw-script-overlay[inert] {
+  pointer-events: none !important;
+}
+#rsw-script-overlay[inert]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 100;
+  background: var(--rsw-dialog-scrim, transparent);
 }
 .rsw-se-zoom-wrap {
   display: flex;
@@ -1450,6 +1487,8 @@
         const top = cr.top + (cfg.y || 0);
         const width = Math.max(0, cfg.w || 0);
         const height = Math.max(0, cfg.h || 0);
+
+        syncColorDialog(root, cfg.colorDialog, width, height);
 
         const desiredFont = Math.max(8, Math.min(48, cfg.fontPx || 14));
         // On iOS Safari, focusing a <textarea> with computed font-size < 16px

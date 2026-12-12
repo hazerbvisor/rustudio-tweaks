@@ -764,6 +764,8 @@ impl AnimationEditorPlugin {
             Ok(data) => {
                 ops::load_animation_data(&mut self.state, data);
                 self.state.active_clip_ref = Some(anim_ref);
+                // Loading a saved clip is not an edit. Keep recovery/imports dirty.
+                self.state.is_dirty = false;
                 self.step_rig(doc);
             }
             Err(e) => {
@@ -835,6 +837,15 @@ impl AnimationEditorPlugin {
             }
             MenuCommand::SaveAs(name) => {
                 if let Some(data) = self.state.animation_data.as_mut() {
+                    if data.metadata.name != name {
+                        if let Some(p) = self.state.event_preview.as_mut() {
+                            // Keep the source but give this copy an independent module.
+                            data.metadata.guid = crate::anim_editor::model::generate_guid();
+                            let source = std::mem::take(&mut p.link.source);
+                            p.link = Default::default();
+                            p.link.source = source;
+                        }
+                    }
                     data.metadata.name = name.clone();
                 }
                 if let Some(data) = self.state.animation_data.clone() {

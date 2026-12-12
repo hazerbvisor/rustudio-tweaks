@@ -584,6 +584,9 @@ pub fn show_timeline_header(
                 .clamp(metrics.start_tick, metrics.end_tick);
             let snapped = snap_scrubber_tick(state, raw, metrics);
             if snapped != state.playback.playhead {
+                if let Some(p) = &mut state.event_preview {
+                    p.scrub(state.playback.playhead, snapped);
+                }
                 set_playhead(state, snapped);
                 playhead_changed = true;
             }

@@ -1,5 +1,13 @@
 //! Everything related to text, fonts, text layout, cursors etc.
 
+// Let the host fetch a missing script font without retaining any user text.
+static MISSING_CJK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a CJK character failed font resolution since the previous check.
+pub fn take_missing_cjk() -> bool {
+    MISSING_CJK.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 mod bidi;
 pub mod cursor;
 mod font;

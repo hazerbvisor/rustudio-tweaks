@@ -15,6 +15,14 @@ session, downloads, publishing) and `crates/rustudio-net` (Team Create /
 network protocol). Crates in `vendor/` are third-party; change them only
 when there is no way around it.
 
+### iPhone and iPad on Linux
+
+Run `./tools/ios/bundle-linux.sh` from this repository. It prints the verified
+unsigned IPA path under `target/ios-linux/`. Keep that directory for cached
+rebuilds. See
+[tools/ios/README.md](tools/ios/README.md) for prerequisites, validation and
+signing. The separate `tools/ios/bundle.sh` uses macOS and Xcode.
+
 ## Seeing a change work
 
 Unit tests don't cover how things look or feel. rustudio has its own harness

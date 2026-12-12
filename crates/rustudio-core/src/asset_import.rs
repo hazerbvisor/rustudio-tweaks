@@ -1522,6 +1522,7 @@ fn read_sibling_file(base_dir: Option<&Path>, raw_rel: &str) -> Option<Vec<u8>> 
 /// exported directly (e.g. `.ogg`/`.mp3`/`.wav`, `.png`/`.jpg`, `.mesh`, `.rbxm`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportableAsset {
+    pub property: &'static str,
     pub menu_label: &'static str,
     pub uri: String,
     pub stem: String,
@@ -1546,6 +1547,12 @@ pub fn detect_asset_extension(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         return Some("wav");
     }
+    if bytes.starts_with(b"\x1a\x45\xdf\xa3") && bytes.windows(4).take(64).any(|w| w == b"webm") {
+        return Some("webm");
+    }
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return Some("mp4");
+    }
     if bytes.starts_with(b"OggS") {
         return Some("ogg");
     }
@@ -1564,6 +1571,13 @@ pub fn detect_asset_extension(bytes: &[u8]) -> Option<&'static str> {
     if trimmed.starts_with(b"<roblox") {
         return Some("rbxmx");
     }
+    // Local OBJ imports keep the original text, including comments and material lines.
+    let prefix = &bytes[..bytes.len().min(8192)];
+    if prefix.split(|&b| b == b'\n').any(|line| line.starts_with(b"v ") || line.starts_with(b"v\t"))
+        && std::str::from_utf8(prefix).is_ok()
+    {
+        return Some("obj");
+    }
     if bytes.starts_with(b"version ") {
         return Some("mesh");
     }
@@ -1579,52 +1593,87 @@ pub fn detect_asset_extension(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Returns the primary raw asset file exportable from instance `r`, if any.
-pub fn exportable_asset_of(doc: &doc::Document, r: Ref) -> Option<ExportableAsset> {
-    let inst = doc.dom.get_by_ref(r)?;
-    let stem = {
-        let s: String = inst
-            .name
-            .trim()
-            .chars()
+/// Available source files, with legacy and Content aliases grouped into one choice.
+pub fn exportable_assets_of(doc: &doc::Document, r: Ref) -> Vec<ExportableAsset> {
+    let mut files = Vec::new();
+    let Some(inst) = doc.dom.get_by_ref(r) else { return files };
+    let class = inst.class.as_str();
+    let mut add = |label, ext, image, keys: &'static [&'static str]| {
+        let Some(uri) = keys.iter().find_map(|key| {
+            doc::content_string(inst.properties.get(&doc::key(key)).cloned())
+        }) else { return };
+        let mut stem: String = inst.name.trim().chars().take(100)
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
             .collect();
-        if s.is_empty() { inst.class.to_string() } else { s }
+        if stem.is_empty() { stem = class.to_owned(); }
+        files.push(ExportableAsset {
+            menu_label: label, uri, stem, default_ext: ext, unwrap_decal: image, property: keys[0],
+        });
     };
-    let prop_uri = |keys: &[&str]| -> Option<String> {
-        for k in keys {
-            if let Some(u) = doc::content_string(doc.prop(r, k)) {
-                let u = u.trim();
-                if !u.is_empty() {
-                    return Some(u.to_string());
-                }
+    macro_rules! image {
+        ($label:literal, $($key:literal),+) => {
+            add(concat!("Export ", $label, "…"), "png", true, &[$($key),+])
+        };
+    }
+    match class {
+        "Sound" => add("Export Audio…", "ogg", false, &["SoundId", "AudioContent"]),
+        "AudioPlayer" => add("Export Audio…", "ogg", false, &["Asset", "AudioContent", "AssetId"]),
+        "Animation" => add("Export Animation…", "rbxm", false, &["AnimationId", "AnimationContent"]),
+        "VideoFrame" => add("Export Video…", "mp4", false, &["Video", "VideoContent"]),
+        "MeshPart" | "SpecialMesh" | "FileMesh" | "CharacterMesh" => {
+            add("Export Raw Mesh…", "mesh", false, &["MeshId", "MeshContent"]);
+            if class == "CharacterMesh" {
+                image!("Base Texture", "BaseTextureContent");
+                image!("Overlay Texture", "OverlayTextureContent");
+            } else {
+                image!("Mesh Texture", "TextureID", "TextureId", "TextureContent");
             }
         }
-        None
-    };
-    let (menu_label, uri, default_ext, unwrap_decal) = match inst.class.as_str() {
-        "Sound" => ("Export Audio…", prop_uri(&["SoundId", "AudioContent"])?, "ogg", false),
-        "AudioPlayer" => ("Export Audio…", prop_uri(&["Asset", "AssetId"])?, "ogg", false),
-        "Decal" | "Texture" => ("Export Image…", prop_uri(&["Texture", "TextureContent"])?, "png", true),
-        "ImageLabel" | "ImageButton" => ("Export Image…", prop_uri(&["Image", "ImageContent"])?, "png", true),
-        "SurfaceAppearance" => (
-            "Export ColorMap…",
-            prop_uri(&["ColorMap", "ColorMapContent"])?,
-            "png",
-            true,
-        ),
-        "MeshPart" => ("Export Raw Mesh (.mesh)…", prop_uri(&["MeshId", "MeshContent"])?, "mesh", false),
-        "SpecialMesh" | "FileMesh" => ("Export Raw Mesh (.mesh)…", prop_uri(&["MeshId"])?, "mesh", false),
-        "Animation" => ("Export Animation (.rbxm)…", prop_uri(&["AnimationId"])?, "rbxm", false),
-        _ => return None,
-    };
-    Some(ExportableAsset {
-        menu_label,
-        uri,
-        stem,
-        default_ext,
-        unwrap_decal,
-    })
+        "Decal" | "Texture" | "SurfaceAppearance" | "MaterialVariant" => {
+            if matches!(class, "Decal" | "Texture") {
+                image!("Image", "Texture", "TextureContent", "ColorMap", "ColorMapContent");
+            } else {
+                image!("Color Map", "ColorMap", "ColorMapContent");
+            }
+            image!("Normal Map", "NormalMap", "NormalMapContent");
+            image!("Metalness Map", "MetalnessMap", "MetalnessMapContent");
+            image!("Roughness Map", "RoughnessMap", "RoughnessMapContent");
+            image!("Emissive Mask", "EmissiveMaskContent");
+        }
+        "ImageLabel" | "ImageButton" => {
+            image!("Image", "Image", "ImageContent");
+            if class == "ImageButton" {
+                image!("Hover Image", "HoverImage", "HoverImageContent");
+                image!("Pressed Image", "PressedImage", "PressedImageContent");
+            }
+        }
+        "ParticleEmitter" | "Beam" | "Trail" => image!("Texture", "Texture", "TextureContent"),
+        "Shirt" => image!("Shirt Template", "ShirtTemplate", "ShirtTemplateContent"),
+        "Pants" => image!("Pants Template", "PantsTemplate", "PantsTemplateContent"),
+        "ShirtGraphic" => image!("Graphic", "Graphic", "TextureContent"),
+        "Sky" => {
+            image!("Sky Back", "SkyboxBk", "SkyboxBackContent");
+            image!("Sky Down", "SkyboxDn", "SkyboxDownContent");
+            image!("Sky Front", "SkyboxFt", "SkyboxFrontContent");
+            image!("Sky Left", "SkyboxLf", "SkyboxLeftContent");
+            image!("Sky Right", "SkyboxRt", "SkyboxRightContent");
+            image!("Sky Up", "SkyboxUp", "SkyboxUpContent");
+            image!("Sun", "SunTextureId", "SunTextureContent");
+            image!("Moon", "MoonTextureId", "MoonTextureContent");
+        }
+        _ => {}
+    }
+    if files.len() > 1 {
+        for file in &mut files {
+            file.stem.push('_');
+            file.stem.push_str(file.property);
+        }
+    }
+    files
+}
+
+pub fn exportable_asset_of(doc: &doc::Document, r: Ref) -> Option<ExportableAsset> {
+    exportable_assets_of(doc, r).into_iter().next()
 }
 
 /// Resolves the raw bytes for an exportable asset URI. When `unwrap_decal` is
@@ -1637,8 +1686,22 @@ pub fn resolve_exportable_asset_bytes(
     unwrap_decal: bool,
     fetch_remote: bool,
 ) -> Result<Vec<u8>, String> {
+    resolve_asset(uri, doc_dir, unwrap_decal, fetch_remote, false)
+}
+
+/// Batch export follows references the user did not individually select. Apply
+/// the local content restrictions to every hop, including decal redirects.
+pub fn resolve_bundle_asset(
+    asset: &ExportableAsset, doc_dir: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    resolve_asset(&asset.uri, doc_dir, asset.unwrap_decal, cfg!(not(target_arch = "wasm32")), true)
+}
+
+fn resolve_asset(
+    uri: &str, doc_dir: Option<&Path>, unwrap_decal: bool, fetch_remote: bool, batch: bool,
+) -> Result<Vec<u8>, String> {
     let fetch_one = |u: &str| -> Result<std::sync::Arc<Vec<u8>>, String> {
-        if !assets::place_content_ok(u) {
+        if !assets::place_content_ok(u) || (batch && !assets::place_content_allowed(u, true)) {
             return Err(format!("Asset access denied: {u}"));
         }
         if let Some(b) = assets::generated(u) {

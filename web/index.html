@@ -1209,6 +1209,7 @@
       let pending = [];
       let totalSent = 0;
       let noisySent = 0;
+      let criticalBudget = 32;
       let flushTimer = 0;
       let remoteOk = true;
       let hooksInstalled = false;
@@ -1224,6 +1225,7 @@
 
       const scrub = (s) =>
         String(s ?? "")
+          .replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/gi, "$1[REDACTED]")
           .replace(/\.ROBLOSECURITY=[^\s;"']+/gi, ".ROBLOSECURITY=[REDACTED]")
           .replace(/_\|WARNING:-DO-NOT-SHARE-THIS[^\s"'&;]+/g, "[REDACTED_ROBLOSECURITY]")
           .replace(/(authorization\s*:\s*bearer\s+)[^\s;"',]+/gi, "$1[REDACTED]")
@@ -1267,9 +1269,15 @@
         if (!enabled) return;
         const clean = scrub(msg).replace(/\s+/g, " ").trim().slice(0, 1400);
         if (!clean) return;
-        const line = `[${sid}] [${level}] ${clean}`;
+        const line = `[${sid}] [${level}] t=+${Math.round(performance.now())}ms ${clean}`;
         ring.push(`${new Date().toISOString()} ${line}`);
         if (ring.length > MAX_LINES) ring.shift();
+        // Reserve delivery for crash evidence even after the ordinary log fills.
+        if (totalSent >= MAX_REMOTE_LINES && urgent && criticalBudget > 0 && remoteOk &&
+            !["ptr", "perf", "info", "log", "warn"].includes(level)) {
+          criticalBudget--;
+          sendBatch(line, true);
+        }
         if (totalSent < MAX_REMOTE_LINES && remoteOk) {
           const isNoisy = level === "ptr" || level === "perf";
           if (isNoisy) {
@@ -1297,7 +1305,7 @@
         const isMobGpu = typeof window.__rswIsMobileGpu === "function" && window.__rswIsMobileGpu();
         record(
           "boot",
-          `platform=web build=${buildName} gpu=${!!navigator.gpu} webgl2=${glInfo} xbox=${isXbox} mobgpu=${isMobGpu} sid=${sid} dpr=${window.devicePixelRatio} vp=${innerWidth}x${innerHeight} scr=${screen.width}x${screen.height} ua=${navigator.userAgent}`,
+          `platform=web diagnostics=2 build=${buildName} gpu=${!!navigator.gpu} webgl2=${glInfo} xbox=${isXbox} mobgpu=${isMobGpu} sid=${sid} dpr=${window.devicePixelRatio} vp=${innerWidth}x${innerHeight} scr=${screen.width}x${screen.height} ua=${navigator.userAgent}`,
           true
         );
       };
@@ -1315,6 +1323,58 @@
       let lastMemSnap = { wasm: -1, buf: -1, tex: -1 };
       let memTimer = 0;
       let fpsRafId = 0;
+
+      // A browser process can disappear without firing any shutdown callbacks.
+      // Keep one small, per-tab checkpoint. No document contents or typed input.
+      const checkpointKey = "rsw.debug.checkpoint.v1";
+      let lastFrame = 0, lastWrite = -Infinity, lastStall = -Infinity;
+      let lastSubmit = 0, submissions = 0, lastAllocWrite = -Infinity;
+      let lastTouch = "-", lastAllocation = "-", lastFault = "", lastStage = "boot";
+      let pageAway = false, storageFailed = false;
+      const forgetCheckpoint = () => {
+        try { sessionStorage.removeItem(checkpointKey); } catch {}
+      };
+      const snapshot = () => {
+        const mb = bytes => Math.round(bytes / 1048576);
+        const cv = document.getElementById("rustudio_canvas");
+        const frameAge = lastFrame ? Math.round(performance.now() - lastFrame) : "?";
+        return `lastStage=${lastStage} submits=${submissions} submitAgeMs=${lastSubmit ? Math.round(performance.now() - lastSubmit) : "?"} visibility=${document.visibilityState} frameAgeMs=${frameAge} ` +
+          `canvas=${cv ? cv.width + "x" + cv.height : "-"} wasmMB=${wasmMem ? mb(wasmMem.buffer.byteLength) : "?"} ` +
+          `gpuBufEstMB=${mb(gpuBufBytes)} gpuTexEstMB=${mb(gpuTexBytes)} lastInput=${lastTouch} lastLargeAlloc=${lastAllocation}`;
+      };
+      const checkpoint = (reason, force = false) => {
+        if (!enabled || pageAway || (!force && performance.now() - lastWrite < 750)) return;
+        lastWrite = performance.now();
+        try {
+          sessionStorage.setItem(checkpointKey, JSON.stringify({
+            sid, tag, at: Date.now(), reason, state: snapshot(), fault: lastFault,
+          }));
+        } catch {
+          if (!storageFailed) record("checkpoint-unavailable", "Tab storage unavailable. Live logging only.", true);
+          storageFailed = true;
+        }
+      };
+      const recover = () => {
+        let saved;
+        try { saved = JSON.parse(sessionStorage.getItem(checkpointKey)); } catch {}
+        forgetCheckpoint();
+        if (!saved || saved.tag !== tag || typeof saved.state !== "string") return;
+        const age = Date.now() - saved.at;
+        if (!(age >= 0 && age < 86400000)) return;
+        const nav = performance.getEntriesByType?.("navigation")?.[0]?.type || "unknown";
+        const detail = saved.reason === "pagehide" ? "pagehide-after-error" : "no-pagehide";
+        record("recovery", `previous=${saved.sid} end=${detail} nav=${nav} discarded=${document.wasDiscarded ?? "unknown"} ageMs=${age} checkpoint=${saved.reason} ${saved.state}`, true);
+        if (saved.fault) record("previous-error", `previous=${saved.sid} ${saved.fault}`, true);
+      };
+      const fault = (kind, message) => {
+        if (!enabled) return;
+        const clean = scrub(message).replace(/\s+/g, " ").trim().slice(0, 1240);
+        // Preserve the first panic even if the runtime later reports "unreachable".
+        if (!lastFault || kind === "panic" || kind === "device-lost") lastFault = `${kind} at=${Date.now()} ${clean}`;
+        checkpoint("error", true);
+        record(kind, clean, true);
+        record("error-state", snapshot(), true);
+      };
 
       const estimateTexBytes = (d) => {
         if (!d || !d.size) return 0;
@@ -1379,7 +1439,12 @@
           const origGrow = WebAssembly.Memory && WebAssembly.Memory.prototype.grow;
           if (origGrow) {
             WebAssembly.Memory.prototype.grow = function (delta) {
-              const r = origGrow.call(this, delta);
+              let r;
+              try { r = origGrow.call(this, delta); }
+              catch (err) {
+                fault("wasm-grow", `pages=${delta} ${fmtArg(err)}`);
+                throw err;
+              }
               if (!wasmMem) wasmMem = this;
               logMem("grow", false);
               return r;
@@ -1404,7 +1469,7 @@
             const key = `${gTag}|${kind}|${msg}`;
             if (seenGpuErr.has(key) || ++gpuErrCount > 40) return;
             seenGpuErr.add(key);
-            record("webgpu", `${gTag} -> ${kind}: ${msg}`, true);
+            fault("webgpu", `${gTag} -> ${kind}: ${msg}`);
           };
 
           if (window.GPU && GPU.prototype && GPU.prototype.requestAdapter) {
@@ -1472,7 +1537,7 @@
                 if (dev.lost && dev.lost.then) {
                   dev.lost.then((info) => {
                     if (enabled && info && info.reason !== "destroyed") {
-                      record("webgpu", `device.lost (${info.reason}): ${info.message || ""}`, true);
+                      fault("device-lost", `reason=${info.reason} ${info.message || ""}`);
                     }
                   });
                 }
@@ -1489,13 +1554,18 @@
               GPUDevice.prototype[name] = function (desc) {
                 if (!enabled) return orig.call(this, desc);
                 this.pushErrorScope("validation");
-                const res = orig.call(this, desc);
-                this.popErrorScope()
-                  .then((err) => {
-                    if (err) logGpuErr(`${name}(${labelFn(desc)})`, err);
-                  })
-                  .catch(() => {});
-                return res;
+                try {
+                  return orig.call(this, desc);
+                } catch (err) {
+                  logGpuErr(name, err);
+                  throw err;
+                } finally {
+                  this.popErrorScope()
+                    .then((err) => {
+                      if (err) logGpuErr(`${name}(${labelFn(desc)})`, err);
+                    })
+                    .catch(() => {});
+                }
               };
             };
             wrapDev("createShaderModule", (d) => (d && d.label) || "?");
@@ -1504,13 +1574,47 @@
             );
             wrapDev("createComputePipeline", (d) => (d && d.label) || "?");
 
+            // Count submissions, not completions. Avoid waiting for GPU work.
+            const queue = window.GPUQueue?.prototype;
+            if (queue?.submit) {
+              const submit = queue.submit;
+              queue.submit = function (commands) {
+                try {
+                  const result = submit.call(this, commands);
+                  if (enabled) {
+                    lastSubmit = performance.now();
+                    submissions++;
+                    lastStage = "submitted";
+                  }
+                  return result;
+                } catch (err) {
+                  fault("gpu-submit", fmtArg(err));
+                  throw err;
+                }
+              };
+            }
+
+            const allocate = (device, create, desc, bytes, kind) => {
+              if (enabled && bytes >= 4 * 1048576) {
+                lastAllocation = `${kind}/${Math.round(bytes / 1024)}KiB@+${Math.round(performance.now())}ms`;
+                if (performance.now() - lastAllocWrite >= 250) {
+                  lastAllocWrite = performance.now();
+                  checkpoint("allocation", true);
+                }
+              }
+              try { return create.call(device, desc); }
+              catch (err) {
+                fault("gpu-allocation", `${kind} bytes=${bytes} ${fmtArg(err)}`);
+                throw err;
+              }
+            };
             const bufSizes = new WeakMap();
             const texSizes = new WeakMap();
             const origCreateBuf = GPUDevice.prototype.createBuffer;
             if (origCreateBuf) {
               GPUDevice.prototype.createBuffer = function (desc) {
-                const res = origCreateBuf.call(this, desc);
                 const sz = (desc && Number(desc.size)) || 0;
+                const res = allocate(this, origCreateBuf, desc, sz, "buffer");
                 if (res && sz > 0) {
                   bufSizes.set(res, sz);
                   gpuBufBytes += sz;
@@ -1535,8 +1639,13 @@
             const origCreateTex = GPUDevice.prototype.createTexture;
             if (origCreateTex) {
               GPUDevice.prototype.createTexture = function (desc) {
-                const res = origCreateTex.call(this, desc);
                 const sz = estimateTexBytes(desc);
+                let kind = "texture";
+                if (enabled && sz >= 4 * 1048576) {
+                  const size = desc.size;
+                  kind = `texture/${desc.format}/${size.width ?? size[0]}x${size.height ?? size[1] ?? 1}`;
+                }
+                const res = allocate(this, origCreateTex, desc, sz, kind);
                 if (res && sz > 0) {
                   texSizes.set(res, sz);
                   gpuTexBytes += sz;
@@ -1578,7 +1687,15 @@
                 const urgent =
                   lv === "error" ||
                   /panicked|BorrowMut|unreachable|Module terminated|viewport_init|Opening place|New place from|Opened "|webglcontextlost/i.test(text);
-                record(lv, text, urgent);
+                if (/panicked at|thread .* panicked/i.test(text)) {
+                  fault("panic", text);
+                } else if (lv === "error" && /unreachable|Module terminated|RuntimeError|out of memory|memory access out of bounds/i.test(text)) {
+                  fault("runtime-error", text);
+                } else {
+                  if (/New place from|Opening place|Opened "/.test(text)) lastStage = "open-place";
+                  if (/viewport_init/.test(text)) lastStage = "viewport-init";
+                  record(lv, text, urgent);
+                }
               } catch {}
             }
             return boundOrig(...args);
@@ -1588,17 +1705,17 @@
         }
 
         addListener(window, "error", (e) => {
-          record("onerror", `${e.message || "Error"} at ${e.filename || ""}:${e.lineno || 0}:${e.colno || 0}`, true);
+          fault("onerror", `${e.message || "Error"} at ${e.filename || ""}:${e.lineno || 0}:${e.colno || 0} ${e.error?.stack || ""}`);
         });
         addListener(window, "unhandledrejection", (e) => {
-          record("unhandledrejection", fmtArg(e.reason), true);
+          fault("unhandledrejection", fmtArg(e.reason));
         });
         const attachCanvasWebglListeners = () => {
           const cv = document.getElementById("rustudio_canvas");
           if (!cv || cv.__rswWebglLogged) return;
           cv.__rswWebglLogged = true;
           addListener(cv, "webglcontextlost", () => {
-            record("webgl", `webglcontextlost canvas=${cv.width}x${cv.height}`, true);
+            fault("webgl", `webglcontextlost canvas=${cv.width}x${cv.height}`);
           });
           addListener(cv, "webglcontextrestored", () => {
             record("webgl", `webglcontextrestored canvas=${cv.width}x${cv.height}`, true);
@@ -1622,6 +1739,8 @@
             const now = performance.now();
             const dt = Math.round(now - lastEvtMs);
             lastEvtMs = now;
+            lastTouch = `${type}(${Math.round(x)},${Math.round(y)})@+${Math.round(now)}ms`;
+            if (type === "touchstart") checkpoint("touch", true);
             let hit = "none";
             try { hit = elTag(document.elementFromPoint(x, y)); } catch {}
             const act = elTag(document.activeElement);
@@ -1673,7 +1792,7 @@
             jank = 0;
           };
           addListener(document, "visibilitychange", () => {
-            if (document.visibilityState !== "visible") resetFps();
+            if (document.visibilityState !== "visible") { lastFrame = 0; resetFps(); }
           });
           const tickFps = (ts) => {
             if (!enabled) {
@@ -1681,11 +1800,16 @@
               return;
             }
             if (document.visibilityState === "visible") {
+              lastFrame = ts;
               if (!winStart) {
                 winStart = ts;
                 prevTs = ts;
               } else {
                 const dt = ts - prevTs;
+                if (dt > 1000 && ts - lastStall > 10000) {
+                  lastStall = ts;
+                  record("frame-gap", `gapMs=${Math.round(dt)} ${snapshot()}`, true);
+                }
                 prevTs = ts;
                 if (dt > 0 && dt < 5000) {
                   frames += 1;
@@ -1745,9 +1869,34 @@
           window.fetch = wrappedFetch;
         }
 
-        addListener(window, "pagehide", () => flush(true));
+        let lastPulse = performance.now();
+        const timer = setInterval(() => {
+          if (pageAway || document.visibilityState !== "visible") return;
+          if (lastFrame && performance.now() - lastFrame > 3000 && performance.now() - lastStall > 10000) {
+            lastStall = performance.now();
+            record("frame-stall", snapshot(), true);
+          }
+          checkpoint("tick");
+          if (performance.now() - lastPulse >= (storageFailed ? 5000 : 15000)) {
+            lastPulse = performance.now();
+            record("heartbeat", snapshot(), false);
+          }
+        }, 1000);
+        cleanupListeners.push(() => clearInterval(timer));
+        addListener(window, "pagehide", (e) => {
+          if (lastFault) checkpoint("pagehide", true);
+          else forgetCheckpoint();
+          pageAway = true;
+          record("lifecycle", `pagehide persisted=${e.persisted} ${snapshot()}`, true);
+        });
+        addListener(window, "pageshow", (e) => {
+          pageAway = false;
+          checkpoint("pageshow", true);
+          record("lifecycle", `pageshow persisted=${e.persisted}`, true);
+        });
         addListener(document, "visibilitychange", () => {
-          if (document.visibilityState === "hidden") flush(true);
+          checkpoint("visibility", true);
+          record("lifecycle", `visibility=${document.visibilityState}`, true);
         });
       };
 
@@ -1824,6 +1973,8 @@
         enabled = true;
         window.__rswDebug = true;
         remoteOk = true;
+        recover();
+        checkpoint("start", true);
         installHooks();
         if (document.readyState === "loading") {
           window.addEventListener("DOMContentLoaded", () => {
@@ -1837,6 +1988,8 @@
       };
 
       const deactivateNow = () => {
+        forgetCheckpoint();
+        lastFault = "";
         enabled = false;
         window.__rswDebug = false;
         if (flushTimer) { clearTimeout(flushTimer); flushTimer = 0; }
@@ -1867,6 +2020,8 @@
               activateNow();
             } else {
               if (sidChanged) {
+                lastFault = "";
+                checkpoint("tag-change", true);
                 bootedSid = null;
                 logBoot();
               }
@@ -1894,9 +2049,8 @@
         },
       };
 
-      if (enabled) {
-        activateNow();
-      }
+      if (enabled) activateNow();
+      else forgetCheckpoint();
     })();
 
     // Pre-flight WebAssembly feature probe + live download progress bar

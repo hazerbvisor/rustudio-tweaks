@@ -909,7 +909,7 @@ impl Editor {
     }
 
     pub fn open_roblox_destination(&mut self, vt: rustudio_account::VersionType) {
-        if let Err(error) = self.check_cloud_submission() {
+        if let Err(error) = self.check_cloud_submission(vt) {
             self.warn(error.clone());
             self.cloud.save_error = Some(error);
             return;
@@ -943,7 +943,7 @@ impl Editor {
         place: u64,
         vt: rustudio_account::VersionType,
     ) -> Result<(), String> {
-        self.check_cloud_submission()?;
+        self.check_cloud_submission(vt)?;
         if self.cloud_upload_mode() != Some(vt) {
             return Err("Reopen the Roblox destination dialog for this document".into());
         }
@@ -965,19 +965,6 @@ impl Editor {
         Ok(())
     }
 
-    fn check_cloud_submission(&self) -> Result<(), String> {
-        if self.game.doc.kind != rustudio_core::doc::DocKind::Place {
-            return Err("Open a place (.rbxl) to save or publish to Roblox".into());
-        }
-        if self.game.play.is_some() {
-            return Err("Stop the play session before saving to Roblox".into());
-        }
-        if self.cloud_upload_pending() {
-            return Err("A Place Publish / Save is already in progress".into());
-        }
-        Ok(())
-    }
-
     pub fn save_cloud(&mut self, vt: rustudio_account::VersionType, overwrite: bool) {
         if let Err(error) = self.save_linked_cloud(vt, overwrite, false) {
             self.warn(error.clone());
@@ -991,7 +978,7 @@ impl Editor {
         overwrite: bool,
         from_dialog: bool,
     ) -> Result<(), String> {
-        self.check_cloud_submission()?;
+        self.check_cloud_submission(vt)?;
         if let Some(live) = self
             .cloud
             .live
@@ -1705,7 +1692,10 @@ impl Editor {
         }
         if let Some(save) = live.save_pending.as_mut() {
             if save.sent.is_none() {
-                if let Some(service) = live.publish_service {
+                // The document can change between queueing and the live RPC.
+                if let Err(error) = self.check_beta_publish(save.vt) {
+                    self.fail_live_save(&mut live, error);
+                } else if let Some(service) = live.publish_service {
                     use rustudio_net::replicator::PropValue as P;
                     let options = P::Dictionary(vec![
                         (

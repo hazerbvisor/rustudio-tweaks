@@ -325,7 +325,7 @@ impl Editor {
                     }
                     let bytes = insert::encode(&dom, &roots);
                     let refs = self.game.doc.paste_groups(vec![(bytes, parent)], &label);
-                    self.select(refs.clone());
+                    self.select_created(refs.clone());
                     refs
                 } else {
                     // Solve character rig joints (Motor6D / AccessoryWeld) for
@@ -408,7 +408,7 @@ impl Editor {
                         groups.push((insert::encode(&dom, &mats), material.unwrap_or(ws)));
                     }
                     let refs = self.game.doc.paste_groups(groups, &label);
-                    self.select(refs.clone());
+                    self.select_created(refs.clone());
                     refs
                 }
             }
@@ -468,7 +468,7 @@ impl Editor {
             groups.push((insert::encode(&tmp, &[r]), parent));
         }
         let refs = self.game.doc.paste_groups(groups, label);
-        self.select(refs.clone());
+        self.select_created(refs.clone());
         refs
     }
 

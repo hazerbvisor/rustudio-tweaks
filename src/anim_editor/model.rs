@@ -116,7 +116,7 @@ pub fn path_value(path: &[String]) -> f64 {
     val
 }
 
-fn generate_guid() -> String {
+pub(crate) fn generate_guid() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use rustudio_core::time::{SystemTime, UNIX_EPOCH};
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -519,13 +519,13 @@ pub enum InstanceType {
 // Keyframe Value & Keyframe
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum KeyframeValue {
-    CFrame(Xform),
-    Position(Vec3),
+    CFrame(#[serde(with = "xform_wire")] Xform),
+    Position(#[serde(with = "vec3_wire")] Vec3),
     Number(f32),
     Angle(f32),
-    Quaternion(Quat),
+    Quaternion(#[serde(with = "quat_wire")] Quat),
     Facs(f32),
 }
 
@@ -642,7 +642,7 @@ impl KeyframeValue {
 }
 
 /// Exact `Templates.keyframe()`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Keyframe {
     pub value: KeyframeValue,
     pub easing_style: Option<EasingStyle>,
@@ -724,7 +724,7 @@ impl KeyframePatch {
 // ============================================================================
 
 /// Exact `Templates.track(trackType)`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub track_type: TrackType,
     pub is_curve_track: bool,
@@ -1050,14 +1050,14 @@ impl Track {
 // InstanceData, Events, Metadata & AnimationData
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct InstanceData {
     pub instance_type: InstanceType,
     pub tracks: BTreeMap<String, Track>,
 }
 
 /// Exact `Templates.animationData().Events`.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Events {
     /// Sorted ascending list of ticks that have >= 1 event.
     pub keyframes: Vec<Tick>,
@@ -1187,7 +1187,7 @@ impl Events {
 }
 
 /// Exact `Templates.animationData().Metadata`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Metadata {
     pub name: String,
     pub start_tick: Tick,
@@ -1217,7 +1217,7 @@ impl Default for Metadata {
 }
 
 /// Complete animation clip document (`Templates.animationData()` & `Util/AnimationData`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnimationData {
     pub metadata: Metadata,
     pub events: Events,
@@ -1788,3 +1788,23 @@ pub fn unwrap_euler(cur: Vec3, prev: Option<Vec3>, order: RotationOrder) -> Vec3
         reconstruct(c2)
     }
 }
+
+// Fixed-width project values keep the animation file independent of glam's feature flags.
+macro_rules! wire {
+    ($module:ident, $ty:ty, $array:ty, $encode:expr, $decode:expr) => {
+        pub(crate) mod $module {
+            use super::*;
+            pub fn serialize<S: serde::Serializer>(value: &$ty, s: S) -> Result<S::Ok, S::Error> {
+                let array: $array = ($encode)(*value);
+                array.serialize(s)
+            }
+            pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<$ty, D::Error> {
+                Ok(($decode)(<$array>::deserialize(d)?))
+            }
+        }
+    };
+}
+wire!(vec3_wire, Vec3, [f32;3], |v: Vec3| v.to_array(), Vec3::from_array);
+wire!(quat_wire, Quat, [f32;4], |q: Quat| q.to_array(), Quat::from_array);
+wire!(xform_wire, Xform, ([f32;3],[f32;9]), |x: Xform| (x.pos.to_array(), x.rot.to_cols_array()),
+    |(pos,rot)| Xform {pos: Vec3::from_array(pos), rot: Mat3::from_cols_array(&rot)});

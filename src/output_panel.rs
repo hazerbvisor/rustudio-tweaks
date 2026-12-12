@@ -627,137 +627,207 @@ pub fn line_job(st: &OutputState, l: &LogLine, s: &Shown) -> egui::text::LayoutJ
     job
 }
 
+const MESSAGES: [(MessageFilter, &str); 6] = [
+    (MessageFilter::All, "All Messages"),
+    (MessageFilter::Output, "Output"),
+    (MessageFilter::Info, "Info"),
+    (MessageFilter::Warnings, "Warnings"),
+    (MessageFilter::Errors, "Errors"),
+    (MessageFilter::System, "System"),
+];
+const CONTEXTS: [(ContextFilter, &str); 3] = [
+    (ContextFilter::All, "All Contexts"),
+    (ContextFilter::Server, "Server"),
+    (ContextFilter::Client, "Client"),
+];
+
+fn choices<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) {
+    for &(item, label) in options {
+        ui.selectable_value(value, item, label);
+    }
+}
+
+fn output_icon(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) -> egui::Response {
+    let size = Vec2::new(28.0, ui.spacing().interact_size.y);
+    let button = ui
+        .add_sized(size, egui::Button::new("").selected(selected))
+        .on_hover_text(label);
+    let rect = egui::Rect::from_center_size(button.rect.center(), Vec2::splat(17.0));
+    rustudio_engine::ti::paint(
+        ui.painter(),
+        rect,
+        icon,
+        if selected {
+            theme::selection_text()
+        } else {
+            theme::text()
+        },
+    );
+    button
+}
+
+#[derive(Default)]
+enum OutputAction {
+    #[default]
+    None,
+    Clear,
+    Copy,
+}
+
+impl OutputState {
+    fn search(&mut self, ui: &mut egui::Ui, width: f32) {
+        ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .id(egui::Id::new("output_filter_edit"))
+                .hint_text("Filter...")
+                .desired_width(width),
+        );
+    }
+
+    fn filters(&mut self, ui: &mut egui::Ui, search: bool) {
+        ui.set_min_width(150.0);
+        if search {
+            self.search(ui, 160.0);
+        }
+        choices(ui, &mut self.messages, &MESSAGES);
+        ui.separator();
+        choices(ui, &mut self.contexts, &CONTEXTS);
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, touch: bool) -> OutputAction {
+        let mut action = OutputAction::None;
+        ui.horizontal(|ui| {
+            let w = ui.available_width();
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().interact_size.y = if touch { 28.0 } else { 21.0 };
+            // Reserve a readable search field. Each extra action needs 28 points and a gap.
+            let full = w >= if touch { 440.0 } else { 376.0 };
+            let separate_filters = w >= 64.0;
+            let inline_search = w >= 150.0;
+            let inline_copy = touch && w >= 182.0;
+            let inline_clear = w >= if touch { 214.0 } else { 182.0 };
+            let inline_select = touch && w >= 246.0;
+            let filtered = self.messages != MessageFilter::All
+                || self.contexts != ContextFilter::All
+                || (!inline_search && !self.filter.is_empty());
+            if full {
+                let messages = MESSAGES
+                    .iter()
+                    .find(|(m, _)| *m == self.messages)
+                    .unwrap()
+                    .1;
+                let contexts = CONTEXTS
+                    .iter()
+                    .find(|(c, _)| *c == self.contexts)
+                    .unwrap()
+                    .1;
+                egui::ComboBox::from_id_salt("out_messages")
+                    .width(100.0)
+                    .selected_text(messages)
+                    .show_ui(ui, |ui| choices(ui, &mut self.messages, &MESSAGES));
+                egui::ComboBox::from_id_salt("out_contexts")
+                    .width(100.0)
+                    .selected_text(contexts)
+                    .show_ui(ui, |ui| choices(ui, &mut self.contexts, &CONTEXTS));
+            } else if separate_filters {
+                let filter = output_icon(ui, "filter", "Message and context filters", filtered);
+                egui::Popup::menu(&filter)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| self.filters(ui, !inline_search));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let selected = (!separate_filters && filtered)
+                    || (touch && !inline_select && self.touch_select);
+                let more = output_icon(ui, "settings", "Output Settings", selected);
+                let copy_tip = if self.has_selection() {
+                    "Copy Selection"
+                } else {
+                    "Copy All Output"
+                };
+                egui::Popup::menu(&more)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        if !separate_filters {
+                            self.filters(ui, true);
+                            ui.separator();
+                        }
+                        if touch && !inline_select {
+                            ui.checkbox(&mut self.touch_select, "Select Text");
+                        }
+                        if touch && !inline_copy && ui.button(copy_tip).clicked() {
+                            action = OutputAction::Copy;
+                            ui.close();
+                        }
+                        if !inline_clear && ui.button("Clear Output").clicked() {
+                            action = OutputAction::Clear;
+                            ui.close();
+                        }
+                        ui.checkbox(&mut self.show_timestamp, "Show Timestamp");
+                        ui.checkbox(&mut self.show_context, "Show Context");
+                        ui.checkbox(&mut self.show_source, "Show Source");
+                        ui.checkbox(&mut self.wrap_text, "Wrap Text");
+                        let mut clear =
+                            crate::studio_settings::flag("Studio", "Clear Output On Start", true);
+                        if ui.checkbox(&mut clear, "Clear On Play").changed() {
+                            crate::studio_settings::set(
+                                "Studio",
+                                "Clear Output On Start",
+                                crate::studio_settings::Val::Bool(clear),
+                            );
+                        }
+                        if let Some(path) = rustudio_core::diagnostics::path() {
+                            if ui.button("Copy Diagnostic Log Path").clicked() {
+                                ui.ctx().copy_text(path.display().to_string());
+                            }
+                        }
+                    });
+                if inline_clear && output_icon(ui, "trash", "Clear Output", false).clicked() {
+                    action = OutputAction::Clear;
+                }
+                if inline_copy && output_icon(ui, "copy", copy_tip, self.has_selection()).clicked()
+                {
+                    action = OutputAction::Copy;
+                }
+                if inline_select
+                    && output_icon(ui, "cursor-text", "Drag to select text", self.touch_select)
+                        .clicked()
+                {
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                    self.touch_select = !self.touch_select;
+                }
+                if inline_search {
+                    self.search(ui, ui.available_width().min(240.0));
+                }
+            });
+        });
+        action
+    }
+}
+
 impl Editor {
     pub fn output_ui(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("output_build");
         self.ui_rects.insert("output.panel", ui.max_rect());
         self.flush_output_changes();
-        let st = &mut self.output_view;
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("out_messages")
-                .width(96.0)
-                .selected_text(match st.messages {
-                    MessageFilter::All => "All Messages",
-                    MessageFilter::Output => "Output",
-                    MessageFilter::Info => "Info",
-                    MessageFilter::Warnings => "Warnings",
-                    MessageFilter::Errors => "Errors",
-                    MessageFilter::System => "System",
-                })
-                .show_ui(ui, |ui| {
-                    for (v, n) in [
-                        (MessageFilter::All, "All Messages"),
-                        (MessageFilter::Output, "Output"),
-                        (MessageFilter::Info, "Info"),
-                        (MessageFilter::Warnings, "Warnings"),
-                        (MessageFilter::Errors, "Errors"),
-                        (MessageFilter::System, "System"),
-                    ] {
-                        ui.selectable_value(&mut st.messages, v, n);
-                    }
+        let touch = (cfg!(target_os = "android") || rustudio_core::rustudio_settings::touch_device())
+            && !rustudio_core::rustudio_settings::mobile_ui();
+        match self.output_view.toolbar(ui, touch) {
+            OutputAction::Clear => {
+                self.game.log.clear();
+                self.output_view.log_cleared();
+            }
+            OutputAction::Copy => {
+                let text = self.output_view.selected_text(&self.game.log).unwrap_or_else(|| {
+                    self.game.log.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
                 });
-            egui::ComboBox::from_id_salt("out_contexts")
-                .width(96.0)
-                .selected_text(match st.contexts {
-                    ContextFilter::All => "All Contexts",
-                    ContextFilter::Server => "Server",
-                    ContextFilter::Client => "Client",
-                })
-                .show_ui(ui, |ui| {
-                    for (v, n) in [(ContextFilter::All, "All Contexts"), (ContextFilter::Server, "Server"), (ContextFilter::Client, "Client")] {
-                        ui.selectable_value(&mut st.contexts, v, n);
-                    }
-                });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let more = ui.add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0))).on_hover_text("Output Settings");
-                rustudio_engine::ti::paint(ui.painter(), more.rect.shrink(2.0), "settings", theme::text());
-                egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    ui.checkbox(&mut st.show_timestamp, "Show Timestamp");
-                    ui.checkbox(&mut st.show_context, "Show Context");
-                    ui.checkbox(&mut st.show_source, "Show Source");
-                    ui.checkbox(&mut st.wrap_text, "Wrap Text");
-                    // Studio Settings > Output > Clear Output On Start (the same setting).
-                    let mut clear = crate::studio_settings::flag("Studio", "Clear Output On Start", true);
-                    if ui.checkbox(&mut clear, "Clear On Play").changed() {
-                        crate::studio_settings::set("Studio", "Clear Output On Start", crate::studio_settings::Val::Bool(clear));
-                    }
-                    if let Some(path) = rustudio_core::diagnostics::path() {
-                        if ui.button("Copy Diagnostic Log Path").clicked() {
-                            ui.ctx().copy_text(path.display().to_string());
-                        }
-                    }
-                });
-                let clear = ui.add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0))).on_hover_text("Clear Output");
-                rustudio_engine::ti::paint(ui.painter(), clear.rect.shrink(2.0), "trash", theme::text());
-                if clear.clicked() {
-                    self.game.log.clear();
-                    st.log_cleared();
+                if !text.is_empty() {
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                    crate::android_bridge::clipboard_set(&text);
+                    ui.ctx().copy_text(text);
                 }
-                if (cfg!(target_os = "android") || rustudio_core::rustudio_settings::touch_device())
-                    && !rustudio_core::rustudio_settings::mobile_ui()
-                {
-                    let has_sel = st.has_selection();
-                    let copy_tip = if has_sel { "Copy Selection" } else { "Copy All Output" };
-                    let copy_btn = ui
-                        .add(
-                            egui::Button::new(String::default())
-                                .min_size(Vec2::new(24.0, 20.0))
-                                .fill(if has_sel { theme::accent() } else { ui.style().visuals.widgets.inactive.weak_bg_fill }),
-                        )
-                        .on_hover_text(copy_tip);
-                    rustudio_engine::ti::paint(
-                        ui.painter(),
-                        copy_btn.rect.shrink(2.0),
-                        "copy",
-                        if has_sel { Color32::WHITE } else { theme::text() },
-                    );
-                    if copy_btn.clicked() {
-                        let text = st.selected_text(&self.game.log).unwrap_or_else(|| {
-                            self.game
-                                .log
-                                .iter()
-                                .map(|l| l.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        });
-                        if !text.is_empty() {
-                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
-                            crate::android_bridge::clipboard_set(&text);
-                            ui.ctx().copy_text(text);
-                        }
-                    }
-                    let sel_tip = if st.touch_select {
-                        "Text Select Mode (On — drag to highlight)"
-                    } else {
-                        "Text Select Mode (Off — tap to drag-select)"
-                    };
-                    let sel_btn = ui
-                        .add(
-                            egui::Button::new(String::default())
-                                .min_size(Vec2::new(24.0, 20.0))
-                                .fill(if st.touch_select { theme::accent() } else { ui.style().visuals.widgets.inactive.weak_bg_fill }),
-                        )
-                        .on_hover_text(sel_tip);
-                    rustudio_engine::ti::paint(
-                        ui.painter(),
-                        sel_btn.rect.shrink(2.0),
-                        "cursor-text",
-                        if st.touch_select { Color32::WHITE } else { theme::text() },
-                    );
-                    if sel_btn.clicked() {
-                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
-                        st.touch_select = !st.touch_select;
-                    }
-                }
-                let filter_w = (ui.available_width() - 4.0).clamp(60.0, 240.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.filter)
-                        .id(egui::Id::new("output_filter_edit"))
-                        .hint_text("Filter...")
-                        .desired_width(filter_w),
-                );
-            });
-        });
+            }
+            OutputAction::None => {}
+        }
         self.hud.output_lines = log_view(ui, &mut self.output_view, &self.game.log);
         if let Some((path, line)) = self.output_view.pending_open_script.take() {
             self.open_script_named(&path, line);
@@ -1043,7 +1113,11 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
     }
     scroll.show_viewport(ui, |ui, viewport| {
         let space = ui.fonts_mut(|f| f.glyph_width(&mono_font(), ' '));
-        let text_indent = 2.0 * space + 2.0 * ui.spacing().item_spacing.x;
+        let text_indent = if ui.available_width() < 320.0 {
+            space + 4.0
+        } else {
+            2.0 * space + 2.0 * ui.spacing().item_spacing.x
+        };
         let caret_size = (11.0 * mono_px() / 13.0).clamp(9.0, 18.0);
         let header_text_offset = caret_size + (space * 0.5).max(3.0);
         let child_text_offset = header_text_offset + space;
@@ -1536,6 +1610,28 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
 mod tests {
     use super::*;
 
+    #[test]
+    fn toolbar_fits_when_resizing_a_side_dock() {
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut state = OutputState::default();
+        state.filter = "a long search query".repeat(10);
+        for touch in [false, true] {
+            for w in [50., 64., 104., 150., 182., 214., 240., 246., 300., 376., 440., 800.] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, 220.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    state.toolbar(ui, touch);
+                    assert!(ui.min_rect().width() <= w + 1.0, "touch={touch} w={w} {:?}", ui.min_rect());
+                    assert!(ui.min_rect().height() <= 32.0);
+                });
+                output.textures_delta.clear();
+            }
+        }
+    }
+
     fn line(level: Level, text: &str) -> LogLine {
         LogLine { at: "20:50:23.591".into(), level, text: text.into() }
     }
@@ -1633,9 +1729,10 @@ mod tests {
         /// Screen point of char `c` on shown line `row` (monospace).
         fn at(&self, row: usize, c: usize) -> egui::Pos2 {
             let w = self.ctx.fonts_mut(|f| f.glyph_width(&mono_font(), 'x'));
-            // Bar, gap, space, gap, then the text.
+            // Narrow docks leave a four-point gap after the context bar.
             let gap = self.ctx.global_style().spacing.item_spacing.x;
-            egui::pos2(2.0 * w + 2.0 * gap + w * (c as f32 + 0.3), line_h() * (row as f32 + 0.5))
+            let left = if self.width < 320.0 { w + 4.0 } else { 2.0 * w + 2.0 * gap };
+            egui::pos2(left + w * (c as f32 + 0.3), line_h() * (row as f32 + 0.5))
         }
         fn btn(&mut self, p: egui::Pos2, down: bool) {
             self.frame(vec![egui::Event::PointerButton {

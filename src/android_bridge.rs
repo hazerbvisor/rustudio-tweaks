@@ -856,6 +856,16 @@ pub fn is_touch_browser() -> bool {
     false
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn web_layout_override() -> Option<bool> {
+    let search = web_sys::window()?.location().search().ok()?;
+    search.trim_start_matches('?').split('&').find_map(|p| match p {
+        "mobile=1" | "mobile=true" => Some(true),
+        "mobile=0" | "mobile=false" => Some(false),
+        _ => None,
+    })
+}
+
 /// Detects whether the current browser should default to Mobile UI (a touch
 /// phone, or explicitly requested via `?mobile=1` / suppressed via `?mobile=0`).
 /// iPads and >=600dp Android tablets default to Desktop Studio layout while
@@ -863,17 +873,10 @@ pub fn is_touch_browser() -> bool {
 pub fn detect_mobile_browser() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
+        if let Some(forced) = web_layout_override() {
+            return forced;
+        }
         if let Some(win) = web_sys::window() {
-            if let Ok(search) = win.location().search() {
-                for p in search.trim_start_matches('?').split('&') {
-                    if p == "mobile=1" || p == "mobile=true" {
-                        return true;
-                    }
-                    if p == "mobile=0" || p == "mobile=false" {
-                        return false;
-                    }
-                }
-            }
             if !is_touch_browser() {
                 return false;
             }

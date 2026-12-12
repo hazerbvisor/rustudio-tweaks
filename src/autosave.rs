@@ -1756,7 +1756,7 @@ fn write_autosave_bytes(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
 
     let parent = path

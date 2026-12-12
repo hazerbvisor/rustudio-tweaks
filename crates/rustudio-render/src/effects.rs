@@ -509,7 +509,7 @@ fn range(v: Option<Variant>, dflt: f32) -> (f32, f32) {
 }
 
 fn num(d: &Document, r: Ref, k: &str, dflt: f32) -> f32 {
-    f32_of(d.prop(r, k)).unwrap_or(dflt)
+    f32_of(d.visual_prop(r, k)).unwrap_or(dflt)
 }
 
 fn flag(d: &Document, r: Ref, k: &str, dflt: bool) -> bool {

@@ -1069,8 +1069,11 @@ impl Font<'_> {
 
     /// Can we display this glyph?
     pub fn has_glyph(&mut self, c: char) -> bool {
-        // TODO(emilk): this is a false negative if the user asks about the replacement character itself 🤦‍♂️
-        self.resolve_face(c) != self.cached_family.replacement_face_key
+        // A fallback such as Twemoji can supply both the replacement square
+        // and real glyphs. Face identity alone cannot tell them apart.
+        let key = self.resolve_face(c);
+        key != self.cached_family.replacement_face_key
+            || self.fonts_by_id.get_mut(&key).is_some_and(|face| face.glyph_id_resolution(c).is_some())
     }
 
     /// Can we display all the glyphs in this text?
@@ -1095,7 +1098,14 @@ impl Font<'_> {
         let font_key = self
             .cached_family
             .find_face_for_char(c, self.fonts_by_id)
-            .unwrap_or(self.cached_family.replacement_face_key);
+            .unwrap_or_else(|| {
+                if is_cjk(c) || matches!(c as u32, 0x1100..=0x11ff | 0x3130..=0x318f |
+                    0xac00..=0xd7af | 0xf900..=0xfaff | 0xff66..=0xff9f | 0x20000..=0x323af)
+                {
+                    super::MISSING_CJK.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.cached_family.replacement_face_key
+            });
         self.cached_family.face_cache.insert(c, font_key);
         font_key
     }

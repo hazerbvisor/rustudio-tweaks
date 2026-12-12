@@ -27,6 +27,7 @@ pub mod audio_scene;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio_capture;
 pub mod avatar;
+pub mod fallback;
 pub mod gui;
 pub mod font_enum;
 pub mod gui_modal;

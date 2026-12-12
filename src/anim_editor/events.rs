@@ -81,6 +81,10 @@ pub fn open_edit_events_dialog(state: &mut EditorState, tick: Tick) {
     let Some(anim) = state.animation_data.as_ref() else {
         return;
     };
+    if let Some(p) = &mut state.event_preview {
+        p.link.conflict = false;
+        p.draft = Some(p.settings.clone());
+    }
     state.event_editing_tick = Some(tick);
     state.active_dialog = ActiveDialog::EditEvents(EditEventsDialogState {
         tick,
@@ -354,77 +358,69 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
     let mut pending_rename_at_tick: Option<(String, String)> = None;
     let mut pending_add_event = false;
 
+    use super::surfaces as form;
+    let width = (ctx.content_rect().width() - 56.).clamp(300., 490.);
+    let height = (ctx.content_rect().height() - 245.).clamp(110., 430.);
     Window::new("Edit Animation Events")
         .id(egui::Id::new("ace_edit_events_dialog"))
-        .collapsible(false)
-        .resizable(true)
-        .default_width(460.0)
-        .min_width(420.0)
-        .min_height(180.0)
+        .frame(form::window(ctx).inner_margin(18))
+        .title_bar(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            // Header row ("Event Name" | "Parameter").
+            form::style(ui);
+            ui.set_width(width);
             ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(220.0, 22.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.label(
-                            RichText::new("Event Name")
-                                .strong()
-                                .color(theme.dialog_text)
-                                .size(theme.font_size_dialog_sub),
-                        );
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    Vec2::new(220.0, 22.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.label(
-                            RichText::new("Parameter")
-                                .strong()
-                                .color(theme.dialog_text)
-                                .size(theme.font_size_dialog_sub),
-                        );
-                    },
-                );
+                form::badge(ui, "timeline-event", theme.accent, 38.);
+                ui.vertical(|ui| {
+                    ui.set_width(width-80.);
+                    ui.spacing_mut().item_spacing.y=2.;
+                    ui.label(RichText::new("Animation events").strong().size(17.));
+                    let seconds = tick as f32 / super::constants::TICK_FREQUENCY as f32;
+                    let frame = (seconds * state.frame_rate as f32).round() as i32;
+                    ui.add(egui::Label::new(RichText::new(format!("{}   /   Frame {frame}   /   {seconds:.2} s", state.rig_cache.root_name)).size(12.).weak()).truncate().halign(Align::Min));
+                });
+                if form::icon_button(ui,"x","Close without saving").clicked(){close_dialog=true;}
             });
-            ui.separator();
-
-            // Event rows inside a scrollable area.
-            ScrollArea::vertical()
-                .max_height(260.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for name in &row_names {
+            ui.add_space(4.);
+            ScrollArea::vertical().max_height(height).auto_shrink([false,true]).show(ui, |ui| {
+                if row_names.is_empty() {
+                    form::card(ui).show(ui, |ui|{
+                        ui.set_width(width-26.);
+                        ui.label(RichText::new("No events at this frame").strong());
+                        ui.weak("Add an event to mark this moment in the clip.");
+                    });
+                }
+                for name in &row_names {
+                    ui.push_id(name,|ui| form::card(ui).show(ui,|ui|{
+                        let inner = ui.available_width();
+                        ui.set_width(inner);
+                        let field=(inner-76.)*0.5;
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(Vec2::new(field,16.),Layout::left_to_right(Align::Center),|ui|{
+                                ui.set_min_width(field);
+                                ui.label(RichText::new("Event name").size(12.).weak());
+                            });
+                            ui.label(RichText::new("Parameter").size(12.).weak());
+                        });
                         let is_editing = dialog
                             .editing_event_name
                             .as_deref()
                             .is_some_and(|n| n == name.as_str());
 
                         ui.horizontal(|ui| {
-                            // Left cell: EventNameEntry (220px).
                             ui.allocate_ui_with_layout(
-                                Vec2::new(220.0, 22.0),
+                                Vec2::new(field, 28.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
-                                    // Delete button ('x').
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text("Delete Event")
-                                        .clicked()
-                                    {
-                                        pending_delete_at_tick = Some(name.clone());
-                                    }
-
                                     if is_editing {
                                         let te_id = ui.make_persistent_id(("ace_ev_name", name));
                                         let resp = ui.add_sized(
-                                            Vec2::new(165.0, 20.0),
+                                            Vec2::new(field, 28.0),
                                             TextEdit::singleline(&mut dialog.editing_name_buffer)
                                                 .id(te_id)
-                                                .hint_text("Event Name"),
+                                                .margin(egui::Margin::symmetric(8,4)).vertical_align(Align::Center).hint_text("Event Name"),
                                         );
                                         if !resp.has_focus() && !resp.lost_focus() {
                                             resp.request_focus();
@@ -454,24 +450,47 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
                                         } else {
                                             name.as_str()
                                         };
-                                        let label_resp = ui
-                                            .add_sized(
-                                                Vec2::new(165.0, 20.0),
-                                                egui::Label::new(
-                                                    RichText::new(display)
-                                                        .color(theme.dialog_text)
-                                                        .size(theme.font_size_track),
-                                                )
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_text("Click to rename event");
+                                        let (r,label_resp) = ui.allocate_exact_size(Vec2::new(field,28.),egui::Sense::click());
+                                        let label_resp=label_resp.on_hover_text("Click to rename event");
+                                        let visuals=ui.style().interact(&label_resp);
+                                        ui.painter().rect(r,5,ui.visuals().extreme_bg_color,visuals.bg_stroke,egui::StrokeKind::Inside);
+                                        ui.painter_at(r.shrink(4.)).text(r.left_center()+Vec2::new(8.,0.),egui::Align2::LEFT_CENTER,display,egui::FontId::proportional(13.),theme.text);
                                         if label_resp.clicked() {
                                             dialog.editing_event_name = Some(name.clone());
                                             dialog.editing_name_buffer = name.clone();
                                         }
                                     }
 
+                                },
+                            );
+
+
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(field, 28.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let mut param_val = dialog
+                                        .draft_events
+                                        .data
+                                        .get(&tick)
+                                        .and_then(|m| m.get(name))
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let resp = ui.add_sized(
+                                        Vec2::new(field, 28.0),
+                                        TextEdit::singleline(&mut param_val)
+                                            .margin(egui::Margin::symmetric(8,4)).vertical_align(Align::Center).hint_text("Optional"),
+                                    );
+                                    if resp.changed() {
+                                        dialog
+                                            .draft_events
+                                            .set_event_value(tick, name, param_val);
+                                    }
+                                },
+                            );
+                            ui.scope(|ui| {
+                                ui.spacing_mut().button_padding.x = 4.;
+                                ui.spacing_mut().interact_size.x = 24.;
                                     // Context menu button ('⋯') matching EditEventMenu.
                                     ui.menu_button("⋯", |ui| {
                                         if ui.button("Edit Event Name").clicked() {
@@ -484,33 +503,9 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
                                             ui.close();
                                         }
                                     });
-                                },
-                            );
 
-                            // Right cell: Parameter TextBox (220px).
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(220.0, 22.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    let mut param_val = dialog
-                                        .draft_events
-                                        .data
-                                        .get(&tick)
-                                        .and_then(|m| m.get(name))
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    let resp = ui.add_sized(
-                                        Vec2::new(210.0, 20.0),
-                                        TextEdit::singleline(&mut param_val)
-                                            .hint_text("Parameter"),
-                                    );
-                                    if resp.changed() {
-                                        dialog
-                                            .draft_events
-                                            .set_event_value(tick, name, param_val);
-                                    }
-                                },
-                            );
+                            });
+                            if form::icon_button(ui,"trash","Remove event from this frame").clicked(){pending_delete_at_tick=Some(name.clone());}
                         });
 
                         // Autocomplete suggestions (FilteringTextBox, max 3 items from unused_events).
@@ -548,21 +543,18 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
                                 });
                             }
                         }
-                    }
-
-                    // Bottom "Add Event" row (`AddEventEntry`).
-                    ui.add_space(4.0);
-                    if ui
-                        .button(
-                            RichText::new("+ Add Event")
-                                .color(theme.accent)
-                                .size(theme.font_size_track),
-                        )
-                        .clicked()
-                    {
-                        pending_add_event = true;
-                    }
-                });
+                        if !name.is_empty() && !is_editing {
+                            if let Some(p) = &mut state.event_preview {
+                                let parameter=dialog.draft_events.data.get(&tick).and_then(|m|m.get(name)).map_or("",String::as_str);
+                                p.row(ui, name,parameter,tick,state.frame_rate,state.rig_cache.root_ref);
+                            }
+                        }
+                    }));
+                }
+            });
+            if ui.add(egui::Button::new(RichText::new("+  Add event").color(theme.accent).strong()).frame(false)).clicked() {
+                pending_add_event=true;
+            }
 
             // Sub-prompt: ChangeThis vs ChangeAll rename confirmation.
             if let Some((old_name, new_name)) = dialog.rename_all_prompt.clone() {
@@ -581,6 +573,9 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui.button("Change This").clicked() {
+                                if let Some(p) = &mut state.event_preview {
+                                    p.rename(&old_name, &new_name, false);
+                                }
                                 rename_event_at_tick(
                                     &mut dialog.draft_events,
                                     tick,
@@ -598,6 +593,9 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
                                 )
                                 .clicked()
                             {
+                                if let Some(p) = &mut state.event_preview {
+                                    p.rename(&old_name, &new_name, true);
+                                }
                                 rename_event_in_events(
                                     &mut dialog.draft_events,
                                     &old_name,
@@ -645,26 +643,30 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
                     });
             }
 
-            // Footer Save / Cancel buttons.
+            if let Some(draft) = state.event_preview.as_mut().and_then(|p| p.draft.as_mut()) {
+                ui.separator();
+                ui.horizontal_wrapped(|ui|{
+                    form::toggle(ui,&mut draft.muted,"Mute rig previews");
+                    ui.add_space(10.);
+                    form::toggle(ui,&mut draft.scrub,"Preview while scrubbing");
+                });
+            }
             ui.separator();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_sized(
-                        Vec2::new(100.0, 25.0),
-                        egui::Button::new(RichText::new("Save").color(theme.accent_text))
-                            .fill(theme.accent),
-                    )
-                    .clicked()
-                {
-                    save_dialog = true;
-                    close_dialog = true;
-                }
-                if ui
-                    .add_sized(Vec2::new(100.0, 25.0), egui::Button::new("Cancel"))
-                    .clicked()
-                {
-                    close_dialog = true;
-                }
+            let conflict = state.event_preview.as_ref().is_some_and(|p| p.link.conflict);
+            if conflict {ui.label("Script changed. Cancel and reopen to refresh.");}
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(!conflict, |ui| {
+                        if form::primary(ui,"Save").clicked() {save_dialog=true;}
+                        if let Some(p) = &mut state.event_preview {
+                            if ui.add_sized([130.,30.],egui::Button::new("Save & Open Script")).clicked() {
+                                p.link.open=true;
+                                save_dialog=true;
+                            }
+                        }
+                    });
+                    if ui.add_sized([84.,30.],egui::Button::new("Cancel")).clicked(){close_dialog=true;}
+                });
             });
         });
 
@@ -687,7 +689,14 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
     if save_dialog {
         // Strip any unfinished empty-named event before committing.
         dialog.draft_events.remove_event(tick, "");
-        if state.animation_data.is_some() {
+        if let Some(p) = &mut state.event_preview {
+            p.commit(&dialog.draft_events);
+        }
+        if state
+            .animation_data
+            .as_ref()
+            .is_some_and(|a| a.events != dialog.draft_events)
+        {
             add_waypoint(state);
             if let Some(anim) = state.animation_data.as_mut() {
                 anim.events = dialog.draft_events;
@@ -698,6 +707,9 @@ pub fn show_edit_events_dialog(ctx: &egui::Context, state: &mut EditorState, the
         state.event_editing_tick = None;
         state.active_dialog = ActiveDialog::None;
     } else if close_dialog {
+        if let Some(p) = &mut state.event_preview {
+            p.draft = None;
+        }
         state.event_editing_tick = None;
         state.active_dialog = ActiveDialog::None;
     } else {

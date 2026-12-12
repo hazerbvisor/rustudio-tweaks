@@ -2267,10 +2267,6 @@ fn write_camera(rt: &rustudio_engine::runtime::Runtime, now: &(rustudio_core::ma
     let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) else { return };
     let Some(c) = camera_of(w.d()) else { return };
     let old = read_camera(w.d());
-    let focus = rustudio_core::math::Xform {
-        pos: now.1,
-        rot: glam::Mat3::IDENTITY,
-    };
     let mut changed: Vec<&str> = Vec::new();
     if let Some(i) = w.dm().dom.get_by_ref_mut(c) {
         if old.is_none_or(|o| {
@@ -2282,7 +2278,7 @@ fn write_camera(rt: &rustudio_engine::runtime::Runtime, now: &(rustudio_core::ma
             changed.push("CFrame");
         }
         if old.is_none_or(|o| o.1.distance(now.1) > 1e-4) {
-            i.properties.insert("Focus".into(), Variant::CFrame(focus.to_cframe()));
+            rustudio_player::game::set_camera_focus_position(i, now.1);
             changed.push("Focus");
         }
         if old.is_none_or(|o| (o.2 - now.2).abs() > 1e-4) {

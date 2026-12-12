@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Script editor color dialog regression</title>
+<style>body { margin: 0; background: coral; }</style>
+<script src="../web/script-editor.js"></script>
+<script>
+window.addEventListener("load", () => {
+  const editor = window.__rswScriptDom;
+  const root = document.querySelector("#rsw-script-overlay");
+  const code = root.querySelector("textarea");
+  const cfg = {
+    visible: true, scriptId: "weather", textVersion: 1, w: 720, h: 360,
+    text: Array.from({length: 100}, (_, i) => "local line" + i + " = " + "1234567890".repeat(14)).join("\n"),
+  };
+  function check(ok, message) {
+    if (!ok) throw new Error(document.title = "FAIL " + message);
+  }
+  editor.sync(cfg);
+  code.focus();
+  code.setSelectionRange(5000, 5010);
+  code.scrollTop = 501;
+  code.scrollLeft = 76;
+  code.dispatchEvent(new Event("scroll"));
+  const verify = () => {
+    check(code.scrollTop === 501 && code.scrollLeft === 76, "scroll position");
+    check(code.selectionStart === 5000 && code.selectionEnd === 5010, "selection");
+    check(getComputedStyle(root).opacity === "1", "editor visible");
+  };
+  for (const radius of [0, 10]) {
+    let previous;
+    for (const left of [100, 240, 440]) {
+      editor.sync({...cfg, colorDialog: {left, top: 40, right: left + 350, bottom: 310, radius}});
+      verify();
+      const clip = getComputedStyle(root).clipPath;
+      check(clip !== "none" && clip !== previous, "dialog clip follows drag");
+      previous = clip;
+      code.focus();
+      check(root.inert && document.activeElement !== code, "editing blocked");
+    }
+    editor.sync(cfg);
+    verify();
+    code.focus({preventScroll: true});
+    check(document.activeElement === code && getComputedStyle(root).clipPath === "none", "editor restored");
+  }
+  document.title = "PASS";
+});
+</script>
