@@ -409,7 +409,7 @@ fn clip_module_escapes_strings_and_skips_unused_fragments() {
     use crate::anim_editor::event_preview::Fragment;
     let mut s = fragment_clip();
     let data = s.animation_data.as_mut().unwrap();
-    let special = "quote\"\\\n\t🦀";
+    let special = "quote\"\\\n\t\u{1f980}";
     data.metadata.name = special.into();
     data.add_event(200, special, special);
     let scripts = &mut s.event_preview.as_mut().unwrap().settings.scripts;

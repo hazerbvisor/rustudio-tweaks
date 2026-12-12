@@ -2233,8 +2233,12 @@ mod tests {
         assert!(contrast_ratio(dark_caret, dark_sel_bg) >= 4.5);
     }
 
+    // These tests temporarily override the same process-wide input settings.
+    static UI_MODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn touch_desktop_rows_match_show_rows_stride_without_bottom_gap() {
+        let _mode = UI_MODE.lock().unwrap_or_else(|e| e.into_inner());
         struct RestoreUiMode {
             prev_mobile: bool,
             prev_touch: bool,
@@ -2312,6 +2316,7 @@ mod tests {
 
     #[test]
     fn context_menu_items_show_hover_and_align_with_submenus() {
+        let _mode = UI_MODE.lock().unwrap_or_else(|e| e.into_inner());
         struct RestoreUiMode {
             prev_mobile: bool,
             prev_touch: bool,

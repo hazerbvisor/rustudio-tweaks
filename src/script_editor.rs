@@ -6490,6 +6490,8 @@ mod tests {
             full.textures_delta.clear();
         };
 
+        // Let first-frame font discovery settle before measuring cache reuse.
+        draw_frame(&mut app);
         draw_frame(&mut app);
         let (galley_k1, galley_1) = app
             .ed
