@@ -2661,7 +2661,7 @@ fn part_draw_with_ctx(
             let Some(ch) = doc.dom.get_by_ref(*c) else {
                 return false;
             };
-            if ch.class != "SpecialMesh" {
+            if !matches!(ch.class.as_str(), "SpecialMesh" | "FileMesh") {
                 return false;
             }
             let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5);
@@ -2754,20 +2754,6 @@ fn part_draw_with_ctx(
         [1.0; 3]
     } else {
         crate::matpack::fallback_albedo(material_id, use_2022)
-    };
-    let material = if has_active_sa {
-        0.0
-    } else {
-        match material_id {
-            288 => 1.0,  // Neon
-            272 => 2.0,  // SmoothPlastic
-            1568 => 3.0, // Glass
-            1584 => {
-                alpha *= 0.5; // ForceField
-                3.0
-            }
-            _ => 0.0,
-        }
     };
     let mesh_kind = if character_part {
         crate::render::TexMode::Over
@@ -2918,7 +2904,7 @@ fn part_draw_with_ctx(
             model.children().iter().any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
         })
         && !inst.children().iter().any(|c| {
-            doc.class_of(*c).is_some_and(|k| matches!(k.as_str(), "SpecialMesh" | "BlockMesh" | "CylinderMesh"))
+            doc.class_of(*c).is_some_and(|k| matches!(k.as_str(), "SpecialMesh" | "FileMesh" | "BlockMesh" | "CylinderMesh"))
         })
     {
         if let Some(id) = builtin.and_then(|name| studio_avatar_mesh(&format!("meshes/{name}.mesh"))) {
@@ -2949,7 +2935,7 @@ fn part_draw_with_ctx(
         };
         if !(class == "MeshPart" || class.ends_with("Operation")) {
             match child.class.as_str() {
-                "SpecialMesh" => light_special = Some(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5)),
+                "SpecialMesh" | "FileMesh" => light_special = Some(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5)),
                 "BlockMesh" => light_legacy = Some(false),
                 "CylinderMesh" => light_legacy = Some(true),
                 _ => {}
@@ -2961,6 +2947,7 @@ fn part_draw_with_ctx(
                 | "Texture"
                 | "SurfaceAppearance"
                 | "SpecialMesh"
+                | "FileMesh"
                 | "BlockMesh"
                 | "CylinderMesh"
         ) {
@@ -2985,7 +2972,7 @@ fn part_draw_with_ctx(
             } else {
                 mesh = MeshKind::Block;
             }
-        } else if child.class == "SpecialMesh" {
+        } else if matches!(child.class.as_str(), "SpecialMesh" | "FileMesh") {
             let scale = vec3_of(doc.prop(*c, "Scale")).unwrap_or(Vec3::ONE);
             let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5);
             if mesh_type != 5 {
@@ -3070,6 +3057,30 @@ fn part_draw_with_ctx(
             }
         }
     }
+    // A nonempty MeshPart or
+    // file mesh texture selects FlatOpaque/FlatTransparent before the base
+    // material. Resolve this after SpecialMesh, even while the image loads.
+    // ForceField uses its texture as a pulse mask instead.
+    let flat_texture = !has_active_sa && texture_id.is_some() && material_id != 1584;
+    // Studio ignores texel alpha through 1% effective transparency. Keep
+    // pass selection and the fragment shader on the same side of that edge.
+    if flat_texture && transparency < mech::MESH_TEXTURE_BLEND_THRESHOLD {
+        alpha = 1.0;
+    }
+    let material = if has_active_sa || flat_texture {
+        0.0
+    } else {
+        match material_id {
+            288 => 1.0,  // Neon
+            272 => 2.0,  // SmoothPlastic
+            1568 => 3.0, // Glass
+            1584 => {
+                alpha *= 0.5; // ForceField
+                3.0
+            }
+            _ => 0.0,
+        }
+    };
     if rustudio_core::assets::clothing_role(&inst.name).is_some() {
         if let Some(model) = doc.dom.get_by_ref(inst.parent()) {
             deps.extend(model.children().iter().copied().filter(|c| {
@@ -3218,7 +3229,7 @@ fn part_draw_with_ctx(
             mesh,
             material,
             placeholder,
-            reflectance,
+            reflectance: if flat_texture { 0.0 } else { reflectance },
             custom_mesh: None,
             texture: None,
             tex_mode: crate::render::TexMode::None,
@@ -3376,6 +3387,64 @@ mod tint_tests {
         let changes = scene.take_changes();
         assert!(changes.full, "toggling MaterialService.Use2022Materials must trigger full scene rebuild");
         assert!(scene.terrain_dirty, "toggling MaterialService.Use2022Materials must mark terrain dirty");
+    }
+
+    #[test]
+    fn mesh_texture_selects_flat_shader_before_base_material() {
+        use rbx_dom_weak::types::{Content, ContentId, Enum};
+        let mesh = |material| InstanceBuilder::new("MeshPart")
+            .with_property("MeshId", ContentId::from("rbxassetid://1"))
+            .with_property("Material", Enum::from_u32(material))
+            .with_property("Reflectance", 1.0f32);
+        let draw = |part: InstanceBuilder| {
+            let r = part.referent();
+            let doc = Document::from_play_dom(WeakDom::new(
+                InstanceBuilder::new("DataModel").with_child(part)), "texture".into());
+            part_draw(&doc, doc.dom.get_by_ref(r).unwrap()).unwrap().draw
+        };
+
+        for id in [288, 1568, 272, 256] {
+            let p = draw(mesh(id).with_property("TextureContent", Content::from_uri("rbxassetid://2")));
+            assert_eq!(p.material_id, id);
+            assert_eq!(p.material, 0.0);
+            assert_eq!(p.reflectance, 0.0);
+        }
+        let textured = |id| mesh(id).with_property("TextureID", ContentId::from("rbxassetid://2"));
+        assert_eq!(draw(textured(288)).material, 0.0);
+        assert_eq!(draw(textured(1584)).alpha, 0.5);
+        assert_eq!(draw(mesh(1568)).material, 3.0);
+        let decal = InstanceBuilder::new("Decal").with_property("Texture", ContentId::from("rbxassetid://3"));
+        let plain = mesh(288).with_property("TextureID", ContentId::from("")).with_child(decal);
+        assert_eq!(draw(plain).material, 1.0);
+
+        // Studio 0.750 rounds the effective f32 value for 0.01 just below 0.01.
+        for (t, local, opaque) in [(0.01f32, 0.0f32, true), (0.010001, 0.0, false),
+                                   (0.0, 0.01, true), (0.005, 0.005, true), (0.005, 0.01, false)] {
+            let p = draw(textured(288).with_property("Transparency", t)
+                .with_property("LocalTransparencyModifier", local));
+            assert_eq!(p.alpha == 1.0, opaque, "T={t}, LTM={local}");
+            assert_eq!(p.material, 0.0);
+        }
+    }
+
+    #[test]
+    fn legacy_file_mesh_texture_suppresses_neon_emission() {
+        use rbx_dom_weak::types::{ContentId, Enum};
+        for class in ["SpecialMesh", "FileMesh"] {
+            let mut mesh = InstanceBuilder::new(class)
+                .with_property("MeshId", ContentId::from("rbxassetid://1"))
+                .with_property("TextureId", ContentId::from("rbxassetid://2"));
+            if class == "SpecialMesh" {
+                mesh = mesh.with_property("MeshType", Enum::from_u32(5));
+            }
+            let part = InstanceBuilder::new("Part").with_property("Material", Enum::from_u32(288)).with_child(mesh);
+            let r = part.referent();
+            let doc = Document::from_play_dom(WeakDom::new(
+                InstanceBuilder::new("DataModel").with_child(part)), "texture".into());
+            let p = part_draw(&doc, doc.dom.get_by_ref(r).unwrap()).unwrap();
+            assert_eq!(p.texture_id.as_deref(), Some("rbxassetid://2"));
+            assert_eq!(p.draw.material, 0.0);
+        }
     }
 
     #[test]

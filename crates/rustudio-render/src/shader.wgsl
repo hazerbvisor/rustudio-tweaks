@@ -2027,7 +2027,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     var alpha = pd.color.a;
     // Studio's opaque pass ignores VARYING2.w and texel alpha (MeshPart
     // TextureID, SpecialMesh TextureId: transparent texels draw their RGB);
-    // once the part is translucent (Transparency > 0) both multiply alpha
+    // once scene.rs selects the translucent pass both multiply alpha
     // (2026-11-13 Studio quads, docs/MECHANICS.md "Lighting model").
     let translucent = alpha < 0.999;
     if (translucent) {

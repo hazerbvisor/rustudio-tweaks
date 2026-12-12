@@ -765,6 +765,12 @@
    "source": "Studio (offline Studio) Play: the character's Animate source length"
   },
   {
+   "name": "textured mesh effective transparency threshold for blending",
+   "group": "materials",
+   "value": 0.01,
+   "source": "Studio 0.750.0.7502041 textured quads at 0.01 and 0.010001 effective transparency"
+  },
+  {
    "name": "studs atlas",
    "group": "materials",
    "value": "PlatformContent/pc/textures/studs.dds: 4 bands (studs, weld, inlet, universal) of 2 × 8 studs",
